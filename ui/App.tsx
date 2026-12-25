@@ -9,6 +9,7 @@ import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
+import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
@@ -69,6 +70,7 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
 const DEFAULT_TABS: DynamicTab[] = [
   { id: 'tasks', kind: 'builtin', title: 'Tasks' },
   { id: 'agents', kind: 'builtin', title: 'Agents' },
+  { id: 'inbox', kind: 'builtin', title: 'Inbox' },
 ];
 
 export function App() {
@@ -180,6 +182,7 @@ export function App() {
   };
 
   const closeTab = (id: string) => {
+    if (id === 'tasks' || id === 'agents' || id === 'inbox') return;
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
       if (idx < 0) return prev;
@@ -452,6 +455,8 @@ export function App() {
         onOpenBuiltin={openBuiltinTab}
         onCloseTab={closeTab}
       />
+
+      <MilestoneBar snapshot={snapshot} onOpenAgentSession={openAgentSession} />
 
       {notice && <div className="ws-notice">{notice}</div>}
 

@@ -91,7 +91,7 @@ export function TabBar({
       <div className="ws-tabstrip" role="tablist">
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
-          const canClose = tab.id !== 'tasks' && tab.id !== 'agents';
+          const canClose = tab.id !== 'tasks' && tab.id !== 'agents' && tab.id !== 'inbox';
           const badge =
             tab.id === 'agents' && waitingCount > 0
               ? { count: waitingCount, tone: 'warn' }
