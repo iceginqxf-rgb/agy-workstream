@@ -490,14 +490,12 @@ export function App() {
         ) : activeTab.id === 'files' ? (
           <FilesTab snapshot={snapshot} onOpenFile={handleOpenFile} />
         ) : activeTab.id === 'inbox' ? (
-          <div className="ws-pane-pad">
-            <InboxTab
-              snapshot={snapshot}
-              onAnswerQuestion={handleAnswerQuestion}
-              onDismissAttention={handleDismissAttention}
-              onOpenFile={handleOpenFile}
-            />
-          </div>
+          <InboxTab
+            snapshot={snapshot}
+            onAnswerQuestion={handleAnswerQuestion}
+            onDismissAttention={handleDismissAttention}
+            onOpenFile={handleOpenFile}
+          />
         ) : activeTab.id === 'threads' ? (
           <div className="ws-pane-pad">
             <ThreadsLedgerTab
