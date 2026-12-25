@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   HandoffRecord,
   ReasoningEffort,
+  TranscriptRound,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
@@ -31,6 +32,165 @@ interface AgentSessionTabProps {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
+function cleanAssistantText(text: string): string {
+  return text
+    .split('\n')
+    .filter((ln) => !/^\s*Handoff written to\s+`?\/.*handoffs\/.*\.json`?\.?\s*$/i.test(ln))
+    .join('\n')
+    .trim();
+}
+
+function RoundPromptBubble({ round }: { round: TranscriptRound }) {
+  const [open, setOpen] = useState(false);
+  const label = round.prompt.kind === 'orchestrator'
+    ? round.index === 1
+      ? 'Orchestrator · Task Brief'
+      : 'Orchestrator · Rework'
+    : 'Follow-up';
+
+  return (
+    <div className="ws-round-prompt">
+      <button className="ws-round-toggle" onClick={() => setOpen((s) => !s)}>
+        <IconChevron open={open} />
+        <span>{label}</span>
+      </button>
+      {open && <div className="ws-round-prompt-body">{round.prompt.text}</div>}
+    </div>
+  );
+}
+
+function RoundExecutionBubble({
+  round,
+  isLast,
+  isRunning,
+  provider,
+}: {
+  round: TranscriptRound;
+  isLast: boolean;
+  isRunning: boolean;
+  provider: WorkerRunMeta['provider'];
+}) {
+  const [open, setOpen] = useState(false);
+  const { execution } = round;
+  const hasDetails = execution.actions.length > 0 || execution.intermediateNotes.length > 0;
+
+  if (!hasDetails && !execution.summary) return null;
+
+  return (
+    <div className="ws-round-exec">
+      <button className="ws-round-exec-toggle" onClick={() => setOpen((s) => !s)}>
+        <AgentBrandIcon
+          provider={provider}
+          running={isLast && isRunning}
+          size={14}
+        />
+        <span className="ws-round-exec-summary">{execution.summary}</span>
+        {hasDetails && <IconChevron open={open} />}
+      </button>
+      {open && hasDetails && (
+        <div className="ws-round-exec-body">
+          {execution.intermediateNotes.length > 0 && (
+            <div className="ws-round-notes">
+              {execution.intermediateNotes.map((note, i) => (
+                <div key={i} className="ws-round-note">{note}</div>
+              ))}
+            </div>
+          )}
+          {execution.actions.length > 0 && (
+            <div className="ws-round-actions">
+              {execution.actions.map((a) => (
+                <div
+                  key={a.id}
+                  className="ws-action-item"
+                  style={a.isError ? { color: 'var(--danger)' } : undefined}
+                >
+                  <strong>{a.label}</strong>
+                  {a.detail ? ` — ${a.detail}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RoundReceiptBubble({
+  round,
+  isLast,
+  handoff,
+  onOpenFile,
+  onOpenExternal,
+  onJumpToTask,
+}: {
+  round: TranscriptRound;
+  isLast: boolean;
+  handoff: HandoffRecord | null;
+  onOpenFile: (absPath: string) => void;
+  onOpenExternal: (url: string) => void;
+  onJumpToTask: () => void;
+}) {
+  const finalText = round.receipt.finalText ? cleanAssistantText(round.receipt.finalText) : '';
+  const hasContent = finalText || round.receipt.producedFiles.length > 0 || (isLast && handoff);
+  if (!hasContent) return null;
+
+  return (
+    <div className="ws-round-receipt">
+      {finalText && (
+        <MarkdownView
+          text={finalText}
+          onTaskClick={onJumpToTask}
+          onLinkClick={onOpenExternal}
+        />
+      )}
+      {isLast && handoff && (
+        <div className="ws-card" style={{ marginTop: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+            <span
+              className={`ws-badge ${
+                handoff.successState === 'success'
+                  ? 'ok'
+                  : handoff.successState === 'partial'
+                    ? 'warn'
+                    : 'danger'
+              }`}
+            >
+              Handoff: {handoff.successState}
+            </span>
+            <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+              {handoff.handoff.verification.commandsRun.length} verification check(s)
+            </span>
+          </div>
+          <div style={{ fontSize: 12 }}>{handoff.handoff.salientSummary}</div>
+        </div>
+      )}
+      {round.receipt.producedFiles.length > 0 && (
+        <div style={{ marginTop: 8 }}>
+          {round.receipt.producedFiles.map((file) => (
+            <div key={file.absPath} className="ws-file-card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                <span className="ws-file-badge">{file.ext.slice(0, 3)}</span>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {file.name}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                    {file.kind === 'created' ? 'Created' : 'Edited'} · {file.relativePath}
+                  </div>
+                </div>
+              </div>
+              <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(file.absPath)}>
+                Open
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AgentSessionTab({
   workerId,
   snapshot,
@@ -47,8 +207,6 @@ export function AgentSessionTab({
   const [handoff, setHandoff] = useState<HandoffRecord | null>(snapshot.handoffs[workerId] || null);
   const [transcript, setTranscript] = useState<WorkerTranscript | null>(null);
   const [loading, setLoading] = useState(true);
-  const [openGroups, setOpenGroups] = useState<Record<number, boolean>>({});
-  const [showBrief, setShowBrief] = useState(false);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [model, setModel] = useState(initialWorker?.model || '');
@@ -113,6 +271,10 @@ export function AgentSessionTab({
     ? `${Math.round(transcript.metrics.durationMs / 1000)}s`
     : null;
 
+  const rounds = transcript?.rounds || [];
+  const hasRounds = rounds.length > 0;
+  const isRunning = worker.status === 'running';
+
   return (
     <div className="ws-session-wrap">
       <div className="ws-session-head">
@@ -156,108 +318,89 @@ export function AgentSessionTab({
       </div>
 
       <div className="ws-session-scroll" ref={scrollRef}>
-        {(!transcript || transcript.entries.length === 0) && (
+        {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
           <div className="ws-empty">No session events recorded yet.</div>
         )}
 
-        {transcript?.entries.map((entry, idx) => {
-          if (entry.type === 'orchestrator_brief') {
+        {hasRounds ? (
+          rounds.map((round, idx) => {
+            const isLast = idx === rounds.length - 1;
             return (
-              <div key={idx} className="ws-brief-box">
-                <button className="ws-brief-toggle" onClick={() => setShowBrief((s) => !s)}>
-                  <IconChevron open={showBrief} />
-                  <span>Received message from orchestrator</span>
-                </button>
-                {showBrief && <div className="ws-brief-body">{entry.text}</div>}
-              </div>
-            );
-          }
-
-          if (entry.type === 'user_followup') {
-            return (
-              <div key={idx} className="ws-user-bubble">
-                {entry.text}
-              </div>
-            );
-          }
-
-          if (entry.type === 'action_group') {
-            const isOpen = Boolean(openGroups[idx]);
-            return (
-              <div key={idx} className="ws-action-group">
-                <button
-                  className="ws-action-toggle"
-                  onClick={() => setOpenGroups((p) => ({ ...p, [idx]: !p[idx] }))}
-                >
-                  <IconChevron open={isOpen} />
-                  <span>{entry.summary}</span>
-                </button>
-                {isOpen && (
-                  <div className="ws-action-list">
-                    {entry.actions.map((a) => (
-                      <div
-                        key={a.id}
-                        className="ws-action-item"
-                        style={a.isError ? { color: 'var(--danger)' } : undefined}
-                      >
-                        <strong>{a.label}</strong>
-                        {a.detail ? ` — ${a.detail}` : ''}
-                      </div>
-                    ))}
+              <div key={round.index} className="ws-round">
+                {rounds.length >= 2 && (
+                  <div className="ws-round-divider">
+                    <span className="ws-round-divider-line" />
+                    <span className="ws-round-divider-label">Round {round.index}</span>
+                    <span className="ws-round-divider-line" />
                   </div>
                 )}
-              </div>
-            );
-          }
-
-          if (entry.type === 'assistant_message') {
-            const cleaned = entry.text
-              .split('\n')
-              .filter((ln) => !/^\s*Handoff written to\s+`?\/.*handoffs\/.*\.json`?\.?\s*$/i.test(ln))
-              .join('\n')
-              .trim();
-            if (!cleaned) return null;
-            return (
-              <div key={idx} style={{ margin: '8px 0' }}>
-                <MarkdownView
-                  text={cleaned}
-                  onTaskClick={onJumpToTask}
-                  onLinkClick={onOpenExternal}
+                <RoundPromptBubble round={round} />
+                <RoundExecutionBubble
+                  round={round}
+                  isLast={isLast}
+                  isRunning={isRunning}
+                  provider={worker.provider}
+                />
+                <RoundReceiptBubble
+                  round={round}
+                  isLast={isLast}
+                  handoff={handoff}
+                  onOpenFile={onOpenFile}
+                  onOpenExternal={onOpenExternal}
+                  onJumpToTask={onJumpToTask}
                 />
               </div>
             );
-          }
-
-          return (
-            <div key={idx} className="ws-notice" style={{ background: 'var(--danger-bg)', color: 'var(--danger)', margin: '8px 0' }}>
-              {entry.text}
-            </div>
-          );
-        })}
-
-        {handoff && (
-          <div className="ws-card" style={{ marginTop: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-              <span
-                className={`ws-badge ${
-                  handoff.successState === 'success'
-                    ? 'ok'
-                    : handoff.successState === 'partial'
-                      ? 'warn'
-                      : 'danger'
-                }`}
-              >
-                Handoff: {handoff.successState}
-              </span>
-              <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                {handoff.handoff.verification.commandsRun.length} verification check(s)
-              </span>
-            </div>
-            <div style={{ fontSize: 12 }}>{handoff.handoff.salientSummary}</div>
-          </div>
+          })
+        ) : (
+          // Fallback: render legacy entries if no rounds were built
+          transcript?.entries.map((entry, idx) => {
+            if (entry.type === 'orchestrator_brief') {
+              return (
+                <div key={idx} className="ws-brief-box">
+                  <div className="ws-brief-body">{entry.text}</div>
+                </div>
+              );
+            }
+            if (entry.type === 'user_followup') {
+              return (
+                <div key={idx} className="ws-user-bubble">
+                  {entry.text}
+                </div>
+              );
+            }
+            if (entry.type === 'action_group') {
+              return (
+                <div key={idx} className="ws-action-group">
+                  <div className="ws-action-toggle" style={{ cursor: 'default' }}>
+                    <span>{entry.summary}</span>
+                  </div>
+                </div>
+              );
+            }
+            if (entry.type === 'assistant_message') {
+              const cleaned = cleanAssistantText(entry.text);
+              if (!cleaned) return null;
+              return (
+                <div key={idx} style={{ margin: '8px 0' }}>
+                  <MarkdownView
+                    text={cleaned}
+                    onTaskClick={onJumpToTask}
+                    onLinkClick={onOpenExternal}
+                  />
+                </div>
+              );
+            }
+            return (
+              <div key={idx} className="ws-notice" style={{ background: 'var(--danger-bg)', color: 'var(--danger)', margin: '8px 0' }}>
+                {entry.text}
+              </div>
+            );
+          })
         )}
 
-        {transcript && transcript.producedFiles.length > 0 && (
+        {/* Legacy fallback for producedFiles not attached to any round */}
+        {transcript && transcript.producedFiles.length > 0 && rounds.length === 0 && (
           <div style={{ marginTop: 12 }}>
             {transcript.producedFiles.map((file) => (
               <div key={file.absPath} className="ws-file-card">

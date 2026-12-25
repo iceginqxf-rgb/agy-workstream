@@ -436,6 +436,14 @@ describe('Worker transcript parser', () => {
         JSON.stringify({
           ts: '2026-12-25T05:00:01Z',
           raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Now let me look at the codebase...',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:02Z',
+          raw: JSON.stringify({
             type: 'tool_call',
             id: 'c1',
             toolName: 'Create',
@@ -443,7 +451,7 @@ describe('Worker transcript parser', () => {
           }),
         }),
         JSON.stringify({
-          ts: '2026-12-25T05:00:02Z',
+          ts: '2026-12-25T05:00:03Z',
           raw: JSON.stringify({
             type: 'tool_call',
             id: 'c2',
@@ -452,7 +460,7 @@ describe('Worker transcript parser', () => {
           }),
         }),
         JSON.stringify({
-          ts: '2026-12-25T05:00:03Z',
+          ts: '2026-12-25T05:00:04Z',
           raw: JSON.stringify({
             type: 'tool_call',
             id: 'c3',
@@ -461,11 +469,11 @@ describe('Worker transcript parser', () => {
           }),
         }),
         JSON.stringify({
-          ts: '2026-12-25T05:00:04Z',
+          ts: '2026-12-25T05:00:05Z',
           raw: JSON.stringify({ type: 'tool_result', id: 'c3', isError: false, value: 'PASS' }),
         }),
         JSON.stringify({
-          ts: '2026-12-25T05:00:05Z',
+          ts: '2026-12-25T05:00:06Z',
           raw: JSON.stringify({
             type: 'completion',
             finalText: 'Done! Created `scripts/doctor.mjs`.',
@@ -478,24 +486,91 @@ describe('Worker transcript parser', () => {
           type: 'user_followup',
           text: 'Please also add --json flag.',
         }),
+        JSON.stringify({
+          ts: '2026-12-25T05:01:01Z',
+          raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Let me add the flag now.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:01:02Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'c4',
+            toolName: 'Edit',
+            parameters: { file_path: path.join(tmp, 'scripts/doctor.mjs') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:01:03Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Added --json flag support.',
+            numTurns: 2,
+            durationMs: 5000,
+          }),
+        }),
       ];
       fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
 
       const tr = parseWorkerTranscript('wrk_demo', eventsFile, tmp, tmp);
-      assert.equal(tr.entries.length, 4);
+      assert.equal(tr.entries.length, 8);
       assert.equal(tr.entries[0].type, 'orchestrator_brief');
-      assert.equal(tr.entries[1].type, 'action_group');
-      if (tr.entries[1].type === 'action_group') {
-        assert.equal(tr.entries[1].counts.created, 1);
-        assert.equal(tr.entries[1].counts.edited, 1);
-        assert.equal(tr.entries[1].counts.commands, 1);
-        assert.ok(tr.entries[1].summary.includes('Created 1 file'));
+      assert.equal(tr.entries[1].type, 'assistant_message'); // intermediate note
+      assert.equal(tr.entries[2].type, 'action_group');
+      if (tr.entries[2].type === 'action_group') {
+        assert.equal(tr.entries[2].counts.created, 1);
+        assert.equal(tr.entries[2].counts.edited, 1);
+        assert.equal(tr.entries[2].counts.commands, 1);
+        assert.ok(tr.entries[2].summary.includes('Created 1 file'));
       }
-      assert.equal(tr.entries[2].type, 'assistant_message');
-      assert.equal(tr.entries[3].type, 'user_followup');
+      assert.equal(tr.entries[3].type, 'assistant_message'); // final receipt round 1
+      assert.equal(tr.entries[4].type, 'user_followup');
+      assert.equal(tr.entries[5].type, 'assistant_message'); // intermediate note round 2
+      assert.equal(tr.entries[6].type, 'action_group'); // round 2 actions
+      assert.equal(tr.entries[7].type, 'assistant_message'); // final receipt round 2
       assert.equal(tr.producedFiles.length, 2);
-      assert.equal(tr.metrics.durationMs, 12000);
-      assert.equal(tr.metrics.numTurns, 4);
+      assert.equal(tr.metrics.durationMs, 5000);
+      assert.equal(tr.metrics.numTurns, 2);
+
+      // === Round grouping assertions ===
+      assert.equal(tr.rounds.length, 2);
+
+      // Round 1: orchestrator brief
+      const r1 = tr.rounds[0];
+      assert.equal(r1.index, 1);
+      assert.equal(r1.prompt.kind, 'orchestrator');
+      assert.equal(r1.prompt.text, 'Initial brief');
+      assert.equal(r1.execution.actions.length, 3);
+      assert.equal(r1.execution.counts.created, 1);
+      assert.equal(r1.execution.counts.edited, 1);
+      assert.equal(r1.execution.counts.commands, 1);
+      assert.equal(r1.execution.intermediateNotes.length, 1);
+      assert.equal(r1.execution.intermediateNotes[0], 'Now let me look at the codebase...');
+      assert.equal(r1.execution.durationMs, 12000);
+      assert.ok(r1.execution.summary.includes('Created 1 file'));
+      assert.ok(r1.execution.summary.includes('ran 1 command'));
+      assert.ok(r1.execution.summary.includes('12s'));
+      assert.equal(r1.receipt.finalText, 'Done! Created `scripts/doctor.mjs`.');
+      assert.equal(r1.receipt.producedFiles.length, 2);
+
+      // Round 2: user follow-up
+      const r2 = tr.rounds[1];
+      assert.equal(r2.index, 2);
+      assert.equal(r2.prompt.kind, 'user');
+      assert.equal(r2.prompt.text, 'Please also add --json flag.');
+      assert.equal(r2.execution.actions.length, 1);
+      assert.equal(r2.execution.counts.edited, 1);
+      assert.equal(r2.execution.intermediateNotes.length, 1);
+      assert.equal(r2.execution.intermediateNotes[0], 'Let me add the flag now.');
+      assert.equal(r2.execution.durationMs, 5000);
+      assert.ok(r2.execution.summary.toLowerCase().includes('made 1 edit'));
+      assert.ok(r2.execution.summary.includes('5s'));
+      assert.equal(r2.receipt.finalText, 'Added --json flag support.');
+      // doctor.mjs was edited in round 2, so it should appear in round 2's producedFiles
+      assert.ok(r2.receipt.producedFiles.some((f) => f.name === 'doctor.mjs'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -5,6 +5,7 @@ import type {
   TranscriptAction,
   TranscriptActionKind,
   TranscriptEntry,
+  TranscriptRound,
   WorkerTranscript,
 } from '../types.js';
 
@@ -92,6 +93,99 @@ function safeJson(raw: string): Record<string, unknown> | null {
   }
 }
 
+interface RoundBuilder {
+  index: number;
+  prompt: { kind: 'orchestrator' | 'user'; text: string; ts?: string };
+  actions: TranscriptAction[];
+  intermediateNotes: string[];
+  assistantMessages: string[]; // all assistant texts in order; last one is receipt.finalText
+  lastAssistantText: string;
+  producedFilePaths: Set<string>; // absPath keys for dedupe
+  durationMs?: number;
+}
+
+function createRound(
+  index: number,
+  kind: 'orchestrator' | 'user',
+  text: string,
+  ts?: string
+): RoundBuilder {
+  return {
+    index,
+    prompt: { kind, text, ts },
+    actions: [],
+    intermediateNotes: [],
+    assistantMessages: [],
+    lastAssistantText: '',
+    producedFilePaths: new Set(),
+  };
+}
+
+function finalizeRound(
+  rb: RoundBuilder,
+  fileMap: Map<string, ProducedFileRef>
+): TranscriptRound {
+  const counts = { created: 0, edited: 0, commands: 0, other: 0 };
+  for (const a of rb.actions) {
+    if (a.kind === 'create') counts.created += 1;
+    else if (a.kind === 'edit') counts.edited += 1;
+    else if (a.kind === 'command') counts.commands += 1;
+    else counts.other += 1;
+  }
+
+  // Build crisp summary: e.g. "Made 2 edits · ran 8 commands · 65s"
+  const parts: string[] = [];
+  if (counts.created > 0) parts.push(`created ${counts.created} file${counts.created === 1 ? '' : 's'}`);
+  if (counts.edited > 0) parts.push(`made ${counts.edited} edit${counts.edited === 1 ? '' : 's'}`);
+  if (counts.commands > 0) parts.push(`ran ${counts.commands} command${counts.commands === 1 ? '' : 's'}`);
+  if (counts.other > 0) parts.push(`performed ${counts.other} other action${counts.other === 1 ? '' : 's'}`);
+
+  let summary = '';
+  if (parts.length === 0) {
+    summary = 'No tool actions';
+  } else if (parts.length === 1) {
+    summary = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
+  } else if (parts.length === 2) {
+    summary = `${parts[0].charAt(0).toUpperCase() + parts[0].slice(1)} · ${parts[1]}`;
+  } else {
+    summary = `${parts[0].charAt(0).toUpperCase() + parts[0].slice(1)} · ${parts.slice(1).join(' · ')}`;
+  }
+
+  if (rb.durationMs != null) {
+    const secs = Math.round(rb.durationMs / 1000);
+    summary += ` · ${secs}s`;
+  }
+
+  // Only the LAST assistant message is the receipt; earlier ones are intermediate notes
+  const finalText = rb.assistantMessages.length > 0
+    ? rb.assistantMessages[rb.assistantMessages.length - 1]
+    : null;
+  const intermediateNotes = rb.assistantMessages.slice(0, -1);
+
+  // Collect produced files that were touched during this round
+  const producedFiles: ProducedFileRef[] = [];
+  for (const absPath of rb.producedFilePaths) {
+    const ref = fileMap.get(absPath);
+    if (ref) producedFiles.push(ref);
+  }
+
+  return {
+    index: rb.index,
+    prompt: rb.prompt,
+    execution: {
+      summary,
+      counts,
+      actions: rb.actions,
+      intermediateNotes,
+      durationMs: rb.durationMs,
+    },
+    receipt: {
+      finalText,
+      producedFiles,
+    },
+  };
+}
+
 export function parseWorkerTranscript(
   workerId: string,
   eventsPath: string,
@@ -99,6 +193,7 @@ export function parseWorkerTranscript(
   fallbackWorkspaceRoot?: string | null
 ): WorkerTranscript {
   const entries: TranscriptEntry[] = [];
+  const rounds: TranscriptRound[] = [];
   const fileMap = new Map<string, ProducedFileRef>();
   const actionById = new Map<string, TranscriptAction>();
   const metrics: WorkerTranscript['metrics'] = {};
@@ -107,6 +202,10 @@ export function parseWorkerTranscript(
   let pendingActions: TranscriptAction[] = [];
   let seenBrief = false;
   let lastAssistantText = '';
+
+  // Round state — use a ref object so TS doesn't narrow `current` to `null`
+  const roundState: { current: RoundBuilder | null } = { current: null };
+  let roundIndex = 0;
 
   const flushActions = () => {
     if (pendingActions.length === 0) return;
@@ -118,7 +217,18 @@ export function parseWorkerTranscript(
       actions: pendingActions,
       ts: pendingActions[0].ts,
     });
+    if (roundState.current) {
+      roundState.current.actions.push(...pendingActions);
+    }
     pendingActions = [];
+  };
+
+  const startNewRound = (kind: 'orchestrator' | 'user', text: string, ts?: string) => {
+    if (roundState.current) {
+      rounds.push(finalizeRound(roundState.current, fileMap));
+    }
+    roundIndex += 1;
+    roundState.current = createRound(roundIndex, kind, text, ts);
   };
 
   const recordProducedFile = (rawPath: string, kind: 'created' | 'edited') => {
@@ -146,10 +256,14 @@ export function parseWorkerTranscript(
         ext,
       });
     }
+    // Track which round produced this file
+    if (roundState.current) {
+      roundState.current.producedFilePaths.add(absPath);
+    }
   };
 
   if (!fs.existsSync(eventsPath)) {
-    return { workerId, entries, producedFiles: [], metrics, eventCount: 0 };
+    return { workerId, entries, rounds, producedFiles: [], metrics, eventCount: 0 };
   }
 
   const lines = fs
@@ -167,6 +281,7 @@ export function parseWorkerTranscript(
       flushActions();
       lastAssistantText = '';
       entries.push({ type: 'user_followup', text: outer.text, ts: outerTs });
+      startNewRound('user', outer.text, outerTs);
       continue;
     }
 
@@ -197,17 +312,23 @@ export function parseWorkerTranscript(
         if (!seenBrief) {
           seenBrief = true;
           entries.push({ type: 'orchestrator_brief', text, ts: evTs });
+          startNewRound('orchestrator', text, evTs);
         } else {
           // Avoid duplicating a user_followup marker we already logged
           const prev = entries[entries.length - 1];
           if (!(prev && prev.type === 'user_followup' && prev.text.trim() === text)) {
             entries.push({ type: 'user_followup', text, ts: evTs });
+            startNewRound('user', text, evTs);
           }
         }
       } else if (role === 'assistant') {
         flushActions();
         lastAssistantText = text;
         entries.push({ type: 'assistant_message', text, ts: evTs });
+        if (roundState.current) {
+          roundState.current.assistantMessages.push(text);
+          roundState.current.lastAssistantText = text;
+        }
       }
       continue;
     }
@@ -258,10 +379,18 @@ export function parseWorkerTranscript(
         if (typeof u.input_tokens === 'number') metrics.inputTokens = u.input_tokens;
         if (typeof u.output_tokens === 'number') metrics.outputTokens = u.output_tokens;
       }
+      // Attach durationMs to the last round
+      if (typeof ev.durationMs === 'number' && roundState.current) {
+        roundState.current.durationMs = ev.durationMs;
+      }
       const finalText = typeof ev.finalText === 'string' ? ev.finalText.trim() : '';
       if (finalText && finalText !== lastAssistantText) {
         lastAssistantText = finalText;
         entries.push({ type: 'assistant_message', text: finalText, ts: evTs });
+        if (roundState.current) {
+          roundState.current.assistantMessages.push(finalText);
+          roundState.current.lastAssistantText = finalText;
+        }
       }
       continue;
     }
@@ -287,6 +416,10 @@ export function parseWorkerTranscript(
         const text = item.text.trim();
         lastAssistantText = text;
         entries.push({ type: 'assistant_message', text, ts: evTs });
+        if (roundState.current) {
+          roundState.current.assistantMessages.push(text);
+          roundState.current.lastAssistantText = text;
+        }
       }
       continue;
     }
@@ -301,6 +434,10 @@ export function parseWorkerTranscript(
         text,
         ts: evTs,
       });
+      if (roundState.current && ev.is_error !== true) {
+        roundState.current.assistantMessages.push(text);
+        roundState.current.lastAssistantText = text;
+      }
       continue;
     }
 
@@ -315,10 +452,14 @@ export function parseWorkerTranscript(
   }
 
   flushActions();
+  if (roundState.current) {
+    rounds.push(finalizeRound(roundState.current, fileMap));
+  }
 
   return {
     workerId,
     entries,
+    rounds,
     producedFiles: [...fileMap.values()],
     metrics,
     eventCount,
