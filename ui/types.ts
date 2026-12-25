@@ -29,7 +29,12 @@ export interface TaskRecord {
     repo: string;
     number: number;
     url: string;
+    nodeId?: string;
+    projectItemId?: string;
+    lastSyncedAt?: string;
   } | null;
+  createdBySessionId?: string | null;
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -208,7 +213,12 @@ export interface WorkstreamSnapshot {
       owner?: string;
       repo?: string;
       projectNumber?: number;
+      projectId?: string;
       projectTitle?: string;
+      statusFieldId?: string;
+      statusOptions?: Record<string, string>;
+      priorityFieldId?: string;
+      priorityOptions?: Record<string, string>;
       autoSyncOnTaskUpdate: boolean;
       lastSyncedAt?: string | null;
       lastError?: string | null;

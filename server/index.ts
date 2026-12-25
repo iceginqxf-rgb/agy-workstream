@@ -692,6 +692,45 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_list_github_projects',
+  {
+    title: 'List GitHub Projects v2',
+    description: 'List GitHub Projects v2 boards available for the detected repository owner.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const result = await activeRail.listRepoProjects();
+    return jsonResult(
+      `Found ${result.projects.length} project(s).`,
+      result
+    );
+  }
+);
+
+server.registerTool(
+  'app_bind_github_project',
+  {
+    title: 'Bind GitHub Project v2',
+    description: 'Bind this workstream to a GitHub Projects v2 board and trigger an initial bidirectional sync.',
+    inputSchema: {
+      projectNumber: z.number().int().positive(),
+      owner: z.string().optional(),
+      repo: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ projectNumber, owner, repo }) => {
+    const rail = await activeRail.bindProject({ projectNumber, owner, repo });
+    const sync = await activeRail.syncAllTasks();
+    return jsonResult(
+      `Bound GitHub Project #${rail.projectNumber} (${rail.projectTitle}) and synced ${sync.synced} task(s).`,
+      { rail, sync }
+    );
+  }
+);
+
+server.registerTool(
   'app_interrupt_worker',
   {
     title: 'Interrupt Worker (UI)',

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ReasoningEffort,
   WorkerProfileSelection,
@@ -8,6 +8,13 @@ import type {
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconRefresh } from './Icons';
 
+interface GitHubProjectOption {
+  number: number;
+  title: string;
+  url: string;
+  closed: boolean;
+}
+
 interface SettingsTabProps {
   snapshot: WorkstreamSnapshot;
   onSaveProfile: (patch: {
@@ -16,6 +23,8 @@ interface SettingsTabProps {
   }) => void;
   onTriggerRailSync: () => void;
   onRefreshClis: () => void;
+  onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
+  onBindGitHubProject: (projectNumber: number) => Promise<void>;
   saving?: boolean;
 }
 
@@ -32,6 +41,8 @@ export function SettingsTab({
   onSaveProfile,
   onTriggerRailSync,
   onRefreshClis,
+  onListGitHubProjects,
+  onBindGitHubProject,
   saving,
 }: SettingsTabProps) {
   const [provider, setProvider] = useState<WorkerProvider>(snapshot.profiles.defaultProfile.provider);
@@ -40,6 +51,34 @@ export function SettingsTab({
     snapshot.profiles.defaultProfile.reasoningEffort
   );
   const [scanning, setScanning] = useState(false);
+  const [projects, setProjects] = useState<GitHubProjectOption[]>([]);
+  const [projectsOwner, setProjectsOwner] = useState<string | null>(null);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [binding, setBinding] = useState(false);
+  const [selectedProject, setSelectedProject] = useState<string>('');
+
+  const loadProjects = useCallback(async () => {
+    setProjectsLoading(true);
+    try {
+      const res = await onListGitHubProjects();
+      setProjects(res.projects);
+      setProjectsOwner(res.owner);
+      const current = snapshot.state.rail.projectNumber;
+      if (current && res.projects.some((p) => p.number === current)) {
+        setSelectedProject(String(current));
+      } else if (res.projects.length > 0) {
+        setSelectedProject(String(res.projects[0].number));
+      }
+    } catch {
+      setProjects([]);
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, [onListGitHubProjects, snapshot.state.rail.projectNumber]);
+
+  useEffect(() => {
+    void loadProjects();
+  }, [loadProjects]);
 
   const selectedCli = snapshot.detectedClis.find((c) => c.provider === provider);
 
@@ -187,7 +226,16 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Rail Project</span>
+          <span>GitHub Project</span>
+          <button
+            className="ws-icon-btn"
+            style={{ width: 22, height: 22 }}
+            onClick={() => void loadProjects()}
+            title="Refresh projects"
+            disabled={projectsLoading}
+          >
+            <IconRefresh spin={projectsLoading} />
+          </button>
         </div>
         <div className="ws-card">
           {snapshot.state.rail.enabled ? (
@@ -217,9 +265,43 @@ export function SettingsTab({
                 </button>
               </div>
             </>
-          ) : (
+          ) : projects.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Not connected
+              {projectsLoading ? 'Loading projects...' : 'No GitHub Projects v2 found for this repository.'}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="ws-field">
+                <label className="ws-label">Project</label>
+                <SelectMenu
+                  searchable
+                  value={selectedProject}
+                  options={projects.map((p) => ({
+                    value: String(p.number),
+                    label: p.title,
+                    sublabel: `#${p.number}`,
+                    badge: p.closed ? 'closed' : undefined,
+                  }))}
+                  menuWidth={280}
+                  onChange={(val) => setSelectedProject(val)}
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  className="ws-btn primary"
+                  disabled={binding || !selectedProject}
+                  onClick={async () => {
+                    setBinding(true);
+                    try {
+                      await onBindGitHubProject(Number(selectedProject));
+                    } finally {
+                      setBinding(false);
+                    }
+                  }}
+                >
+                  {binding ? 'Binding...' : 'Bind Project'}
+                </button>
+              </div>
             </div>
           )}
         </div>

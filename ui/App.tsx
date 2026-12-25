@@ -374,9 +374,41 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     await app.callServerTool({ name: 'app_trigger_rail_sync', arguments: {} });
-    flashNotice('Rail GitHub Project sync completed.');
+    flashNotice('GitHub Project sync completed.');
     await refreshSnapshot();
   };
+
+  const handleListGitHubProjects = useCallback(async () => {
+    const app = appRef.current;
+    if (!app) return { owner: null, repo: null, projects: [] };
+    try {
+      const res = await app.callServerTool({
+        name: 'app_list_github_projects',
+        arguments: {},
+      });
+      if (res.structuredContent && typeof res.structuredContent === 'object') {
+        return res.structuredContent as unknown as {
+          owner: string | null;
+          repo: string | null;
+          projects: Array<{ number: number; title: string; url: string; closed: boolean }>;
+        };
+      }
+    } catch {
+      // Ignore
+    }
+    return { owner: null, repo: null, projects: [] };
+  }, []);
+
+  const handleBindGitHubProject = useCallback(async (projectNumber: number) => {
+    const app = appRef.current;
+    if (!app) return;
+    await app.callServerTool({
+      name: 'app_bind_github_project',
+      arguments: { projectNumber },
+    });
+    flashNotice(`Bound GitHub Project #${projectNumber}.`);
+    await refreshSnapshot();
+  }, [flashNotice, refreshSnapshot]);
 
   const handleRefreshClis = async () => {
     const app = appRef.current;
@@ -438,6 +470,7 @@ export function App() {
             onOpenExternal={handleOpenExternal}
             onOpenAgentSession={openAgentSession}
             onUpdateTaskStatus={handleUpdateTaskStatus}
+            onSyncTasks={handleTriggerRailSync}
           />
         ) : activeTab.id === 'agents' ? (
           <AgentsTab
@@ -475,6 +508,8 @@ export function App() {
               onSaveProfile={handleSaveProfile}
               onTriggerRailSync={handleTriggerRailSync}
               onRefreshClis={handleRefreshClis}
+              onListGitHubProjects={handleListGitHubProjects}
+              onBindGitHubProject={handleBindGitHubProject}
               saving={saving}
             />
           </div>
