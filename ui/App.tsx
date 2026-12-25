@@ -456,8 +456,6 @@ export function App() {
         onCloseTab={closeTab}
       />
 
-      <MilestoneBar snapshot={snapshot} onOpenAgentSession={openAgentSession} />
-
       {notice && <div className="ws-notice">{notice}</div>}
 
       <main className="ws-content">
@@ -523,6 +521,8 @@ export function App() {
           </div>
         )}
       </main>
+
+      <MilestoneBar snapshot={snapshot} onOpenAgentSession={openAgentSession} />
     </div>
   );
 }
