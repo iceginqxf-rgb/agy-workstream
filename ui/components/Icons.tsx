@@ -35,6 +35,25 @@ export function IconAgents() {
   );
 }
 
+export function IconUser() {
+  return (
+    <svg {...p}>
+      <circle cx="8" cy="5.2" r="2.6" />
+      <path d="M3.4 13.6c.7-2.6 2.5-3.9 4.6-3.9s3.9 1.3 4.6 3.9" />
+    </svg>
+  );
+}
+
+export function IconAlert() {
+  return (
+    <svg {...p}>
+      <path d="M8 2.6 13.9 13H2.1L8 2.6z" />
+      <path d="M8 6.6v3" />
+      <path d="M8 11.4h.01" />
+    </svg>
+  );
+}
+
 export function IconPr({ state }: { state?: 'OPEN' | 'MERGED' | 'CLOSED' }) {
   const color =
     state === 'MERGED'

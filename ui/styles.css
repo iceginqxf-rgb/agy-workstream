@@ -857,9 +857,12 @@ html, body, #root {
   min-height: 0;
 }
 
-/* === Round-grouped collapsible bubbles === */
+/* === Unified collapsible session bubble strips (Scheme A) === */
 .ws-round {
   margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .ws-round-divider {
@@ -882,48 +885,21 @@ html, body, #root {
   flex-shrink: 0;
 }
 
-.ws-round-prompt {
-  margin-bottom: 6px;
+.ws-bubble-strip {
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  overflow: hidden;
 }
-.ws-round-toggle {
+.ws-bubble-strip.failed {
+  border-color: var(--danger);
+}
+.ws-bubble-strip-head {
   width: 100%;
   appearance: none;
   border: none;
-  background: var(--bg-group);
-  padding: 6px 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  cursor: pointer;
-  text-align: left;
-  border-radius: 7px;
-}
-.ws-round-toggle:hover { color: var(--text-primary); background: var(--bg-hover); }
-.ws-round-prompt-body {
-  padding: 8px 10px 10px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  white-space: pre-wrap;
-  max-height: 200px;
-  overflow-y: auto;
-  border-left: 2px solid var(--border-primary);
-  margin-left: 14px;
-  margin-top: 4px;
-}
-
-.ws-round-exec {
-  margin-bottom: 6px;
-}
-.ws-round-exec-toggle {
-  width: 100%;
-  appearance: none;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-secondary);
-  padding: 6px 10px;
+  background: transparent;
+  padding: 5px 8px 5px 9px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -932,45 +908,186 @@ html, body, #root {
   color: var(--text-secondary);
   cursor: pointer;
   text-align: left;
-  border-radius: 7px;
-  transition: background 0.1s ease;
+  min-height: 30px;
 }
-.ws-round-exec-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
-.ws-round-exec-summary {
-  flex: 1;
-  min-width: 0;
+.ws-bubble-strip-head:disabled {
+  cursor: default;
+}
+.ws-bubble-strip-head:not(:disabled):hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.ws-bubble-strip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.ws-bubble-strip-actor {
+  font-weight: 600;
+  color: var(--text-primary);
+  flex-shrink: 0;
+  max-width: 90px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-round-exec-body {
-  margin: 4px 0 0 14px;
-  padding-left: 10px;
-  border-left: 1px solid var(--tree-line);
+.ws-bubble-strip-event {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-tertiary);
+  border: 1px solid var(--border-primary);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ws-bubble-strip-pill {
+  border: none;
+  padding: 0 6px;
+  line-height: 16px;
+}
+.ws-bubble-strip-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ws-bubble-strip-pill {
+  flex-shrink: 0;
+}
+.ws-bubble-strip-pill-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ws-bubble-strip-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.ws-bubble-strip-chevron.static {
+  opacity: 0.4;
+}
+.ws-bubble-strip-body {
+  border-top: 1px solid var(--border-primary);
+  padding: 8px 10px 10px 33px;
+  background: var(--bg-primary);
+}
+.ws-bubble-strip-text {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ws-bubble-strip-error-text {
+  color: var(--danger);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.ws-bubble-strip-details {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.ws-round-notes {
+.ws-bubble-strip-notes {
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
-.ws-round-note {
+.ws-bubble-strip-note {
   font-size: 11px;
   color: var(--text-tertiary);
   font-style: italic;
   line-height: 1.4;
 }
-.ws-round-actions {
+.ws-bubble-strip-actions {
   display: flex;
   flex-direction: column;
   gap: 3px;
   margin-top: 2px;
 }
-
-.ws-round-receipt {
-  margin-bottom: 4px;
+.ws-bubble-strip-receipt .ws-md {
+  font-size: 12px;
+}
+.ws-receipt-verification {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ws-receipt-verification-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+.ws-receipt-command {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ws-receipt-command-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-primary);
+  background: var(--bg-group);
+  border-radius: 5px;
+  padding: 3px 7px;
+  word-break: break-all;
+}
+.ws-receipt-exit {
+  font-size: 10.5px;
+  font-weight: 600;
+  align-self: flex-start;
+}
+.ws-receipt-exit.ok { color: var(--success); }
+.ws-receipt-exit.fail { color: var(--danger); }
+.ws-receipt-observation {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.ws-receipt-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ws-receipt-issue {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+.ws-receipt-issue-fix {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+.ws-round-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
 }
 
 .ws-session-head {
@@ -989,77 +1106,11 @@ html, body, #root {
   padding: 12px 14px 20px;
 }
 
-.ws-brief-box {
-  border-radius: 8px;
-  background: var(--bg-group);
-  margin-bottom: 10px;
-  overflow: hidden;
-}
-.ws-brief-toggle {
-  width: 100%;
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 7px 10px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  text-align: left;
-}
-.ws-brief-toggle:hover { color: var(--text-primary); }
-.ws-brief-body {
-  padding: 8px 10px 10px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  white-space: pre-wrap;
-  max-height: 220px;
-  overflow-y: auto;
-  border-top: 1px solid var(--border-primary);
-}
-
-.ws-action-group { margin: 8px 0; }
-.ws-action-toggle {
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 3px 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-.ws-action-toggle:hover { color: var(--text-primary); }
-
-.ws-action-list {
-  margin: 5px 0 6px 6px;
-  padding-left: 10px;
-  border-left: 1px solid var(--tree-line);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
 .ws-action-item {
   font-size: 11px;
   color: var(--text-secondary);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   word-break: break-all;
-}
-
-.ws-user-bubble {
-  background: var(--bg-group);
-  border-radius: 10px;
-  padding: 8px 11px;
-  margin: 10px 0;
-  font-size: 12.5px;
-  color: var(--text-primary);
-  white-space: pre-wrap;
 }
 
 .ws-file-card {
@@ -1181,15 +1232,6 @@ html, body, #root {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   margin: 6px 0;
 }
-.ws-handoff-folded {
-  font-size: 11px;
-  color: var(--text-tertiary);
-  padding: 5px 9px;
-  border-radius: 6px;
-  background: var(--bg-group);
-  margin: 6px 0;
-}
-
 /* === PRs === */
 .ws-pr-row {
   display: flex;

@@ -104,18 +104,13 @@ export function MarkdownView({ text, onTaskClick, onLinkClick }: MarkdownViewPro
       // Hide raw handoff JSON blocks from main prose to keep reading crisp
       const body = codeLines.join('\n');
       if (lang === 'json' && body.includes('"whatWasImplemented"')) {
-        blocks.push(
-          <div key={bKey++} className="ws-handoff-folded">
-            Structured Handoff JSON recorded
-          </div>
-        );
-      } else {
-        blocks.push(
-          <pre key={bKey++} className="ws-pre">
-            <code>{body}</code>
-          </pre>
-        );
+        continue;
       }
+      blocks.push(
+        <pre key={bKey++} className="ws-pre">
+          <code>{body}</code>
+        </pre>
+      );
       continue;
     }
 
