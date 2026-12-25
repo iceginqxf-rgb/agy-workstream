@@ -10,6 +10,8 @@ interface InboxTabProps {
   ) => void;
   onDismissAttention: (id: string) => void;
   onOpenFile: (absPath: string) => void;
+  bufferedCount?: number;
+  onFlushBuffered?: () => void;
 }
 
 type QueueItem =
@@ -71,6 +73,8 @@ export function InboxTab({
   onAnswerQuestion,
   onDismissAttention,
   onOpenFile,
+  bufferedCount = 0,
+  onFlushBuffered,
 }: InboxTabProps) {
   const pending = useMemo(
     () => snapshot.pendingQuestions.filter((q) => q.status === 'pending'),
@@ -181,9 +185,25 @@ export function InboxTab({
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  const batchBar = bufferedCount > 0 && (
+    <div className="ws-inbox-batch-bar">
+      <span className="ws-inbox-batch-bar-label">
+        {bufferedCount} answered · queued to send together
+      </span>
+      <button
+        type="button"
+        className="ws-btn ws-inbox-batch-bar-send"
+        onClick={() => onFlushBuffered?.()}
+      >
+        Send now
+      </button>
+    </div>
+  );
+
   if (queueItems.length === 0) {
     return (
       <div className="ws-inbox-root">
+        {batchBar}
         <div className="ws-empty">Inbox clear</div>
       </div>
     );
@@ -347,7 +367,8 @@ export function InboxTab({
         <div className="ws-decision-footer">
           <span className="ws-decision-hint">1–{optionCount} · ↵</span>
           <button className="ws-btn primary ws-decision-confirm" onClick={() => submitSet(set)}>
-            Confirm <span className="ws-decision-confirm-hint">↵</span>
+            {pending.length > 1 ? 'Next' : 'Confirm'}{' '}
+            <span className="ws-decision-confirm-hint">↵</span>
           </button>
         </div>
       </div>
@@ -417,6 +438,7 @@ export function InboxTab({
 
   return (
     <div className="ws-inbox-root">
+      {batchBar}
       {queueItems.length >= 2 && (
         <div className="ws-inbox-queue" role="listbox" aria-label="Inbox queue">
           {queueItems.map((item) => {

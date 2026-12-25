@@ -67,6 +67,12 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
   };
 }
 
+type BufferedInboxAnswer = {
+  setId: string;
+  taskId?: string | null;
+  answers: Array<{ header: string; question: string; answer: string | string[] }>;
+};
+
 const DEFAULT_TABS: DynamicTab[] = [
   { id: 'tasks', kind: 'builtin', title: 'Tasks' },
   { id: 'agents', kind: 'builtin', title: 'Agents' },
@@ -80,6 +86,7 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -310,6 +317,67 @@ export function App() {
     await refreshSnapshot();
   };
 
+  const flushBufferedAnswers = useCallback(
+    async (items: BufferedInboxAnswer[]) => {
+      const app = appRef.current;
+      if (!app) return;
+      if (items.length === 0) return;
+      try {
+        if (items.length === 1) {
+          const item = items[0];
+          const formatted = item.answers
+            .map((a) => `- ${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`)
+            .join('\n');
+          await app.sendMessage({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `[Answered AskUser ${item.setId}${item.taskId ? ` for \`${item.taskId}\`` : ''}]\n${formatted}`,
+              },
+            ],
+          });
+        } else {
+          const lines = items.map((item, idx) => {
+            const parts = item.answers.map((a) =>
+              `${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`
+            );
+            const head = item.taskId ? `\`${item.taskId}\` · ` : '';
+            return `${idx + 1}. ${head}${parts.join('; ')}`;
+          });
+          await app.sendMessage({
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `[Answered ${items.length} Inbox Decisions]\n${lines.join('\n')}`,
+              },
+            ],
+          });
+        }
+      } catch {
+        // Surface may not support sendMessage
+      }
+      setBufferedAnswers([]);
+      flashNotice(
+        items.length === 1
+          ? `Submitted answer for ${items[0].setId}.`
+          : `Sent ${items.length} inbox answers to Orchestrator.`
+      );
+    },
+    [flashNotice]
+  );
+
+  // Auto-flush: if all pending questions are gone (e.g. withdrawn externally)
+  // while answers are still buffered, send them so they are not lost.
+  useEffect(() => {
+    if (bufferedAnswers.length === 0) return;
+    const stillPending = snapshot.pendingQuestions.filter((q) => q.status === 'pending').length;
+    if (stillPending === 0) {
+      void flushBufferedAnswers(bufferedAnswers);
+    }
+  }, [bufferedAnswers, snapshot.pendingQuestions, flushBufferedAnswers]);
+
   const handleAnswerQuestion = async (
     set: PendingQuestionSet,
     answers: Array<{ header: string; question: string; answer: string | string[] }>
@@ -320,23 +388,16 @@ export function App() {
       name: 'app_answer_question',
       arguments: { questionSetId: set.id, answers },
     });
-    try {
-      const formatted = answers
-        .map((a) => `- ${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`)
-        .join('\n');
-      await app.sendMessage({
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `[Answered AskUser ${set.id}${set.taskId ? ` for \`${set.taskId}\`` : ''}]\n${formatted}`,
-          },
-        ],
-      });
-    } catch {
-      // Surface may not support sendMessage
+    const remainingPending = snapshot.pendingQuestions.filter(
+      (q) => q.status === 'pending' && q.id !== set.id
+    ).length;
+    const nextBuffer = [...bufferedAnswers, { setId: set.id, taskId: set.taskId, answers }];
+    if (remainingPending === 0) {
+      await flushBufferedAnswers(nextBuffer);
+    } else {
+      setBufferedAnswers(nextBuffer);
+      flashNotice(`Queued answer (${nextBuffer.length} ready).`);
     }
-    flashNotice(`Submitted answer for ${set.id}.`);
     await refreshSnapshot();
   };
 
@@ -498,6 +559,8 @@ export function App() {
             onAnswerQuestion={handleAnswerQuestion}
             onDismissAttention={handleDismissAttention}
             onOpenFile={handleOpenFile}
+            bufferedCount={bufferedAnswers.length}
+            onFlushBuffered={() => void flushBufferedAnswers(bufferedAnswers)}
           />
         ) : activeTab.id === 'threads' ? (
           <div className="ws-pane-pad">
