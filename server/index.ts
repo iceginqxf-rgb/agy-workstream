@@ -30,7 +30,11 @@ import {
   WorkstreamStore,
 } from './storage.js';
 import type { WorkstreamSnapshot } from './types.js';
-import { detectAllClis } from './workers/adapters.js';
+import {
+  detectAllClis,
+  pickBestAvailableProfile,
+  startCliInstall,
+} from './workers/adapters.js';
 import { WorkerRunner } from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
@@ -202,6 +206,8 @@ async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<Workstrea
 function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
   const now = new Date().toISOString();
   const dataDir = pluginDataDir();
+  const detectedClis = detectAllClis();
+  const profiles = readGlobalProfiles(dataDir);
   return {
     state: {
       active: false,
@@ -222,8 +228,11 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     attentionItems: [],
     threads: [],
     sharedFiles: [],
-    profiles: readGlobalProfiles(dataDir),
-    detectedClis: detectAllClis(),
+    profiles: {
+      ...profiles,
+      defaultProfile: pickBestAvailableProfile(detectedClis, profiles.defaultProfile),
+    },
+    detectedClis,
     knownProjects: listKnownProjects(dataDir),
   };
 }
@@ -252,7 +261,10 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     attentionItems,
     threads,
     sharedFiles,
-    profiles,
+    profiles: {
+      ...profiles,
+      defaultProfile: pickBestAvailableProfile(detectedClis, profiles.defaultProfile),
+    },
     detectedClis,
     knownProjects: listKnownProjects(pluginDataDir()),
   };
@@ -1046,13 +1058,37 @@ server.registerTool(
   'app_detect_clis',
   {
     title: 'Detect Local Coding Agent CLIs',
-    description: 'Scan PATH and standard macOS locations for installed coding agent CLIs.',
-    inputSchema: {},
+    description: 'Scan PATH and standard locations for installed coding agent CLIs.',
+    inputSchema: {
+      workspaceRoot: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
   async () => {
-    const clis = detectAllClis();
+    const clis = detectAllClis({ refreshCache: true });
     return jsonResult(`Detected ${clis.filter((c) => c.available).length} available CLI(s).`, { clis });
+  }
+);
+
+server.registerTool(
+  'app_install_cli',
+  {
+    title: 'Install Local Coding Agent CLI',
+    description:
+      'Kick off an allowlisted one-click install for a missing coding agent CLI (codex, droid, pi, claude).',
+    inputSchema: {
+      provider: z.enum(['codex', 'droid', 'pi', 'claude']),
+      workspaceRoot: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ provider }) => {
+    const result = startCliInstall(provider);
+    const clis = detectAllClis();
+    const text = result.started
+      ? `Started install for ${provider}.`
+      : `Install not started for ${provider}: ${result.error || 'unavailable'}.`;
+    return jsonResult(text, { started: result.started, error: result.error, cli: result.cli, clis });
   }
 );
 

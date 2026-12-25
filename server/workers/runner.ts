@@ -12,7 +12,7 @@ import type {
   WorkerRole,
   WorkerRunMeta,
 } from '../types.js';
-import { buildWorkerBrief, WORKER_ADAPTERS } from './adapters.js';
+import { buildWorkerBrief, detectAllClis, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
 
 export interface SpawnWorkerOptions {
   taskId: string;
@@ -147,7 +147,9 @@ export class WorkerRunner {
     }
 
     const role: WorkerRole = opts.role || 'default';
-    const profile = this.store.resolveProfileForRole(role);
+    const storedProfile = this.store.resolveProfileForRole(role);
+    const detectedClis = detectAllClis();
+    const profile = pickBestAvailableProfile(detectedClis, storedProfile);
     const provider = opts.provider || profile.provider;
     const model = opts.model || profile.model;
     const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;

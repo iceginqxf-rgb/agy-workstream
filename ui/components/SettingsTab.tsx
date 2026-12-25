@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ReasoningEffort,
   WorkerProfileSelection,
@@ -23,6 +23,7 @@ interface SettingsTabProps {
   }) => void;
   onTriggerRailSync: () => void;
   onRefreshClis: () => void;
+  onInstallCli: (provider: WorkerProvider) => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
   onSwitchProject?: (workspaceRoot: string) => void;
@@ -42,6 +43,7 @@ export function SettingsTab({
   onSaveProfile,
   onTriggerRailSync,
   onRefreshClis,
+  onInstallCli,
   onListGitHubProjects,
   onBindGitHubProject,
   onSwitchProject,
@@ -53,6 +55,29 @@ export function SettingsTab({
     snapshot.profiles.defaultProfile.reasoningEffort
   );
   const [scanning, setScanning] = useState(false);
+  const cliScanRef = useRef(false);
+
+  // Keep the worker form in sync when the server auto-selects a different
+  // available profile (e.g. saved CLI missing -> pickBestAvailableProfile).
+  useEffect(() => {
+    const dp = snapshot.profiles.defaultProfile;
+    setProvider(dp.provider);
+    setModel(dp.model);
+    setEffort(dp.reasoningEffort);
+  }, [
+    snapshot.profiles.defaultProfile.provider,
+    snapshot.profiles.defaultProfile.model,
+    snapshot.profiles.defaultProfile.reasoningEffort,
+  ]);
+
+  // Silently refresh CLI detection once when the Settings tab mounts so
+  // versions / install states are fresh without a manual click.
+  useEffect(() => {
+    if (cliScanRef.current) return;
+    cliScanRef.current = true;
+    onRefreshClis();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [projects, setProjects] = useState<GitHubProjectOption[]>([]);
   const [projectsOwner, setProjectsOwner] = useState<string | null>(null);
   const [projectsLoading, setProjectsLoading] = useState(false);
@@ -242,32 +267,93 @@ export function SettingsTab({
       <div className="ws-section">
         <div className="ws-section-title">
           <span>Local CLIs</span>
+          <button
+            className="ws-icon-btn"
+            style={{ width: 22, height: 22 }}
+            onClick={handleScan}
+            title="Re-scan CLIs"
+          >
+            <IconRefresh spin={scanning} />
+          </button>
         </div>
         <div className="ws-card" style={{ padding: '4px 10px' }}>
-          {snapshot.detectedClis.map((cli, idx) => (
-            <div
-              key={cli.provider}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '7px 0',
-                borderBottom:
-                  idx === snapshot.detectedClis.length - 1
-                    ? 'none'
-                    : '1px solid var(--border-primary)',
-                fontSize: 12,
-              }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <AgentBrandIcon provider={cli.provider} size={15} />
-                <span style={{ fontWeight: 500 }}>{cli.label}</span>
-              </span>
-              <span className={`ws-badge ${cli.available ? 'ok' : ''}`}>
-                {cli.available ? (cli.provider === 'antigravity' ? 'built-in' : 'ready') : 'missing'}
-              </span>
-            </div>
-          ))}
+          {snapshot.detectedClis.map((cli, idx) => {
+            const installing = cli.installState === 'installing';
+            const errored = cli.installState === 'error';
+            const hasInstallCommand = Boolean(cli.installCommand);
+            return (
+              <div
+                key={cli.provider}
+                className="ws-cli-row"
+                style={{
+                  borderBottom:
+                    idx === snapshot.detectedClis.length - 1
+                      ? 'none'
+                      : '1px solid var(--border-subtle)',
+                }}
+              >
+                <div className="ws-cli-main">
+                  <span className="ws-cli-line">
+                    <AgentBrandIcon provider={cli.provider} size={15} />
+                    <span style={{ fontWeight: 500 }}>{cli.label}</span>
+                    {cli.version && (
+                      <span className="ws-cli-version" title={cli.path || undefined}>
+                        v{cli.version}
+                      </span>
+                    )}
+                    {!cli.available && cli.path && (
+                      <span className="ws-cli-version" title={cli.path}>
+                        {cli.path}
+                      </span>
+                    )}
+                  </span>
+                  {cli.installMessage && (
+                    <span
+                      className={`ws-cli-msg${errored ? ' error' : ''}`}
+                      title={cli.installMessage}
+                    >
+                      {cli.installMessage}
+                      {errored && cli.installCommand && (
+                        <button
+                          type="button"
+                          className="ws-cli-copy"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(cli.installCommand || '').catch(() => {});
+                          }}
+                          title="Copy install command"
+                        >
+                          Copy cmd
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <div className="ws-cli-actions">
+                  {cli.available ? (
+                    <span className="ws-badge ok">
+                      {cli.provider === 'antigravity' ? 'built-in' : 'ready'}
+                    </span>
+                  ) : installing ? (
+                    <button type="button" className="ws-cli-install-btn" disabled>
+                      <IconRefresh spin />
+                      <span>Installing...</span>
+                    </button>
+                  ) : hasInstallCommand ? (
+                    <button
+                      type="button"
+                      className="ws-cli-install-btn"
+                      onClick={() => onInstallCli(cli.provider)}
+                      title={cli.docsUrl || cli.installCommand || undefined}
+                    >
+                      {errored ? 'Retry' : 'Install'}
+                    </button>
+                  ) : (
+                    <span className="ws-badge">missing</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

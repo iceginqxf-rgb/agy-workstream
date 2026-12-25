@@ -216,12 +216,19 @@ export type DynamicTab =
   | { id: BuiltinTabKey; kind: 'builtin'; title: string }
   | { id: string; kind: 'agent_session'; workerId: string; title: string };
 
+export type CliInstallState = 'idle' | 'installing' | 'installed' | 'error';
+
 export interface DetectedCliInfo {
   provider: WorkerProvider;
   label: string;
   binary: string | null;
   available: boolean;
   path: string | null;
+  version?: string | null;
+  installCommand?: string | null;
+  docsUrl?: string | null;
+  installState?: CliInstallState;
+  installMessage?: string | null;
   suggestedModels: string[];
   modelOptions?: Array<{ id: string; label: string }>;
   supportsResume: boolean;
