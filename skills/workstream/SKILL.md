@@ -1,0 +1,42 @@
+---
+name: workstream
+description: >-
+  Run a Factory-style Workstream orchestration loop where the main conversation
+  acts as Orchestrator, the right sidebar displays the live control plane, Rail
+  GitHub Projects v2 mirrors task status, and local coding agent CLIs (codex,
+  droid, pi, claude, or antigravity fallback) execute isolated tasks.
+---
+
+# Workstream Orchestrator Playbook
+
+When the user activates `/workstream` or asks to manage a multi-task goal as a Workstream, **you are the Orchestrator**.
+
+## Core Role Boundaries
+
+1. **Delegate, do not code directly.**
+   - Do not modify workspace source files yourself. When active, the `PreToolUse` hook enforces this by blocking `write_file`/`edit_file` outside `.workstream/`.
+   - Your context holds plans, task statuses, handoff summaries, and decisions — never large diffs or raw implementation logs.
+2. **Task-first discipline (mandatory order):**
+   1. Call `open_workstream` with `workspaceRoot` and current `orchestratorConversationId` (if known) to activate the session and surface the right-sidebar panel.
+   2. Optionally call `rail_bind_project` / `rail_sync_tasks` to link the repo's GitHub Projects v2 board for Rail Desktop.
+   3. Call `create_task` for each independent **deliverable** (imperative short title, no PR numbers/file paths in the title; use `parentTaskId` for Fishbone sub-tasks).
+   4. Write or refine `.workstream/tasks/<TASK-ID>/plan.md` (user goal, approach, "Choices I made", verification plan).
+   5. Call `spawn_worker` with `taskId` (required) and a self-contained `prompt`.
+3. **Never block on workers.**
+   - `spawn_worker` starts the external CLI (`codex` / `droid` / `pi` / `claude`) in a backend-managed isolated git worktree and returns immediately.
+   - If the provider is `antigravity`, `spawn_worker` returns a prepared brief — dispatch it immediately with `invoke_subagent` (using `ws-worker` role/instructions).
+   - Never ask the user to configure worktree paths, shared folder directories, or handoff schema files; users choose only CLI / model / thinking effort in the sidebar Settings panel.
+4. **Structured Handoff review & Resume-first policy:**
+   - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
+   - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
+   - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
+   - Move task status to `in_review` whenever the ball is in the user's court (decision pending, plan approval, PR review/merge). Only mark `done` after acceptance or merge.
+5. **Non-blocking human interaction:**
+   - Use `queue_ask_user` for decisions you genuinely cannot make yourself (1–4 questions per card, every question MUST include `context`, put the `(Recommended)` option first, never include an `Other` option).
+   - Continue unrelated work while questions remain queued. Answers arrive via a message from the sidebar Inbox tab.
+   - Use `withdraw_ask_user` for obsolete questions.
+   - Use `post_update` to publish concise, thread-scoped updates to the sidebar Threads tab, referencing task IDs in backticks (e.g. `` `TASK-1` ``).
+   - Use `request_attention` when asking the user to inspect a `plan.md` or shared document.
+   - Keep your main chat reply concise (1–4 sentences) with links to tasks/reports; do not duplicate full sidebar feeds.
+6. **Ledger maintenance:**
+   - Update `update_ledger` (`progressEstimate` 0–100, `current`, and milestone `historyEntry` when meaningful decisions/deliverables occur).

@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  formatRailAgentComment,
+  parseGitHubRemote,
+  RAIL_TO_STATUS,
+  STATUS_TO_RAIL,
+} from '../server/rail/github-sync.js';
+import { HandoffSubmissionSchema } from '../server/schemas.js';
+import { WorkstreamStore } from '../server/storage.js';
+import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe('WorkstreamStore', () => {
+  it('supports task CRUD, plan.md generation, and 5-type link dedupe/removal', () => {
+    const tmp = makeTempDir('ws-store-');
+    try {
+      const store = new WorkstreamStore({ workspaceRoot: tmp, pluginDataDir: path.join(tmp, 'data') });
+      const t1 = store.createTask({
+        title: 'Build auth module',
+        notes: 'Use JWT cookies',
+        priority: 'High',
+        links: [{ pr_url: 'https://github.com/org/repo/pull/12' }],
+      });
+      assert.equal(t1.id, 'TASK-1');
+      assert.equal(t1.status, 'todo');
+      assert.equal(fs.existsSync(store.taskPlanPath('TASK-1')), true);
+
+      const t2 = store.createTask({
+        title: 'Add login tests',
+        parentTaskId: 'TASK-1',
+      });
+      assert.equal(t2.id, 'TASK-2');
+      assert.equal(t2.parentTaskId, 'TASK-1');
+
+      const updated = store.updateTask('TASK-1', {
+        status: 'in_review',
+        stage: 'qa',
+        fields: { risk: 'low', retries: 1 },
+        addLinks: [
+          { url: { url: 'https://example.com/spec', label: 'Spec v1' } },
+          { session_id: 'wrk_abc' },
+        ],
+        removeLinks: [{ pr_url: 'https://github.com/org/repo/pull/12' }],
+      });
+      assert.equal(updated.status, 'in_review');
+      assert.equal(updated.stage, 'qa');
+      assert.equal(updated.fields.risk, 'low');
+      assert.equal(updated.links.some((l) => 'pr_url' in l), false);
+      assert.equal(updated.links.some((l) => 'session_id' in l && l.session_id === 'wrk_abc'), true);
+
+      // Update label via remove-then-add in the same call (matches doc §3.2)
+      const relabeled = store.updateTask('TASK-1', {
+        removeLinks: [{ url: { url: 'https://example.com/spec' } }],
+        addLinks: [{ url: { url: 'https://example.com/spec', label: 'Spec v2' } }],
+      });
+      const specLink = relabeled.links.find((l): l is { url: { url: string; label?: string } } => 'url' in l);
+      assert.equal(specLink?.url.label, 'Spec v2');
+
+      const ledger = store.updateLedger({
+        progressEstimate: 55,
+        current: 'Auth module under review',
+        historyEntry: 'Opened PR #12',
+      });
+      assert.equal(ledger.progressEstimate, 55);
+      assert.equal(ledger.history.length, 1);
+
+      const qSet = store.queueQuestions({
+        taskId: 'TASK-1',
+        questions: [
+          {
+            header: 'Auth mode',
+            question: 'Should sessions expire after 7 days?',
+            context: 'Choosing session TTL affects cookie rotation policy.',
+            options: ['7 days (Recommended)', '30 days'],
+          },
+        ],
+      });
+      assert.equal(qSet.status, 'pending');
+      const answered = store.answerQuestionSet(qSet.id, [
+        { header: 'Auth mode', question: 'Should sessions expire after 7 days?', answer: '7 days (Recommended)' },
+      ]);
+      assert.equal(answered.status, 'answered');
+
+      const profiles = store.updateProfiles({
+        defaultProfile: { provider: 'droid', model: 'claude-sonnet-4-5', reasoningEffort: 'medium' },
+        autoNotifyOrchestrator: false,
+      });
+      assert.equal(profiles.defaultProfile.provider, 'droid');
+      assert.equal(profiles.autoNotifyOrchestrator, false);
+
+      const post = store.postThreadUpdate({ text: 'Ready to verify `TASK-1` and `TASK-2`.' });
+      assert.deepEqual(post.taskIds, ['TASK-1', 'TASK-2']);
+
+      const del = store.deleteTask('TASK-2');
+      assert.equal(del.deleted, true);
+      assert.equal(store.readTask('TASK-2'), null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('HandoffSubmissionSchema', () => {
+  it('rejects short whatWasImplemented and accepts valid handoff', () => {
+    const bad = HandoffSubmissionSchema.safeParse({
+      workerId: 'wrk_1',
+      taskId: 'TASK-1',
+      successState: 'success',
+      returnToOrchestrator: false,
+      handoff: {
+        whatWasImplemented: 'too short',
+        whatWasLeftUndone: '',
+        verification: { commandsRun: [] },
+        discoveredIssues: [],
+        salientSummary: 'Short summary ok',
+      },
+    });
+    assert.equal(bad.success, false);
+
+    const good = HandoffSubmissionSchema.safeParse({
+      workerId: 'wrk_1',
+      taskId: 'TASK-1',
+      successState: 'success',
+      returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented:
+          'Implemented the Rail GitHub Project v2 status mapping helper and unit tests covering Fishbone linking.',
+        whatWasLeftUndone: '',
+        verification: {
+          commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'All 4 test cases passed' }],
+        },
+        discoveredIssues: [],
+        salientSummary: 'Completed mapping helper and verified with pnpm test.',
+      },
+    });
+    assert.equal(good.success, true);
+  });
+});
+
+describe('Worker CLI adapters', () => {
+  const sampleParams = {
+    workerId: 'wrk_test',
+    taskId: 'TASK-1',
+    prompt: 'Implement feature X and verify with tests.',
+    model: 'test-model',
+    reasoningEffort: 'high' as const,
+    worktreePath: '/tmp/wt',
+    sharedDir: '/tmp/shared',
+    handoffSchemaPath: '/tmp/schema.json',
+    lastMessagePath: '/tmp/last.txt',
+    handoffOutputPath: '/tmp/handoff.json',
+  };
+
+  it('builds start and resume commands for codex, droid, pi, claude', () => {
+    const codexStart = WORKER_ADAPTERS.codex.buildStartCommand(sampleParams);
+    assert.ok(codexStart.args.includes('exec'));
+    assert.ok(codexStart.args.includes('--output-schema'));
+    assert.ok(codexStart.args.includes('model_reasoning_effort=high'));
+
+    const codexResume = WORKER_ADAPTERS.codex.buildResumeCommand(sampleParams, 'sess_1', 'Fix lint');
+    assert.ok(codexResume.args.includes('resume'));
+    assert.ok(codexResume.args.includes('sess_1'));
+
+    const droidStart = WORKER_ADAPTERS.droid.buildStartCommand(sampleParams);
+    assert.ok(droidStart.args.includes('stream-json'));
+    assert.ok(droidStart.args.includes('-r'));
+
+    const piStart = WORKER_ADAPTERS.pi.buildStartCommand(sampleParams);
+    assert.ok(piStart.args.includes('--thinking'));
+    assert.ok(piStart.args.includes('--model'));
+
+    const claudeResume = WORKER_ADAPTERS.claude.buildResumeCommand(sampleParams, 'cs_9', 'Add test');
+    assert.ok(claudeResume.args.includes('--resume'));
+    assert.ok(claudeResume.args.includes('cs_9'));
+  });
+});
+
+describe('Rail GitHub helpers', () => {
+  it('maps statuses bidirectionally and formats invisible HTML agent comments', () => {
+    assert.equal(STATUS_TO_RAIL.in_progress, 'In Progress');
+    assert.equal(STATUS_TO_RAIL.in_review, 'In Review');
+    assert.equal(RAIL_TO_STATUS['in review'], 'in_review');
+
+    const comment = formatRailAgentComment({
+      provider: 'codex',
+      session: 'wrk_123',
+      status: 'running',
+      summary: 'Working on TASK-1',
+    });
+    assert.ok(comment.startsWith('<!-- rail:agent '));
+    assert.ok(comment.includes('"provider":"codex"'));
+    assert.ok(comment.includes('"status":"running"'));
+
+    assert.deepEqual(parseGitHubRemote('https://github.com/iceginqxf-rgb/agy-workstream.git'), {
+      owner: 'iceginqxf-rgb',
+      repo: 'agy-workstream',
+    });
+    assert.deepEqual(parseGitHubRemote('git@github.com:iceginqxf-rgb/rail.git'), {
+      owner: 'iceginqxf-rgb',
+      repo: 'rail',
+    });
+  });
+});
+
+describe('Lifecycle hooks', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+
+  it('fails open for inactive conversations and blocks orchestrator edits when active', () => {
+    const tmp = makeTempDir('ws-hook-');
+    try {
+      const inactiveOut = execFileSync('node', [path.join(repoRoot, 'hooks/pre-tool-use.mjs')], {
+        input: JSON.stringify({
+          conversationId: 'conv-other',
+          workspacePaths: [tmp],
+          toolCall: { name: 'edit_file', args: { Path: path.join(tmp, 'src/a.ts') } },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(inactiveOut.trim(), '{}');
+
+      // Activate workstream
+      fs.mkdirSync(path.join(tmp, '.workstream'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmp, '.workstream/state.json'),
+        JSON.stringify({ active: true, orchestratorConversationId: 'conv-orch' }),
+        'utf8'
+      );
+
+      const deniedOut = execFileSync('node', [path.join(repoRoot, 'hooks/pre-tool-use.mjs')], {
+        input: JSON.stringify({
+          conversationId: 'conv-orch',
+          workspacePaths: [tmp],
+          toolCall: { name: 'edit_file', args: { Path: path.join(tmp, 'src/a.ts') } },
+        }),
+        encoding: 'utf8',
+      });
+      const denied = JSON.parse(deniedOut) as { decision?: string };
+      assert.equal(denied.decision, 'deny');
+
+      const allowedPlanOut = execFileSync('node', [path.join(repoRoot, 'hooks/pre-tool-use.mjs')], {
+        input: JSON.stringify({
+          conversationId: 'conv-orch',
+          workspacePaths: [tmp],
+          toolCall: { name: 'write_file', args: { Path: path.join(tmp, '.workstream/tasks/TASK-1/plan.md') } },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(allowedPlanOut.trim(), '{}');
+
+      const stopIdleOut = execFileSync('node', [path.join(repoRoot, 'hooks/stop-check.mjs')], {
+        input: JSON.stringify({
+          conversationId: 'conv-orch',
+          workspacePaths: [tmp],
+          continuationActive: false,
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(stopIdleOut.trim(), '{}');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

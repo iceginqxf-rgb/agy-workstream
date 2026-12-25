@@ -1,0 +1,35 @@
+{
+  "name": "agy-workstream",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Factory-style Workstream orchestrator plugin for Antigravity with Rail GitHub Projects v2 Kanban sync and pluggable local Coding Agent CLI workers.",
+  "scripts": {
+    "build": "pnpm build:server && pnpm build:ui",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:ui": "vite build",
+    "dev:ui": "vite",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.5.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.9.3",
+    "vite": "^6.3.5",
+    "vite-plugin-singlefile": "^2.3.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

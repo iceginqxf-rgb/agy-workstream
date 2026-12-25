@@ -1,0 +1,417 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema } from '../schemas.js';
+import type { WorkstreamStore } from '../storage.js';
+import type {
+  HandoffRecord,
+  ReasoningEffort,
+  WorkerProvider,
+  WorkerRole,
+  WorkerRunMeta,
+} from '../types.js';
+import { buildWorkerBrief, WORKER_ADAPTERS } from './adapters.js';
+
+export interface SpawnWorkerOptions {
+  taskId: string;
+  title: string;
+  prompt: string;
+  role?: WorkerRole;
+  provider?: WorkerProvider;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function extractJsonObject(raw: string): unknown | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Try fenced code block
+    const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+    if (fence) {
+      try {
+        return JSON.parse(fence[1].trim());
+      } catch {
+        // Fall through
+      }
+    }
+    // Try outer braces
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export class WorkerRunner {
+  private readonly processes = new Map<string, ChildProcess>();
+
+  constructor(private readonly store: WorkstreamStore) {}
+
+  private prepareWorktree(workerId: string): { worktreePath: string; branchName: string | null } {
+    const root = this.store.workspaceRoot;
+    try {
+      const isRepo = execFileSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (isRepo !== 'true') {
+        return { worktreePath: root, branchName: null };
+      }
+      const hasHead = execFileSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (!hasHead) {
+        return { worktreePath: root, branchName: null };
+      }
+      const wtPath = path.join(this.store.worktreesDir, workerId);
+      const branch = `ws/${workerId}`;
+      execFileSync('git', ['-C', root, 'worktree', 'add', '-b', branch, wtPath, 'HEAD'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { worktreePath: wtPath, branchName: branch };
+    } catch {
+      return { worktreePath: root, branchName: null };
+    }
+  }
+
+  private getStartPaths(workerId: string) {
+    const runDir = this.store.workerRunDir(workerId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const handoffSchemaPath = path.join(runDir, 'handoff-schema.json');
+    const lastMessagePath = path.join(runDir, 'last-message.txt');
+    const handoffOutputPath = path.join(this.store.handoffsDir, `${workerId}.json`);
+    if (!fs.existsSync(handoffSchemaPath)) {
+      fs.writeFileSync(handoffSchemaPath, JSON.stringify(HANDOFF_JSON_SCHEMA, null, 2) + '\n', 'utf8');
+    }
+    return { runDir, handoffSchemaPath, lastMessagePath, handoffOutputPath };
+  }
+
+  async spawnWorker(opts: SpawnWorkerOptions): Promise<WorkerRunMeta> {
+    const task = this.store.readTask(opts.taskId);
+    if (!task) {
+      throw new Error(`Task ${opts.taskId} not found. Create the task with create_task before spawning a worker.`);
+    }
+
+    const role: WorkerRole = opts.role || 'default';
+    const profile = this.store.resolveProfileForRole(role);
+    const provider = opts.provider || profile.provider;
+    const model = opts.model || profile.model;
+    const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;
+    const adapter = WORKER_ADAPTERS[provider];
+
+    const workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
+    const { worktreePath, branchName } = this.prepareWorktree(workerId);
+    const paths = this.getStartPaths(workerId);
+
+    const meta: WorkerRunMeta = {
+      workerId,
+      taskId: opts.taskId,
+      title: opts.title,
+      role,
+      provider,
+      model,
+      reasoningEffort,
+      sessionId: null,
+      status: 'pending',
+      failureReason: null,
+      pid: null,
+      worktreePath,
+      branchName,
+      latestActivity: 'Initializing worker...',
+      exitCode: null,
+      handoffPath: null,
+      orchestratorNotified: false,
+      nativeSubagentBrief: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+      finishedAt: null,
+    };
+
+    // Link worker to task and mark task in_progress if currently todo
+    this.store.updateTask(opts.taskId, {
+      status: task.status === 'todo' ? 'in_progress' : task.status,
+      addLinks: [{ session_id: workerId }],
+    });
+
+    if (provider === 'antigravity') {
+      meta.status = 'running';
+      meta.latestActivity = 'Prepared native Antigravity subagent brief (call invoke_subagent).';
+      meta.nativeSubagentBrief = buildWorkerBrief({
+        workerId,
+        taskId: opts.taskId,
+        prompt: opts.prompt,
+        sharedDir: this.store.sharedDir,
+        handoffOutputPath: paths.handoffOutputPath,
+      });
+      this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
+      await opts.onStatusChange?.(meta);
+      return meta;
+    }
+
+    const detected = adapter.detect();
+    if (!detected.available) {
+      meta.status = 'failed';
+      meta.failureReason = 'cli_not_found';
+      meta.latestActivity = `CLI "${adapter.binary}" not found on this machine. Switch CLI in Settings or install it.`;
+      meta.finishedAt = nowIso();
+      this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
+      await opts.onStatusChange?.(meta);
+      return meta;
+    }
+
+    const spec = adapter.buildStartCommand({
+      workerId,
+      taskId: opts.taskId,
+      prompt: opts.prompt,
+      model,
+      reasoningEffort,
+      worktreePath,
+      sharedDir: this.store.sharedDir,
+      handoffSchemaPath: paths.handoffSchemaPath,
+      lastMessagePath: paths.lastMessagePath,
+      handoffOutputPath: paths.handoffOutputPath,
+    });
+
+    meta.status = 'running';
+    meta.latestActivity = `Starting ${adapter.label} (${model} · ${reasoningEffort})...`;
+    this.store.saveWorkerMeta(meta);
+    await opts.onStatusChange?.(meta);
+
+    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
+    return meta;
+  }
+
+  async resumeWorker(
+    workerId: string,
+    message: string,
+    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+  ): Promise<WorkerRunMeta> {
+    const meta = this.store.readWorkerMeta(workerId);
+    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    if (this.processes.has(workerId)) {
+      throw new Error(`Worker ${workerId} is still running; interrupt it first before resuming.`);
+    }
+
+    if (meta.provider === 'antigravity') {
+      meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
+      meta.status = 'running';
+      this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'resume_hint', message });
+      return meta;
+    }
+
+    const adapter = WORKER_ADAPTERS[meta.provider];
+    const detected = adapter.detect();
+    if (!detected.available) {
+      throw new Error(`CLI "${adapter.binary}" is not available on this machine.`);
+    }
+
+    const paths = this.getStartPaths(workerId);
+    const params = {
+      workerId,
+      taskId: meta.taskId,
+      prompt: message,
+      model: meta.model,
+      reasoningEffort: meta.reasoningEffort,
+      worktreePath: meta.worktreePath || this.store.workspaceRoot,
+      sharedDir: this.store.sharedDir,
+      handoffSchemaPath: paths.handoffSchemaPath,
+      lastMessagePath: paths.lastMessagePath,
+      handoffOutputPath: paths.handoffOutputPath,
+    };
+
+    const spec = meta.sessionId
+      ? adapter.buildResumeCommand(params, meta.sessionId, message)
+      : adapter.buildStartCommand(params);
+
+    meta.status = 'running';
+    meta.failureReason = null;
+    meta.orchestratorNotified = false;
+    meta.finishedAt = null;
+    meta.latestActivity = meta.sessionId
+      ? `Resuming session ${meta.sessionId}...`
+      : 'Restarting worker with follow-up instructions...';
+    this.store.saveWorkerMeta(meta);
+    await onStatusChange?.(meta);
+
+    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange);
+    return meta;
+  }
+
+  private launchChildProcess(
+    meta: WorkerRunMeta,
+    spec: { command: string; args: string[]; cwd: string; env?: Record<string, string>; stdinPrompt?: string },
+    provider: WorkerProvider,
+    lastMessagePath: string,
+    handoffOutputPath: string,
+    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+  ): void {
+    const adapter = WORKER_ADAPTERS[provider];
+    let candidateHandoffText = '';
+
+    const child = spawn(spec.command, spec.args, {
+      cwd: spec.cwd,
+      env: { ...process.env, ...(spec.env || {}) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.processes.set(meta.workerId, child);
+    meta.pid = child.pid ?? null;
+    this.store.saveWorkerMeta(meta);
+
+    if (spec.stdinPrompt) {
+      child.stdin.write(spec.stdinPrompt);
+    }
+    child.stdin.end();
+
+    const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
+      if (!line.trim()) return;
+      const parsed = adapter.parseEventLine(line);
+      this.store.appendWorkerEvent(meta.workerId, { stream, raw: line.slice(0, 4000) });
+
+      let changed = false;
+      if (parsed.sessionId && parsed.sessionId !== meta.sessionId) {
+        meta.sessionId = parsed.sessionId;
+        changed = true;
+      }
+      if (parsed.activity) {
+        meta.latestActivity = parsed.activity;
+        changed = true;
+      }
+      if (parsed.candidateHandoffJson) {
+        candidateHandoffText = parsed.candidateHandoffJson;
+      }
+      if (changed) {
+        this.store.saveWorkerMeta(meta);
+      }
+    };
+
+    const rlOut = readline.createInterface({ input: child.stdout });
+    rlOut.on('line', (line) => handleLine('stdout', line));
+
+    const rlErr = readline.createInterface({ input: child.stderr });
+    rlErr.on('line', (line) => handleLine('stderr', line));
+
+    child.on('error', (err) => {
+      this.processes.delete(meta.workerId);
+      meta.status = 'failed';
+      meta.failureReason = 'process_error';
+      meta.latestActivity = `Process error: ${err.message}`;
+      meta.finishedAt = nowIso();
+      this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(meta.workerId, { type: 'error', message: err.message });
+      void onStatusChange?.(meta);
+    });
+
+    child.on('close', (code) => {
+      this.processes.delete(meta.workerId);
+      meta.exitCode = code;
+      meta.finishedAt = nowIso();
+
+      if (meta.status === 'interrupted') {
+        this.store.saveWorkerMeta(meta);
+        void onStatusChange?.(meta);
+        return;
+      }
+
+      const handoff = this.tryCollectHandoff(meta, handoffOutputPath, lastMessagePath, candidateHandoffText);
+      if (handoff) {
+        const savedPath = this.store.saveHandoff(handoff);
+        meta.handoffPath = savedPath;
+        meta.status = handoff.successState === 'failure' ? 'failed' : 'completed';
+        meta.failureReason = handoff.successState === 'failure' ? 'process_error' : null;
+        meta.latestActivity = handoff.handoff.salientSummary.slice(0, 180);
+        this.store.saveWorkerMeta(meta);
+
+        // Move task to in_review when returning control to orchestrator/human
+        const task = this.store.readTask(meta.taskId);
+        if (task && (handoff.returnToOrchestrator || handoff.successState !== 'success')) {
+          this.store.updateTask(meta.taskId, { status: 'in_review' });
+        }
+        void onStatusChange?.(meta, handoff);
+      } else {
+        meta.status = 'failed';
+        meta.failureReason = code === 0 ? 'worker_exited_without_handoff' : 'process_error';
+        meta.latestActivity =
+          code === 0
+            ? 'Worker exited without a valid structured Handoff. Resume the worker to collect it.'
+            : `Worker exited with code ${code}. Inspect logs or resume.`;
+        this.store.saveWorkerMeta(meta);
+        void onStatusChange?.(meta);
+      }
+    });
+  }
+
+  private tryCollectHandoff(
+    meta: WorkerRunMeta,
+    handoffOutputPath: string,
+    lastMessagePath: string,
+    candidateText: string
+  ): HandoffRecord | null {
+    const sources: string[] = [];
+    if (fs.existsSync(handoffOutputPath)) {
+      sources.push(fs.readFileSync(handoffOutputPath, 'utf8'));
+    }
+    if (fs.existsSync(lastMessagePath)) {
+      sources.push(fs.readFileSync(lastMessagePath, 'utf8'));
+    }
+    if (candidateText) sources.push(candidateText);
+
+    for (const raw of sources) {
+      const parsed = extractJsonObject(raw);
+      if (!parsed || typeof parsed !== 'object') continue;
+      const candidate = {
+        workerId: meta.workerId,
+        taskId: meta.taskId,
+        ...(parsed as Record<string, unknown>),
+      };
+      const checked = HandoffSubmissionSchema.safeParse(candidate);
+      if (checked.success) {
+        return {
+          ...checked.data,
+          timestamp: nowIso(),
+        };
+      }
+    }
+    return null;
+  }
+
+  interruptWorker(workerId: string): WorkerRunMeta {
+    const meta = this.store.readWorkerMeta(workerId);
+    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    const child = this.processes.get(workerId);
+    if (child) {
+      meta.status = 'interrupted';
+      meta.failureReason = 'interrupted';
+      meta.latestActivity = 'Interrupted by orchestrator/user.';
+      meta.finishedAt = nowIso();
+      this.store.saveWorkerMeta(meta);
+      child.kill('SIGTERM');
+      this.processes.delete(workerId);
+    } else if (meta.status === 'running' || meta.status === 'pending') {
+      meta.status = 'interrupted';
+      meta.failureReason = 'interrupted';
+      meta.finishedAt = nowIso();
+      this.store.saveWorkerMeta(meta);
+    }
+    return meta;
+  }
+}

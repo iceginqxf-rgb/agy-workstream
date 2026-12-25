@@ -1,0 +1,275 @@
+export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
+
+export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
+
+export type RailStatusOption =
+  | 'Backlog'
+  | 'Todo'
+  | 'In Progress'
+  | 'In Review'
+  | 'Done'
+  | 'Canceled';
+
+export type TaskLink =
+  | { session_id: string }
+  | { pr_url: string }
+  | { document: { path: string; label?: string } }
+  | { url: { url: string; label?: string } }
+  | { experiment: { path: string; label?: string } };
+
+export interface GitHubIssueRef {
+  owner: string;
+  repo: string;
+  number: number;
+  url: string;
+  nodeId?: string;
+  projectItemId?: string;
+  lastSyncedAt?: string;
+}
+
+export interface TaskRecord {
+  id: string; // e.g. TASK-1
+  title: string;
+  notes: string;
+  status: TaskStatus;
+  stage: string | null;
+  priority?: TaskPriority;
+  parentTaskId?: string | null;
+  fields: Record<string, string | number | boolean | string[]>;
+  links: TaskLink[];
+  githubIssue?: GitHubIssueRef | null;
+  createdBySessionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LedgerHistoryEntry {
+  ts: string;
+  text: string;
+}
+
+export interface LedgerRecord {
+  progressEstimate: number; // 0-100
+  current: string;
+  history: LedgerHistoryEntry[];
+  updatedAt: string;
+}
+
+export interface HandoffCommandRun {
+  command: string;
+  exitCode: number;
+  observation: string;
+}
+
+export interface HandoffInteractiveCheck {
+  action: string;
+  observed: string;
+}
+
+export interface HandoffDiscoveredIssue {
+  severity: 'blocking' | 'non_blocking' | 'suggestion';
+  description: string;
+  suggestedFix?: string;
+}
+
+export interface HandoffDeviation {
+  step: string;
+  whatIDidInstead: string;
+  why: string;
+}
+
+export interface HandoffPayload {
+  whatWasImplemented: string;
+  whatWasLeftUndone: string;
+  verification: {
+    commandsRun: HandoffCommandRun[];
+    interactiveChecks?: HandoffInteractiveCheck[];
+  };
+  tests?: {
+    added?: Array<{ file: string; cases: Array<{ name: string; verifies: string }> }>;
+    updated?: string[];
+    coverage?: string;
+  };
+  discoveredIssues: HandoffDiscoveredIssue[];
+  skillFeedback?: {
+    followedProcedure: boolean;
+    deviations: HandoffDeviation[];
+    suggestedChanges?: string;
+  };
+  salientSummary: string;
+}
+
+export interface HandoffRecord {
+  workerId: string;
+  taskId: string;
+  timestamp: string;
+  successState: 'success' | 'partial' | 'failure';
+  returnToOrchestrator: boolean;
+  commitId?: string;
+  repoPath?: string;
+  validatorsPassed?: boolean;
+  handoff: HandoffPayload;
+}
+
+export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
+
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export type WorkerRole = 'default' | 'implementation' | 'review' | 'research' | 'verification';
+
+export interface WorkerProfileSelection {
+  provider: WorkerProvider;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+}
+
+export interface WorkerProfilesConfig {
+  defaultProfile: WorkerProfileSelection;
+  roleOverrides: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection>>;
+  autoNotifyOrchestrator: boolean;
+  updatedAt: string;
+}
+
+export type WorkerRunStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting'
+  | 'completed'
+  | 'failed'
+  | 'interrupted';
+
+export type WorkerFailureReason =
+  | 'worker_exited_without_handoff'
+  | 'process_error'
+  | 'cli_not_found'
+  | 'interrupted'
+  | 'invalid_handoff';
+
+export interface WorkerRunMeta {
+  workerId: string;
+  taskId: string;
+  title: string;
+  role: WorkerRole;
+  provider: WorkerProvider;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+  sessionId?: string | null;
+  status: WorkerRunStatus;
+  failureReason?: WorkerFailureReason | null;
+  pid?: number | null;
+  worktreePath?: string | null;
+  branchName?: string | null;
+  latestActivity?: string | null;
+  exitCode?: number | null;
+  handoffPath?: string | null;
+  orchestratorNotified: boolean;
+  nativeSubagentBrief?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string | null;
+}
+
+export interface AskQuestionItem {
+  header: string;
+  question: string;
+  context: string;
+  detailedContext?: string;
+  options: string[];
+  multiSelect?: boolean;
+}
+
+export type QuestionSetStatus = 'pending' | 'answered' | 'withdrawn' | 'dismissed';
+
+export interface PendingQuestionSet {
+  id: string;
+  owner: string; // 'orchestrator' or workerId
+  threadId?: string | null;
+  taskId?: string | null;
+  status: QuestionSetStatus;
+  questions: AskQuestionItem[];
+  answers?: Array<{ header: string; question: string; answer: string | string[] }>;
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface AttentionItem {
+  id: string;
+  note: string;
+  target: string; // document://<path>[#<slug>]
+  resolvedPath: string;
+  threadId?: string | null;
+  taskId?: string | null;
+  dismissed: boolean;
+  createdAt: string;
+}
+
+export interface ThreadPost {
+  id: string;
+  threadId: string;
+  author: 'orchestrator' | 'user' | 'system';
+  text: string;
+  taskIds: string[];
+  attachments?: string[];
+  createdAt: string;
+}
+
+export interface RailProjectConfig {
+  enabled: boolean;
+  owner?: string;
+  repo?: string;
+  projectNumber?: number;
+  projectId?: string;
+  projectTitle?: string;
+  statusFieldId?: string;
+  statusOptions?: Partial<Record<RailStatusOption, string>>;
+  priorityFieldId?: string;
+  priorityOptions?: Partial<Record<TaskPriority, string>>;
+  autoSyncOnTaskUpdate: boolean;
+  lastSyncedAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface WorkstreamState {
+  active: boolean;
+  title: string;
+  workspaceRoot: string;
+  workstreamDir: string;
+  orchestratorConversationId?: string | null;
+  rail: RailProjectConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DetectedCliInfo {
+  provider: WorkerProvider;
+  label: string;
+  binary: string | null;
+  available: boolean;
+  path: string | null;
+  suggestedModels: string[];
+  supportsResume: boolean;
+  supportsOutputSchema: boolean;
+  notes?: string;
+}
+
+export interface SharedFileEntry {
+  relativePath: string;
+  absolutePath: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface WorkstreamSnapshot {
+  state: WorkstreamState;
+  tasks: TaskRecord[];
+  waitingTaskIds: string[];
+  ledger: LedgerRecord;
+  workers: WorkerRunMeta[];
+  handoffs: Record<string, HandoffRecord>;
+  pendingQuestions: PendingQuestionSet[];
+  attentionItems: AttentionItem[];
+  threads: ThreadPost[];
+  sharedFiles: SharedFileEntry[];
+  profiles: WorkerProfilesConfig;
+  detectedClis: DetectedCliInfo[];
+}
