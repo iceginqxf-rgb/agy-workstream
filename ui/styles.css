@@ -1201,6 +1201,54 @@ html, body, #root {
   cursor: pointer;
 }
 .ws-pr-row:hover { background: var(--bg-hover); }
+.ws-pr-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ws-pr-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-pr-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-pr-side {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-top: 2px;
+  padding-left: 8px;
+}
+.ws-pr-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ws-pr-ci { font-size: 11px; flex-shrink: 0; }
+.ws-pr-ci.pass { color: var(--success); }
+.ws-pr-ci.fail { color: var(--danger); }
+.ws-pr-ci.pending { color: var(--warning); }
+.ws-pr-merge {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+}
 .ws-diff-add { color: var(--success); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .ws-diff-del { color: var(--danger); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 

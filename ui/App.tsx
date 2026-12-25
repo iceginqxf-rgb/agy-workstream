@@ -18,6 +18,7 @@ import type {
   BuiltinTabKey,
   DynamicTab,
   HandoffRecord,
+  MergeMethodUi,
   PendingQuestionSet,
   PullRequestSummary,
   ReasoningEffort,
@@ -282,6 +283,20 @@ export function App() {
     []
   );
 
+  const handleMergePr = useCallback(
+    async (prNumber: number, method: MergeMethodUi, deleteBranch: boolean) => {
+      const app = appRef.current;
+      if (!app) return;
+      const res = await app.callServerTool({
+        name: 'app_merge_pr',
+        arguments: { prNumber, method, deleteBranch },
+      });
+      await refreshSnapshot();
+      return res.structuredContent;
+    },
+    [refreshSnapshot]
+  );
+
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
     const app = appRef.current;
     if (!app) return;
@@ -471,7 +486,7 @@ export function App() {
             onArchiveWorker={handleArchiveWorker}
           />
         ) : activeTab.id === 'prs' ? (
-          <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} />
+          <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} onMergePr={handleMergePr} />
         ) : activeTab.id === 'files' ? (
           <FilesTab snapshot={snapshot} onOpenFile={handleOpenFile} />
         ) : activeTab.id === 'inbox' ? (
