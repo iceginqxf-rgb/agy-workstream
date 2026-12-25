@@ -1,4 +1,9 @@
 import React from 'react';
+import antigravityUrl from '../assets/agent-icons/antigravity.svg';
+import claudeUrl from '../assets/agent-icons/claude.svg';
+import codexUrl from '../assets/agent-icons/codex.svg';
+import factoryUrl from '../assets/agent-icons/factory.svg';
+import piUrl from '../assets/agent-icons/pi.svg';
 import type { TaskStatus, WorkerProvider } from '../types';
 
 const p = {
@@ -89,6 +94,14 @@ export function IconClose() {
   return (
     <svg {...p} width={12} height={12}>
       <path d="M4 4l8 8M12 4l-8 8" />
+    </svg>
+  );
+}
+
+export function IconCheck() {
+  return (
+    <svg {...p} width={12} height={12} strokeWidth={2}>
+      <path d="M3.2 8.2l3 3 6.6-6.6" />
     </svg>
   );
 }
@@ -188,7 +201,7 @@ export function IconRefresh({ spin }: { spin?: boolean }) {
 }
 
 /**
- * Exact Rail StatusIcon geometry & palette (ported from /Users/g1n/dev/rail).
+ * Exact Rail StatusIcon geometry & palette.
  */
 export function IconStatus({
   status,
@@ -307,56 +320,67 @@ export function IconPriorityBars({
   );
 }
 
-const PROVIDER_CUBE_COLORS: Record<WorkerProvider, string> = {
-  droid: '#b83b3b',
-  codex: '#0f766e',
-  pi: '#a16207',
-  claude: '#9333ea',
-  antigravity: '#3e63dd',
+const BRAND_ICON_SPECS: Record<
+  WorkerProvider,
+  { url: string; mode: 'color' | 'mono'; rounded?: boolean }
+> = {
+  droid: { url: factoryUrl, mode: 'mono' },
+  codex: { url: codexUrl, mode: 'color', rounded: true },
+  claude: { url: claudeUrl, mode: 'color' },
+  antigravity: { url: antigravityUrl, mode: 'color' },
+  pi: { url: piUrl, mode: 'mono' },
 };
 
 /**
- * Amp-inspired isometric geometric wireframe cube badge with corner status dot.
+ * Authentic coding agent brand logo (ported from local rail repo)
+ * with a smooth specular mirror sheen animation when running.
  */
-export function IconAmpCube({
+export function AgentBrandIcon({
   provider,
-  statusDot,
-  size = 18,
+  running = false,
+  statusDot = null,
+  size = 16,
 }: {
   provider: WorkerProvider;
-  statusDot?: 'running' | 'waiting' | 'failed' | null;
+  running?: boolean;
+  statusDot?: 'waiting' | 'failed' | null;
   size?: number;
 }) {
-  const color = PROVIDER_CUBE_COLORS[provider] || '#5c6270';
+  const spec = BRAND_ICON_SPECS[provider] || BRAND_ICON_SPECS.antigravity;
+  const radius = Math.max(3, Math.round(size * 0.25));
+
   return (
-    <span className="ws-cube-wrap" style={{ width: size, height: size }}>
-      <svg width={size} height={size} viewBox="0 0 20 20" fill="none">
-        <path
-          d="M10 2.3L16.7 6.1V13.9L10 17.7L3.3 13.9V6.1L10 2.3Z"
-          stroke={color}
-          strokeWidth="1.25"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M10 10L16.7 6.1M10 10L3.3 6.1M10 10V17.7"
-          stroke={color}
-          strokeWidth="1.1"
-          strokeOpacity="0.55"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M10 2.3V10M16.7 13.9L10 10L3.3 13.9"
-          stroke={color}
-          strokeWidth="0.95"
-          strokeOpacity="0.35"
-          strokeLinejoin="round"
-        />
-      </svg>
-      {statusDot === 'running' && (
-        <span className="ws-corner-dot running">
-          <span className="ws-ping" />
-        </span>
-      )}
+    <span className="ws-brand-outer" style={{ width: size, height: size }}>
+      <span
+        className={`ws-brand-badge ${running ? 'ws-sheen-running' : ''}`}
+        style={{ width: size, height: size, borderRadius: radius }}
+      >
+        {spec.mode === 'mono' ? (
+          <span
+            aria-hidden="true"
+            className="ws-brand-mono"
+            style={{
+              width: size,
+              height: size,
+              WebkitMaskImage: `url("${spec.url}")`,
+              maskImage: `url("${spec.url}")`,
+            }}
+          />
+        ) : (
+          <img
+            src={spec.url}
+            alt=""
+            draggable={false}
+            style={{
+              width: size,
+              height: size,
+              objectFit: 'contain',
+              display: 'block',
+              borderRadius: spec.rounded ? radius : 0,
+            }}
+          />
+        )}
+      </span>
       {statusDot === 'waiting' && <span className="ws-corner-dot waiting" />}
       {statusDot === 'failed' && <span className="ws-corner-dot failed" />}
     </span>

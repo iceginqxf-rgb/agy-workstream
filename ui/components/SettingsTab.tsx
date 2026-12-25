@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type {
   ReasoningEffort,
   WorkerProfileSelection,
   WorkerProvider,
   WorkstreamSnapshot,
 } from '../types';
+import { SelectMenu, ToggleSwitch } from './Controls';
+import { AgentBrandIcon, IconRefresh } from './Icons';
 
 interface SettingsTabProps {
   snapshot: WorkstreamSnapshot;
@@ -19,6 +21,12 @@ interface SettingsTabProps {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
+function formatLocalTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 export function SettingsTab({
   snapshot,
   onSaveProfile,
@@ -32,108 +40,119 @@ export function SettingsTab({
     snapshot.profiles.defaultProfile.reasoningEffort
   );
   const [autoNotify, setAutoNotify] = useState<boolean>(snapshot.profiles.autoNotifyOrchestrator);
+  const [scanning, setScanning] = useState(false);
 
   const selectedCli = snapshot.detectedClis.find((c) => c.provider === provider);
+
+  const cliOptions = useMemo(
+    () =>
+      snapshot.detectedClis.map((cli) => ({
+        value: cli.provider,
+        label: cli.label,
+        icon: <AgentBrandIcon provider={cli.provider} size={15} />,
+        badge: cli.available ? (cli.provider === 'antigravity' ? 'built-in' : 'ready') : 'missing',
+      })),
+    [snapshot.detectedClis]
+  );
+
+  const modelOptions = useMemo(() => {
+    const raw =
+      selectedCli?.modelOptions && selectedCli.modelOptions.length > 0
+        ? selectedCli.modelOptions
+        : (selectedCli?.suggestedModels || []).map((id) => ({ id, label: id }));
+    const mapped = raw.map((m) => ({
+      value: m.id,
+      label: m.label,
+      sublabel: m.label !== m.id ? m.id : undefined,
+    }));
+    if (model && !mapped.some((m) => m.value === model)) {
+      return [{ value: model, label: model }, ...mapped];
+    }
+    return mapped;
+  }, [selectedCli, model]);
 
   const handleProviderChange = (next: WorkerProvider) => {
     setProvider(next);
     const info = snapshot.detectedClis.find((c) => c.provider === next);
-    if (info && info.suggestedModels.length > 0) {
+    if (info?.modelOptions && info.modelOptions.length > 0) {
+      setModel(info.modelOptions[0].id);
+    } else if (info && info.suggestedModels.length > 0) {
       setModel(info.suggestedModels[0]);
     }
+  };
+
+  const handleScan = () => {
+    setScanning(true);
+    onRefreshClis();
+    setTimeout(() => setScanning(false), 600);
   };
 
   return (
     <div>
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Default Worker CLI</span>
-          <button className="ws-btn ws-btn-sm" onClick={onRefreshClis}>
-            Re-scan CLIs
+          <span>Default Worker</span>
+          <button
+            className="ws-icon-btn"
+            style={{ width: 22, height: 22 }}
+            onClick={handleScan}
+            title="Re-scan CLIs"
+          >
+            <IconRefresh spin={scanning} />
           </button>
         </div>
         <div className="ws-card">
           <div className="ws-field">
-            <label className="ws-label">Coding Agent CLI</label>
-            <select
-              className="ws-select"
+            <label className="ws-label">CLI</label>
+            <SelectMenu
               value={provider}
-              onChange={(e) => handleProviderChange(e.target.value as WorkerProvider)}
-            >
-              {snapshot.detectedClis.map((cli) => (
-                <option key={cli.provider} value={cli.provider}>
-                  {cli.label} {cli.available ? '(Installed)' : '(Not found)'}
-                </option>
-              ))}
-            </select>
-            {selectedCli && (
-              <div className="ws-card-meta" style={{ marginTop: 4 }}>
-                <span className={`ws-badge ${selectedCli.available ? 'ok' : 'danger'}`}>
-                  {selectedCli.available ? 'Ready' : 'Missing'}
-                </span>
-                {selectedCli.notes && <span>{selectedCli.notes}</span>}
-              </div>
-            )}
+              options={cliOptions}
+              onChange={(val) => handleProviderChange(val as WorkerProvider)}
+            />
           </div>
 
           <div className="ws-grid-2">
             <div className="ws-field">
               <label className="ws-label">Model</label>
-              <input
-                className="ws-input"
-                list="ws-model-suggestions"
+              <SelectMenu
+                searchable
                 value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="Model ID"
+                options={modelOptions}
+                menuWidth={268}
+                onChange={(val) => setModel(val)}
               />
-              <datalist id="ws-model-suggestions">
-                {selectedCli?.modelOptions && selectedCli.modelOptions.length > 0
-                  ? selectedCli.modelOptions.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))
-                  : (selectedCli?.suggestedModels || []).map((m) => (
-                      <option key={m} value={m} />
-                    ))}
-              </datalist>
             </div>
 
             <div className="ws-field">
-              <label className="ws-label">Thinking / Reasoning Effort</label>
-              <select
-                className="ws-select"
+              <label className="ws-label">Effort</label>
+              <SelectMenu
+                align="right"
                 value={effort}
-                onChange={(e) => setEffort(e.target.value as ReasoningEffort)}
-              >
-                {EFFORTS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {lvl}
-                  </option>
-                ))}
-              </select>
+                options={EFFORTS.map((lvl) => ({ value: lvl, label: lvl }))}
+                onChange={(val) => setEffort(val as ReasoningEffort)}
+              />
             </div>
           </div>
 
-          <label className="ws-option" style={{ marginTop: 4 }}>
-            <input
-              type="checkbox"
+          <div style={{ borderTop: '1px solid var(--border-primary)', margin: '8px 0 6px', paddingTop: 4 }}>
+            <ToggleSwitch
               checked={autoNotify}
-              onChange={(e) => setAutoNotify(e.target.checked)}
+              onChange={setAutoNotify}
+              label="Auto-wake Orchestrator on completion"
             />
-            <span>Auto-wake Orchestrator when a worker finishes or fails</span>
-          </label>
+          </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-              Worktrees & shared storage are managed automatically.
-            </span>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
             <button
               className="ws-btn primary"
               disabled={saving}
               onClick={() =>
                 onSaveProfile({
-                  defaultProfile: { provider, model: model.trim() || 'inherit', reasoningEffort: effort },
+                  defaultProfile: {
+                    provider,
+                    model: model.trim() || 'inherit',
+                    reasoningEffort: effort,
+                  },
                   autoNotifyOrchestrator: autoNotify,
                 })
               }
@@ -146,24 +165,30 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Installed Local CLIs</span>
+          <span>Local CLIs</span>
         </div>
-        <div className="ws-card">
-          {snapshot.detectedClis.map((cli) => (
+        <div className="ws-card" style={{ padding: '4px 10px' }}>
+          {snapshot.detectedClis.map((cli, idx) => (
             <div
               key={cli.provider}
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                padding: '4px 0',
-                borderBottom: '1px solid var(--border-primary)',
+                padding: '7px 0',
+                borderBottom:
+                  idx === snapshot.detectedClis.length - 1
+                    ? 'none'
+                    : '1px solid var(--border-primary)',
                 fontSize: 12,
               }}
             >
-              <span>{cli.label}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <AgentBrandIcon provider={cli.provider} size={15} />
+                <span style={{ fontWeight: 500 }}>{cli.label}</span>
+              </span>
               <span className={`ws-badge ${cli.available ? 'ok' : ''}`}>
-                {cli.available ? (cli.provider === 'antigravity' ? 'built-in' : 'installed') : 'absent'}
+                {cli.available ? (cli.provider === 'antigravity' ? 'built-in' : 'ready') : 'missing'}
               </span>
             </div>
           ))}
@@ -172,30 +197,30 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Rail (GitHub Projects v2)</span>
+          <span>Rail Project</span>
         </div>
         <div className="ws-card">
           {snapshot.state.rail.enabled ? (
             <>
-              <div style={{ fontWeight: 500, marginBottom: 4 }}>
-                {snapshot.state.rail.projectTitle || `Project #${snapshot.state.rail.projectNumber}`}
-              </div>
-              <div className="ws-card-meta">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  {snapshot.state.rail.projectTitle || `Project #${snapshot.state.rail.projectNumber}`}
+                </div>
                 <span className="ws-badge ok">Connected</span>
-                <span className="ws-mono">
-                  {snapshot.state.rail.owner}/{snapshot.state.rail.repo} #{snapshot.state.rail.projectNumber}
-                </span>
+              </div>
+              <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4 }}>
+                {snapshot.state.rail.owner}/{snapshot.state.rail.repo} #{snapshot.state.rail.projectNumber}
               </div>
               {snapshot.state.rail.lastError && (
-                <div className="ws-notice error" style={{ marginTop: 8 }}>
+                <div className="ws-notice" style={{ margin: '8px 0 0', background: 'var(--danger-bg)', color: 'var(--danger)' }}>
                   {snapshot.state.rail.lastError}
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 9 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontVariantNumeric: 'tabular-nums' }}>
                   {snapshot.state.rail.lastSyncedAt
-                    ? `Last sync: ${snapshot.state.rail.lastSyncedAt.slice(11, 19)}`
-                    : 'Not synced yet'}
+                    ? `Synced ${formatLocalTime(snapshot.state.rail.lastSyncedAt)}`
+                    : 'Not synced'}
                 </span>
                 <button className="ws-btn primary" onClick={onTriggerRailSync}>
                   Sync Now
@@ -204,7 +229,7 @@ export function SettingsTab({
             </>
           ) : (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              Not bound yet. Ask the Orchestrator to run <code className="ws-mono">rail_bind_project</code> with your GitHub Project v2 number to sync issues, Fishbone sub-tasks, and live agent badges with Rail Desktop.
+              Not connected
             </div>
           )}
         </div>

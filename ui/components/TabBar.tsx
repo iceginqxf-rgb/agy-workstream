@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { BuiltinTabKey, DynamicTab } from '../types';
+import type { BuiltinTabKey, DynamicTab, WorkerProvider } from '../types';
 import {
+  AgentBrandIcon,
   IconAgents,
   IconClose,
   IconFile,
@@ -18,6 +19,7 @@ interface TabBarProps {
   runningCount: number;
   waitingCount: number;
   inboxCount: number;
+  workerMetaById?: Map<string, { provider: WorkerProvider; running: boolean }>;
   onSelect: (id: string) => void;
   onOpenBuiltin: (key: BuiltinTabKey, title: string) => void;
   onCloseTab: (id: string) => void;
@@ -44,6 +46,7 @@ export function TabBar({
   runningCount,
   waitingCount,
   inboxCount,
+  workerMetaById,
   onSelect,
   onOpenBuiltin,
   onCloseTab,
@@ -65,7 +68,13 @@ export function TabBar({
   const openIds = new Set(tabs.map((t) => t.id));
 
   const renderIcon = (tab: DynamicTab) => {
-    if (tab.kind === 'agent_session') return <IconAgents />;
+    if (tab.kind === 'agent_session') {
+      const meta = workerMetaById?.get(tab.workerId);
+      if (meta) {
+        return <AgentBrandIcon provider={meta.provider} running={meta.running} size={14} />;
+      }
+      return <IconAgents />;
+    }
     switch (tab.id) {
       case 'tasks': return <IconTasks />;
       case 'agents': return <IconAgents />;

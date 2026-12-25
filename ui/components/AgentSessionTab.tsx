@@ -6,7 +6,8 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../types';
-import { IconChevron, IconSend } from './Icons';
+import { SelectMenu } from './Controls';
+import { AgentBrandIcon, IconChevron, IconSend } from './Icons';
 import { MarkdownView } from './MarkdownView';
 
 interface AgentSessionTabProps {
@@ -116,8 +117,13 @@ export function AgentSessionTab({
     <div className="ws-session-wrap">
       <div className="ws-session-head">
         <div style={{ minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 12.5 }}>
-            <span className={`ws-dot ${worker.status}`} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 12.5 }}>
+            <AgentBrandIcon
+              provider={worker.provider}
+              running={worker.status === 'running'}
+              statusDot={worker.status === 'waiting' ? 'waiting' : worker.status === 'failed' ? 'failed' : null}
+              size={16}
+            />
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {worker.title}
             </span>
@@ -294,36 +300,29 @@ export function AgentSessionTab({
             disabled={worker.status === 'running'}
           />
           <div className="ws-composer-foot">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-              <span className="ws-badge">Agent</span>
-              <select
-                className="ws-composer-select"
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
+              <SelectMenu
+                compact
+                searchable
+                placement="up"
+                menuWidth={260}
+                maxWidth={195}
                 value={model}
-                onChange={(e) => setModel(e.target.value)}
-                title="Model for next turn"
-              >
-                {modelChoices.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-                {model && !modelChoices.some((m) => m.id === model) && (
-                  <option value={model}>{model}</option>
-                )}
-              </select>
-              <select
-                className="ws-composer-select"
-                style={{ maxWidth: 68 }}
+                options={
+                  model && !modelChoices.some((m) => m.id === model)
+                    ? [{ value: model, label: model }, ...modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))]
+                    : modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))
+                }
+                onChange={(val) => setModel(val)}
+              />
+              <SelectMenu
+                compact
+                placement="up"
+                menuWidth={110}
                 value={effort}
-                onChange={(e) => setEffort(e.target.value as ReasoningEffort)}
-                title="Reasoning effort"
-              >
-                {EFFORTS.map((e) => (
-                  <option key={e} value={e}>
-                    {e}
-                  </option>
-                ))}
-              </select>
+                options={EFFORTS.map((e) => ({ value: e, label: e }))}
+                onChange={(val) => setEffort(val as ReasoningEffort)}
+              />
             </div>
             <button
               className="ws-send-btn"

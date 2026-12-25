@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
-import { IconAmpCube, IconChevronDown, IconPr, IconSearch } from './Icons';
+import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
 
 interface AgentsTabProps {
   snapshot: WorkstreamSnapshot;
@@ -128,14 +128,13 @@ export function AgentsTab({
                 {!isCollapsed &&
                   group.items.map((w) => {
                     const prs = taskPrMap.get(w.taskId) || [];
-                    const cubeDot =
+                    const dot =
                       group.key === 'waiting'
-                        ? 'waiting'
-                        : w.status === 'running'
-                          ? 'running'
-                          : w.status === 'failed'
-                            ? 'failed'
-                            : null;
+                        ? ('waiting' as const)
+                        : w.status === 'failed'
+                          ? ('failed' as const)
+                          : null;
+                    const isRunning = w.status === 'running';
                     const showSubtitle = group.tone === 'active' && Boolean(w.latestActivity);
 
                     return (
@@ -145,7 +144,12 @@ export function AgentsTab({
                         onDoubleClick={() => onOpenSession(w)}
                       >
                         <div style={{ marginTop: 1 }}>
-                          <IconAmpCube provider={w.provider} statusDot={cubeDot} size={18} />
+                          <AgentBrandIcon
+                            provider={w.provider}
+                            running={isRunning}
+                            statusDot={dot}
+                            size={19}
+                          />
                         </div>
 
                         <div className="ws-agent-body">

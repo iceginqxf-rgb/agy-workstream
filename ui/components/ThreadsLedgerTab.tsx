@@ -7,6 +7,12 @@ interface ThreadsLedgerTabProps {
   onJumpToTasks: () => void;
 }
 
+function formatLocalClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 export function ThreadsLedgerTab({
   snapshot,
   onOpenFile,
@@ -48,8 +54,8 @@ export function ThreadsLedgerTab({
                 .reverse()
                 .map((h, idx) => (
                   <div key={idx} style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 3 }}>
-                    <span className="ws-mono" style={{ marginRight: 6 }}>
-                      {h.ts.slice(11, 16)}
+                    <span className="ws-mono" style={{ marginRight: 6, color: 'var(--text-tertiary)' }}>
+                      {formatLocalClock(h.ts)}
                     </span>
                     {h.text}
                   </div>
@@ -65,9 +71,7 @@ export function ThreadsLedgerTab({
           <span>{threads.length}</span>
         </div>
         {threads.length === 0 ? (
-          <div className="ws-card" style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>
-            No updates posted yet.
-          </div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>No updates</div>
         ) : (
           threads
             .slice()
@@ -76,7 +80,7 @@ export function ThreadsLedgerTab({
               <div key={post.id} className="ws-card">
                 <div className="ws-card-meta" style={{ marginTop: 0, marginBottom: 4 }}>
                   <span className="ws-badge">{post.author}</span>
-                  <span className="ws-mono">{post.createdAt.slice(11, 16)}</span>
+                  <span className="ws-mono">{formatLocalClock(post.createdAt)}</span>
                 </div>
                 <div style={{ whiteSpace: 'pre-wrap' }}>{renderTextWithTaskChips(post.text)}</div>
               </div>
@@ -90,9 +94,7 @@ export function ThreadsLedgerTab({
           <span>{sharedFiles.length}</span>
         </div>
         {sharedFiles.length === 0 ? (
-          <div className="ws-card" style={{ color: 'var(--text-tertiary)', fontSize: 12 }}>
-            Empty. Deliverables and cross-agent notes appear here automatically.
-          </div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>Empty</div>
         ) : (
           sharedFiles.map((f) => (
             <div key={f.relativePath} className="ws-card" style={{ padding: '6px 9px' }}>

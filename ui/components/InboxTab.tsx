@@ -23,14 +23,7 @@ export function InboxTab({
   const [custom, setCustom] = useState<Record<string, Record<number, string>>>({});
 
   if (pending.length === 0 && attention.length === 0) {
-    return (
-      <div className="ws-empty">
-        <p style={{ margin: '0 0 6px', fontWeight: 500 }}>Inbox is clear</p>
-        <p style={{ margin: 0 }}>
-          Non-blocking AskUser decisions and document review requests will appear here.
-        </p>
-      </div>
-    );
+    return <div className="ws-empty">Inbox clear</div>;
   }
 
   const pickOption = (setId: string, qIdx: number, opt: string) => {

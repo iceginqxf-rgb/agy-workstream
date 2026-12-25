@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import {
-  IconAmpCube,
+  AgentBrandIcon,
   IconChevronDown,
   IconFile,
   IconFilter,
@@ -185,16 +185,15 @@ export function TasksTab({
             className="ws-entity-item"
             onClick={() => onOpenAgentSession(w)}
           >
-            <IconAmpCube
+            <AgentBrandIcon
               provider={w.provider}
+              running={w.status === 'running'}
               statusDot={
-                w.status === 'running'
-                  ? 'running'
-                  : w.status === 'waiting'
-                    ? 'waiting'
-                    : w.status === 'failed'
-                      ? 'failed'
-                      : null
+                w.status === 'waiting'
+                  ? 'waiting'
+                  : w.status === 'failed'
+                    ? 'failed'
+                    : null
               }
               size={14}
             />
@@ -339,16 +338,11 @@ export function TasksTab({
                                 onOpenAgentSession(latestWorker);
                               }}
                             >
-                              <IconAmpCube
+                              <AgentBrandIcon
                                 provider={latestWorker.provider}
-                                statusDot={
-                                  latestWorker.status === 'running'
-                                    ? 'running'
-                                    : latestWorker.status === 'waiting'
-                                      ? 'waiting'
-                                      : null
-                                }
-                                size={13}
+                                running={latestWorker.status === 'running'}
+                                statusDot={latestWorker.status === 'waiting' ? 'waiting' : null}
+                                size={12}
                               />
                               <span>{latestWorker.provider}</span>
                             </button>
@@ -465,15 +459,10 @@ export function TasksTab({
                                 onOpenAgentSession(latestWorker);
                               }}
                             >
-                              <IconAmpCube
+                              <AgentBrandIcon
                                 provider={latestWorker.provider}
-                                statusDot={
-                                  latestWorker.status === 'running'
-                                    ? 'running'
-                                    : latestWorker.status === 'waiting'
-                                      ? 'waiting'
-                                      : null
-                                }
+                                running={latestWorker.status === 'running'}
+                                statusDot={latestWorker.status === 'waiting' ? 'waiting' : null}
                                 size={12}
                               />
                               <span>{latestWorker.provider}</span>

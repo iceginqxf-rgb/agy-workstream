@@ -398,6 +398,10 @@ export function App() {
       ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
   ).length;
 
+  const workerMetaById = new Map(
+    snapshot.workers.map((w) => [w.workerId, { provider: w.provider, running: w.status === 'running' }])
+  );
+
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
   return (
@@ -408,6 +412,7 @@ export function App() {
         runningCount={runningCount}
         waitingCount={waitingCount}
         inboxCount={inboxCount}
+        workerMetaById={workerMetaById}
         onSelect={setActiveTabId}
         onOpenBuiltin={openBuiltinTab}
         onCloseTab={closeTab}
