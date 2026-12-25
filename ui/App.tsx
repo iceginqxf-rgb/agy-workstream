@@ -43,7 +43,11 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
     threads: [],
     sharedFiles: [],
     profiles: {
-      defaultProfile: { provider: 'codex', model: 'gpt-5-codex', reasoningEffort: 'high' },
+      defaultProfile: {
+        provider: 'droid',
+        model: 'custom:magpie/devin/swe-2-flash',
+        reasoningEffort: 'high',
+      },
       roleOverrides: {},
       autoNotifyOrchestrator: true,
       updatedAt: new Date().toISOString(),

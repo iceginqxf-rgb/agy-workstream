@@ -171,7 +171,21 @@ describe('Worker CLI adapters', () => {
 
     const droidStart = WORKER_ADAPTERS.droid.buildStartCommand(sampleParams);
     assert.ok(droidStart.args.includes('stream-json'));
+    assert.ok(droidStart.args.includes('-m'));
     assert.ok(droidStart.args.includes('-r'));
+    assert.ok(droidStart.args.includes('--trust-folder'));
+
+    const droidToolEvt = WORKER_ADAPTERS.droid.parseEventLine(
+      JSON.stringify({ type: 'tool_call', toolName: 'Execute', session_id: 'sess_d1' })
+    );
+    assert.equal(droidToolEvt.sessionId, 'sess_d1');
+    assert.equal(droidToolEvt.activity, 'tool: Execute');
+
+    const droidDoneEvt = WORKER_ADAPTERS.droid.parseEventLine(
+      JSON.stringify({ type: 'completion', session_id: 'sess_d1', finalText: '{"whatWasImplemented":"x"}' })
+    );
+    assert.equal(droidDoneEvt.sessionId, 'sess_d1');
+    assert.ok(droidDoneEvt.candidateHandoffJson);
 
     const piStart = WORKER_ADAPTERS.pi.buildStartCommand(sampleParams);
     assert.ok(piStart.args.includes('--thinking'));

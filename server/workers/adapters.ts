@@ -31,15 +31,50 @@ export function resolveBinary(name: string | null): string | null {
   return null;
 }
 
-function makeDetect(adapter: WorkerCliAdapter): DetectedCliInfo {
+function readDroidCustomModels(): Array<{ id: string; label: string }> {
+  try {
+    const settingsPath = path.join(os.homedir(), '.factory', 'settings.json');
+    if (!fs.existsSync(settingsPath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
+      customModels?: Array<{ id?: unknown; displayName?: unknown }>;
+    };
+    if (!Array.isArray(parsed.customModels)) return [];
+    const out: Array<{ id: string; label: string }> = [];
+    const seen = new Set<string>();
+    for (const entry of parsed.customModels) {
+      if (!entry || typeof entry.id !== 'string' || !entry.id.trim()) continue;
+      const id = entry.id.trim();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        typeof entry.displayName === 'string' && entry.displayName.trim()
+          ? entry.displayName.trim()
+          : id;
+      out.push({ id, label });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function makeDetect(
+  adapter: WorkerCliAdapter,
+  modelOptions?: Array<{ id: string; label: string }>
+): DetectedCliInfo {
   const foundPath = adapter.provider === 'antigravity' ? 'builtin' : resolveBinary(adapter.binary);
+  const suggestedModels =
+    modelOptions && modelOptions.length > 0
+      ? modelOptions.map((m) => m.id)
+      : adapter.suggestedModels;
   return {
     provider: adapter.provider,
     label: adapter.label,
     binary: adapter.binary,
     available: adapter.provider === 'antigravity' ? true : Boolean(foundPath),
     path: foundPath,
-    suggestedModels: adapter.suggestedModels,
+    suggestedModels,
+    ...(modelOptions && modelOptions.length > 0 ? { modelOptions } : {}),
     supportsResume: adapter.supportsResume,
     supportsOutputSchema: adapter.supportsOutputSchema,
     notes: adapter.notes,
@@ -74,15 +109,19 @@ export function buildWorkerBrief(params: {
     '## Mandatory Rules',
     '1. Stay focused strictly on this deliverable. Save cross-agent findings or artifacts in the Shared Folder above.',
     '2. Run concrete checks/tests covering your change and capture exact command outputs and exit codes.',
-    '3. Before exiting, produce a valid structured Handoff JSON object with fields:',
-    '   - successState ("success" | "partial" | "failure")',
-    '   - returnToOrchestrator (boolean)',
-    '   - handoff.whatWasImplemented (at least 50 chars)',
-    '   - handoff.whatWasLeftUndone (empty string when complete)',
-    '   - handoff.verification.commandsRun ([{ command, exitCode, observation }])',
-    '   - handoff.discoveredIssues ([{ severity: "blocking"|"non_blocking"|"suggestion", description, suggestedFix? }])',
-    '   - handoff.salientSummary (1-4 concise sentences)',
-    `4. Write the handoff JSON directly to: ${params.handoffOutputPath} AND return the JSON as your final response.`,
+    '3. Before exiting, produce a valid structured Handoff JSON object matching this exact shape:',
+    '   {',
+    '     "successState": "success",',
+    '     "returnToOrchestrator": true,',
+    '     "handoff": {',
+    '       "whatWasImplemented": "<at least 50 characters describing concrete work done>",',
+    '       "whatWasLeftUndone": "",',
+    '       "verification": { "commandsRun": [{ "command": "...", "exitCode": 0, "observation": "..." }] },',
+    '       "discoveredIssues": [{ "severity": "non_blocking", "description": "...", "suggestedFix": "..." }],',
+    '       "salientSummary": "<1-4 concise sentences>"',
+    '     }',
+    '   }',
+    `4. Write that exact JSON object directly to: ${params.handoffOutputPath} AND return it as your final response.`,
   ].join('\n');
 }
 
@@ -177,11 +216,28 @@ const droidAdapter: WorkerCliAdapter = {
   provider: 'droid',
   label: 'Factory Droid CLI',
   binary: 'droid',
-  suggestedModels: ['claude-opus-5-5', 'claude-sonnet-4-5', 'gpt-5-codex', 'deepseek-reasoner'],
+  suggestedModels: [
+    'custom:magpie/devin/swe-2-flash',
+    'claude-opus-5-5',
+    'claude-sonnet-4-5',
+    'gpt-5-codex',
+    'deepseek-reasoner',
+  ],
   supportsResume: true,
   supportsOutputSchema: false,
-  notes: 'Uses droid exec -o stream-json with -r reasoning effort and -s session resume.',
-  detect() { return makeDetect(this); },
+  notes: 'Uses droid exec -o stream-json with -r reasoning effort, --trust-folder, and -s session resume.',
+  detect() {
+    const custom = readDroidCustomModels();
+    const merged: Array<{ id: string; label: string }> = [...custom];
+    const seen = new Set(custom.map((m) => m.id));
+    for (const id of this.suggestedModels) {
+      if (!seen.has(id)) {
+        merged.push({ id, label: id });
+        seen.add(id);
+      }
+    }
+    return makeDetect(this, merged);
+  },
   buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
     const cmd = resolveBinary('droid') || 'droid';
     const brief = buildWorkerBrief(params);
@@ -198,6 +254,7 @@ const droidAdapter: WorkerCliAdapter = {
         params.reasoningEffort,
         '--auto',
         'high',
+        '--trust-folder',
         '--cwd',
         params.worktreePath,
         brief,
@@ -221,6 +278,7 @@ const droidAdapter: WorkerCliAdapter = {
         params.reasoningEffort,
         '--auto',
         'high',
+        '--trust-folder',
         '--cwd',
         params.worktreePath,
         message,
@@ -234,7 +292,23 @@ const droidAdapter: WorkerCliAdapter = {
       (typeof obj.session_id === 'string' && obj.session_id) ||
       (typeof obj.sessionId === 'string' && obj.sessionId) ||
       undefined;
+    const type = typeof obj.type === 'string' ? obj.type : '';
+    if (type === 'tool_call') {
+      const toolLabel = typeof obj.toolName === 'string' ? obj.toolName : String(obj.toolId || 'tool');
+      return { sessionId, activity: `tool: ${toolLabel}` };
+    }
+    if (type === 'completion') {
+      const finalText = typeof obj.finalText === 'string' ? obj.finalText : undefined;
+      return {
+        sessionId,
+        textChunk: finalText,
+        activity: finalText ? finalText.slice(0, 140) : 'Completed',
+        candidateHandoffJson:
+          finalText && finalText.includes('"whatWasImplemented"') ? finalText : undefined,
+      };
+    }
     const text =
+      (typeof obj.finalText === 'string' && obj.finalText) ||
       (typeof obj.text === 'string' && obj.text) ||
       (typeof obj.result === 'string' && obj.result) ||
       (typeof obj.message === 'string' && obj.message) ||
@@ -242,8 +316,8 @@ const droidAdapter: WorkerCliAdapter = {
     return {
       sessionId,
       textChunk: text,
-      activity: text ? text.slice(0, 140) : typeof obj.type === 'string' ? `event: ${obj.type}` : undefined,
-      isError: obj.type === 'error' || Boolean(obj.error),
+      activity: text ? text.slice(0, 140) : type ? `event: ${type}` : undefined,
+      isError: type === 'error' || Boolean(obj.error),
       errorMessage: obj.error ? String(obj.error) : undefined,
       candidateHandoffJson: text && text.includes('"whatWasImplemented"') ? text : undefined,
     };

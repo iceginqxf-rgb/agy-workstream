@@ -87,9 +87,15 @@ export function SettingsTab({
                 placeholder="Model ID"
               />
               <datalist id="ws-model-suggestions">
-                {(selectedCli?.suggestedModels || []).map((m) => (
-                  <option key={m} value={m} />
-                ))}
+                {selectedCli?.modelOptions && selectedCli.modelOptions.length > 0
+                  ? selectedCli.modelOptions.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))
+                  : (selectedCli?.suggestedModels || []).map((m) => (
+                      <option key={m} value={m} />
+                    ))}
               </datalist>
             </div>
 

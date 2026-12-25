@@ -378,10 +378,18 @@ export class WorkerRunner {
     for (const raw of sources) {
       const parsed = extractJsonObject(raw);
       if (!parsed || typeof parsed !== 'object') continue;
+      const obj = { ...(parsed as Record<string, unknown>) };
+      if (obj.handoff && typeof obj.handoff === 'object') {
+        const h = { ...(obj.handoff as Record<string, unknown>) };
+        if (Array.isArray(h.verification)) {
+          h.verification = { commandsRun: h.verification };
+        }
+        obj.handoff = h;
+      }
       const candidate = {
         workerId: meta.workerId,
         taskId: meta.taskId,
-        ...(parsed as Record<string, unknown>),
+        ...obj,
       };
       const checked = HandoffSubmissionSchema.safeParse(candidate);
       if (checked.success) {

@@ -109,62 +109,57 @@ export class RailGitHubSync {
       throw new Error('Could not infer GitHub owner/repo from git remote origin. Pass owner and repo explicitly.');
     }
 
-    const query = `
-      query($owner: String!, $number: Int!) {
-        user(login: $owner) {
-          projectV2(number: $number) {
+    const fieldSelection = `
+      id
+      title
+      fields(first: 50) {
+        nodes {
+          ... on ProjectV2SingleSelectField {
             id
-            title
-            fields(first: 50) {
-              nodes {
-                ... on ProjectV2SingleSelectField {
-                  id
-                  name
-                  options { id name }
-                }
-              }
-            }
-          }
-        }
-        organization(login: $owner) {
-          projectV2(number: $number) {
-            id
-            title
-            fields(first: 50) {
-              nodes {
-                ... on ProjectV2SingleSelectField {
-                  id
-                  name
-                  options { id name }
-                }
-              }
-            }
+            name
+            options { id name }
           }
         }
       }
     `;
 
-    const raw = await this.runGh(
-      [
-        'api',
-        'graphql',
-        '-f',
-        `query=${query}`,
-        '-f',
-        `owner=${owner}`,
-        '-F',
-        `number=${input.projectNumber}`,
-      ],
-      owner
-    );
-
-    const parsed = JSON.parse(raw) as {
-      data?: {
-        user?: { projectV2?: GraphProject | null };
-        organization?: { projectV2?: GraphProject | null };
-      };
-    };
-    const project = parsed.data?.user?.projectV2 || parsed.data?.organization?.projectV2;
+    let project: GraphProject | null | undefined;
+    for (const rootType of ['user', 'organization'] as const) {
+      const query = `
+        query($owner: String!, $number: Int!) {
+          ${rootType}(login: $owner) {
+            projectV2(number: $number) {
+              ${fieldSelection}
+            }
+          }
+        }
+      `;
+      try {
+        const raw = await this.runGh(
+          [
+            'api',
+            'graphql',
+            '-f',
+            `query=${query}`,
+            '-f',
+            `owner=${owner}`,
+            '-F',
+            `number=${input.projectNumber}`,
+          ],
+          owner
+        );
+        const parsed = JSON.parse(raw) as {
+          data?: {
+            user?: { projectV2?: GraphProject | null };
+            organization?: { projectV2?: GraphProject | null };
+          };
+        };
+        project = parsed.data?.[rootType]?.projectV2;
+        if (project) break;
+      } catch {
+        // Try next owner type (user -> organization)
+      }
+    }
     if (!project) {
       throw new Error(`Project v2 #${input.projectNumber} not found under ${owner}`);
     }

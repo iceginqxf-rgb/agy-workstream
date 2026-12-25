@@ -247,6 +247,7 @@ export interface DetectedCliInfo {
   available: boolean;
   path: string | null;
   suggestedModels: string[];
+  modelOptions?: Array<{ id: string; label: string }>;
   supportsResume: boolean;
   supportsOutputSchema: boolean;
   notes?: string;
