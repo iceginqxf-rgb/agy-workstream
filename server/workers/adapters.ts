@@ -1,17 +1,111 @@
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { DetectedCliInfo, WorkerProvider } from '../types.js';
+import type { DetectedCliInfo, WorkerProfileSelection, WorkerProvider } from '../types.js';
 import type { ParsedCliEvent, WorkerCliAdapter, WorkerCommandSpec, WorkerStartParams } from './types.js';
 
+const HOME = os.homedir();
+
 const SEARCH_DIRS = [
-  path.join(os.homedir(), '.local', 'bin'),
+  path.join(HOME, '.local', 'bin'),
   '/opt/homebrew/bin',
   '/usr/local/bin',
-  path.join(os.homedir(), '.amp', 'bin'),
-  path.join(os.homedir(), '.npm-global', 'bin'),
+  path.join(HOME, '.amp', 'bin'),
+  path.join(HOME, '.npm-global', 'bin'),
+  // Version-manager & package-manager bins
+  path.dirname(process.execPath),
+  path.join(HOME, '.volta', 'bin'),
+  path.join(HOME, '.bun', 'bin'),
+  path.join(HOME, 'Library', 'pnpm'),
+  path.join(HOME, '.pnpm-global', 'bin'),
+  path.join(HOME, '.cargo', 'bin'),
+  path.join(HOME, '.factory', 'bin'),
+  path.join(HOME, '.claude', 'local'),
   ...(process.env.PATH ? process.env.PATH.split(path.delimiter) : []),
 ];
+
+// Allowlisted one-click install specs keyed strictly by provider.
+const CLI_INSTALL_SPECS: Partial<
+  Record<
+    WorkerProvider,
+    { command: string | null; docsUrl: string | null; postInstallHint: string | null }
+  >
+> = {
+  codex: {
+    command: 'npm install -g @openai/codex',
+    docsUrl: 'https://github.com/openai/codex',
+    postInstallHint: 'Installed. Run `codex` once in terminal if sign-in is needed.',
+  },
+  droid: {
+    command: 'curl -fsSL https://app.factory.ai/cli | sh',
+    docsUrl: 'https://docs.factory.ai/cli/getting-started/overview',
+    postInstallHint: 'Installed. Run `droid` once in terminal to sign in.',
+  },
+  pi: {
+    command: 'npm install -g @mariozechner/pi-coding-agent',
+    docsUrl: 'https://github.com/badlogic/pi-mono',
+    postInstallHint: 'Installed. Run `pi` once in terminal to configure provider auth.',
+  },
+  claude: {
+    command: 'npm install -g @anthropic-ai/claude-code',
+    docsUrl: 'https://docs.anthropic.com/en/docs/claude-code',
+    postInstallHint: 'Installed. Run `claude` once in terminal to sign in.',
+  },
+  antigravity: { command: null, docsUrl: null, postInstallHint: null },
+};
+
+// Per-provider install state so repeated UI polls keep "Installing..." visible.
+const installStates = new Map<WorkerProvider, { state: 'installing' | 'installed' | 'error'; message?: string | null }>();
+const activeInstallChildren = new Map<WorkerProvider, ChildProcess>();
+
+// 60s TTL version cache keyed by absolute binary path.
+const VERSION_CACHE_TTL_MS = 60_000;
+const versionCache = new Map<string, { version: string | null; expiresAt: number }>();
+
+const VERSION_TIMEOUT_MS = 1_500;
+const INSTALL_TIMEOUT_MS = 180_000;
+
+export function parseCliVersionOutput(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  // Prefer the first explicit semver token in the output.
+  const m = raw.match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/);
+  if (m) return m[1];
+  const m2 = raw.match(/(\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/);
+  return m2 ? m2[1] : null;
+}
+
+function readCliVersion(binPath: string, refreshCache: boolean): string | null {
+  const cached = versionCache.get(binPath);
+  const now = Date.now();
+  if (!refreshCache && cached && cached.expiresAt > now) {
+    return cached.version;
+  }
+  let version: string | null = null;
+  try {
+    const res = spawnSync(binPath, ['--version'], {
+      timeout: VERSION_TIMEOUT_MS,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+    version = parseCliVersionOutput(out);
+  } catch {
+    version = null;
+  }
+  versionCache.set(binPath, { version, expiresAt: now + VERSION_CACHE_TTL_MS });
+  return version;
+}
+
+function invalidateVersionCache(): void {
+  versionCache.clear();
+}
+
+function truncateMessage(msg: string, max = 160): string {
+  const oneLine = msg.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, max - 1)}…`;
+}
 
 export function resolveBinary(name: string | null): string | null {
   if (!name) return null;
@@ -67,12 +161,23 @@ function makeDetect(
     modelOptions && modelOptions.length > 0
       ? modelOptions.map((m) => m.id)
       : adapter.suggestedModels;
+  const spec = CLI_INSTALL_SPECS[adapter.provider];
+  const installState = installStates.get(adapter.provider);
+  const version =
+    adapter.provider !== 'antigravity' && foundPath && foundPath !== 'builtin'
+      ? readCliVersion(foundPath, false)
+      : null;
   return {
     provider: adapter.provider,
     label: adapter.label,
     binary: adapter.binary,
     available: adapter.provider === 'antigravity' ? true : Boolean(foundPath),
     path: foundPath,
+    version,
+    installCommand: spec?.command ?? null,
+    docsUrl: spec?.docsUrl ?? null,
+    installState: installState?.state ?? 'idle',
+    installMessage: installState?.message ?? null,
     suggestedModels,
     ...(modelOptions && modelOptions.length > 0 ? { modelOptions } : {}),
     supportsResume: adapter.supportsResume,
@@ -472,6 +577,175 @@ export const WORKER_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
   antigravity: antigravityAdapter,
 };
 
-export function detectAllClis(): DetectedCliInfo[] {
+export function detectAllClis(opts?: { refreshCache?: boolean }): DetectedCliInfo[] {
+  const refresh = opts?.refreshCache === true;
+  if (refresh) invalidateVersionCache();
   return Object.values(WORKER_ADAPTERS).map((a) => a.detect());
+}
+
+// === One-click CLI Install (Orca/T3-style) ===
+
+export interface CliInstallResult {
+  started: boolean;
+  error?: string;
+  cli: DetectedCliInfo;
+}
+
+function enrichedInstallEnv(): NodeJS.ProcessEnv {
+  // Rebuild PATH so freshly installed bins under manager dirs are reachable.
+  const extra = SEARCH_DIRS.filter((d) => d && !process.env.PATH?.split(path.delimiter).includes(d));
+  const merged = [...extra, ...(process.env.PATH ? process.env.PATH.split(path.delimiter) : [])];
+  return { ...process.env, PATH: merged.join(path.delimiter) };
+}
+
+export function startCliInstall(provider: WorkerProvider): CliInstallResult {
+  const adapter = WORKER_ADAPTERS[provider];
+  const cli = detectAllClis().find((c) => c.provider === provider) || {
+    provider,
+    label: adapter?.label || provider,
+    binary: adapter?.binary ?? null,
+    available: false,
+    path: null,
+    suggestedModels: adapter?.suggestedModels ?? [],
+    supportsResume: adapter?.supportsResume ?? false,
+    supportsOutputSchema: adapter?.supportsOutputSchema ?? false,
+  };
+
+  if (!adapter || provider === 'antigravity') {
+    return {
+      started: false,
+      error:
+        provider === 'antigravity'
+          ? 'Antigravity subagent is built in and does not require installation.'
+          : `No installer available for provider "${provider}".`,
+      cli,
+    };
+  }
+
+  const spec = CLI_INSTALL_SPECS[provider];
+  if (!spec || !spec.command) {
+    return {
+      started: false,
+      error: `No allowlisted install command for "${provider}".`,
+      cli,
+    };
+  }
+
+  const existing = installStates.get(provider);
+  if (existing?.state === 'installing' || activeInstallChildren.has(provider)) {
+    return { started: false, error: 'Already installing', cli };
+  }
+
+  installStates.set(provider, { state: 'installing', message: null });
+
+  const env = enrichedInstallEnv();
+  const isWindows = process.platform === 'win32';
+  const shell = isWindows ? null : process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh';
+  const args = shell ? ['-lc', spec.command] : ['/bin/sh', '-c', spec.command];
+  const file = shell ?? 'sh';
+
+  let child: ChildProcess;
+  try {
+    child = spawn(file, args, {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: false,
+    });
+  } catch (err) {
+    const message = truncateMessage(`Failed to spawn installer: ${err instanceof Error ? err.message : String(err)}`);
+    installStates.set(provider, { state: 'error', message });
+    return {
+      started: false,
+      error: message,
+      cli: { ...cli, installState: 'error', installMessage: message },
+    };
+  }
+
+  activeInstallChildren.set(provider, child);
+  let stderrTail = '';
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    stderrTail = `${stderrTail}${chunk.toString()}`.slice(-4000);
+  });
+  child.stdout?.on('data', () => {
+    // Discard installer stdout; keep the event loop unblocked.
+  });
+
+  const timeout = setTimeout(() => {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, 2000).unref();
+  }, INSTALL_TIMEOUT_MS);
+  timeout.unref?.();
+
+  child.on('error', (err) => {
+    clearTimeout(timeout);
+    activeInstallChildren.delete(provider);
+    const message = truncateMessage(`Installer failed to start: ${err.message}`);
+    installStates.set(provider, { state: 'error', message });
+  });
+
+  child.on('close', (code, signal) => {
+    clearTimeout(timeout);
+    activeInstallChildren.delete(provider);
+    if (code === 0) {
+      invalidateVersionCache();
+      const refreshed = detectAllClis({ refreshCache: true }).find((c) => c.provider === provider);
+      const found = refreshed && refreshed.available;
+      const message = found
+        ? spec.postInstallHint || 'Installed.'
+        : 'Install finished but binary was not found on PATH yet. Restart the app or add it to PATH.';
+      installStates.set(provider, { state: 'installed', message });
+    } else {
+      const tail = stderrTail.trim().split('\n').pop() || `exit code ${code ?? signal ?? 'unknown'}`;
+      installStates.set(provider, {
+        state: 'error',
+        message: truncateMessage(`Install failed: ${tail}`),
+      });
+    }
+  });
+
+  return {
+    started: true,
+    cli: { ...cli, installState: 'installing', installMessage: null },
+  };
+}
+
+// === Auto-connect profile fallback ===
+
+const PROVIDER_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
+
+export function pickBestAvailableProfile(
+  detectedClis: DetectedCliInfo[],
+  current: WorkerProfileSelection
+): WorkerProfileSelection {
+  const byProvider = new Map(detectedClis.map((c) => [c.provider, c]));
+  const currentCli = byProvider.get(current.provider);
+  if (currentCli && currentCli.available) {
+    return current;
+  }
+  for (const provider of PROVIDER_PRIORITY) {
+    const cli = byProvider.get(provider);
+    if (!cli || !cli.available) continue;
+    const model =
+      cli.modelOptions && cli.modelOptions.length > 0
+        ? cli.modelOptions[0].id
+        : cli.suggestedModels && cli.suggestedModels.length > 0
+          ? cli.suggestedModels[0]
+          : 'inherit';
+    return {
+      provider,
+      model,
+      reasoningEffort: current.reasoningEffort,
+    };
+  }
+  return current;
 }

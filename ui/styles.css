@@ -1975,6 +1975,88 @@ html, body, #root {
 @keyframes ws-spin { to { transform: rotate(360deg); } }
 .ws-spin { animation: ws-spin 0.9s linear infinite; }
 
+/* === Local CLIs rows (Settings) === */
+.ws-cli-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0;
+  font-size: 12px;
+}
+.ws-cli-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ws-cli-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ws-cli-version {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+.ws-cli-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.ws-cli-install-btn {
+  appearance: none;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ws-cli-install-btn:hover:not(:disabled) { background: var(--bg-group); }
+.ws-cli-install-btn:disabled { opacity: 0.55; cursor: default; }
+.ws-cli-msg {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ws-cli-msg.error { color: var(--danger); }
+.ws-cli-copy {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ws-cli-copy:hover { color: var(--danger); text-decoration: underline; }
 
 /* === Wave Dock (floating bottom milestone bar) === */
 .ws-wave-dock-wrap {

@@ -24,6 +24,7 @@ import type {
   ReasoningEffort,
   TaskStatus,
   WorkerProfileSelection,
+  WorkerProvider,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
@@ -551,6 +552,21 @@ export function App() {
     flashNotice('Re-scanned local CLIs.');
   };
 
+  const handleInstallCli = async (provider: WorkerProvider) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      await app.callServerTool({
+        name: 'app_install_cli',
+        arguments: { provider, ...wsArg() },
+      });
+      flashNotice(`Started install for ${provider}.`);
+    } catch {
+      flashNotice(`Failed to start install for ${provider}.`);
+    }
+    await refreshSnapshot();
+  };
+
   const inboxCount =
     snapshot.pendingQuestions.filter((q) => q.status === 'pending').length +
     snapshot.attentionItems.filter((a) => !a.dismissed).length;
@@ -712,6 +728,7 @@ export function App() {
               onSaveProfile={handleSaveProfile}
               onTriggerRailSync={handleTriggerRailSync}
               onRefreshClis={handleRefreshClis}
+              onInstallCli={handleInstallCli}
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
               onSwitchProject={(root) => void handleSwitchProject(root)}
