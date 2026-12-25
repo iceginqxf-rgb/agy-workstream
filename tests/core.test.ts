@@ -654,6 +654,225 @@ describe('Worker transcript parser', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('recovers Round 1 from a truncated >4KB user JSON line (wrk_97d73b64 failure mode)', () => {
+    const tmp = makeTempDir('ws-tr-trunc-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      // Build a giant user message that exceeds the old 4000-char slice, then
+      // truncate the JSON mid-string exactly like the old runner did.
+      const giantBrief = 'A'.repeat(6000) + 'TAIL_MARKER';
+      const fullUserJson = JSON.stringify({ type: 'message', role: 'user', text: giantBrief });
+      const truncatedRaw = fullUserJson.slice(0, 4000);
+
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T06:00:00Z',
+          stream: 'stdout',
+          raw: truncatedRaw,
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T06:00:01Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 't1',
+            toolName: 'Execute',
+            parameters: { command: 'pnpm test' },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T06:00:02Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 't2',
+            toolName: 'Edit',
+            parameters: { file_path: path.join(tmp, 'src/foo.ts') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T06:00:03Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Working on it now.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T06:00:04Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'All done, tests pass.',
+            numTurns: 3,
+            durationMs: 8000,
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_trunc', eventsFile, tmp, tmp);
+
+      // Exactly one round, orchestrator kind, recovered brief
+      assert.equal(tr.rounds.length, 1);
+      const r1 = tr.rounds[0];
+      assert.equal(r1.prompt.kind, 'orchestrator');
+      assert.ok(r1.prompt.text.length > 0);
+      // All tool calls + intermediate note consolidated into one execution
+      assert.equal(r1.execution.actions.length, 2);
+      assert.equal(r1.execution.counts.commands, 1);
+      assert.equal(r1.execution.counts.edited, 1);
+      assert.equal(r1.execution.intermediateNotes.length, 1);
+      assert.equal(r1.execution.intermediateNotes[0], 'Working on it now.');
+      // Final receipt is the completion finalText
+      assert.equal(r1.receipt.finalText, 'All done, tests pass.');
+      // One orchestrator_brief entry was pushed for the recovered message
+      const briefs = tr.entries.filter((e) => e.type === 'orchestrator_brief');
+      assert.equal(briefs.length, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not duplicate Round 1 for echoed wrapped user message; rework vs followup start distinct rounds', () => {
+    const tmp = makeTempDir('ws-tr-dedup-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const rawPrompt = 'Implement the thing';
+      // orchestrator_brief event (new), then an echoed wrapped user message
+      // containing the raw prompt (buildWorkerBrief wraps it).
+      const wrappedEcho = `# Workstream Task Assignment (TASK-1)\nWorker ID: wrk_x\n\n## Task Brief\n${rawPrompt}\n\n## Mandatory Rules\n...`;
+
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T07:00:00Z',
+          type: 'orchestrator_brief',
+          text: rawPrompt,
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T07:00:01Z',
+          stream: 'stdout',
+          raw: JSON.stringify({ type: 'message', role: 'user', text: wrappedEcho }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T07:00:02Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'a1',
+            toolName: 'Execute',
+            parameters: { command: 'ls' },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T07:00:03Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Round 1 done.',
+          }),
+        }),
+        // Orchestrator rework (not a direct user turn)
+        JSON.stringify({
+          ts: '2026-12-25T07:01:00Z',
+          type: 'orchestrator_rework',
+          text: 'Please also handle edge case X.',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T07:01:01Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Edge case handled.',
+          }),
+        }),
+        // Direct user follow-up
+        JSON.stringify({
+          ts: '2026-12-25T07:02:00Z',
+          type: 'user_followup',
+          text: 'Thanks, looks good.',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T07:02:01Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Acknowledged.',
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_dedup', eventsFile, tmp, tmp);
+
+      // 3 rounds: orchestrator brief, orchestrator rework, user followup
+      assert.equal(tr.rounds.length, 3);
+      assert.equal(tr.rounds[0].prompt.kind, 'orchestrator');
+      assert.equal(tr.rounds[0].prompt.text, rawPrompt);
+      assert.equal(tr.rounds[1].prompt.kind, 'orchestrator');
+      assert.equal(tr.rounds[1].prompt.text, 'Please also handle edge case X.');
+      assert.equal(tr.rounds[2].prompt.kind, 'user');
+      assert.equal(tr.rounds[2].prompt.text, 'Thanks, looks good.');
+
+      // The echoed wrapped user message must NOT have created a duplicate round.
+      // orchestrator_rework also surfaces as an orchestrator_brief entry, so we
+      // expect exactly 2 brief entries (initial brief + rework), not 3.
+      const briefs = tr.entries.filter((e) => e.type === 'orchestrator_brief');
+      assert.equal(briefs.length, 2);
+      assert.equal(briefs[0].text, rawPrompt);
+      assert.equal(briefs[1].text, 'Please also handle edge case X.');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('always yields at least one round even with no brief event', () => {
+    const tmp = makeTempDir('ws-tr-nobrief-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T08:00:00Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'x1',
+            toolName: 'Execute',
+            parameters: { command: 'echo hi' },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T08:00:01Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Running command.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T08:00:02Z',
+          stream: 'stdout',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Finished.',
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_nobrief', eventsFile, tmp, tmp);
+      assert.equal(tr.rounds.length, 1);
+      assert.equal(tr.rounds[0].prompt.kind, 'orchestrator');
+      assert.equal(tr.rounds[0].prompt.text, 'Task brief');
+      assert.equal(tr.rounds[0].execution.actions.length, 1);
+      assert.equal(tr.rounds[0].receipt.finalText, 'Finished.');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('watch-worker script', () => {

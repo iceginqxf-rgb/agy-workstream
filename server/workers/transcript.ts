@@ -93,6 +93,48 @@ function safeJson(raw: string): Record<string, unknown> | null {
   }
 }
 
+// Best-effort recovery for JSONL `raw` payloads that were truncated mid-string
+// (pre-fix `line.slice(0, 4000)`). Returns the user message text if we can pull a
+// "text":"... prefix out of a `{"type":"message","role":"user",...}` blob.
+function recoverTruncatedUserMessage(raw: string): string | null {
+  if (!raw.includes('"type":"message"') || !raw.includes('"role":"user"')) return null;
+  const keyIdx = raw.indexOf('"text"');
+  if (keyIdx === -1) return null;
+  const colonIdx = raw.indexOf(':', keyIdx);
+  if (colonIdx === -1) return null;
+  let i = colonIdx + 1;
+  while (i < raw.length && /\s/.test(raw[i])) i += 1;
+  if (raw[i] !== '"') return null;
+  i += 1;
+  let out = '';
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (next === 'n') { out += '\n'; i += 2; continue; }
+      if (next === 'r') { out += '\r'; i += 2; continue; }
+      if (next === 't') { out += '\t'; i += 2; continue; }
+      if (next === '"') { out += '"'; i += 2; continue; }
+      if (next === '\\') { out += '\\'; i += 2; continue; }
+      if (next === 'u' && i + 5 < raw.length) {
+        const hex = raw.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 6;
+          continue;
+        }
+      }
+      out += next ?? '';
+      i += 2;
+      continue;
+    }
+    if (ch === '"') break;
+    out += ch;
+    i += 1;
+  }
+  return out.trim() ? out : null;
+}
+
 interface RoundBuilder {
   index: number;
   prompt: { kind: 'orchestrator' | 'user'; text: string; ts?: string };
@@ -202,6 +244,7 @@ export function parseWorkerTranscript(
   let pendingActions: TranscriptAction[] = [];
   let seenBrief = false;
   let lastAssistantText = '';
+  let lastPrompt = '';
 
   // Round state — use a ref object so TS doesn't narrow `current` to `null`
   const roundState: { current: RoundBuilder | null } = { current: null };
@@ -229,6 +272,15 @@ export function parseWorkerTranscript(
     }
     roundIndex += 1;
     roundState.current = createRound(roundIndex, kind, text, ts);
+    lastPrompt = text;
+  };
+
+  // Safety net: guarantee Round 1 exists whenever any real event arrives, so a
+  // run with events never produces an empty `rounds` array.
+  const ensureRound = (ts?: string) => {
+    if (roundState.current === null) {
+      startNewRound('orchestrator', 'Task brief', ts);
+    }
   };
 
   const recordProducedFile = (rawPath: string, kind: 'created' | 'edited') => {
@@ -285,6 +337,18 @@ export function parseWorkerTranscript(
       continue;
     }
 
+    if (
+      (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_rework') &&
+      typeof outer.text === 'string'
+    ) {
+      flushActions();
+      lastAssistantText = '';
+      seenBrief = true;
+      entries.push({ type: 'orchestrator_brief', text: outer.text, ts: outerTs });
+      startNewRound('orchestrator', outer.text, outerTs);
+      continue;
+    }
+
     if (outer.type === 'error' && typeof outer.message === 'string') {
       flushActions();
       entries.push({ type: 'error', text: outer.message, ts: outerTs });
@@ -293,8 +357,21 @@ export function parseWorkerTranscript(
 
     const raw = typeof outer.raw === 'string' ? outer.raw : null;
     if (!raw) continue;
-    const ev = safeJson(raw);
-    if (!ev) continue;
+    let ev = safeJson(raw);
+    if (!ev) {
+      // Backward-compat: recover user messages truncated by the old 4KB slice.
+      const recovered = recoverTruncatedUserMessage(raw);
+      if (recovered) {
+        flushActions();
+        lastAssistantText = '';
+        if (!seenBrief) {
+          seenBrief = true;
+          entries.push({ type: 'orchestrator_brief', text: recovered, ts: outerTs });
+          startNewRound('orchestrator', recovered, outerTs);
+        }
+      }
+      continue;
+    }
 
     const evType = typeof ev.type === 'string' ? ev.type : '';
     const evTs =
@@ -309,6 +386,20 @@ export function parseWorkerTranscript(
       if (!text) continue;
       if (role === 'user') {
         flushActions();
+        // If we already have an orchestrator/user round whose prompt matches this
+        // echoed user message (buildWorkerBrief wraps the prompt), don't start a
+        // duplicate round.
+        const currentKind = roundState.current?.prompt.kind;
+        const promptMatches =
+          lastPrompt.length > 0 &&
+          (text === lastPrompt || text.includes(lastPrompt) || lastPrompt.includes(text));
+        if (
+          seenBrief &&
+          (currentKind === 'orchestrator' || currentKind === 'user') &&
+          promptMatches
+        ) {
+          continue;
+        }
         if (!seenBrief) {
           seenBrief = true;
           entries.push({ type: 'orchestrator_brief', text, ts: evTs });
@@ -323,6 +414,7 @@ export function parseWorkerTranscript(
         }
       } else if (role === 'assistant') {
         flushActions();
+        ensureRound(evTs);
         lastAssistantText = text;
         entries.push({ type: 'assistant_message', text, ts: evTs });
         if (roundState.current) {
@@ -334,6 +426,7 @@ export function parseWorkerTranscript(
     }
 
     if (evType === 'tool_call') {
+      ensureRound(evTs);
       const toolName =
         typeof ev.toolName === 'string'
           ? ev.toolName
@@ -372,6 +465,7 @@ export function parseWorkerTranscript(
 
     if (evType === 'completion') {
       flushActions();
+      ensureRound(evTs);
       if (typeof ev.durationMs === 'number') metrics.durationMs = ev.durationMs;
       if (typeof ev.numTurns === 'number') metrics.numTurns = ev.numTurns;
       if (ev.usage && typeof ev.usage === 'object') {
@@ -397,6 +491,7 @@ export function parseWorkerTranscript(
 
     // === Codex JSONL events ===
     if (evType === 'item.completed' && ev.item && typeof ev.item === 'object') {
+      ensureRound(evTs);
       const item = ev.item as Record<string, unknown>;
       if (typeof item.command === 'string') {
         pendingActions.push({
@@ -427,6 +522,7 @@ export function parseWorkerTranscript(
     // === Claude stream-json result ===
     if (evType === 'result' && typeof ev.result === 'string' && ev.result.trim()) {
       flushActions();
+      ensureRound(evTs);
       const text = ev.result.trim();
       lastAssistantText = text;
       entries.push({
