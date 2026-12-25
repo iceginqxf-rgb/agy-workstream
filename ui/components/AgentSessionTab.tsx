@@ -34,16 +34,17 @@ const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
 type SessionBubbleKind = 'brief' | 'rework' | 'followup' | 'work' | 'receipt' | 'error';
 
-const PROVIDER_DISPLAY_NAMES: Record<WorkerRunMeta['provider'], string> = {
-  droid: 'Droid',
-  codex: 'Codex',
-  claude: 'Claude',
-  pi: 'Pi',
-  antigravity: 'Antigravity',
-};
-
-function providerDisplayName(provider: WorkerRunMeta['provider']): string {
-  return PROVIDER_DISPLAY_NAMES[provider] || provider;
+function workerRoleIdentity(role?: WorkerRunMeta['role']): string {
+  switch (role) {
+    case 'review':
+      return 'Reviewer';
+    case 'research':
+      return 'Researcher';
+    case 'verification':
+      return 'Verifier';
+    default:
+      return 'Worker';
+  }
 }
 
 function cleanAssistantText(text: string): string {
@@ -60,6 +61,14 @@ function firstNonEmptyLine(text: string): string {
     .map((ln) => ln.trim())
     .find((ln) => ln.length > 0);
   return line || '';
+}
+
+function extractPromptSummary(text: string): string {
+  if (text.includes('# Workstream Task Assignment') && text.includes('## Task Brief')) {
+    const idx = text.indexOf('## Task Brief');
+    return firstNonEmptyLine(text.slice(idx + '## Task Brief'.length));
+  }
+  return firstNonEmptyLine(text);
 }
 
 interface BubbleStripSpec {
@@ -122,6 +131,7 @@ function PromptStrip({
   kind: 'brief' | 'rework' | 'followup';
   text: string;
 }) {
+  const summary = kind === 'brief' ? extractPromptSummary(text) : firstNonEmptyLine(text);
   const spec: BubbleStripSpec =
     kind === 'followup'
       ? {
@@ -129,7 +139,7 @@ function PromptStrip({
           icon: <IconUser />,
           actor: 'You',
           event: 'Follow-up',
-          summary: firstNonEmptyLine(text),
+          summary,
           expandable: text.length > 0,
         }
       : {
@@ -137,7 +147,7 @@ function PromptStrip({
           icon: <AgentBrandIcon provider="antigravity" size={14} />,
           actor: 'Orchestrator',
           event: kind === 'brief' ? 'Task Brief' : 'Rework',
-          summary: firstNonEmptyLine(text),
+          summary,
           expandable: text.length > 0,
         };
 
@@ -154,11 +164,13 @@ function WorkStrip({
   isLast,
   isRunning,
   provider,
+  role,
 }: {
   round: TranscriptRound;
   isLast: boolean;
   isRunning: boolean;
   provider: WorkerRunMeta['provider'];
+  role?: WorkerRunMeta['role'];
 }) {
   const { execution } = round;
   const running = isLast && isRunning;
@@ -167,7 +179,7 @@ function WorkStrip({
   const spec: BubbleStripSpec = {
     kind: 'work',
     icon: <AgentBrandIcon provider={provider} running={running} size={14} />,
-    actor: providerDisplayName(provider),
+    actor: workerRoleIdentity(role),
     event: running ? 'Working' : 'Work',
     summary: execution.summary,
     expandable: hasDetails,
@@ -222,6 +234,7 @@ function ReceiptStrip({
   round,
   isLast,
   provider,
+  role,
   handoff,
   onOpenExternal,
   onJumpToTask,
@@ -229,6 +242,7 @@ function ReceiptStrip({
   round: TranscriptRound;
   isLast: boolean;
   provider: WorkerRunMeta['provider'];
+  role?: WorkerRunMeta['role'];
   handoff: HandoffRecord | null;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
@@ -258,7 +272,7 @@ function ReceiptStrip({
   const spec: BubbleStripSpec = {
     kind: 'receipt',
     icon: <AgentBrandIcon provider={provider} size={14} />,
-    actor: providerDisplayName(provider),
+    actor: workerRoleIdentity(role),
     event: 'Receipt',
     summary,
     summaryTitle: summaryBody,
@@ -320,18 +334,20 @@ function ReceiptStrip({
 function ReceiptFallbackStrip({
   text,
   provider,
+  role,
   onOpenExternal,
   onJumpToTask,
 }: {
   text: string;
   provider: WorkerRunMeta['provider'];
+  role?: WorkerRunMeta['role'];
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
   const spec: BubbleStripSpec = {
     kind: 'receipt',
     icon: <AgentBrandIcon provider={provider} size={14} />,
-    actor: providerDisplayName(provider),
+    actor: workerRoleIdentity(role),
     event: 'Receipt',
     summary: firstNonEmptyLine(text),
     expandable: text.length > 0,
@@ -416,12 +432,14 @@ function RoundBubbles({
         isLast={isLast}
         isRunning={isRunning}
         provider={worker.provider}
+        role={worker.role}
       />
       {hasReceiptContent ? (
         <ReceiptStrip
           round={round}
           isLast={isLast}
           provider={worker.provider}
+          role={worker.role}
           handoff={handoff}
           onOpenExternal={onOpenExternal}
           onJumpToTask={onJumpToTask}
@@ -546,24 +564,23 @@ export function AgentSessionTab({
     <div className="ws-session-wrap">
       <div className="ws-session-head">
         <div style={{ minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 12.5 }}>
-            <AgentBrandIcon
-              provider={worker.provider}
-              running={worker.status === 'running'}
-              statusDot={worker.status === 'waiting' ? 'waiting' : worker.status === 'failed' ? 'failed' : null}
-              size={16}
-            />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {worker.title}
+          <div className="ws-session-title-row">
+            <span className="ws-session-brand" title={worker.provider}>
+              <AgentBrandIcon
+                provider={worker.provider}
+                running={worker.status === 'running'}
+                statusDot={worker.status === 'waiting' ? 'waiting' : worker.status === 'failed' ? 'failed' : null}
+                size={16}
+              />
             </span>
+            <span className="ws-session-title">{worker.title}</span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, fontSize: 11, color: 'var(--text-tertiary)' }}>
-            <button className="ws-chip" onClick={onJumpToTask}>
-              {worker.taskId}
-            </button>
-            <span>{worker.provider}</span>
-            {durationLabel && <span>· {durationLabel}</span>}
-            {transcript?.metrics.numTurns && <span>· {transcript.metrics.numTurns} turns</span>}
+          <div className="ws-session-meta-row">
+            <button className="ws-chip" onClick={onJumpToTask}>{worker.taskId}</button>
+            {durationLabel && <span className="ws-session-meta-sep">· {durationLabel}</span>}
+            {transcript?.metrics.numTurns && (
+              <span className="ws-session-meta-sep">· {transcript.metrics.numTurns} turns</span>
+            )}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
@@ -641,6 +658,7 @@ export function AgentSessionTab({
                   isLast={false}
                   isRunning={false}
                   provider={worker.provider}
+                  role={worker.role}
                 />
               );
             }
@@ -652,6 +670,7 @@ export function AgentSessionTab({
                   key={idx}
                   text={cleaned}
                   provider={worker.provider}
+                  role={worker.role}
                   onOpenExternal={onOpenExternal}
                   onJumpToTask={onJumpToTask}
                 />
