@@ -1442,197 +1442,277 @@ html, body, #root {
 .ws-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 
 /* === Linear-style Inbox ===
-   Full-bleed hairline rows inside the ws-pane-pad (10px 10px 24px) wrapper.
-   Rows bleed to the pane edges via negative horizontal margins so dividers
-   run edge-to-edge like the Tasks/Agents panels. */
-.ws-inbox-root { margin: 0 -10px; }
+   Editorial monochrome Agent Decision Cards. The Inbox tab renders directly
+   inside .ws-content (no .ws-pane-pad wrapper), so rows carry their own
+   horizontal padding and never clip on the pane edges. */
+.ws-inbox-root {
+  padding: 10px 14px 24px;
+}
 
 .ws-inbox-section { margin-bottom: 12px; }
 .ws-inbox-section-decisions { margin-bottom: 16px; }
 
+.ws-inbox-head {
+  padding: 6px 14px;
+  cursor: default;
+}
+.ws-inbox-head:hover { color: var(--text-secondary); }
+
+/* --- Decision card --- */
+.ws-decision-card {
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border-primary);
+}
+.ws-decision-card:last-child { border-bottom: none; }
+
+.ws-decision-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.ws-decision-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.ws-decision-author {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.ws-decision-sep {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.ws-decision-task {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ws-decision-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 1;
+  justify-content: flex-end;
+}
+.ws-decision-header-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 140px;
+}
+.ws-decision-await {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warning);
+  flex-shrink: 0;
+  animation: ws-decision-pulse 2.2s ease-in-out infinite;
+}
+@keyframes ws-decision-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.ws-decision-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.42;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+}
+.ws-decision-title-line { display: block; }
+.ws-decision-title-line + .ws-decision-title-line { margin-top: 4px; }
+.ws-decision-qheader {
+  font-weight: 500;
+  color: var(--text-tertiary);
+  margin-right: 6px;
+  font-size: 11.5px;
+}
+
+/* --- Evidence / context left-rule block --- */
+.ws-decision-evidence {
+  border-left: 2px solid var(--border-secondary);
+  padding: 2px 0 2px 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+.ws-decision-evidence-line { display: block; }
+.ws-decision-evidence-line + .ws-decision-evidence-line { margin-top: 4px; }
+
+/* --- Unified hairline-divided option group --- */
+.ws-decision-group {
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+  margin-bottom: 10px;
+}
+.ws-decision-option {
+  appearance: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border: none;
+  border-bottom: 1px solid var(--border-primary);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.ws-decision-option:last-of-type { border-bottom: none; }
+.ws-decision-option:hover { background: var(--bg-hover); }
+.ws-decision-option.selected { background: var(--bg-group); }
+
+.ws-decision-radio {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-secondary);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.ws-decision-radio.selected {
+  border-color: var(--text-primary);
+  background: var(--text-primary);
+}
+
+.ws-decision-option-body {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: normal;
+  word-break: break-word;
+}
+.ws-decision-option.selected .ws-decision-option-body { font-weight: 500; }
+
+.ws-decision-tag {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-group);
+  border: 1px solid var(--border-primary);
+  padding: 0 6px;
+  border-radius: 999px;
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+
+.ws-decision-keycap {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  box-shadow: 0 1px 0 var(--border-primary);
+  border-radius: 4px;
+  min-width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ws-decision-option.selected .ws-decision-keycap {
+  color: var(--text-secondary);
+}
+
+/* --- Integrated inline custom reply row (last row of the group) --- */
+.ws-decision-custom {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 11px;
+  border-top: 1px solid var(--border-primary);
+  background: transparent;
+  color: var(--text-tertiary);
+  box-sizing: border-box;
+}
+.ws-decision-custom.active { background: var(--bg-group); color: var(--text-secondary); }
+.ws-decision-custom-icon { flex-shrink: 0; }
+.ws-decision-custom-check { display: inline-flex; flex-shrink: 0; }
+.ws-decision-input {
+  flex: 1;
+  min-width: 0;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 0;
+}
+.ws-decision-input::placeholder { color: var(--text-tertiary); }
+
+/* --- Action footer --- */
+.ws-decision-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ws-decision-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  min-width: 0;
+}
+.ws-decision-confirm {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.ws-decision-confirm-hint {
+  margin-left: 4px;
+  opacity: 0.6;
+  font-size: 10px;
+}
+
+/* --- Legacy hooks kept for any straggler markup --- */
 .ws-inbox-item {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border-primary);
 }
 .ws-inbox-item:last-child { border-bottom: none; }
 
-/* --- Compact single-line meta header --- */
-.ws-inbox-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-tertiary);
-  margin-bottom: 6px;
-  min-width: 0;
-}
-.ws-inbox-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--warning);
-  flex-shrink: 0;
-}
-.ws-inbox-task {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 500;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-.ws-inbox-sep { flex-shrink: 0; opacity: 0.7; }
-.ws-inbox-meta-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-/* --- Question block --- */
-.ws-inbox-question { margin-bottom: 4px; }
-.ws-inbox-question:last-of-type { margin-bottom: 8px; }
-
-.ws-inbox-question-title {
-  display: block;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.45;
-  color: var(--text-primary);
-  margin-bottom: 5px;
-}
-.ws-inbox-qheader {
-  font-weight: 500;
-  color: var(--text-tertiary);
-  margin-right: 6px;
-}
-
-.ws-inbox-context {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  margin-bottom: 10px;
-}
-
-/* --- Option rows: wrap freely, never clip --- */
-.ws-inbox-options {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin-bottom: 8px;
-}
-
-.ws-inbox-option {
-  appearance: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 12.5px;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.1s ease, border-color 0.1s ease;
-}
-.ws-inbox-option:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-secondary);
-}
-.ws-inbox-option.selected {
-  background: var(--bg-selected);
-  border-color: var(--accent);
-}
-
-.ws-inbox-option-dot {
-  width: 14px;
-  height: 14px;
-  margin-top: 2px;
-  border-radius: 999px;
-  border: 1.5px solid var(--border-secondary);
-  background: transparent;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: border-color 0.1s ease;
-}
-.ws-inbox-option-dot.selected {
-  border-color: var(--accent);
-}
-.ws-inbox-option-dot.selected::after {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent);
-}
-
-.ws-inbox-option-body {
-  flex: 1;
-  min-width: 0;
-  font-size: 12.5px;
-  line-height: 1.42;
-  white-space: normal;
-  word-break: break-word;
-}
-
-.ws-inbox-pill {
-  display: inline-block;
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  color: var(--accent);
-  background: var(--accent-bg);
-  padding: 1px 5px;
-  margin-left: 6px;
-  vertical-align: 1px;
-  border-radius: 999px;
-}
-
-.ws-inbox-option-key {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--text-tertiary);
-  background: var(--bg-group);
-  border: 1px solid var(--border-primary);
-  border-radius: 4px;
-  padding: 1px 5px;
-  min-width: 16px;
-  text-align: center;
-  margin-top: 1px;
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
-}
-.ws-inbox-option.selected .ws-inbox-option-key {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: var(--accent-bg);
-}
-
-/* --- Compact footer --- */
-.ws-inbox-custom {
-  margin-top: 2px;
-}
-
-.ws-inbox-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
-}
-.ws-inbox-confirm {
-  min-width: 84px;
-}
-.ws-inbox-confirm-hint {
-  margin-left: 4px;
-  opacity: 0.55;
-  font-size: 10px;
-}
-
-/* --- Review Requested (attention) rows --- */
 .ws-inbox-attention {
   display: flex;
   align-items: flex-start;
