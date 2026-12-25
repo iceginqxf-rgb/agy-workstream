@@ -10,7 +10,6 @@ import {
   IconPr,
   IconSettings,
   IconTasks,
-  IconThreads,
 } from './Icons';
 
 interface TabBarProps {
@@ -36,7 +35,6 @@ const MENU_ITEMS: Array<{
   { key: 'prs', title: 'PRs', description: 'Every PR opened by the repository', icon: <IconPr /> },
   { key: 'files', title: 'Files', description: 'Workstream files, plans, and outputs', icon: <IconFile /> },
   { key: 'inbox', title: 'Inbox', description: 'Decisions and reviews waiting on you', icon: <IconInbox /> },
-  { key: 'threads', title: 'Threads', description: 'Orchestrator updates and ledger progress', icon: <IconThreads /> },
   { key: 'settings', title: 'Settings', description: 'Worker CLI, model, effort, and Rail sync', icon: <IconSettings /> },
 ];
 
@@ -81,7 +79,6 @@ export function TabBar({
       case 'prs': return <IconPr />;
       case 'files': return <IconFile />;
       case 'inbox': return <IconInbox />;
-      case 'threads': return <IconThreads />;
       case 'settings': return <IconSettings />;
     }
   };
