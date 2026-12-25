@@ -76,6 +76,7 @@ export function TasksTab({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [showFilter, setShowFilter] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [showAllEntities, setShowAllEntities] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -144,79 +145,115 @@ export function TasksTab({
     const prLinks = task.links.filter((l): l is { pr_url: string } => 'pr_url' in l);
     const subTasks = snapshot.tasks.filter((s) => s.parentTaskId === task.id);
 
+    const prState: 'OPEN' | 'MERGED' | 'CLOSED' =
+      task.status === 'done' ? 'MERGED' : task.status === 'canceled' ? 'CLOSED' : 'OPEN';
+
+    const entityItems: React.ReactNode[] = [];
+
+    docLinks.forEach((d) => {
+      const absPath = d.document.path.startsWith('/')
+        ? d.document.path
+        : `${snapshot.state.workstreamDir}/${d.document.path}`;
+      entityItems.push(
+        <button
+          key={`doc-${d.document.path}`}
+          className="ws-entity-item"
+          onClick={() => onOpenFile(absPath)}
+        >
+          <IconFile />
+          <span className="ws-entity-label">{d.document.label || d.document.path}</span>
+        </button>
+      );
+    });
+
+    if (task.githubIssue) {
+      entityItems.push(
+        <button
+          key="issue"
+          className="ws-entity-item"
+          onClick={() => onOpenExternal(task.githubIssue!.url)}
+        >
+          <IconIssue />
+          <span className="ws-entity-label">Issue #{task.githubIssue.number}</span>
+        </button>
+      );
+    }
+
+    prLinks.forEach((p) => {
+      entityItems.push(
+        <button
+          key={`pr-${p.pr_url}`}
+          className="ws-entity-item"
+          onClick={() => onOpenExternal(p.pr_url)}
+        >
+          <IconPr state={prState} />
+          <span className="ws-entity-label">PR {extractPrNumber(p.pr_url)}</span>
+        </button>
+      );
+    });
+
+    taskWorkers.forEach((w) => {
+      entityItems.push(
+        <button
+          key={`worker-${w.workerId}`}
+          className="ws-entity-item"
+          onClick={() => onOpenAgentSession(w)}
+        >
+          <AgentBrandIcon
+            provider={w.provider}
+            running={w.status === 'running'}
+            statusDot={
+              w.status === 'waiting'
+                ? 'waiting'
+                : w.status === 'failed'
+                  ? 'failed'
+                  : null
+            }
+            size={14}
+          />
+          <span className="ws-entity-label">{w.title}</span>
+        </button>
+      );
+    });
+
+    subTasks.forEach((st) => {
+      entityItems.push(
+        <button
+          key={`sub-${st.id}`}
+          className="ws-entity-item"
+          onClick={() => setExpanded((p) => ({ ...p, [st.id]: !p[st.id] }))}
+        >
+          <IconStatus status={st.status} waiting={waitingSet.has(st.id)} size={13} />
+          <span className="ws-entity-label">
+            {st.id} {st.title}
+          </span>
+        </button>
+      );
+    });
+
+    const MAX_VISIBLE_ENTITIES = 4;
+    const showAll = Boolean(showAllEntities[task.id]);
+    const shouldCollapse = entityItems.length > MAX_VISIBLE_ENTITIES && !showAll;
+    const visibleItems = shouldCollapse ? entityItems.slice(0, MAX_VISIBLE_ENTITIES) : entityItems;
+
     return (
       <div className="ws-entity-tree">
-        {docLinks.map((d) => {
-          const absPath = d.document.path.startsWith('/')
-            ? d.document.path
-            : `${snapshot.state.workstreamDir}/${d.document.path}`;
-          return (
-            <button
-              key={d.document.path}
-              className="ws-entity-item"
-              onClick={() => onOpenFile(absPath)}
-            >
-              <IconFile />
-              <span className="ws-entity-label">{d.document.label || d.document.path}</span>
-            </button>
-          );
-        })}
-
-        {task.githubIssue && (
+        {visibleItems}
+        {entityItems.length > MAX_VISIBLE_ENTITIES && (
           <button
-            className="ws-entity-item"
-            onClick={() => onOpenExternal(task.githubIssue!.url)}
+            className="ws-entity-more"
+            onClick={() =>
+              setShowAllEntities((p) => ({ ...p, [task.id]: !p[task.id] }))
+            }
           >
-            <IconIssue />
-            <span className="ws-entity-label">Issue #{task.githubIssue.number}</span>
-          </button>
-        )}
-
-        {prLinks.map((p) => (
-          <button
-            key={p.pr_url}
-            className="ws-entity-item"
-            onClick={() => onOpenExternal(p.pr_url)}
-          >
-            <IconPr state="OPEN" />
-            <span className="ws-entity-label">PR {extractPrNumber(p.pr_url)}</span>
-          </button>
-        ))}
-
-        {taskWorkers.map((w) => (
-          <button
-            key={w.workerId}
-            className="ws-entity-item"
-            onClick={() => onOpenAgentSession(w)}
-          >
-            <AgentBrandIcon
-              provider={w.provider}
-              running={w.status === 'running'}
-              statusDot={
-                w.status === 'waiting'
-                  ? 'waiting'
-                  : w.status === 'failed'
-                    ? 'failed'
-                    : null
-              }
-              size={14}
-            />
-            <span className="ws-entity-label">{w.title}</span>
-          </button>
-        ))}
-
-        {subTasks.map((st) => (
-          <button
-            key={st.id}
-            className="ws-entity-item"
-            onClick={() => setExpanded((p) => ({ ...p, [st.id]: !p[st.id] }))}
-          >
-            <IconStatus status={st.status} waiting={waitingSet.has(st.id)} size={13} />
-            <span className="ws-entity-label">
-              {st.id} {st.title}
+            <IconChevronDown collapsed={!showAll} />
+            <span>
+              {showAll
+                ? 'Show less'
+                : `Show ${entityItems.length - MAX_VISIBLE_ENTITIES} more`}
             </span>
           </button>
-        ))}
+        )}
       </div>
     );
   };
