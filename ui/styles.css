@@ -1442,35 +1442,96 @@ html, body, #root {
 .ws-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 
 /* === Linear-style Inbox ===
-   Editorial monochrome Agent Decision Cards. The Inbox tab renders directly
-   inside .ws-content (no .ws-pane-pad wrapper), so rows carry their own
-   horizontal padding and never clip on the pane edges. */
+   Editorial monochrome Inbox: a triage queue strip plus a single focused
+   three-band decision card. The Inbox tab renders directly inside .ws-content
+   (no .ws-pane-pad wrapper), so rows carry their own horizontal padding and
+   never clip on the pane edges. */
 .ws-inbox-root {
-  padding: 10px 14px 24px;
+  flex: 1;
+  min-height: 100%;
+  background: var(--bg-secondary);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
 }
 
-.ws-inbox-section { margin-bottom: 12px; }
-.ws-inbox-section-decisions { margin-bottom: 16px; }
-
-.ws-inbox-head {
-  padding: 6px 14px;
-  cursor: default;
+/* --- Triage queue strip --- */
+.ws-inbox-queue {
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  flex-shrink: 0;
 }
-.ws-inbox-head:hover { color: var(--text-secondary); }
-
-/* --- Decision card --- */
-.ws-decision-card {
-  padding: 12px 14px 10px;
+.ws-inbox-queue-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border: none;
   border-bottom: 1px solid var(--border-primary);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background 0.08s ease;
 }
-.ws-decision-card:last-child { border-bottom: none; }
+.ws-inbox-queue-row:last-child { border-bottom: none; }
+.ws-inbox-queue-row:hover { background: var(--bg-hover); }
+.ws-inbox-queue-row.active {
+  background: var(--bg-group);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.ws-inbox-queue-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+.ws-inbox-queue-dot.decision { background: var(--text-primary); }
+.ws-inbox-queue-dot.attention { background: var(--warning); }
+.ws-inbox-queue-task {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.ws-inbox-queue-row.active .ws-inbox-queue-task { color: var(--text-secondary); }
+.ws-inbox-queue-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
+/* --- Three-band elevated decision card --- */
+.ws-decision-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.035);
+}
+
+/* Band 1 — Header band */
 .ws-decision-head {
+  padding: 7px 11px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 6px;
   min-width: 0;
 }
 .ws-decision-head-left {
@@ -1481,7 +1542,7 @@ html, body, #root {
   flex-shrink: 1;
 }
 .ws-decision-author {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -1493,7 +1554,7 @@ html, body, #root {
 }
 .ws-decision-task {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1505,11 +1566,11 @@ html, body, #root {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex-shrink: 1;
+  flex-shrink: 0;
   justify-content: flex-end;
 }
 .ws-decision-header-label {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1518,8 +1579,8 @@ html, body, #root {
   max-width: 140px;
 }
 .ws-decision-await {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 999px;
   background: var(--warning);
   flex-shrink: 0;
@@ -1529,14 +1590,44 @@ html, body, #root {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
+.ws-decision-queue-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.ws-decision-queue-count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  margin-right: 2px;
+}
+.ws-decision-queue-nav {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.ws-decision-queue-nav:hover { background: var(--bg-hover); color: var(--text-primary); }
 
+/* Band 2 — Body band */
+.ws-decision-body {
+  padding: 11px 11px 10px;
+  background: var(--bg-elevated);
+}
 .ws-decision-title {
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.42;
   color: var(--text-primary);
-  margin-bottom: 8px;
+  margin-bottom: 7px;
 }
 .ws-decision-title-line { display: block; }
 .ws-decision-title-line + .ws-decision-title-line { margin-top: 4px; }
@@ -1547,33 +1638,36 @@ html, body, #root {
   font-size: 11.5px;
 }
 
-/* --- Evidence / context left-rule block --- */
+/* Evidence / context callout */
 .ws-decision-evidence {
-  border-left: 2px solid var(--border-secondary);
-  padding: 2px 0 2px 10px;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 11.5px;
+  line-height: 1.5;
   color: var(--text-secondary);
-  margin-bottom: 12px;
+  background: var(--bg-secondary);
+  border-radius: 6px;
+  padding: 7px 9px;
+  margin-bottom: 10px;
 }
 .ws-decision-evidence-line { display: block; }
 .ws-decision-evidence-line + .ws-decision-evidence-line { margin-top: 4px; }
 
-/* --- Unified hairline-divided option group --- */
-.ws-decision-group {
+/* Unified option group container */
+.ws-decision-options {
   border: 1px solid var(--border-primary);
-  border-radius: 10px;
+  border-radius: 8px;
   overflow: hidden;
   background: var(--bg-elevated);
   margin-bottom: 10px;
 }
+.ws-decision-options:last-child { margin-bottom: 0; }
+
 .ws-decision-option {
   appearance: none;
   display: flex;
   align-items: flex-start;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
-  padding: 9px 11px;
+  padding: 7px 9px;
   border: none;
   border-bottom: 1px solid var(--border-primary);
   background: transparent;
@@ -1581,19 +1675,19 @@ html, body, #root {
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 0.1s ease;
+  transition: background 0.08s ease;
 }
 .ws-decision-option:last-of-type { border-bottom: none; }
 .ws-decision-option:hover { background: var(--bg-hover); }
 .ws-decision-option.selected { background: var(--bg-group); }
 
 .ws-decision-radio {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   margin-top: 2px;
   flex-shrink: 0;
   border-radius: 999px;
-  border: 1.5px solid var(--border-secondary);
+  border: 1.5px solid var(--text-primary);
   background: transparent;
   display: inline-flex;
   align-items: center;
@@ -1608,37 +1702,37 @@ html, body, #root {
 .ws-decision-option-body {
   flex: 1;
   min-width: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.42;
   color: var(--text-primary);
   white-space: normal;
   word-break: break-word;
 }
 .ws-decision-option.selected .ws-decision-option-body { font-weight: 500; }
 
+/* Borderless whisper-quiet inline "Recommended" tag (no pill wrap) */
 .ws-decision-tag {
-  display: inline-block;
-  font-size: 10.5px;
+  display: inline;
+  font-size: 10px;
   font-weight: 500;
-  color: var(--text-secondary);
-  background: var(--bg-group);
-  border: 1px solid var(--border-primary);
-  padding: 0 6px;
-  border-radius: 999px;
-  margin-left: 6px;
-  vertical-align: 1px;
+  color: var(--text-tertiary);
+  margin-left: 5px;
+  white-space: nowrap;
+  background: none;
+  border: none;
+  padding: 0;
 }
 
 .ws-decision-keycap {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 500;
   color: var(--text-tertiary);
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
   box-shadow: 0 1px 0 var(--border-primary);
   border-radius: 4px;
-  min-width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1650,13 +1744,13 @@ html, body, #root {
   color: var(--text-secondary);
 }
 
-/* --- Integrated inline custom reply row (last row of the group) --- */
+/* Integrated inline custom reply row (last row of the options container) */
 .ws-decision-custom {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
-  padding: 8px 11px;
+  padding: 6px 9px;
   border-top: 1px solid var(--border-primary);
   background: transparent;
   color: var(--text-tertiary);
@@ -1669,8 +1763,8 @@ html, body, #root {
   flex: 1;
   min-width: 0;
   font-family: inherit;
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 11.5px;
+  line-height: 1.42;
   border: none;
   outline: none;
   background: transparent;
@@ -1679,24 +1773,36 @@ html, body, #root {
 }
 .ws-decision-input::placeholder { color: var(--text-tertiary); }
 
-/* --- Action footer --- */
+/* Band 3 — Footer action band */
 .ws-decision-footer {
+  padding: 7px 11px;
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border-primary);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 0;
 }
 .ws-decision-hint {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-tertiary);
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-decision-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .ws-decision-confirm {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 7px;
-  font-size: 12px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
   font-weight: 500;
   flex-shrink: 0;
 }
@@ -1705,50 +1811,6 @@ html, body, #root {
   opacity: 0.6;
   font-size: 10px;
 }
-
-/* --- Legacy hooks kept for any straggler markup --- */
-.ws-inbox-item {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border-primary);
-}
-.ws-inbox-item:last-child { border-bottom: none; }
-
-.ws-inbox-attention {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-.ws-inbox-attention-main {
-  flex: 1;
-  min-width: 0;
-}
-.ws-inbox-attention-note {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-primary);
-  margin-bottom: 3px;
-}
-.ws-inbox-attention-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-.ws-inbox-attention-task {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-.ws-inbox-attention-actions {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
 .ws-notice {
   margin: 8px 10px 0;
   padding: 6px 9px;
