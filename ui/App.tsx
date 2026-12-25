@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -11,11 +11,13 @@ import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
+import { ProjectBar } from './components/ProjectBar';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
 import { TasksTab } from './components/TasksTab';
 import type {
   BuiltinTabKey,
+  DiscoveredProjectItem,
   DynamicTab,
   HandoffRecord,
   MergeMethodUi,
@@ -88,6 +90,8 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
+  const [discoveredProjects, setDiscoveredProjects] = useState<DiscoveredProjectItem[]>([]);
+  const [projectFilter, setProjectFilter] = useState('');
 
   const wsArg = useCallback((): { workspaceRoot?: string } => {
     return boundWorkspaceRef.current ? { workspaceRoot: boundWorkspaceRef.current } : {};
@@ -544,6 +548,24 @@ export function App() {
     }
   };
 
+  const discoverProjects = useCallback(async (): Promise<{ projects: DiscoveredProjectItem[] }> => {
+    const app = appRef.current;
+    if (!app) return { projects: [] };
+    try {
+      const res = await app.callServerTool({
+        name: 'app_discover_projects',
+        arguments: {},
+      });
+      if (res.structuredContent && typeof res.structuredContent === 'object') {
+        const data = res.structuredContent as { projects?: DiscoveredProjectItem[] };
+        return { projects: data.projects || [] };
+      }
+    } catch {
+      // Ignore discovery errors
+    }
+    return { projects: [] };
+  }, []);
+
   const handleRefreshClis = async () => {
     const app = appRef.current;
     if (!app) return;
@@ -587,8 +609,30 @@ export function App() {
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
+  // Load discovered projects once when the no-project gate becomes visible.
+  useEffect(() => {
+    if (!snapshot.state.workspaceRoot) {
+      void discoverProjects().then((res) => setDiscoveredProjects(res.projects));
+    }
+  }, [snapshot.state.workspaceRoot, discoverProjects]);
+
+  const filteredDiscovered = useMemo(() => {
+    const q = projectFilter.trim().toLowerCase();
+    if (!q) return discoveredProjects;
+    return discoveredProjects.filter(
+      (p) =>
+        p.title.toLowerCase().includes(q) ||
+        p.workspaceRoot.toLowerCase().includes(q)
+    );
+  }, [discoveredProjects, projectFilter]);
+
   return (
     <div className="ws-shell">
+      <ProjectBar
+        snapshot={snapshot}
+        onDiscoverProjects={discoverProjects}
+        onSwitchProject={(root) => void handleSwitchProject(root)}
+      />
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -610,29 +654,65 @@ export function App() {
               <div className="ws-card" style={{ padding: 14 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>No Active Project</div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-                  Open a folder in Antigravity or pick a previously used project below.
+                  Open a folder in Antigravity or pick a project below.
                 </div>
-                {knownProjects.length === 0 ? (
+                <div className="ws-search-box" style={{ marginBottom: 10 }}>
+                  <input
+                    type="text"
+                    placeholder="Filter projects or paste path..."
+                    value={projectFilter}
+                    onChange={(e) => setProjectFilter(e.target.value)}
+                  />
+                </div>
+                {filteredDiscovered.length === 0 ? (
                   <div className="ws-empty" style={{ padding: '8px 0' }}>
-                    No known projects yet. Open a workspace folder to get started.
+                    No projects found. Open a workspace folder to get started.
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {knownProjects.map((p) => (
-                      <button
-                        key={p.workspaceRoot}
-                        type="button"
-                        className="ws-select-item"
-                        style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                        onClick={() => void handleSwitchProject(p.workspaceRoot)}
-                      >
-                        <span className="ws-select-item-text">
-                          <span className="ws-select-item-label">{p.title}</span>
-                          <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
-                        </span>
-                        <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
-                      </button>
-                    ))}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {filteredDiscovered.filter((p) => p.initialized).length > 0 && (
+                      <div>
+                        <div className="ws-project-group-label" style={{ marginBottom: 4 }}>Workstream</div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {filteredDiscovered.filter((p) => p.initialized).map((p) => (
+                            <button
+                              key={p.workspaceRoot}
+                              type="button"
+                              className="ws-select-item"
+                              style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+                              onClick={() => void handleSwitchProject(p.workspaceRoot)}
+                            >
+                              <span className="ws-select-item-text">
+                                <span className="ws-select-item-label">{p.title}</span>
+                                <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
+                              </span>
+                              <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {filteredDiscovered.filter((p) => !p.initialized).length > 0 && (
+                      <div>
+                        <div className="ws-project-group-label" style={{ marginBottom: 4 }}>Local Repos</div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {filteredDiscovered.filter((p) => !p.initialized).map((p) => (
+                            <button
+                              key={p.workspaceRoot}
+                              type="button"
+                              className="ws-select-item"
+                              style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+                              onClick={() => void handleSwitchProject(p.workspaceRoot)}
+                            >
+                              <span className="ws-select-item-text">
+                                <span className="ws-select-item-label">{p.title}</span>
+                                <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

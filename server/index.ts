@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -23,6 +24,9 @@ import {
 import {
   defaultLedger,
   defaultRailConfig,
+  discoverLocalProjects,
+  isActiveContextFresh,
+  isPluginInstallDir,
   listKnownProjects,
   readActiveWorkspaceContext,
   readGlobalProfiles,
@@ -110,9 +114,12 @@ function getOrCreateRuntime(
 // === Workspace Resolution ===
 
 let cachedHostRoot: string | null | undefined;
+const HOST_ROOT_CACHE_TTL_MS = 350;
+let hostRootCacheAt = 0;
 
 function onRootsChanged(): void {
   cachedHostRoot = undefined;
+  hostRootCacheAt = 0;
 }
 
 function registerRootsListener(): void {
@@ -140,21 +147,26 @@ function registerRootsListener(): void {
   }
 }
 
-async function resolveHostRootWorkspace(): Promise<string | null> {
-  if (cachedHostRoot !== undefined) return cachedHostRoot;
+async function resolveHostRootWorkspace(opts?: { forceFresh?: boolean }): Promise<string | null> {
+  const now = Date.now();
+  if (!opts?.forceFresh && cachedHostRoot !== undefined && now - hostRootCacheAt < HOST_ROOT_CACHE_TTL_MS) {
+    return cachedHostRoot;
+  }
   try {
     const caps = server.server.getClientCapabilities?.();
     const rootsCap = caps && 'roots' in caps ? caps.roots : undefined;
     if (!rootsCap) {
       cachedHostRoot = null;
+      hostRootCacheAt = now;
       return null;
     }
     const result = await Promise.race([
       server.server.listRoots(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 350)),
     ]);
     if (!result || !Array.isArray(result.roots)) {
       cachedHostRoot = null;
+      hostRootCacheAt = now;
       return null;
     }
     for (const root of result.roots) {
@@ -162,34 +174,66 @@ async function resolveHostRootWorkspace(): Promise<string | null> {
       if (typeof uri === 'string' && uri.startsWith('file://')) {
         const p = fileURLToPath(uri);
         cachedHostRoot = p;
+        hostRootCacheAt = now;
         return p;
       }
     }
     cachedHostRoot = null;
+    hostRootCacheAt = now;
     return null;
   } catch {
     cachedHostRoot = null;
+    hostRootCacheAt = now;
     return null;
   }
 }
 
-async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
+const pluginRoots = [
+  process.env.PLUGIN_ROOT,
+  path.resolve(__dirname, '..', '..'),
+].filter(Boolean) as string[];
+
+async function resolveTargetWorkspace(
+  explicitWorkspaceRoot?: string,
+  opts?: { requireFreshContext?: boolean }
+): Promise<string | null> {
+  // 1. Explicit workspaceRoot always wins.
   if (explicitWorkspaceRoot) {
     const resolved = path.resolve(explicitWorkspaceRoot);
     if (fs.existsSync(resolved)) return resolved;
     return null;
   }
+
   const dataDir = pluginDataDir();
-  const ctx = readActiveWorkspaceContext(dataDir);
-  if (ctx && ctx.workspaceRoot && fs.existsSync(ctx.workspaceRoot)) {
-    return path.resolve(ctx.workspaceRoot);
-  }
-  const hostRoot = await resolveHostRootWorkspace();
+
+  // 2. Host roots (fresh when requireFreshContext) BEFORE active-context.json.
+  const hostRoot = await resolveHostRootWorkspace({ forceFresh: Boolean(opts?.requireFreshContext) });
   if (hostRoot) return path.resolve(hostRoot);
+
+  // 3. Active workspace context (written by track-workspace hook).
+  const ctx = readActiveWorkspaceContext(dataDir);
+  if (ctx) {
+    if (ctx.workspaceRoot === null) {
+      // Explicitly unbound — do NOT fall through to cwd.
+      return null;
+    }
+    if (ctx.workspaceRoot && fs.existsSync(ctx.workspaceRoot)) {
+      if (opts?.requireFreshContext === true) {
+        if (isActiveContextFresh(ctx)) {
+          return path.resolve(ctx.workspaceRoot);
+        }
+        return null;
+      }
+      return path.resolve(ctx.workspaceRoot);
+    }
+  }
+
+  // 4. cwd fallback: only when cwd is NOT the plugin install dir AND has .workstream/state.json.
   const cwd = process.cwd();
-  if (fs.existsSync(path.join(cwd, '.workstream', 'state.json'))) {
+  if (!isPluginInstallDir(cwd, pluginRoots) && fs.existsSync(path.join(cwd, '.workstream', 'state.json'))) {
     return cwd;
   }
+
   return null;
 }
 
@@ -373,7 +417,7 @@ server.registerTool(
       );
     }
 
-    const resolved = await resolveTargetWorkspace();
+    const resolved = await resolveTargetWorkspace(undefined, { requireFreshContext: true });
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
       return jsonResult('No workstream project is bound yet. Pick or open a project.', snap);
@@ -877,7 +921,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot }) => {
-    const resolved = await resolveTargetWorkspace(workspaceRoot);
+    const resolved = await resolveTargetWorkspace(workspaceRoot, { requireFreshContext: !workspaceRoot });
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
       return jsonResult('No workstream project is bound yet.', snap);
@@ -1282,9 +1326,13 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot }) => {
-    const resolved = path.resolve(workspaceRoot);
-    if (!fs.existsSync(resolved)) {
-      throw new Error(`Workspace path does not exist: ${resolved}`);
+    let resolved = workspaceRoot;
+    if (resolved.startsWith('~')) {
+      resolved = path.join(os.homedir(), resolved.slice(1));
+    }
+    resolved = path.resolve(resolved);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Workspace path does not exist or is not a directory: ${resolved}`);
     }
     const stateFile = path.join(resolved, '.workstream', 'state.json');
     if (!fs.existsSync(stateFile)) {
@@ -1295,6 +1343,21 @@ server.registerTool(
     const runtime = getOrCreateRuntime(resolved);
     const snap = buildSnapshot(runtime);
     return jsonResult(`Switched to "${snap.state.title}".`, snap);
+  }
+);
+
+server.registerTool(
+  'app_discover_projects',
+  {
+    title: 'Discover Local Projects',
+    description:
+      'Scan known Workstream projects and sibling directories of common dev roots for local git repositories and .workstream projects.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const projects = discoverLocalProjects(pluginDataDir());
+    return jsonResult(`Found ${projects.length} project(s).`, { projects });
   }
 );
 
