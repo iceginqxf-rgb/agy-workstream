@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  findTaskForPullRequest,
   formatRailAgentComment,
+  githubIssueNumberFromUrl,
+  normalizeGitHubIssueOrPrUrl,
   parseGitHubRemote,
   RAIL_TO_STATUS,
   reconcileRemoteProjectItems,
@@ -360,6 +363,82 @@ describe('reconcileRemoteProjectItems', () => {
     assert.equal(res.updates[0].patch.githubIssue?.projectItemId, 'PVTI_5');
     assert.equal(res.updates[0].patch.status, undefined);
     assert.equal(res.updates[0].patch.priority, undefined);
+  });
+});
+
+describe('findTaskForPullRequest', () => {
+  const pr = {
+    url: 'https://github.com/acme/widgets/pull/42',
+    number: 42,
+    repo: 'acme/widgets',
+  };
+
+  function task(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'TASK-1',
+      title: 'Task',
+      notes: '',
+      status: 'in_review' as const,
+      stage: null,
+      priority: 'Medium' as const,
+      parentTaskId: null,
+      fields: {},
+      links: [],
+      githubIssue: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    } as import('../server/types.js').TaskRecord;
+  }
+
+  it('normalizes GitHub issue/PR URLs and extracts issue numbers', () => {
+    assert.equal(
+      normalizeGitHubIssueOrPrUrl('https://github.com/acme/widgets/pull/42'),
+      'https://github.com/acme/widgets/pull/42'
+    );
+    assert.equal(
+      normalizeGitHubIssueOrPrUrl('https://github.com/acme/widgets/issues/7/'),
+      'https://github.com/acme/widgets/issues/7'
+    );
+    assert.equal(
+      normalizeGitHubIssueOrPrUrl('https://github.com/acme/widgets/pull/042'),
+      'https://github.com/acme/widgets/pull/42'
+    );
+    assert.equal(githubIssueNumberFromUrl('https://github.com/acme/widgets/pull/42'), 42);
+    assert.equal(githubIssueNumberFromUrl('not a url'), null);
+  });
+
+  it('matches by exact normalized pr_url link', () => {
+    const t = task({ links: [{ pr_url: 'https://github.com/acme/widgets/pull/42' }] });
+    assert.equal(findTaskForPullRequest([t], pr)?.id, 'TASK-1');
+  });
+
+  it('matches by githubIssue owner/repo/number', () => {
+    const t = task({
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 42,
+        url: 'https://github.com/acme/widgets/issues/42',
+      },
+    });
+    assert.equal(findTaskForPullRequest([t], pr)?.id, 'TASK-1');
+  });
+
+  it('matches by url link containing pull number in same repo', () => {
+    const t = task({ links: [{ url: { url: 'https://github.com/acme/widgets/pull/42', label: 'PR' } }] });
+    assert.equal(findTaskForPullRequest([t], pr)?.id, 'TASK-1');
+  });
+
+  it('matches by closing keyword mention in notes', () => {
+    const t = task({ notes: 'Closes #42 once merged' });
+    assert.equal(findTaskForPullRequest([t], pr)?.id, 'TASK-1');
+  });
+
+  it('does not match a different repo or number', () => {
+    const otherRepo = task({ links: [{ pr_url: 'https://github.com/acme/other/pull/42' }] });
+    const otherNum = task({ links: [{ pr_url: 'https://github.com/acme/widgets/pull/99' }] });
+    assert.equal(findTaskForPullRequest([otherRepo, otherNum], pr), null);
   });
 });
 

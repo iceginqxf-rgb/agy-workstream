@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { PullRequestSummary } from '../types';
+import type { MergeMethodUi, PullRequestSummary } from '../types';
 import { IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
+import { SelectMenu } from './Controls';
 
 interface PrsTabProps {
   loadPrs: (forceRefresh?: boolean) => Promise<{ repo: string | null; prs: PullRequestSummary[] }>;
   onOpenExternal: (url: string) => void;
+  onMergePr: (prNumber: number, method: MergeMethodUi, deleteBranch: boolean) => Promise<unknown>;
 }
 
 function relativeTime(iso: string): string {
@@ -19,12 +21,26 @@ function relativeTime(iso: string): string {
   return `${Math.floor(day / 7)}w`;
 }
 
-export function PrsTab({ loadPrs, onOpenExternal }: PrsTabProps) {
+const MERGE_METHOD_OPTIONS = [
+  { value: 'squash', label: 'Squash', sublabel: 'Squash and merge' },
+  { value: 'merge', label: 'Merge', sublabel: 'Create a merge commit' },
+  { value: 'rebase', label: 'Rebase', sublabel: 'Rebase and merge' },
+];
+
+interface MergeState {
+  method: MergeMethodUi;
+  confirming: boolean;
+  busy: boolean;
+}
+
+export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
   const [prs, setPrs] = useState<PullRequestSummary[]>([]);
   const [repo, setRepo] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [mergeState, setMergeState] = useState<Record<number, MergeState>>({});
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
   const refresh = async (force = false) => {
     setLoading(true);
@@ -58,6 +74,37 @@ export function PrsTab({ loadPrs, onOpenExternal }: PrsTabProps) {
     ].filter((g) => g.items.length > 0);
   }, [prs, query]);
 
+  const canMerge = (pr: PullRequestSummary) => pr.state === 'OPEN' && !pr.isDraft;
+
+  const mergeFor = (prNumber: number): MergeState =>
+    mergeState[prNumber] ?? { method: 'squash', confirming: false, busy: false };
+
+  const setMergeFor = (prNumber: number, patch: Partial<MergeState>) => {
+    setMergeState((prev) => ({
+      ...prev,
+      [prNumber]: { ...(prev[prNumber] ?? { method: 'squash', confirming: false, busy: false }), ...patch },
+    }));
+  };
+
+  const handleMergeClick = async (pr: PullRequestSummary) => {
+    const st = mergeFor(pr.number);
+    if (st.busy) return;
+    if (!st.confirming) {
+      setMergeFor(pr.number, { confirming: true });
+      return;
+    }
+    setMergeError(null);
+    setMergeFor(pr.number, { busy: true });
+    try {
+      await onMergePr(pr.number, st.method, true);
+      setMergeFor(pr.number, { confirming: false, busy: false });
+      await refresh(true);
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : String(err));
+      setMergeFor(pr.number, { confirming: false, busy: false });
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <div className="ws-toolbar">
@@ -74,6 +121,8 @@ export function PrsTab({ loadPrs, onOpenExternal }: PrsTabProps) {
         </button>
       </div>
 
+      {mergeError && <div className="ws-notice" style={{ color: 'var(--danger)' }}>{mergeError}</div>}
+
       {loading && prs.length === 0 ? (
         <div className="ws-empty">Loading pull requests...</div>
       ) : groups.length === 0 ? (
@@ -87,48 +136,83 @@ export function PrsTab({ loadPrs, onOpenExternal }: PrsTabProps) {
             return (
               <div key={group.key} style={{ marginBottom: 4 }}>
                 <button
-                  className="ws-group-header"
+                  className="ws-hairline-head"
                   onClick={() => setCollapsed((p) => ({ ...p, [group.key]: !p[group.key] }))}
                 >
-                  <span style={{ opacity: 0.7 }}>
-                    <IconChevronDown />
-                  </span>
                   <span>{group.label}</span>
-                  <span className="ws-group-count">{group.items.length}</span>
+                  <IconChevronDown collapsed={isCollapsed} />
+                  <span className="ws-hairline-rule" />
+                  <span className="ws-hairline-count">{group.items.length}</span>
                 </button>
                 {!isCollapsed &&
-                  group.items.map((pr) => (
-                    <div
-                      key={pr.number}
-                      className="ws-pr-row"
-                      onClick={() => onOpenExternal(pr.url)}
-                      title={`Open PR #${pr.number} on GitHub`}
-                    >
-                      <span style={{ marginTop: 2 }}>
-                        <IconPr state={pr.state} />
-                      </span>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {pr.title}
+                  group.items.map((pr) => {
+                    const st = mergeFor(pr.number);
+                    return (
+                      <div
+                        key={pr.number}
+                        className="ws-pr-row"
+                        onClick={() => onOpenExternal(pr.url)}
+                        title={`Open PR #${pr.number} on GitHub`}
+                      >
+                        <span style={{ marginTop: 2, flexShrink: 0 }}>
+                          <IconPr state={pr.state} />
+                        </span>
+                        <div className="ws-pr-main">
+                          <div className="ws-pr-title">{pr.title}</div>
+                          <div className="ws-pr-sub">
+                            {pr.repo} #{pr.number} · {relativeTime(pr.updatedAt)}
+                            {pr.isDraft ? ' · Draft' : ''}
+                          </div>
+                          {canMerge(pr) && (
+                            <div
+                              className="ws-pr-merge"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <SelectMenu
+                                compact
+                                value={st.method}
+                                options={MERGE_METHOD_OPTIONS}
+                                onChange={(v) =>
+                                  setMergeFor(pr.number, {
+                                    method: v as MergeMethodUi,
+                                    confirming: false,
+                                  })
+                                }
+                              />
+                              <button
+                                type="button"
+                                className={`ws-btn ws-btn-sm ${st.confirming ? 'danger' : ''}`}
+                                disabled={st.busy}
+                                onClick={() => void handleMergeClick(pr)}
+                              >
+                                {st.busy ? 'Merging…' : st.confirming ? 'Confirm' : 'Merge'}
+                              </button>
+                              {st.confirming && !st.busy && (
+                                <button
+                                  type="button"
+                                  className="ws-btn ws-btn-sm"
+                                  onClick={() => setMergeFor(pr.number, { confirming: false })}
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
-                          {pr.repo} #{pr.number} · {relativeTime(pr.updatedAt)}
-                          {pr.isDraft ? ' · Draft' : ''}
+                        <div className="ws-pr-side">
+                          {(pr.additions > 0 || pr.deletions > 0) && (
+                            <span className="ws-pr-diff">
+                              <span className="ws-diff-add">+{pr.additions}</span>{' '}
+                              <span className="ws-diff-del">-{pr.deletions}</span>
+                            </span>
+                          )}
+                          {pr.ciStatus === 'pass' && <span className="ws-pr-ci pass">✓</span>}
+                          {pr.ciStatus === 'fail' && <span className="ws-pr-ci fail">✕</span>}
+                          {pr.ciStatus === 'pending' && <span className="ws-pr-ci pending">●</span>}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, marginTop: 2 }}>
-                        {(pr.additions > 0 || pr.deletions > 0) && (
-                          <span>
-                            <span className="ws-diff-add">+{pr.additions}</span>{' '}
-                            <span className="ws-diff-del">-{pr.deletions}</span>
-                          </span>
-                        )}
-                        {pr.ciStatus === 'pass' && <span style={{ color: 'var(--success)', fontSize: 11 }}>✓</span>}
-                        {pr.ciStatus === 'fail' && <span style={{ color: 'var(--danger)', fontSize: 11 }}>✕</span>}
-                        {pr.ciStatus === 'pending' && <span style={{ color: 'var(--warning)', fontSize: 11 }}>●</span>}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             );
           })}

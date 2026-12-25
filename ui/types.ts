@@ -194,6 +194,8 @@ export interface WorkerTranscript {
   eventCount: number;
 }
 
+export type MergeMethodUi = 'squash' | 'merge' | 'rebase';
+
 export interface PullRequestSummary {
   number: number;
   title: string;

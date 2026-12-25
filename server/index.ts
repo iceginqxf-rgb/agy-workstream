@@ -861,6 +861,33 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_merge_pr',
+  {
+    title: 'Merge Pull Request (UI)',
+    description:
+      'Merge an open pull request via gh pr merge with a scoped GH_TOKEN, then mark the linked local task done, sync its GitHub Project v2 status to Done, and close the backing issue.',
+    inputSchema: {
+      prNumber: z.number().int().positive(),
+      method: z.enum(['squash', 'merge', 'rebase']).optional(),
+      deleteBranch: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ prNumber, method, deleteBranch }) => {
+    const result = await activeRail.mergePullRequest({
+      prNumber,
+      method: method ?? 'squash',
+      deleteBranch: deleteBranch ?? true,
+    });
+    return jsonResult(
+      `Merged PR #${result.prNumber} via ${result.method}.` +
+        (result.taskId ? ` Linked task ${result.taskId} marked done.` : ' No linked task found.'),
+      result
+    );
+  }
+);
+
+server.registerTool(
   'app_update_task_status',
   {
     title: 'Update Task Status (UI)',

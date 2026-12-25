@@ -110,6 +110,109 @@ function sameRepo(a: { owner: string; repo: string }, b: { owner: string; repo: 
   return a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
 }
 
+export type MergeMethod = 'squash' | 'merge' | 'rebase';
+
+export const MERGE_METHOD_LABELS: Record<MergeMethod, string> = {
+  squash: 'Squash and merge',
+  merge: 'Create a merge commit',
+  rebase: 'Rebase and merge',
+};
+
+/** Normalize a GitHub PR/Issue URL to its canonical `https://github.com/{owner}/{repo}/{pull|issues}/{number}` form. */
+export function normalizeGitHubIssueOrPrUrl(url: string): string | null {
+  const m = /github\.com\/([^/\s]+)\/([^/\s]+)\/(pull|issues)\/(\d+)/i.exec(url.trim());
+  if (!m) return null;
+  const owner = m[1];
+  const repo = m[2].replace(/\.git$/i, '');
+  const kind = m[3].toLowerCase() === 'pull' ? 'pull' : 'issues';
+  const num = m[4].replace(/^0+(?=\d)/, '');
+  return `https://github.com/${owner}/${repo}/${kind}/${num}`;
+}
+
+/** Extract the repo-local `#N` issue/PR number from a GitHub issue or pull URL. */
+export function githubIssueNumberFromUrl(url: string): number | null {
+  const m = /github\.com\/[^/\s]+\/[^/\s]+\/(?:issues|pull)\/(\d+)/i.exec(url.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Find the local task linked to a merged pull request. Matching precedence:
+ *  1. `pr_url` / `url` task link whose normalized URL equals the PR URL.
+ *  2. `githubIssue` ref whose `owner/repo#number` matches the PR.
+ *  3. `url` / `pr_url` link containing `#N` or `/pull/N` for the same repo.
+ *  4. Task `notes` / `links` text mentioning `#N` or `Closes #N` / `Refs #N` / `Fixes #N`.
+ */
+export function findTaskForPullRequest(
+  tasks: TaskRecord[],
+  pr: { url: string; number: number; repo?: string }
+): TaskRecord | null {
+  const canonical = normalizeGitHubIssueOrPrUrl(pr.url);
+  const prNumber = pr.number;
+  const repoRef = pr.repo ? pr.repo.toLowerCase() : null;
+
+  const linkUrl = (l: TaskLink): string | null => {
+    if ('pr_url' in l) return l.pr_url;
+    if ('url' in l) return l.url.url;
+    return null;
+  };
+
+  // Pass 1: exact normalized URL match on pr_url / url links.
+  for (const t of tasks) {
+    for (const l of t.links || []) {
+      const u = linkUrl(l);
+      if (u && canonical && normalizeGitHubIssueOrPrUrl(u) === canonical) return t;
+    }
+  }
+
+  // Pass 2: githubIssue ref matches owner/repo + number.
+  if (repoRef) {
+    const [owner, repo] = repoRef.split('/');
+    for (const t of tasks) {
+      const gi = t.githubIssue;
+      if (!gi) continue;
+      if (
+        gi.number === prNumber &&
+        gi.owner.toLowerCase() === owner?.toLowerCase() &&
+        gi.repo.toLowerCase() === repo?.toLowerCase()
+      ) {
+        return t;
+      }
+    }
+  }
+
+  // Pass 3: any link URL whose extracted number equals prNumber and (when repo known) same repo.
+  for (const t of tasks) {
+    for (const l of t.links || []) {
+      const u = linkUrl(l);
+      if (!u) continue;
+      const num = githubIssueNumberFromUrl(u);
+      if (num !== prNumber) continue;
+      if (repoRef) {
+        const m = /github\.com\/([^/\s]+)\/([^/\s]+)/i.exec(u);
+        if (m) {
+          const linkRepo = `${m[1]}/${m[2].replace(/\.git$/i, '')}`.toLowerCase();
+          if (linkRepo !== repoRef) continue;
+        }
+      }
+      return t;
+    }
+  }
+
+  // Pass 4: notes / link labels mentioning closing keywords + #N.
+  const mentionRe = new RegExp(`(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s|erence[sd])?)\\s+#${prNumber}\\b`, 'i');
+  for (const t of tasks) {
+    if (mentionRe.test(t.notes || '')) return t;
+    for (const l of t.links || []) {
+      const label = 'document' in l ? l.document.label : 'url' in l ? l.url.label : undefined;
+      if (label && mentionRe.test(label)) return t;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Pure reconciliation between local task records and remote GitHub Projects v2 items.
  *
@@ -821,6 +924,110 @@ export class RailGitHubSync {
 
     const totalTouched = synced + pulledCreated + pulledUpdated;
     return { synced: totalTouched, pulledCreated, pulledUpdated, pushed, errors };
+  }
+
+  /**
+   * Merge an open pull request via `gh pr merge` with a scoped `GH_TOKEN`
+   * (never `gh auth switch`). On success, clears the PR cache, marks the
+   * linked local task `done`, syncs its GitHub Project v2 status to `Done`,
+   * and closes the backing GitHub Issue with `--reason completed`.
+   */
+  async mergePullRequest(input: {
+    prNumber: number;
+    method?: MergeMethod;
+    deleteBranch?: boolean;
+  }): Promise<{
+    merged: boolean;
+    prNumber: number;
+    method: MergeMethod;
+    taskId: string | null;
+    issueClosed: boolean;
+  }> {
+    const method: MergeMethod = input.method ?? 'squash';
+    const deleteBranch = input.deleteBranch ?? true;
+    const rail = this.store.getState().rail;
+    let owner = rail.owner;
+    let repo = rail.repo;
+    if (!owner || !repo) {
+      const detected = await this.detectRepo();
+      owner = detected?.owner;
+      repo = detected?.repo;
+    }
+    if (!owner || !repo) {
+      throw new Error('Could not infer GitHub owner/repo from git remote origin or Rail binding.');
+    }
+    const fullRepo = `${owner}/${repo}`;
+
+    const args = [
+      'pr',
+      'merge',
+      String(input.prNumber),
+      '-R',
+      fullRepo,
+      '--' + method,
+    ];
+    if (deleteBranch) args.push('--delete-branch');
+    await this.runGh(args, owner);
+
+    this.prCache = null;
+
+    // Locate the PR URL for task matching and issue closing.
+    let prUrl = `https://github.com/${fullRepo}/pull/${input.prNumber}`;
+    try {
+      const viewRaw = await this.runGh(
+        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state'],
+        owner
+      );
+      const view = JSON.parse(viewRaw) as { url?: string; state?: string };
+      if (view.url) prUrl = view.url;
+      if (view.state && view.state.toUpperCase() !== 'MERGED') {
+        // `gh pr merge` returned success but state disagrees; still proceed with local sync.
+      }
+    } catch {
+      // Non-fatal; fall back to constructed URL.
+    }
+
+    const { tasks } = this.store.listTasks();
+    const linked = findTaskForPullRequest(tasks, {
+      url: prUrl,
+      number: input.prNumber,
+      repo: fullRepo,
+    });
+
+    let taskId: string | null = null;
+    let issueClosed = false;
+
+    if (linked) {
+      taskId = linked.id;
+      try {
+        const updated = this.store.updateTask(linked.id, { status: 'done' });
+        // Sync the GitHub Project v2 status to Done (and close the issue below).
+        await this.syncTask(updated).catch(() => undefined);
+      } catch {
+        // Task update failure is non-fatal; merge already succeeded.
+      }
+
+      const gi = linked.githubIssue;
+      if (gi && gi.number) {
+        try {
+          const stateRaw = await this.runGh(
+            ['issue', 'view', String(gi.number), '-R', `${gi.owner}/${gi.repo}`, '--json', 'state', '--jq', '.state'],
+            gi.owner
+          );
+          if (stateRaw.trim().toUpperCase() === 'OPEN') {
+            await this.runGh(
+              ['issue', 'close', String(gi.number), '-R', `${gi.owner}/${gi.repo}`, '--reason', 'completed'],
+              gi.owner
+            );
+            issueClosed = true;
+          }
+        } catch {
+          // Issue close is best-effort.
+        }
+      }
+    }
+
+    return { merged: true, prNumber: input.prNumber, method, taskId, issueClosed };
   }
 
   private prCache: { repo: string; at: number; prs: PullRequestSummary[] } | null = null;
