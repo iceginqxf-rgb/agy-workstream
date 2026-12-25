@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { PendingQuestionSet, WorkstreamSnapshot } from '../types';
 
 interface InboxTabProps {
@@ -9,6 +9,19 @@ interface InboxTabProps {
   ) => void;
   onDismissAttention: (id: string) => void;
   onOpenFile: (absPath: string) => void;
+}
+
+interface ParsedOption {
+  raw: string;
+  label: string;
+  recommended: boolean;
+  shortcut: number;
+}
+
+function parseOption(raw: string, idx: number): ParsedOption {
+  const recommended = /\s*\(Recommended\)\s*$/i.test(raw);
+  const label = raw.replace(/\s*\(Recommended\)\s*$/i, '').trim();
+  return { raw, label, recommended, shortcut: idx + 1 };
 }
 
 export function InboxTab({
@@ -22,16 +35,15 @@ export function InboxTab({
   const [selected, setSelected] = useState<Record<string, Record<number, string>>>({});
   const [custom, setCustom] = useState<Record<string, Record<number, string>>>({});
 
-  if (pending.length === 0 && attention.length === 0) {
-    return <div className="ws-empty">Inbox clear</div>;
-  }
-
-  const pickOption = (setId: string, qIdx: number, opt: string) => {
-    setSelected((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: opt } }));
-  };
+  const firstPending = pending[0] ?? null;
+  const firstQuestions = firstPending?.questions ?? [];
 
   const setCustomText = (setId: string, qIdx: number, text: string) => {
     setCustom((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: text } }));
+  };
+
+  const pickOption = (setId: string, qIdx: number, opt: string) => {
+    setSelected((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: opt } }));
   };
 
   const submitSet = (set: PendingQuestionSet) => {
@@ -43,65 +55,104 @@ export function InboxTab({
     onAnswerQuestion(set, answers);
   };
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!firstPending) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isEditable =
+        tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable;
+      if (isEditable) return;
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitSet(firstPending);
+        return;
+      }
+
+      const digit = Number.parseInt(e.key, 10);
+      if (Number.isNaN(digit) || digit < 1 || digit > 4) return;
+      const qIdx = 0;
+      const q = firstQuestions[qIdx];
+      if (!q) return;
+      const opt = q.options[digit - 1];
+      if (!opt) return;
+      setCustomText(firstPending.id, qIdx, '');
+      pickOption(firstPending.id, qIdx, opt);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  if (pending.length === 0 && attention.length === 0) {
+    return <div className="ws-empty">Inbox clear</div>;
+  }
+
+  const renderSet = (set: PendingQuestionSet) => (
+    <div key={set.id} className="ws-card ws-inbox-card">
+      <div className="ws-inbox-card-meta">
+        <span className="ws-badge warn">Waiting on You</span>
+        {set.taskId && <span className="ws-chip">{set.taskId}</span>}
+      </div>
+      {set.questions.map((q, idx) => {
+        const currentPick = selected[set.id]?.[idx] ?? q.options[0];
+        const parsed = q.options.map((opt, i) => parseOption(opt, i));
+        return (
+          <div key={idx} className="ws-inbox-question">
+            <div className="ws-inbox-question-title">
+              <span className="ws-badge">{q.header}</span>
+              {q.question}
+            </div>
+            {q.context && <div className="ws-inbox-context">{q.context}</div>}
+            <div className="ws-inbox-options" role="radiogroup" aria-label={q.question}>
+              {parsed.map((opt) => {
+                const isSelected = !custom[set.id]?.[idx] && currentPick === opt.raw;
+                return (
+                  <button
+                    key={opt.raw}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    className={`ws-inbox-option ${isSelected ? 'selected' : ''}`}
+                    onClick={() => {
+                      setCustomText(set.id, idx, '');
+                      pickOption(set.id, idx, opt.raw);
+                    }}
+                  >
+                    <span className={`ws-inbox-option-dot ${isSelected ? 'selected' : ''}`} />
+                    <span className="ws-inbox-option-label">{opt.label}</span>
+                    {opt.recommended && <span className="ws-inbox-pill">Recommended</span>}
+                    <span className="ws-inbox-option-key">{opt.shortcut}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              className="ws-input ws-inbox-custom"
+              placeholder="Custom answer"
+              value={custom[set.id]?.[idx] || ''}
+              onChange={(e) => setCustomText(set.id, idx, e.target.value)}
+            />
+          </div>
+        );
+      })}
+      <div className="ws-inbox-actions">
+        <button className="ws-btn primary ws-inbox-confirm" onClick={() => submitSet(set)}>
+          Confirm
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div>
       {pending.length > 0 && (
-        <div className="ws-section">
+        <div className="ws-section ws-inbox-section">
           <div className="ws-section-title">
             <span>Decisions Needed</span>
             <span>{pending.length}</span>
           </div>
-          {pending.map((set) => (
-            <div key={set.id} className="ws-card">
-              <div className="ws-card-meta" style={{ marginTop: 0, marginBottom: 6 }}>
-                <span className="ws-badge warn">Waiting on You</span>
-                {set.taskId && <span className="ws-chip">{set.taskId}</span>}
-                <span className="ws-mono">{set.id}</span>
-              </div>
-              {set.questions.map((q, idx) => {
-                const currentPick = selected[set.id]?.[idx] ?? q.options[0];
-                return (
-                  <div key={idx} style={{ marginBottom: 10 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 3 }}>
-                      <span className="ws-badge" style={{ marginRight: 6 }}>{q.header}</span>
-                      {q.question}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                      {q.context}
-                    </div>
-                    {q.options.map((opt) => (
-                      <label
-                        key={opt}
-                        className={`ws-option ${!custom[set.id]?.[idx] && currentPick === opt ? 'selected' : ''}`}
-                      >
-                        <input
-                          type="radio"
-                          name={`${set.id}-${idx}`}
-                          checked={!custom[set.id]?.[idx] && currentPick === opt}
-                          onChange={() => {
-                            setCustomText(set.id, idx, '');
-                            pickOption(set.id, idx, opt);
-                          }}
-                        />
-                        <span>{opt}</span>
-                      </label>
-                    ))}
-                    <input
-                      className="ws-input"
-                      placeholder="Or write a custom answer..."
-                      value={custom[set.id]?.[idx] || ''}
-                      onChange={(e) => setCustomText(set.id, idx, e.target.value)}
-                    />
-                  </div>
-                );
-              })}
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <button className="ws-btn primary" onClick={() => submitSet(set)}>
-                  Submit Answer & Wake Orchestrator
-                </button>
-              </div>
-            </div>
-          ))}
+          {pending.map((set) => renderSet(set))}
         </div>
       )}
 
@@ -112,23 +163,21 @@ export function InboxTab({
             <span>{attention.length}</span>
           </div>
           {attention.map((item) => (
-            <div key={item.id} className="ws-card">
-              <div className="ws-card-row">
-                <div>
-                  <div style={{ fontWeight: 500 }}>{item.note}</div>
-                  <div className="ws-card-meta">
-                    <span className="ws-mono">{item.target}</span>
-                    {item.taskId && <span className="ws-chip">{item.taskId}</span>}
-                  </div>
+            <div key={item.id} className="ws-card ws-inbox-attention">
+              <div className="ws-inbox-attention-main">
+                <div className="ws-inbox-attention-note">{item.note}</div>
+                <div className="ws-card-meta">
+                  <span className="ws-mono">{item.target}</span>
+                  {item.taskId && <span className="ws-chip">{item.taskId}</span>}
                 </div>
-                <div style={{ display: 'flex', gap: 5 }}>
-                  <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(item.resolvedPath)}>
-                    Open
-                  </button>
-                  <button className="ws-btn ws-btn-sm" onClick={() => onDismissAttention(item.id)}>
-                    Done
-                  </button>
-                </div>
+              </div>
+              <div className="ws-inbox-attention-actions">
+                <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(item.resolvedPath)}>
+                  Open
+                </button>
+                <button className="ws-btn ws-btn-sm" onClick={() => onDismissAttention(item.id)}>
+                  Done
+                </button>
               </div>
             </div>
           ))}
