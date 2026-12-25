@@ -208,6 +208,7 @@ export class WorkerRunner {
       | {
           model?: string;
           reasoningEffort?: ReasoningEffort;
+          directUserTurn?: boolean;
           onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
         }
   ): Promise<WorkerRunMeta> {
@@ -215,6 +216,7 @@ export class WorkerRunner {
     const overrideModel = typeof opts === 'object' && opts?.model ? opts.model : undefined;
     const overrideEffort =
       typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
+    const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
 
     const meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
@@ -224,6 +226,7 @@ export class WorkerRunner {
 
     if (overrideModel) meta.model = overrideModel;
     if (overrideEffort) meta.reasoningEffort = overrideEffort;
+    meta.directUserTurn = directUserTurn;
 
     this.store.appendWorkerEvent(workerId, { type: 'user_followup', text: message });
 
@@ -362,6 +365,12 @@ export class WorkerRunner {
           this.store.updateTask(meta.taskId, { status: 'in_review' });
         }
         void onStatusChange?.(meta, handoff);
+      } else if (code === 0 && meta.directUserTurn) {
+        meta.status = 'completed';
+        meta.failureReason = null;
+        meta.orchestratorNotified = true;
+        this.store.saveWorkerMeta(meta);
+        void onStatusChange?.(meta);
       } else {
         meta.status = 'failed';
         meta.failureReason = code === 0 ? 'worker_exited_without_handoff' : 'process_error';

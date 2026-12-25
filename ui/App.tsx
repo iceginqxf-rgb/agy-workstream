@@ -349,6 +349,13 @@ export function App() {
     await refreshSnapshot();
   };
 
+  const handleArchiveWorker = async (workerId: string, archived: boolean) => {
+    const app = appRef.current;
+    if (!app) return;
+    await app.callServerTool({ name: 'app_archive_worker', arguments: { workerId, archived } });
+    await refreshSnapshot();
+  };
+
   const handleSaveProfile = async (patch: {
     defaultProfile?: WorkerProfileSelection;
     autoNotifyOrchestrator?: boolean;
@@ -435,6 +442,7 @@ export function App() {
             onOpenSession={openAgentSession}
             onInterrupt={handleInterrupt}
             onNotifyOrchestrator={notifyOrchestratorForWorker}
+            onArchiveWorker={handleArchiveWorker}
           />
         ) : activeTab.id === 'prs' ? (
           <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} />

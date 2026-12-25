@@ -22,7 +22,7 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
           <span>{planFiles.length}</span>
         </div>
         {planFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>No task plans yet.</div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>No plans</div>
         ) : (
           planFiles.map((p) => (
             <div key={p.id} className="ws-file-card">
@@ -46,9 +46,7 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
           <span>{snapshot.sharedFiles.length}</span>
         </div>
         {snapshot.sharedFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>
-            Shared deliverables and cross-agent notes appear here automatically.
-          </div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>Empty</div>
         ) : (
           snapshot.sharedFiles.map((f) => (
             <div key={f.relativePath} className="ws-file-card">

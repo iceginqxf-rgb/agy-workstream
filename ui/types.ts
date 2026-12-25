@@ -46,6 +46,7 @@ export interface WorkerRunMeta {
   failureReason?: string | null;
   latestActivity?: string | null;
   orchestratorNotified: boolean;
+  archived?: boolean;
   createdAt: string;
   updatedAt?: string;
   finishedAt?: string | null;

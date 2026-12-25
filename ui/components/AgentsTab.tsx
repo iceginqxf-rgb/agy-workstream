@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
-import { IconChevronDown, IconPr, IconSearch } from './Icons';
+import { IconAmpCube, IconChevronDown, IconPr, IconSearch } from './Icons';
 
 interface AgentsTabProps {
   snapshot: WorkstreamSnapshot;
   onOpenSession: (worker: WorkerRunMeta) => void;
   onInterrupt: (workerId: string) => void;
   onNotifyOrchestrator: (worker: WorkerRunMeta) => void;
+  onArchiveWorker: (workerId: string, archived: boolean) => void;
 }
 
 function relativeTime(iso: string): string {
@@ -26,10 +27,10 @@ export function AgentsTab({
   onOpenSession,
   onInterrupt,
   onNotifyOrchestrator,
+  onArchiveWorker,
 }: AgentsTabProps) {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<'all' | 'waiting' | 'running' | 'idle'>('all');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
   const [menuId, setMenuId] = useState<string | null>(null);
 
   const taskPrMap = useMemo(() => {
@@ -56,9 +57,10 @@ export function AgentsTab({
   }, [snapshot.pendingQuestions]);
 
   const isWaiting = (w: WorkerRunMeta) =>
-    w.status === 'waiting' ||
-    waitingTaskSet.has(w.taskId) ||
-    ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified);
+    !w.archived &&
+    (w.status === 'waiting' ||
+      waitingTaskSet.has(w.taskId) ||
+      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified));
 
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -73,20 +75,27 @@ export function AgentsTab({
     });
 
     const waiting = list.filter((w) => isWaiting(w));
-    const running = list.filter((w) => !isWaiting(w) && (w.status === 'running' || w.status === 'pending'));
-    const idle = list.filter(
-      (w) => !isWaiting(w) && w.status !== 'running' && w.status !== 'pending'
+    const running = list.filter(
+      (w) => !w.archived && !isWaiting(w) && (w.status === 'running' || w.status === 'pending')
     );
+    const idle = list.filter(
+      (w) => !w.archived && !isWaiting(w) && w.status !== 'running' && w.status !== 'pending'
+    );
+    const archived = list.filter((w) => Boolean(w.archived));
 
     return [
-      { key: 'waiting', label: 'Waiting on you', items: waiting, highlight: true },
-      { key: 'running', label: 'Running', items: running, highlight: false },
-      { key: 'idle', label: 'Idle', items: idle, highlight: false },
-    ].filter((g) => (filter === 'all' ? g.items.length > 0 : g.key === filter));
-  }, [snapshot.workers, query, filter, waitingTaskSet]);
+      { key: 'waiting', label: 'Waiting on you', items: waiting, tone: 'active' as const },
+      { key: 'running', label: 'Running', items: running, tone: 'active' as const },
+      { key: 'idle', label: 'Idle', items: idle, tone: 'quiet' as const },
+      { key: 'archived', label: 'Archived', items: archived, tone: 'quiet' as const },
+    ].filter((g) => g.items.length > 0);
+  }, [snapshot.workers, query, waitingTaskSet]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <div
+      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
+      onClick={() => setMenuId(null)}
+    >
       <div className="ws-toolbar">
         <div className="ws-search-box">
           <IconSearch />
@@ -96,68 +105,70 @@ export function AgentsTab({
             placeholder="Search agents..."
           />
         </div>
-        <select
-          className="ws-select"
-          style={{ width: 'auto', height: 28, padding: '0 7px', fontSize: 11.5 }}
-          value={filter}
-          onChange={(e) => setFilter(e.target.value as typeof filter)}
-        >
-          <option value="all">All</option>
-          <option value="waiting">Waiting</option>
-          <option value="running">Running</option>
-          <option value="idle">Idle</option>
-        </select>
       </div>
 
-      {snapshot.workers.length === 0 ? (
-        <div className="ws-empty">
-          <p style={{ margin: '0 0 6px', fontWeight: 500 }}>No agents yet</p>
-          <p style={{ margin: 0 }}>
-            Double-click any spawned worker to open its full session thread right in this sidebar.
-          </p>
-        </div>
+      {groups.length === 0 ? (
+        <div className="ws-empty">No agents</div>
       ) : (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
           {groups.map((group) => {
             const isCollapsed = Boolean(collapsed[group.key]);
             return (
-              <div key={group.key} style={{ marginBottom: 4 }}>
+              <div key={group.key}>
                 <button
-                  className="ws-group-header"
+                  className="ws-hairline-head"
                   onClick={() => setCollapsed((p) => ({ ...p, [group.key]: !p[group.key] }))}
                 >
-                  <span style={{ opacity: 0.7 }}>
-                    <IconChevronDown />
-                  </span>
                   <span>{group.label}</span>
-                  <span className="ws-group-count">{group.items.length}</span>
+                  <IconChevronDown collapsed={isCollapsed} />
+                  <span className="ws-hairline-rule" />
+                  <span className="ws-hairline-count">{group.items.length}</span>
                 </button>
 
                 {!isCollapsed &&
                   group.items.map((w) => {
                     const prs = taskPrMap.get(w.taskId) || [];
-                    const dotClass = group.highlight ? 'waiting' : w.status;
+                    const cubeDot =
+                      group.key === 'waiting'
+                        ? 'waiting'
+                        : w.status === 'running'
+                          ? 'running'
+                          : w.status === 'failed'
+                            ? 'failed'
+                            : null;
+                    const showSubtitle = group.tone === 'active' && Boolean(w.latestActivity);
+
                     return (
                       <div
                         key={w.workerId}
-                        className={`ws-agent-row ${group.highlight ? 'waiting' : ''}`}
+                        className={`ws-agent-row ${group.key === 'waiting' ? 'active-tone' : ''}`}
                         onDoubleClick={() => onOpenSession(w)}
-                        onClick={() => setMenuId(null)}
-                        title={`${w.title} · ${w.provider} (${w.model}) — Double-click to open session`}
                       >
-                        <span className={`ws-dot ${dotClass}`} />
-                        <div className="ws-agent-main">
-                          <span className="ws-agent-title">{w.title}</span>
-                          {prs.length > 0 && (
-                            <span className="ws-agent-pr">
-                              <IconPr state="MERGED" />
-                              {prs[0]}
-                              {prs.length > 1 ? ` +${prs.length - 1}` : ''}
-                            </span>
+                        <div style={{ marginTop: 1 }}>
+                          <IconAmpCube provider={w.provider} statusDot={cubeDot} size={18} />
+                        </div>
+
+                        <div className="ws-agent-body">
+                          <div className="ws-agent-line1">
+                            <span className="ws-agent-title">{w.title}</span>
+                            {prs.length > 0 && (
+                              <span className="ws-agent-pr">
+                                <IconPr state="MERGED" />
+                                {prs[0]}
+                                {prs.length > 1 ? ` +${prs.length - 1}` : ''}
+                              </span>
+                            )}
+                          </div>
+                          {showSubtitle && (
+                            <div className="ws-agent-sub">{w.latestActivity}</div>
                           )}
                         </div>
-                        <span className="ws-row-date">{relativeTime(w.updatedAt || w.createdAt)}</span>
-                        <div style={{ position: 'relative' }}>
+
+                        <span className="ws-row-date" style={{ marginTop: 2 }}>
+                          {relativeTime(w.updatedAt || w.createdAt)}
+                        </span>
+
+                        <div style={{ position: 'relative', marginTop: -2 }}>
                           <button
                             className="ws-icon-btn"
                             style={{ width: 22, height: 22, fontSize: 13 }}
@@ -165,17 +176,19 @@ export function AgentsTab({
                               e.stopPropagation();
                               setMenuId((cur) => (cur === w.workerId ? null : w.workerId));
                             }}
-                            title="Actions"
                           >
                             ···
                           </button>
                           {menuId === w.workerId && (
-                            <div className="ws-popover" style={{ width: 176, top: 24 }}>
+                            <div
+                              className="ws-popover"
+                              style={{ width: 168, top: 24 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <button
                                 className="ws-popover-item"
                                 style={{ padding: '6px 8px' }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
+                                onClick={() => {
                                   setMenuId(null);
                                   onOpenSession(w);
                                 }}
@@ -186,13 +199,12 @@ export function AgentsTab({
                                 <button
                                   className="ws-popover-item"
                                   style={{ padding: '6px 8px', color: 'var(--danger)' }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
+                                  onClick={() => {
                                     setMenuId(null);
                                     onInterrupt(w.workerId);
                                   }}
                                 >
-                                  <span className="ws-popover-title">Stop worker</span>
+                                  <span className="ws-popover-title">Stop</span>
                                 </button>
                               )}
                               {(w.status === 'completed' || w.status === 'failed') &&
@@ -200,15 +212,26 @@ export function AgentsTab({
                                   <button
                                     className="ws-popover-item"
                                     style={{ padding: '6px 8px' }}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
+                                    onClick={() => {
                                       setMenuId(null);
                                       onNotifyOrchestrator(w);
                                     }}
                                   >
-                                    <span className="ws-popover-title">Send to Orchestrator</span>
+                                    <span className="ws-popover-title">Report to Orchestrator</span>
                                   </button>
                                 )}
+                              <button
+                                className="ws-popover-item"
+                                style={{ padding: '6px 8px' }}
+                                onClick={() => {
+                                  setMenuId(null);
+                                  onArchiveWorker(w.workerId, !w.archived);
+                                }}
+                              >
+                                <span className="ws-popover-title">
+                                  {w.archived ? 'Unarchive' : 'Archive'}
+                                </span>
+                              </button>
                             </div>
                           )}
                         </div>
@@ -218,9 +241,6 @@ export function AgentsTab({
               </div>
             );
           })}
-          <div style={{ padding: '8px 14px', fontSize: 11, color: 'var(--text-tertiary)' }}>
-            Tip: double-click any agent row to open its structured session view.
-          </div>
         </div>
       )}
     </div>

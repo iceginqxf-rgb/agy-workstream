@@ -163,6 +163,8 @@ export interface WorkerRunMeta {
   exitCode?: number | null;
   handoffPath?: string | null;
   orchestratorNotified: boolean;
+  archived?: boolean;
+  directUserTurn?: boolean;
   nativeSubagentBrief?: string | null;
   createdAt: string;
   updatedAt: string;

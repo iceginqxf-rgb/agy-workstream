@@ -1,7 +1,16 @@
 import React from 'react';
-import type { TaskStatus } from '../types';
+import type { TaskStatus, WorkerProvider } from '../types';
 
-const p = { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
+const p = {
+  width: 14,
+  height: 14,
+  viewBox: '0 0 16 16',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.45,
+  strokeLinecap: 'round' as const,
+  strokeLinejoin: 'round' as const,
+};
 
 export function IconTasks() {
   return (
@@ -23,7 +32,13 @@ export function IconAgents() {
 
 export function IconPr({ state }: { state?: 'OPEN' | 'MERGED' | 'CLOSED' }) {
   const color =
-    state === 'MERGED' ? 'var(--pr-merged)' : state === 'CLOSED' ? 'var(--danger)' : state === 'OPEN' ? 'var(--success)' : 'currentColor';
+    state === 'MERGED'
+      ? 'var(--pr-merged)'
+      : state === 'CLOSED'
+        ? 'var(--danger)'
+        : state === 'OPEN'
+          ? 'var(--status-review)'
+          : 'currentColor';
   if (state === 'MERGED') {
     return (
       <svg {...p} style={{ color, flexShrink: 0 }}>
@@ -57,7 +72,7 @@ export function IconIssue() {
   return (
     <svg {...p} style={{ flexShrink: 0 }}>
       <circle cx="8" cy="8" r="5.5" />
-      <circle cx="8" cy="8" r="1" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none" />
     </svg>
   );
 }
@@ -80,7 +95,7 @@ export function IconClose() {
 
 export function IconSearch() {
   return (
-    <svg {...p} width={13} height={13} style={{ flexShrink: 0, opacity: 0.6 }}>
+    <svg {...p} width={13} height={13} style={{ flexShrink: 0, opacity: 0.55 }}>
       <circle cx="7" cy="7" r="4.2" />
       <path d="M10.2 10.2L13 13" />
     </svg>
@@ -112,9 +127,18 @@ export function IconChevron({ open }: { open: boolean }) {
   );
 }
 
-export function IconChevronDown() {
+export function IconChevronDown({ collapsed }: { collapsed?: boolean }) {
   return (
-    <svg {...p} width={12} height={12} style={{ flexShrink: 0 }}>
+    <svg
+      {...p}
+      width={11}
+      height={11}
+      style={{
+        transform: collapsed ? 'rotate(-90deg)' : 'rotate(0deg)',
+        transition: 'transform 0.14s ease',
+        flexShrink: 0,
+      }}
+    >
       <path d="M4 6l4 4 4-4" />
     </svg>
   );
@@ -163,50 +187,178 @@ export function IconRefresh({ spin }: { spin?: boolean }) {
   );
 }
 
-export function IconStatus({ status, waiting }: { status: TaskStatus; waiting?: boolean }) {
+/**
+ * Exact Rail StatusIcon geometry & palette (ported from /Users/g1n/dev/rail).
+ */
+export function IconStatus({
+  status,
+  waiting,
+  size = 14,
+}: {
+  status: TaskStatus | 'backlog';
+  waiting?: boolean;
+  size?: number;
+}) {
   if (waiting) {
     return (
-      <svg {...p} width={14} height={14} style={{ color: 'var(--warning)', flexShrink: 0 }}>
-        <circle cx="8" cy="8" r="5.5" />
-        <circle cx="8" cy="8" r="2.2" fill="var(--warning)" stroke="none" />
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle cx="7" cy="7" r="5.5" stroke="var(--warning)" strokeWidth="1.45" />
+        <circle cx="7" cy="7" r="2.4" fill="var(--warning)" />
       </svg>
     );
   }
   if (status === 'done') {
     return (
-      <svg {...p} width={14} height={14} style={{ color: 'var(--pr-merged)', flexShrink: 0 }}>
-        <circle cx="8" cy="8" r="5.5" />
-        <path d="M5.6 8.1l1.7 1.7 3.3-3.4" />
-      </svg>
-    );
-  }
-  if (status === 'in_review') {
-    return (
-      <svg {...p} width={14} height={14} style={{ color: 'var(--warning)', flexShrink: 0 }}>
-        <circle cx="8" cy="8" r="5.5" />
-        <path d="M8 4.8v3.4l2 1.2" />
-      </svg>
-    );
-  }
-  if (status === 'in_progress') {
-    return (
-      <svg {...p} width={14} height={14} style={{ color: 'var(--accent)', flexShrink: 0 }}>
-        <circle cx="8" cy="8" r="5.5" />
-        <path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5H8V2.5z" fill="var(--accent)" stroke="none" />
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle cx="7" cy="7" r="6" fill="var(--status-done)" />
+        <path
+          d="M4.35 7.25L6.1 9L9.7 5.2"
+          stroke="var(--status-cutout)"
+          strokeWidth="1.55"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
       </svg>
     );
   }
   if (status === 'canceled') {
     return (
-      <svg {...p} width={14} height={14} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}>
-        <circle cx="8" cy="8" r="5.5" />
-        <path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" />
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle cx="7" cy="7" r="6" fill="var(--status-canceled)" />
+        <path
+          d="M4.85 4.85L9.15 9.15M9.15 4.85L4.85 9.15"
+          stroke="var(--status-cutout)"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (status === 'in_progress') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle cx="7" cy="7" r="5.5" stroke="var(--status-progress)" strokeWidth="1.45" />
+        <path d="M7 3.8A3.2 3.2 0 0 1 7 10.2V3.8Z" fill="var(--status-progress)" />
+      </svg>
+    );
+  }
+  if (status === 'in_review') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle cx="7" cy="7" r="5.5" stroke="var(--status-review)" strokeWidth="1.45" />
+        <path d="M7 3.8A3.2 3.2 0 1 1 3.8 7H7V3.8Z" fill="var(--status-review)" />
+      </svg>
+    );
+  }
+  if (status === 'backlog') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <circle
+          cx="7"
+          cy="7"
+          r="5.5"
+          stroke="var(--status-backlog)"
+          strokeWidth="1.45"
+          strokeDasharray="1.4 2.056"
+        />
       </svg>
     );
   }
   return (
-    <svg {...p} width={14} height={14} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}>
-      <circle cx="8" cy="8" r="5.5" strokeDasharray="2.2 2" />
+    <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+      <circle cx="7" cy="7" r="5.5" stroke="var(--status-todo)" strokeWidth="1.45" />
     </svg>
+  );
+}
+
+/**
+ * Exact Rail PriorityBadge geometry & palette.
+ */
+export function IconPriorityBars({
+  priority,
+}: {
+  priority?: 'Urgent' | 'High' | 'Medium' | 'Low' | null;
+}) {
+  if (!priority) {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0, opacity: 0.32 }}>
+        <rect x="1.3" y="6.3" width="2.4" height="1.4" rx="0.5" fill="var(--priority-active)" />
+        <rect x="5.8" y="6.3" width="2.4" height="1.4" rx="0.5" fill="var(--priority-active)" />
+        <rect x="10.3" y="6.3" width="2.4" height="1.4" rx="0.5" fill="var(--priority-active)" />
+      </svg>
+    );
+  }
+  if (priority === 'Urgent') {
+    return (
+      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+        <rect x="1" y="1" width="12" height="12" rx="3" fill="var(--priority-active)" />
+        <rect x="6.35" y="3.5" width="1.3" height="4.4" rx="0.65" fill="var(--status-cutout)" />
+        <circle cx="7" cy="9.8" r="0.8" fill="var(--status-cutout)" />
+      </svg>
+    );
+  }
+  const bars = priority === 'High' ? 3 : priority === 'Medium' ? 2 : 1;
+  return (
+    <svg width="13" height="13" viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
+      <rect x="1.5" y="7.6" width="2.3" height="4.2" rx="0.65" fill={bars >= 1 ? 'var(--priority-active)' : 'var(--priority-inactive)'} />
+      <rect x="5.75" y="5.0" width="2.3" height="6.8" rx="0.65" fill={bars >= 2 ? 'var(--priority-active)' : 'var(--priority-inactive)'} />
+      <rect x="10" y="2.4" width="2.3" height="9.4" rx="0.65" fill={bars >= 3 ? 'var(--priority-active)' : 'var(--priority-inactive)'} />
+    </svg>
+  );
+}
+
+const PROVIDER_CUBE_COLORS: Record<WorkerProvider, string> = {
+  droid: '#b83b3b',
+  codex: '#0f766e',
+  pi: '#a16207',
+  claude: '#9333ea',
+  antigravity: '#3e63dd',
+};
+
+/**
+ * Amp-inspired isometric geometric wireframe cube badge with corner status dot.
+ */
+export function IconAmpCube({
+  provider,
+  statusDot,
+  size = 18,
+}: {
+  provider: WorkerProvider;
+  statusDot?: 'running' | 'waiting' | 'failed' | null;
+  size?: number;
+}) {
+  const color = PROVIDER_CUBE_COLORS[provider] || '#5c6270';
+  return (
+    <span className="ws-cube-wrap" style={{ width: size, height: size }}>
+      <svg width={size} height={size} viewBox="0 0 20 20" fill="none">
+        <path
+          d="M10 2.3L16.7 6.1V13.9L10 17.7L3.3 13.9V6.1L10 2.3Z"
+          stroke={color}
+          strokeWidth="1.25"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M10 10L16.7 6.1M10 10L3.3 6.1M10 10V17.7"
+          stroke={color}
+          strokeWidth="1.1"
+          strokeOpacity="0.55"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M10 2.3V10M16.7 13.9L10 10L3.3 13.9"
+          stroke={color}
+          strokeWidth="0.95"
+          strokeOpacity="0.35"
+          strokeLinejoin="round"
+        />
+      </svg>
+      {statusDot === 'running' && (
+        <span className="ws-corner-dot running">
+          <span className="ws-ping" />
+        </span>
+      )}
+      {statusDot === 'waiting' && <span className="ws-corner-dot waiting" />}
+      {statusDot === 'failed' && <span className="ws-corner-dot failed" />}
+    </span>
   );
 }

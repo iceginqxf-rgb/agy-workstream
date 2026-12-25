@@ -780,9 +780,30 @@ server.registerTool(
     const worker = await activeRunner.resumeWorker(workerId, message, {
       model,
       reasoningEffort,
+      directUserTurn: true,
       onStatusChange: onWorkerUpdate,
     });
     return jsonResult(`Resumed ${workerId}.`, { worker });
+  }
+);
+
+server.registerTool(
+  'app_archive_worker',
+  {
+    title: 'Archive or Unarchive Worker',
+    description: 'Toggle the archived flag on a worker from the sidebar Agents roster.',
+    inputSchema: {
+      workerId: z.string().min(1),
+      archived: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workerId, archived }) => {
+    const meta = activeStore.readWorkerMeta(workerId);
+    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    meta.archived = archived;
+    activeStore.saveWorkerMeta(meta);
+    return jsonResult(`${archived ? 'Archived' : 'Unarchived'} ${workerId}.`, { worker: meta });
   }
 );
 

@@ -205,10 +205,16 @@ export function AgentSessionTab({
           }
 
           if (entry.type === 'assistant_message') {
+            const cleaned = entry.text
+              .split('\n')
+              .filter((ln) => !/^\s*Handoff written to\s+`?\/.*handoffs\/.*\.json`?\.?\s*$/i.test(ln))
+              .join('\n')
+              .trim();
+            if (!cleaned) return null;
             return (
               <div key={idx} style={{ margin: '8px 0' }}>
                 <MarkdownView
-                  text={entry.text}
+                  text={cleaned}
                   onTaskClick={onJumpToTask}
                   onLinkClick={onOpenExternal}
                 />

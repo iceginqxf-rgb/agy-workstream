@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import {
-  IconAgents,
+  IconAmpCube,
   IconChevronDown,
   IconFile,
   IconFilter,
   IconIssue,
   IconPr,
+  IconPriorityBars,
   IconSearch,
   IconStatus,
 } from './Icons';
@@ -26,7 +27,7 @@ const GROUPS: Array<{
   waiting?: boolean;
   match: (t: TaskRecord, waiting: Set<string>) => boolean;
 }> = [
-  { key: 'waiting', label: 'Waiting on you', statusIcon: 'in_review', waiting: true, match: (t, w) => w.has(t.id) },
+  { key: 'waiting', label: 'Waiting', statusIcon: 'in_review', waiting: true, match: (t, w) => w.has(t.id) },
   { key: 'in_review', label: 'In Review', statusIcon: 'in_review', match: (t, w) => t.status === 'in_review' && !w.has(t.id) },
   { key: 'in_progress', label: 'In Progress', statusIcon: 'in_progress', match: (t, w) => t.status === 'in_progress' && !w.has(t.id) },
   { key: 'todo', label: 'Todo', statusIcon: 'todo', match: (t, w) => t.status === 'todo' && !w.has(t.id) },
@@ -41,6 +42,14 @@ const BOARD_COLS: Array<{ status: TaskStatus; label: string }> = [
   { status: 'done', label: 'Done' },
 ];
 
+const ALL_STATUSES: Array<{ status: TaskStatus; label: string }> = [
+  { status: 'todo', label: 'Todo' },
+  { status: 'in_progress', label: 'In Progress' },
+  { status: 'in_review', label: 'In Review' },
+  { status: 'done', label: 'Done' },
+  { status: 'canceled', label: 'Canceled' },
+];
+
 function formatShortDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -49,7 +58,7 @@ function formatShortDate(iso: string): string {
 
 function extractPrNumber(url: string): string {
   const m = /\/pull\/(\d+)/.exec(url);
-  return m ? `PR #${m[1]}` : 'PR';
+  return m ? `#${m[1]}` : 'PR';
 }
 
 export function TasksTab({
@@ -65,8 +74,17 @@ export function TasksTab({
   const [showFilter, setShowFilter] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
 
   const waitingSet = useMemo(() => new Set(snapshot.waitingTaskIds), [snapshot.waitingTaskIds]);
+  const taskById = useMemo(() => {
+    const map = new Map<string, TaskRecord>();
+    for (const t of snapshot.tasks) map.set(t.id, t);
+    return map;
+  }, [snapshot.tasks]);
+
   const workersByTask = useMemo(() => {
     const map = new Map<string, WorkerRunMeta[]>();
     for (const w of snapshot.workers) {
@@ -90,13 +108,29 @@ export function TasksTab({
     });
   }, [snapshot.tasks, query, statusFilter]);
 
-  const toggleExpand = (taskId: string) => {
-    setExpanded((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
-  };
-
-  const toggleGroup = (key: string) => {
-    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
+  const renderStatusPopover = (task: TaskRecord) => (
+    <div
+      className="ws-popover"
+      style={{ left: 0, right: 'auto', top: 22, width: 154 }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {ALL_STATUSES.map((opt) => (
+        <button
+          key={opt.status}
+          className="ws-popover-item"
+          style={{ padding: '5px 7px' }}
+          onClick={() => {
+            onUpdateTaskStatus(task.id, opt.status);
+            setPickerTaskId(null);
+          }}
+        >
+          <IconStatus status={opt.status} size={13} />
+          <span className="ws-popover-title" style={{ flex: 1 }}>{opt.label}</span>
+          {task.status === opt.status && <span className="ws-popover-open">✓</span>}
+        </button>
+      ))}
+    </div>
+  );
 
   const renderEntityTree = (task: TaskRecord) => {
     const taskWorkers = workersByTask.get(task.id) || [];
@@ -117,7 +151,6 @@ export function TasksTab({
               key={d.document.path}
               className="ws-entity-item"
               onClick={() => onOpenFile(absPath)}
-              title={`Open ${d.document.path}`}
             >
               <IconFile />
               <span className="ws-entity-label">{d.document.label || d.document.path}</span>
@@ -129,7 +162,6 @@ export function TasksTab({
           <button
             className="ws-entity-item"
             onClick={() => onOpenExternal(task.githubIssue!.url)}
-            title="Open GitHub Issue (Rail synced)"
           >
             <IconIssue />
             <span className="ws-entity-label">Issue #{task.githubIssue.number}</span>
@@ -141,10 +173,9 @@ export function TasksTab({
             key={p.pr_url}
             className="ws-entity-item"
             onClick={() => onOpenExternal(p.pr_url)}
-            title="Open Pull Request"
           >
             <IconPr state="OPEN" />
-            <span className="ws-entity-label">{extractPrNumber(p.pr_url)}</span>
+            <span className="ws-entity-label">PR {extractPrNumber(p.pr_url)}</span>
           </button>
         ))}
 
@@ -153,11 +184,21 @@ export function TasksTab({
             key={w.workerId}
             className="ws-entity-item"
             onClick={() => onOpenAgentSession(w)}
-            title="Open Agent session tab"
           >
-            <IconAgents />
+            <IconAmpCube
+              provider={w.provider}
+              statusDot={
+                w.status === 'running'
+                  ? 'running'
+                  : w.status === 'waiting'
+                    ? 'waiting'
+                    : w.status === 'failed'
+                      ? 'failed'
+                      : null
+              }
+              size={14}
+            />
             <span className="ws-entity-label">{w.title}</span>
-            <span className={`ws-dot ${w.status}`} />
           </button>
         ))}
 
@@ -165,9 +206,9 @@ export function TasksTab({
           <button
             key={st.id}
             className="ws-entity-item"
-            onClick={() => toggleExpand(st.id)}
+            onClick={() => setExpanded((p) => ({ ...p, [st.id]: !p[st.id] }))}
           >
-            <IconStatus status={st.status} waiting={waitingSet.has(st.id)} />
+            <IconStatus status={st.status} waiting={waitingSet.has(st.id)} size={13} />
             <span className="ws-entity-label">
               {st.id} {st.title}
             </span>
@@ -178,18 +219,28 @@ export function TasksTab({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <div
+      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
+      onClick={() => setPickerTaskId(null)}
+    >
       <div className="ws-toolbar">
         <div style={{ position: 'relative' }}>
           <button
             className={`ws-filter-btn ${statusFilter !== 'all' ? 'active' : ''}`}
-            onClick={() => setShowFilter((s) => !s)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowFilter((s) => !s);
+            }}
           >
             <IconFilter />
             Filter
           </button>
           {showFilter && (
-            <div className="ws-popover" style={{ left: 0, right: 'auto', width: 170 }}>
+            <div
+              className="ws-popover"
+              style={{ left: 0, right: 'auto', width: 158 }}
+              onClick={(e) => e.stopPropagation()}
+            >
               {['all', 'todo', 'in_progress', 'in_review', 'done', 'canceled'].map((st) => (
                 <button
                   key={st}
@@ -203,7 +254,7 @@ export function TasksTab({
                   <span className="ws-popover-title" style={{ flex: 1 }}>
                     {st === 'all' ? 'All statuses' : st.replace('_', ' ')}
                   </span>
-                  {statusFilter === st && <span className="ws-popover-open">ON</span>}
+                  {statusFilter === st && <span className="ws-popover-open">✓</span>}
                 </button>
               ))}
             </div>
@@ -230,12 +281,7 @@ export function TasksTab({
       </div>
 
       {filteredTasks.length === 0 ? (
-        <div className="ws-empty">
-          <p style={{ margin: '0 0 6px', fontWeight: 500 }}>No matching tasks</p>
-          <p style={{ margin: 0 }}>
-            Ask the Orchestrator in the main chat to decompose your goal with <code className="ws-mono">/workstream</code>.
-          </p>
-        </div>
+        <div className="ws-empty">No tasks</div>
       ) : view === 'list' ? (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
           {GROUPS.map((group) => {
@@ -244,34 +290,71 @@ export function TasksTab({
             const collapsed = Boolean(collapsedGroups[group.key]);
             return (
               <div key={group.key} style={{ marginBottom: 4 }}>
-                <button className="ws-group-header" onClick={() => toggleGroup(group.key)}>
-                  <IconStatus status={group.statusIcon} waiting={group.waiting} />
+                <button
+                  className="ws-rail-group"
+                  onClick={() => setCollapsedGroups((p) => ({ ...p, [group.key]: !p[group.key] }))}
+                >
+                  <IconStatus status={group.statusIcon} waiting={group.waiting} size={13} />
                   <span>{group.label}</span>
-                  <span className="ws-group-count">{items.length}</span>
-                  <span style={{ marginLeft: 'auto', opacity: 0.6 }}>
-                    <IconChevronDown />
+                  <span className="ws-rail-group-count">{items.length}</span>
+                  <span style={{ marginLeft: 'auto', opacity: 0.55 }}>
+                    <IconChevronDown collapsed={collapsed} />
                   </span>
                 </button>
+
                 {!collapsed &&
                   items.map((task) => {
                     const isOpen = Boolean(expanded[task.id]);
                     const taskWorkers = workersByTask.get(task.id) || [];
-                    const entityCount =
-                      task.links.length +
-                      (task.githubIssue ? 1 : 0) +
-                      taskWorkers.length;
+                    const latestWorker = taskWorkers[0];
+                    const isClosed = task.status === 'done' || task.status === 'canceled';
                     return (
                       <div key={task.id}>
                         <div
                           className={`ws-task-row ${isOpen ? 'expanded' : ''}`}
-                          onClick={() => toggleExpand(task.id)}
-                          title={`${task.id}: ${task.title}`}
+                          onClick={() => setExpanded((p) => ({ ...p, [task.id]: !p[task.id] }))}
                         >
-                          <IconStatus status={task.status} waiting={waitingSet.has(task.id)} />
+                          <IconPriorityBars priority={task.priority} />
                           <span className="ws-task-id">{task.id}</span>
-                          <span className="ws-task-title">{task.title}</span>
-                          {entityCount > 0 && (
-                            <span className="ws-pill-mini">+{entityCount}</span>
+                          <div style={{ position: 'relative', display: 'inline-flex' }}>
+                            <button
+                              className="ws-status-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPickerTaskId((cur) => (cur === task.id ? null : task.id));
+                              }}
+                            >
+                              <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
+                            </button>
+                            {pickerTaskId === task.id && renderStatusPopover(task)}
+                          </div>
+                          <span className={`ws-task-title ${isClosed ? 'closed' : ''}`}>
+                            {task.title}
+                          </span>
+                          {latestWorker && (
+                            <button
+                              className="ws-agent-pill-mini"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenAgentSession(latestWorker);
+                              }}
+                            >
+                              <IconAmpCube
+                                provider={latestWorker.provider}
+                                statusDot={
+                                  latestWorker.status === 'running'
+                                    ? 'running'
+                                    : latestWorker.status === 'waiting'
+                                      ? 'waiting'
+                                      : null
+                                }
+                                size={13}
+                              />
+                              <span>{latestWorker.provider}</span>
+                            </button>
+                          )}
+                          {task.githubIssue && (
+                            <span className="ws-row-date">#{task.githubIssue.number}</span>
                           )}
                           <span className="ws-row-date">{formatShortDate(task.updatedAt)}</span>
                         </div>
@@ -287,61 +370,132 @@ export function TasksTab({
         <div className="ws-board">
           {BOARD_COLS.map((col) => {
             const items = filteredTasks.filter((t) => t.status === col.status);
+            const isDragOver = dragOverCol === col.status;
             return (
-              <div key={col.status} className="ws-board-col">
+              <div
+                key={col.status}
+                className={`ws-board-col ${isDragOver ? 'drag-over' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragOverCol !== col.status) setDragOverCol(col.status);
+                }}
+                onDragLeave={() => {
+                  if (dragOverCol === col.status) setDragOverCol(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const taskId = e.dataTransfer.getData('text/plain');
+                  setDragOverCol(null);
+                  setDraggingId(null);
+                  if (taskId && taskById.get(taskId)?.status !== col.status) {
+                    onUpdateTaskStatus(taskId, col.status);
+                  }
+                }}
+              >
                 <div className="ws-board-col-head">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <IconStatus status={col.status} />
-                    {col.label}
-                  </span>
-                  <span className="ws-group-count">{items.length}</span>
+                  <IconStatus status={col.status} size={14} />
+                  <span>{col.label}</span>
+                  <span className="ws-rail-group-count">{items.length}</span>
                 </div>
-                {items.map((task) => {
-                  const latestWorker = (workersByTask.get(task.id) || [])[0];
-                  return (
-                    <div key={task.id} className="ws-board-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                        <span className="ws-task-id">{task.id}</span>
-                        {task.githubIssue && (
-                          <button
-                            className="ws-chip"
-                            onClick={() => onOpenExternal(task.githubIssue!.url)}
-                          >
-                            #{task.githubIssue.number}
-                          </button>
+
+                <div className="ws-board-col-list">
+                  {items.map((task) => {
+                    const parent = task.parentTaskId ? taskById.get(task.parentTaskId) : undefined;
+                    const latestWorker = (workersByTask.get(task.id) || [])[0];
+                    const prLink = task.links.find((l): l is { pr_url: string } => 'pr_url' in l);
+                    return (
+                      <div
+                        key={task.id}
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggingId(task.id);
+                          e.dataTransfer.setData('text/plain', task.id);
+                        }}
+                        onDragEnd={() => {
+                          setDraggingId(null);
+                          setDragOverCol(null);
+                        }}
+                        className={`ws-board-card ${draggingId === task.id ? 'dragging' : ''}`}
+                        onClick={() => {
+                          if (latestWorker) onOpenAgentSession(latestWorker);
+                        }}
+                      >
+                        {parent && (
+                          <div className="ws-board-breadcrumb">
+                            {parent.id} › {parent.title}
+                          </div>
                         )}
-                      </div>
-                      <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 6 }}>
-                        {task.title}
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
-                        {latestWorker ? (
-                          <button
-                            className="ws-chip"
-                            onClick={() => onOpenAgentSession(latestWorker)}
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
+                          <div style={{ position: 'relative', marginTop: 1.5 }}>
+                            <button
+                              className="ws-status-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPickerTaskId((cur) => (cur === task.id ? null : task.id));
+                              }}
+                            >
+                              <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
+                            </button>
+                            {pickerTaskId === task.id && renderStatusPopover(task)}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 500,
+                              lineHeight: 1.38,
+                              color: 'var(--text-primary)',
+                              flex: 1,
+                              minWidth: 0,
+                            }}
                           >
-                            <span className={`ws-dot ${latestWorker.status}`} />
-                            {latestWorker.provider}
-                          </button>
-                        ) : (
-                          <span />
-                        )}
-                        <select
-                          className="ws-select"
-                          style={{ width: 'auto', padding: '2px 5px', fontSize: 10.5 }}
-                          value={task.status}
-                          onChange={(e) => onUpdateTaskStatus(task.id, e.target.value as TaskStatus)}
-                        >
-                          <option value="todo">Todo</option>
-                          <option value="in_progress">In Progress</option>
-                          <option value="in_review">In Review</option>
-                          <option value="done">Done</option>
-                          <option value="canceled">Canceled</option>
-                        </select>
+                            {task.title}
+                          </div>
+                        </div>
+
+                        <div className="ws-board-card-chips">
+                          <IconPriorityBars priority={task.priority} />
+                          <span className="ws-task-id">
+                            {task.githubIssue ? `#${task.githubIssue.number}` : task.id}
+                          </span>
+                          {latestWorker && (
+                            <button
+                              className="ws-agent-pill-mini"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenAgentSession(latestWorker);
+                              }}
+                            >
+                              <IconAmpCube
+                                provider={latestWorker.provider}
+                                statusDot={
+                                  latestWorker.status === 'running'
+                                    ? 'running'
+                                    : latestWorker.status === 'waiting'
+                                      ? 'waiting'
+                                      : null
+                                }
+                                size={12}
+                              />
+                              <span>{latestWorker.provider}</span>
+                            </button>
+                          )}
+                          {prLink && (
+                            <button
+                              className="ws-agent-pill-mini"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenExternal(prLink.pr_url);
+                              }}
+                            >
+                              <IconPr state="OPEN" />
+                              <span>{extractPrNumber(prLink.pr_url)}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             );
           })}
