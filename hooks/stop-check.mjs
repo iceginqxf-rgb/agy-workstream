@@ -56,26 +56,27 @@ function findWorkstreamDir(conversationId, workspacePaths = []) {
   return null;
 }
 
-function listUnackedWorkers(workstreamDir) {
+function inspectWorkers(workstreamDir) {
   const runsDir = path.join(workstreamDir, 'runs');
-  if (!fs.existsSync(runsDir)) return [];
-  const pending = [];
+  const result = { runningCount: 0, unackedCompleted: [], unackedFailed: [] };
+  if (!fs.existsSync(runsDir)) return result;
   for (const entry of fs.readdirSync(runsDir)) {
     const metaPath = path.join(runsDir, entry, 'meta.json');
     if (!fs.existsSync(metaPath)) continue;
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-      if (
-        (meta.status === 'completed' || meta.status === 'failed') &&
-        !meta.orchestratorNotified
-      ) {
-        pending.push(meta);
+      if (meta.status === 'running') {
+        result.runningCount += 1;
+      } else if (meta.status === 'failed' && !meta.orchestratorNotified) {
+        result.unackedFailed.push(meta);
+      } else if (meta.status === 'completed' && !meta.orchestratorNotified) {
+        result.unackedCompleted.push(meta);
       }
     } catch {
       // Ignore
     }
   }
-  return pending;
+  return result;
 }
 
 async function main() {
@@ -101,12 +102,23 @@ async function main() {
       process.stdout.write('{}');
       return;
     }
-    const unacked = listUnackedWorkers(wsDir);
-    if (unacked.length > 0) {
-      const summary = unacked
-        .slice(0, 5)
-        .map((w) => `${w.workerId} (${w.taskId}: ${w.status}${w.failureReason ? `/${w.failureReason}` : ''})`)
-        .join(', ');
+    const { runningCount, unackedCompleted, unackedFailed } = inspectWorkers(wsDir);
+    const formatWorker = (w) =>
+      `${w.workerId} (${w.taskId}: ${w.status}${w.failureReason ? `/${w.failureReason}` : ''})`;
+    if (unackedFailed.length > 0) {
+      const summary = unackedFailed.slice(0, 5).map(formatWorker).join(', ');
+      process.stdout.write(JSON.stringify({
+        decision: 'continue',
+        reason: `Fail-Fast! Unreviewed worker failure(s): ${summary}. Inspect the failure handoff/logs, decide whether to retry or escalate, update task statuses and ledger/progress.json, and post a concise update if the user needs to know.`,
+      }));
+      return;
+    }
+    if (runningCount > 0) {
+      process.stdout.write('{}');
+      return;
+    }
+    if (unackedCompleted.length > 0) {
+      const summary = unackedCompleted.slice(0, 5).map(formatWorker).join(', ');
       process.stdout.write(JSON.stringify({
         decision: 'continue',
         reason: `Unreviewed worker completion(s): ${summary}. Review their handoff/logs, update task statuses and ledger/progress.json, and post a concise update if the user needs to know.`,

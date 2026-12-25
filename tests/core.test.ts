@@ -500,6 +500,92 @@ describe('Lifecycle hooks', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  function activateWorkstream(tmp: string, conversationId: string) {
+    fs.mkdirSync(path.join(tmp, '.workstream'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, '.workstream/state.json'),
+      JSON.stringify({ active: true, orchestratorConversationId: conversationId }),
+      'utf8'
+    );
+  }
+
+  function writeWorkerMeta(
+    tmp: string,
+    workerId: string,
+    status: 'running' | 'completed' | 'failed',
+    orchestratorNotified = false
+  ) {
+    const runDir = path.join(tmp, '.workstream', 'runs', workerId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, 'meta.json'),
+      JSON.stringify({
+        workerId,
+        taskId: 'TASK-1',
+        title: `Worker ${workerId}`,
+        status,
+        failureReason: status === 'failed' ? 'boom' : null,
+        orchestratorNotified,
+        createdAt: '2026-12-25T00:00:00Z',
+        updatedAt: '2026-12-25T00:00:00Z',
+      }),
+      'utf8'
+    );
+  }
+
+  function runStopCheck(tmp: string, conversationId: string): { decision?: string; reason?: string } {
+    const out = execFileSync('node', [path.join(repoRoot, 'hooks/stop-check.mjs')], {
+      input: JSON.stringify({
+        conversationId,
+        workspacePaths: [tmp],
+        continuationActive: false,
+      }),
+      encoding: 'utf8',
+    });
+    return JSON.parse(out) as { decision?: string; reason?: string };
+  }
+
+  it('stop-check allows Stop quietly when a completed worker is still being acked by running siblings', () => {
+    const tmp = makeTempDir('ws-stop-wave-');
+    try {
+      activateWorkstream(tmp, 'conv-orch');
+      writeWorkerMeta(tmp, 'wrk_a', 'completed');
+      writeWorkerMeta(tmp, 'wrk_b', 'running');
+      const result = runStopCheck(tmp, 'conv-orch');
+      assert.equal(result.decision, undefined);
+      assert.equal(Object.keys(result).length, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('stop-check continues fail-fast when an unacked worker failed even while siblings run', () => {
+    const tmp = makeTempDir('ws-stop-fail-');
+    try {
+      activateWorkstream(tmp, 'conv-orch');
+      writeWorkerMeta(tmp, 'wrk_a', 'failed');
+      writeWorkerMeta(tmp, 'wrk_b', 'running');
+      const result = runStopCheck(tmp, 'conv-orch');
+      assert.equal(result.decision, 'continue');
+      assert.ok(result.reason?.includes('wrk_a'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('stop-check continues for unacked completed workers once no workers remain running', () => {
+    const tmp = makeTempDir('ws-stop-done-');
+    try {
+      activateWorkstream(tmp, 'conv-orch');
+      writeWorkerMeta(tmp, 'wrk_a', 'completed');
+      const result = runStopCheck(tmp, 'conv-orch');
+      assert.equal(result.decision, 'continue');
+      assert.ok(result.reason?.includes('wrk_a'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Worker transcript parser', () => {
