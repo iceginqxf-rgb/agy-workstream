@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -496,6 +496,146 @@ describe('Worker transcript parser', () => {
       assert.equal(tr.producedFiles.length, 2);
       assert.equal(tr.metrics.durationMs, 12000);
       assert.equal(tr.metrics.numTurns, 4);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('watch-worker script', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const scriptPath = path.join(repoRoot, 'scripts', 'watch-worker.mjs');
+
+  function writeMeta(workspace: string, workerId: string, meta: Record<string, unknown>) {
+    const runDir = path.join(workspace, '.workstream', 'runs', workerId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+  }
+
+  function runWatcher(
+    workspace: string,
+    workerId: string,
+    extraArgs: string[] = []
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        'node',
+        [scriptPath, workerId, '--workspace', workspace, ...extraArgs],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.stderr.on('data', (d) => (stderr += d.toString()));
+      const killer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`watch-worker timed out; stderr=${stderr}`));
+      }, 15000);
+      child.on('error', (err) => {
+        clearTimeout(killer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(killer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+  }
+
+  it('exits 0 and prints the structured summary when meta flips running -> completed', async () => {
+    const tmp = makeTempDir('ws-watch-');
+    try {
+      const workerId = 'wrk_test01';
+      writeMeta(tmp, workerId, {
+        workerId,
+        taskId: 'TASK-7',
+        title: 'Watcher test',
+        role: 'default',
+        provider: 'codex',
+        model: 'gpt-5-codex',
+        reasoningEffort: 'high',
+        status: 'running',
+        failureReason: null,
+        branchName: `ws/${workerId}`,
+        latestActivity: 'Working...',
+        orchestratorNotified: false,
+        createdAt: '2026-12-25T00:00:00Z',
+        updatedAt: '2026-12-25T00:00:00Z',
+        finishedAt: null,
+      });
+
+      // Flip to completed after ~150ms.
+      setTimeout(() => {
+        writeMeta(tmp, workerId, {
+          workerId,
+          taskId: 'TASK-7',
+          title: 'Watcher test',
+          role: 'default',
+          provider: 'codex',
+          model: 'gpt-5-codex',
+          reasoningEffort: 'high',
+          status: 'completed',
+          failureReason: null,
+          branchName: `ws/${workerId}`,
+          latestActivity: 'Done',
+          orchestratorNotified: false,
+          createdAt: '2026-12-25T00:00:00Z',
+          updatedAt: '2026-12-25T00:00:01Z',
+          finishedAt: '2026-12-25T00:00:01Z',
+        });
+        const handoffsDir = path.join(tmp, '.workstream', 'handoffs');
+        fs.mkdirSync(handoffsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(handoffsDir, `${workerId}.json`),
+          JSON.stringify({
+            workerId,
+            taskId: 'TASK-7',
+            timestamp: '2026-12-25T00:00:01Z',
+            successState: 'success',
+            returnToOrchestrator: true,
+            handoff: {
+              whatWasImplemented: 'Implemented the watcher script and verified exit codes.',
+              whatWasLeftUndone: '',
+              verification: { commandsRun: [] },
+              discoveredIssues: [],
+              salientSummary: 'Watcher exits 0 on completed with full summary.',
+            },
+          }),
+          'utf8'
+        );
+      }, 150);
+
+      const res = await runWatcher(tmp, workerId, ['--interval-ms', '50', '--timeout-sec', '5']);
+      assert.equal(res.code, 0, `expected exit 0, got ${res.code}; stderr=${res.stderr}`);
+      for (const key of [
+        'WORKER_ID=',
+        'TASK_ID=TASK-7',
+        'STATUS=completed',
+        'FAILURE_REASON=n/a',
+        'PROVIDER=codex',
+        'MODEL=gpt-5-codex',
+        'BRANCH=ws/wrk_test01',
+        'SALIENT_SUMMARY=Watcher exits 0 on completed with full summary.',
+        'HANDOFF_PATH=',
+      ]) {
+        assert.ok(res.stdout.includes(key), `stdout missing "${key}"; got:\n${res.stdout}`);
+      }
+      assert.ok(res.stdout.includes(`${workerId}.json`), 'HANDOFF_PATH should point at handoff file');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('exits 1 when meta.json is missing', async () => {
+    const tmp = makeTempDir('ws-watch-missing-');
+    try {
+      const res = await runWatcher(tmp, 'wrk_nope', [
+        '--interval-ms',
+        '50',
+        '--timeout-sec',
+        '2',
+      ]);
+      assert.equal(res.code, 1, `expected exit 1, got ${res.code}; stdout=${res.stdout}`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

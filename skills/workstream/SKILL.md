@@ -26,17 +26,26 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - `spawn_worker` starts the external CLI (`codex` / `droid` / `pi` / `claude`) in a backend-managed isolated git worktree and returns immediately.
    - If the provider is `antigravity`, `spawn_worker` returns a prepared brief — dispatch it immediately with `invoke_subagent` (using `ws-worker` role/instructions).
    - Never ask the user to configure worktree paths, shared folder directories, or handoff schema files; users choose only CLI / model / thinking effort in the sidebar Settings panel.
-4. **Structured Handoff review & Resume-first policy:**
+4. **Watch every external worker via an AGY native background task (mandatory).**
+   - Immediately after `spawn_worker` (and after every `send_worker_message` that resumes an external CLI worker `codex` / `droid` / `pi` / `claude`), launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
+
+     ```bash
+     node scripts/watch-worker.mjs <workerId> --workspace <workspaceRoot>
+     ```
+
+   - `<workspaceRoot>` is the same root passed to `open_workstream`. The watcher polls `.workstream/runs/<workerId>/meta.json` and exits when the worker reaches `completed` / `failed` / `interrupted`, printing a structured summary (`WORKER_ID`, `TASK_ID`, `STATUS`, `FAILURE_REASON`, `PROVIDER`, `MODEL`, `BRANCH`, `SALIENT_SUMMARY`, `HANDOFF_PATH`).
+   - When the background task finishes, review the handoff/logs (`list_workers` / `get_worker_logs`), update task status + ledger, and decide the next step — this replaces the old fake chat-bubble notifications and works even when the sidebar is closed.
+5. **Structured Handoff review & Resume-first policy:**
    - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
    - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
    - Move task status to `in_review` whenever the ball is in the user's court (decision pending, plan approval, PR review/merge). Only mark `done` after acceptance or merge.
-5. **Non-blocking human interaction:**
+6. **Non-blocking human interaction:**
    - Use `queue_ask_user` for decisions you genuinely cannot make yourself (1–4 questions per card, every question MUST include `context`, put the `(Recommended)` option first, never include an `Other` option).
    - Continue unrelated work while questions remain queued. Answers arrive via a message from the sidebar Inbox tab.
    - Use `withdraw_ask_user` for obsolete questions.
    - Use `post_update` to publish concise, thread-scoped updates to the sidebar Threads tab, referencing task IDs in backticks (e.g. `` `TASK-1` ``).
    - Use `request_attention` when asking the user to inspect a `plan.md` or shared document.
    - Keep your main chat reply concise (1–4 sentences) with links to tasks/reports; do not duplicate full sidebar feeds.
-6. **Ledger maintenance:**
+7. **Ledger maintenance:**
    - Update `update_ledger` (`progressEstimate` 0–100, `current`, and milestone `historyEntry` when meaningful decisions/deliverables occur).
