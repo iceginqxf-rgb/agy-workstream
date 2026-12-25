@@ -88,66 +88,89 @@ export function InboxTab({
     return <div className="ws-empty">Inbox clear</div>;
   }
 
-  const renderSet = (set: PendingQuestionSet) => (
-    <div key={set.id} className="ws-card ws-inbox-card">
-      <div className="ws-inbox-card-meta">
-        <span className="ws-badge warn">Waiting on You</span>
-        {set.taskId && <span className="ws-chip">{set.taskId}</span>}
-      </div>
-      {set.questions.map((q, idx) => {
-        const currentPick = selected[set.id]?.[idx] ?? q.options[0];
-        const parsed = q.options.map((opt, i) => parseOption(opt, i));
-        return (
-          <div key={idx} className="ws-inbox-question">
-            <div className="ws-inbox-question-title">
-              <span className="ws-badge">{q.header}</span>
-              {q.question}
+  const renderSet = (set: PendingQuestionSet) => {
+    // Single-line meta: amber dot + mono taskId + separator + first question header.
+    // When a set carries multiple questions, only the first is shown here; each
+    // question renders its own full-width title below.
+    const metaHeader = set.questions[0]?.header;
+    return (
+      <div key={set.id} className="ws-inbox-item">
+        <div className="ws-inbox-meta">
+          <span className="ws-inbox-dot" aria-hidden="true" />
+          {set.taskId && <span className="ws-inbox-task">{set.taskId}</span>}
+          {set.taskId && metaHeader && <span className="ws-inbox-sep">·</span>}
+          {metaHeader && <span className="ws-inbox-meta-label">{metaHeader}</span>}
+        </div>
+        {set.questions.map((q, idx) => {
+          const currentPick = selected[set.id]?.[idx] ?? q.options[0];
+          const parsed = q.options.map((opt, i) => parseOption(opt, i));
+          const hasCustom = !!custom[set.id]?.[idx]?.trim();
+          return (
+            <div key={idx} className="ws-inbox-question">
+              <div className="ws-inbox-question-title">
+                {set.questions.length > 1 && (
+                  <span className="ws-inbox-qheader">{q.header}</span>
+                )}
+                {q.question}
+              </div>
+              {q.context && <div className="ws-inbox-context">{q.context}</div>}
+              <div className="ws-inbox-options" role="radiogroup" aria-label={q.question}>
+                {parsed.map((opt) => {
+                  const isSelected = !hasCustom && currentPick === opt.raw;
+                  return (
+                    <button
+                      key={opt.raw}
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      className={`ws-inbox-option ${isSelected ? 'selected' : ''}`}
+                      onClick={() => {
+                        setCustomText(set.id, idx, '');
+                        pickOption(set.id, idx, opt.raw);
+                      }}
+                    >
+                      <span
+                        className={`ws-inbox-option-dot ${isSelected ? 'selected' : ''}`}
+                      />
+                      <span className="ws-inbox-option-body">
+                        {opt.label}
+                        {opt.recommended && (
+                          <span className="ws-inbox-pill">Recommended</span>
+                        )}
+                      </span>
+                      <span className="ws-inbox-option-key">{opt.shortcut}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                className="ws-input ws-inbox-custom"
+                placeholder="Custom answer..."
+                value={custom[set.id]?.[idx] || ''}
+                onChange={(e) => setCustomText(set.id, idx, e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    submitSet(set);
+                  }
+                }}
+              />
             </div>
-            {q.context && <div className="ws-inbox-context">{q.context}</div>}
-            <div className="ws-inbox-options" role="radiogroup" aria-label={q.question}>
-              {parsed.map((opt) => {
-                const isSelected = !custom[set.id]?.[idx] && currentPick === opt.raw;
-                return (
-                  <button
-                    key={opt.raw}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    className={`ws-inbox-option ${isSelected ? 'selected' : ''}`}
-                    onClick={() => {
-                      setCustomText(set.id, idx, '');
-                      pickOption(set.id, idx, opt.raw);
-                    }}
-                  >
-                    <span className={`ws-inbox-option-dot ${isSelected ? 'selected' : ''}`} />
-                    <span className="ws-inbox-option-label">{opt.label}</span>
-                    {opt.recommended && <span className="ws-inbox-pill">Recommended</span>}
-                    <span className="ws-inbox-option-key">{opt.shortcut}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <input
-              className="ws-input ws-inbox-custom"
-              placeholder="Custom answer"
-              value={custom[set.id]?.[idx] || ''}
-              onChange={(e) => setCustomText(set.id, idx, e.target.value)}
-            />
-          </div>
-        );
-      })}
-      <div className="ws-inbox-actions">
-        <button className="ws-btn primary ws-inbox-confirm" onClick={() => submitSet(set)}>
-          Confirm
-        </button>
+          );
+        })}
+        <div className="ws-inbox-actions">
+          <button className="ws-btn primary ws-inbox-confirm" onClick={() => submitSet(set)}>
+            Confirm <span className="ws-inbox-confirm-hint">↵</span>
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
-    <div>
+    <div className="ws-inbox-root">
       {pending.length > 0 && (
-        <div className="ws-section ws-inbox-section">
+        <div className="ws-inbox-section ws-inbox-section-decisions">
           <div className="ws-section-title">
             <span>Decisions Needed</span>
             <span>{pending.length}</span>
@@ -157,18 +180,18 @@ export function InboxTab({
       )}
 
       {attention.length > 0 && (
-        <div className="ws-section">
+        <div className="ws-section ws-inbox-section">
           <div className="ws-section-title">
             <span>Review Requested</span>
             <span>{attention.length}</span>
           </div>
           {attention.map((item) => (
-            <div key={item.id} className="ws-card ws-inbox-attention">
+            <div key={item.id} className="ws-inbox-item ws-inbox-attention">
               <div className="ws-inbox-attention-main">
                 <div className="ws-inbox-attention-note">{item.note}</div>
-                <div className="ws-card-meta">
+                <div className="ws-inbox-attention-meta">
                   <span className="ws-mono">{item.target}</span>
-                  {item.taskId && <span className="ws-chip">{item.taskId}</span>}
+                  {item.taskId && <span className="ws-inbox-attention-task">{item.taskId}</span>}
                 </div>
               </div>
               <div className="ws-inbox-attention-actions">

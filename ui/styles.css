@@ -1403,69 +1403,100 @@ html, body, #root {
 .ws-empty { text-align: center; padding: 36px 18px; color: var(--text-tertiary); font-size: 12px; }
 .ws-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 
-/* === Linear-style Inbox === */
+/* === Linear-style Inbox ===
+   Full-bleed hairline rows inside the ws-pane-pad (10px 10px 24px) wrapper.
+   Rows bleed to the pane edges via negative horizontal margins so dividers
+   run edge-to-edge like the Tasks/Agents panels. */
+.ws-inbox-root { margin: 0 -10px; }
+
 .ws-inbox-section { margin-bottom: 12px; }
+.ws-inbox-section-decisions { margin-bottom: 16px; }
 
-.ws-inbox-card {
-  padding: 10px 12px;
-  margin-bottom: 8px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-primary);
-  box-shadow: var(--shadow-card);
-  border-radius: 9px;
+.ws-inbox-item {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-primary);
 }
+.ws-inbox-item:last-child { border-bottom: none; }
 
-.ws-inbox-card-meta {
+/* --- Compact single-line meta header --- */
+.ws-inbox-meta {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 8px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-bottom: 6px;
+  min-width: 0;
+}
+.ws-inbox-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warning);
+  flex-shrink: 0;
+}
+.ws-inbox-task {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 500;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.ws-inbox-sep { flex-shrink: 0; opacity: 0.7; }
+.ws-inbox-meta-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
-.ws-inbox-question {
-  margin-bottom: 10px;
-}
+/* --- Question block --- */
+.ws-inbox-question { margin-bottom: 4px; }
 .ws-inbox-question:last-of-type { margin-bottom: 8px; }
 
 .ws-inbox-question-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
+  display: block;
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.45;
   color: var(--text-primary);
-  margin-bottom: 3px;
+  margin-bottom: 5px;
+}
+.ws-inbox-qheader {
+  font-weight: 500;
+  color: var(--text-tertiary);
+  margin-right: 6px;
 }
 
 .ws-inbox-context {
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-  margin-bottom: 7px;
-  line-height: 1.4;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
 }
 
+/* --- Option rows: wrap freely, never clip --- */
 .ws-inbox-options {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-bottom: 7px;
+  gap: 5px;
+  margin-bottom: 8px;
 }
 
 .ws-inbox-option {
   appearance: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
   border: 1px solid var(--border-primary);
   background: var(--bg-primary);
   color: var(--text-primary);
   font-family: inherit;
   font-size: 12.5px;
-  padding: 7px 9px;
-  border-radius: 7px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
   text-align: left;
-  width: 100%;
+  cursor: pointer;
   transition: background 0.1s ease, border-color 0.1s ease;
 }
 .ws-inbox-option:hover {
@@ -1478,8 +1509,9 @@ html, body, #root {
 }
 
 .ws-inbox-option-dot {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
   border-radius: 999px;
   border: 1.5px solid var(--border-secondary);
   background: transparent;
@@ -1500,24 +1532,27 @@ html, body, #root {
   background: var(--accent);
 }
 
-.ws-inbox-option-label {
+.ws-inbox-option-body {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 12.5px;
+  line-height: 1.42;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .ws-inbox-pill {
+  display: inline-block;
   font-size: 9.5px;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
   color: var(--accent);
   background: var(--accent-bg);
   padding: 1px 5px;
+  margin-left: 6px;
+  vertical-align: 1px;
   border-radius: 999px;
-  flex-shrink: 0;
 }
 
 .ws-inbox-option-key {
@@ -1530,6 +1565,7 @@ html, body, #root {
   padding: 1px 5px;
   min-width: 16px;
   text-align: center;
+  margin-top: 1px;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -1539,6 +1575,7 @@ html, body, #root {
   background: var(--accent-bg);
 }
 
+/* --- Compact footer --- */
 .ws-inbox-custom {
   margin-top: 2px;
 }
@@ -1551,13 +1588,18 @@ html, body, #root {
 .ws-inbox-confirm {
   min-width: 84px;
 }
+.ws-inbox-confirm-hint {
+  margin-left: 4px;
+  opacity: 0.55;
+  font-size: 10px;
+}
 
+/* --- Review Requested (attention) rows --- */
 .ws-inbox-attention {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 11px;
 }
 .ws-inbox-attention-main {
   flex: 1;
@@ -1568,6 +1610,19 @@ html, body, #root {
   font-weight: 500;
   color: var(--text-primary);
   margin-bottom: 3px;
+}
+.ws-inbox-attention-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.ws-inbox-attention-task {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 .ws-inbox-attention-actions {
   display: flex;
