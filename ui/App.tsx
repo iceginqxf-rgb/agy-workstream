@@ -80,12 +80,38 @@ const DEFAULT_TABS: DynamicTab[] = [
 
 export function App() {
   const appRef = useRef<McpApp | null>(null);
+  const boundWorkspaceRef = useRef<string | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
+
+  const wsArg = useCallback((): { workspaceRoot?: string } => {
+    return boundWorkspaceRef.current ? { workspaceRoot: boundWorkspaceRef.current } : {};
+  }, []);
+
+  const resetProjectScopedUi = useCallback(() => {
+    setTabs(DEFAULT_TABS);
+    setActiveTabId('tasks');
+    setBufferedAnswers([]);
+  }, []);
+
+  const applySnapshot = useCallback(
+    (snap: WorkstreamSnapshot) => {
+      const nextRoot = snap.state?.workspaceRoot || null;
+      const prevRoot = boundWorkspaceRef.current;
+      if (nextRoot && prevRoot && nextRoot !== prevRoot) {
+        resetProjectScopedUi();
+      }
+      if (nextRoot) {
+        boundWorkspaceRef.current = nextRoot;
+      }
+      setSnapshot(snap);
+    },
+    [resetProjectScopedUi]
+  );
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -104,14 +130,14 @@ export function App() {
         });
         await app.callServerTool({
           name: 'app_ack_worker_event',
-          arguments: { workerId: worker.workerId },
+          arguments: { workerId: worker.workerId, ...wsArg() },
         });
         flashNotice(`Sent ${worker.workerId} update to Orchestrator.`);
       } catch {
         // Surface may not support sendMessage
       }
     },
-    [flashNotice]
+    [flashNotice, wsArg]
   );
 
   const refreshSnapshot = useCallback(async () => {
@@ -120,18 +146,18 @@ export function App() {
     try {
       const res = await app.callServerTool({
         name: 'app_get_snapshot',
-        arguments: {},
+        arguments: wsArg(),
       });
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         // Worker completion is surfaced to the Orchestrator via the AGY native
         // background task (`node scripts/watch-worker.mjs`), not via chat bubbles.
         // The manual "Report" button still calls notifyOrchestratorForWorker.
-        setSnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
+        applySnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
       }
     } catch {
       // Ignore transient poll errors
     }
-  }, []);
+  }, [applySnapshot, wsArg]);
 
   useEffect(() => {
     const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
@@ -142,7 +168,7 @@ export function App() {
       if (result.structuredContent && typeof result.structuredContent === 'object') {
         const candidate = result.structuredContent as Record<string, unknown>;
         if ('tasks' in candidate && 'workers' in candidate && 'state' in candidate) {
-          setSnapshot(candidate as unknown as WorkstreamSnapshot);
+          applySnapshot(candidate as unknown as WorkstreamSnapshot);
         }
       }
     };
@@ -168,7 +194,7 @@ export function App() {
     return () => {
       if (timer) clearInterval(timer);
     };
-  }, [refreshSnapshot]);
+  }, [refreshSnapshot, applySnapshot]);
 
   const openBuiltinTab = (key: BuiltinTabKey, title: string) => {
     setTabs((prev) =>
@@ -240,7 +266,7 @@ export function App() {
       try {
         const res = await app.callServerTool({
           name: 'app_get_worker_transcript',
-          arguments: { workerId },
+          arguments: { workerId, ...wsArg() },
         });
         if (res.structuredContent && typeof res.structuredContent === 'object') {
           return res.structuredContent as unknown as {
@@ -254,7 +280,7 @@ export function App() {
       }
       return null;
     },
-    []
+    [wsArg]
   );
 
   const handleSendWorkerMessage = async (
@@ -267,7 +293,7 @@ export function App() {
     if (!app) return;
     await app.callServerTool({
       name: 'app_send_worker_message',
-      arguments: { workerId, message, model, reasoningEffort },
+      arguments: { workerId, message, model, reasoningEffort, ...wsArg() },
     });
     await refreshSnapshot();
   };
@@ -279,7 +305,7 @@ export function App() {
       try {
         const res = await app.callServerTool({
           name: 'app_list_prs',
-          arguments: { forceRefresh },
+          arguments: { forceRefresh, ...wsArg() },
         });
         if (res.structuredContent && typeof res.structuredContent === 'object') {
           return res.structuredContent as unknown as { repo: string | null; prs: PullRequestSummary[] };
@@ -289,7 +315,7 @@ export function App() {
       }
       return { repo: null, prs: [] };
     },
-    []
+    [wsArg]
   );
 
   const handleMergePr = useCallback(
@@ -298,12 +324,12 @@ export function App() {
       if (!app) return;
       const res = await app.callServerTool({
         name: 'app_merge_pr',
-        arguments: { prNumber, method, deleteBranch },
+        arguments: { prNumber, method, deleteBranch, ...wsArg() },
       });
       await refreshSnapshot();
       return res.structuredContent;
     },
-    [refreshSnapshot]
+    [refreshSnapshot, wsArg]
   );
 
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
@@ -311,7 +337,7 @@ export function App() {
     if (!app) return;
     await app.callServerTool({
       name: 'app_update_task_status',
-      arguments: { taskId, status },
+      arguments: { taskId, status, ...wsArg() },
     });
     await refreshSnapshot();
   };
@@ -385,7 +411,7 @@ export function App() {
     if (!app) return;
     await app.callServerTool({
       name: 'app_answer_question',
-      arguments: { questionSetId: set.id, answers },
+      arguments: { questionSetId: set.id, answers, ...wsArg() },
     });
     const remainingPending = snapshot.pendingQuestions.filter(
       (q) => q.status === 'pending' && q.id !== set.id
@@ -403,14 +429,14 @@ export function App() {
   const handleDismissAttention = async (id: string) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_dismiss_attention', arguments: { id } });
+    await app.callServerTool({ name: 'app_dismiss_attention', arguments: { id, ...wsArg() } });
     await refreshSnapshot();
   };
 
   const handleInterrupt = async (workerId: string) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_interrupt_worker', arguments: { workerId } });
+    await app.callServerTool({ name: 'app_interrupt_worker', arguments: { workerId, ...wsArg() } });
     flashNotice(`Interrupted ${workerId}.`);
     await refreshSnapshot();
   };
@@ -418,7 +444,7 @@ export function App() {
   const handleArchiveWorker = async (workerId: string, archived: boolean) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_archive_worker', arguments: { workerId, archived } });
+    await app.callServerTool({ name: 'app_archive_worker', arguments: { workerId, archived, ...wsArg() } });
     await refreshSnapshot();
   };
 
@@ -430,7 +456,7 @@ export function App() {
     if (!app) return;
     setSaving(true);
     try {
-      await app.callServerTool({ name: 'app_update_worker_profile', arguments: patch });
+      await app.callServerTool({ name: 'app_update_worker_profile', arguments: { ...patch, ...wsArg() } });
       flashNotice('Saved worker CLI settings.');
       await refreshSnapshot();
     } finally {
@@ -441,7 +467,7 @@ export function App() {
   const handleTriggerRailSync = async () => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_trigger_rail_sync', arguments: {} });
+    await app.callServerTool({ name: 'app_trigger_rail_sync', arguments: wsArg() });
     flashNotice('GitHub Project sync completed.');
     await refreshSnapshot();
   };
@@ -452,7 +478,7 @@ export function App() {
     try {
       const res = await app.callServerTool({
         name: 'app_list_github_projects',
-        arguments: {},
+        arguments: wsArg(),
       });
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         return res.structuredContent as unknown as {
@@ -472,11 +498,50 @@ export function App() {
     if (!app) return;
     await app.callServerTool({
       name: 'app_bind_github_project',
-      arguments: { projectNumber },
+      arguments: { projectNumber, ...wsArg() },
     });
     flashNotice(`Bound GitHub Project #${projectNumber}.`);
     await refreshSnapshot();
   }, [flashNotice, refreshSnapshot]);
+
+  const handleInitWorkstream = async (workspaceRoot: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'app_init_workstream',
+        arguments: { workspaceRoot },
+      });
+      if (res.structuredContent && typeof res.structuredContent === 'object') {
+        const snap = res.structuredContent as unknown as WorkstreamSnapshot;
+        boundWorkspaceRef.current = snap.state?.workspaceRoot || workspaceRoot;
+        setSnapshot(snap);
+      }
+      flashNotice('Workstream initialized.');
+    } catch {
+      flashNotice('Failed to initialize Workstream.');
+    }
+  };
+
+  const handleSwitchProject = async (workspaceRoot: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'app_switch_project',
+        arguments: { workspaceRoot },
+      });
+      if (res.structuredContent && typeof res.structuredContent === 'object') {
+        const snap = res.structuredContent as unknown as WorkstreamSnapshot;
+        boundWorkspaceRef.current = snap.state?.workspaceRoot || workspaceRoot;
+        resetProjectScopedUi();
+        setSnapshot(snap);
+      }
+      flashNotice('Switched project.');
+    } catch {
+      flashNotice('Failed to switch project.');
+    }
+  };
 
   const handleRefreshClis = async () => {
     const app = appRef.current;
@@ -501,6 +566,10 @@ export function App() {
   );
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const knownProjects = snapshot.knownProjects || [];
+  const showProjectGate =
+    activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
+    (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
   return (
     <div className="ws-shell">
@@ -519,7 +588,82 @@ export function App() {
       {notice && <div className="ws-notice">{notice}</div>}
 
       <main className="ws-content">
-        {activeTab.kind === 'agent_session' ? (
+        {showProjectGate ? (
+          <div className="ws-pane-pad">
+            {!snapshot.state.workspaceRoot ? (
+              <div className="ws-card" style={{ padding: 14 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>No Active Project</div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
+                  Open a folder in Antigravity or pick a previously used project below.
+                </div>
+                {knownProjects.length === 0 ? (
+                  <div className="ws-empty" style={{ padding: '8px 0' }}>
+                    No known projects yet. Open a workspace folder to get started.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {knownProjects.map((p) => (
+                      <button
+                        key={p.workspaceRoot}
+                        type="button"
+                        className="ws-select-item"
+                        style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+                        onClick={() => void handleSwitchProject(p.workspaceRoot)}
+                      >
+                        <span className="ws-select-item-text">
+                          <span className="ws-select-item-label">{p.title}</span>
+                          <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
+                        </span>
+                        <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="ws-card" style={{ padding: 14 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>Initialize Workstream</div>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                  {snapshot.state.title}
+                </div>
+                <div className="ws-mono" style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 10 }}>
+                  {snapshot.state.workspaceRoot}
+                </div>
+                <button
+                  type="button"
+                  className="ws-btn primary"
+                  onClick={() => void handleInitWorkstream(snapshot.state.workspaceRoot)}
+                >
+                  Initialize Workstream
+                </button>
+                {knownProjects.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>
+                      Or switch to a known project
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {knownProjects.slice(0, 4).map((p) => (
+                        <button
+                          key={p.workspaceRoot}
+                          type="button"
+                          className="ws-select-item"
+                          style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+                          onClick={() => void handleSwitchProject(p.workspaceRoot)}
+                        >
+                          <span className="ws-select-item-text">
+                            <span className="ws-select-item-label">{p.title}</span>
+                            <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
+                          </span>
+                          <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : activeTab.kind === 'agent_session' ? (
           <AgentSessionTab
             workerId={activeTab.workerId}
             snapshot={snapshot}
@@ -570,6 +714,7 @@ export function App() {
               onRefreshClis={handleRefreshClis}
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
+              onSwitchProject={(root) => void handleSwitchProject(root)}
               saving={saving}
             />
           </div>
