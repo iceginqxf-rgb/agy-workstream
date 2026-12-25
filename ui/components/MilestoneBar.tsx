@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
-import { AgentBrandIcon, IconChevron } from './Icons';
+import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
   snapshot: WorkstreamSnapshot;
@@ -58,25 +58,49 @@ function statusPillLabel(status: WorkerRunMeta['status']): string {
 function statusPillClass(status: WorkerRunMeta['status']): string {
   switch (status) {
     case 'running':
-      return 'ws-mb-pill running';
+      return 'ws-wave-popover-pill running';
     case 'completed':
-      return 'ws-mb-pill done';
+      return 'ws-wave-popover-pill done';
     case 'failed':
-      return 'ws-mb-pill failed';
+      return 'ws-wave-popover-pill failed';
     case 'waiting':
-      return 'ws-mb-pill waiting';
+      return 'ws-wave-popover-pill waiting';
     default:
-      return 'ws-mb-pill pending';
+      return 'ws-wave-popover-pill pending';
   }
 }
 
 export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps) {
   const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const activeWorkers = useMemo(() => computeActiveWaveWorkers(snapshot), [snapshot]);
 
   const hasRunning = activeWorkers.some((w) => w.status === 'running');
   const hasFailed = activeWorkers.some((w) => w.status === 'failed' && !w.orchestratorNotified);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const onPointerDown = (e: MouseEvent) => {
+      const el = wrapRef.current;
+      if (el && !el.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
 
   if (!hasRunning && !hasFailed) {
     return null;
@@ -86,7 +110,7 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
   const completedCount = activeWorkers.filter((w) => w.status === 'completed').length;
   const progress = total > 0 ? completedCount / total : 0;
 
-  const dotClass = hasFailed ? 'ws-mb-dot failed' : 'ws-mb-dot running';
+  const dotClass = hasFailed ? 'ws-wave-dot failed' : 'ws-wave-dot running';
 
   let label: string;
   if (total >= 2) {
@@ -104,35 +128,52 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
   };
 
   return (
-    <div className="ws-mb-root">
-      <div className="ws-mb-strip" onClick={() => setOpen((o) => !o)} role="button" tabIndex={0}>
-        <span className={dotClass} />
-        <span className="ws-mb-label">{label}</span>
-        <span className="ws-mb-progress">
-          <span className="ws-mb-progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
-        </span>
-        <span className="ws-mb-chevron">
-          <IconChevron open={open} />
-        </span>
-      </div>
-
+    <div className="ws-wave-dock-wrap" ref={wrapRef}>
       {open && (
-        <div className="ws-mb-drawer">
+        <div className="ws-wave-popover" role="menu">
           {activeWorkers.map((w) => (
             <button
               key={w.workerId}
-              className="ws-mb-row"
+              className="ws-wave-popover-row"
               onClick={() => handleRowClick(w)}
               title={w.title}
             >
               <AgentBrandIcon provider={w.provider} running={w.status === 'running'} size={13} />
-              <span className="ws-mb-row-task">{w.taskId}</span>
-              <span className="ws-mb-row-title">{w.title}</span>
+              <span className="ws-wave-popover-row-task">{w.taskId}</span>
+              <span className="ws-wave-popover-row-title">{w.title}</span>
               <span className={statusPillClass(w.status)}>{statusPillLabel(w.status)}</span>
             </button>
           ))}
         </div>
       )}
+
+      <button
+        type="button"
+        className="ws-wave-dock"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        aria-haspopup="menu"
+      >
+        <span className={dotClass} />
+        <span className="ws-wave-dock-label">{label}</span>
+        <span className="ws-wave-dock-progress" aria-hidden="true">
+          <span className="ws-wave-dock-progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
+        </span>
+        <svg
+          className={`ws-wave-dock-chevron${open ? ' open' : ''}`}
+          width={11}
+          height={11}
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 9V3M3.5 5.5L6 3l2.5 2.5" />
+        </svg>
+      </button>
     </div>
   );
 }
