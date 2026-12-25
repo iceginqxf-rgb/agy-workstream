@@ -317,9 +317,35 @@ export interface ProducedFileRef {
   ext: string;
 }
 
+export interface TranscriptRound {
+  index: number; // 1-based
+  prompt: {
+    kind: 'orchestrator' | 'user';
+    text: string;
+    ts?: string;
+  };
+  execution: {
+    summary: string;
+    counts: {
+      created: number;
+      edited: number;
+      commands: number;
+      other: number;
+    };
+    actions: TranscriptAction[];
+    intermediateNotes: string[];
+    durationMs?: number;
+  };
+  receipt: {
+    finalText: string | null;
+    producedFiles: ProducedFileRef[];
+  };
+}
+
 export interface WorkerTranscript {
   workerId: string;
   entries: TranscriptEntry[];
+  rounds: TranscriptRound[];
   producedFiles: ProducedFileRef[];
   metrics: {
     durationMs?: number;
