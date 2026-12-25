@@ -5,7 +5,7 @@ import type {
   WorkerProvider,
   WorkstreamSnapshot,
 } from '../types';
-import { SelectMenu, ToggleSwitch } from './Controls';
+import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconRefresh } from './Icons';
 
 interface SettingsTabProps {
@@ -39,7 +39,6 @@ export function SettingsTab({
   const [effort, setEffort] = useState<ReasoningEffort>(
     snapshot.profiles.defaultProfile.reasoningEffort
   );
-  const [autoNotify, setAutoNotify] = useState<boolean>(snapshot.profiles.autoNotifyOrchestrator);
   const [scanning, setScanning] = useState(false);
 
   const selectedCli = snapshot.detectedClis.find((c) => c.provider === provider);
@@ -134,15 +133,7 @@ export function SettingsTab({
             </div>
           </div>
 
-          <div style={{ borderTop: '1px solid var(--border-primary)', margin: '8px 0 6px', paddingTop: 4 }}>
-            <ToggleSwitch
-              checked={autoNotify}
-              onChange={setAutoNotify}
-              label="Auto-wake Orchestrator on completion"
-            />
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
             <button
               className="ws-btn primary"
               disabled={saving}
@@ -153,7 +144,6 @@ export function SettingsTab({
                     model: model.trim() || 'inherit',
                     reasoningEffort: effort,
                   },
-                  autoNotifyOrchestrator: autoNotify,
                 })
               }
             >

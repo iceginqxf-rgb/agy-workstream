@@ -118,16 +118,14 @@ export function App() {
         const next = res.structuredContent as unknown as WorkstreamSnapshot;
         setSnapshot(next);
 
-        if (next.profiles.autoNotifyOrchestrator) {
-          for (const w of next.workers) {
-            if (
-              (w.status === 'completed' || w.status === 'failed') &&
-              !w.orchestratorNotified &&
-              !notifiedRef.current.has(w.workerId)
-            ) {
-              notifiedRef.current.add(w.workerId);
-              void notifyOrchestratorForWorker(w);
-            }
+        for (const w of next.workers) {
+          if (
+            (w.status === 'completed' || w.status === 'failed') &&
+            !w.orchestratorNotified &&
+            !notifiedRef.current.has(w.workerId)
+          ) {
+            notifiedRef.current.add(w.workerId);
+            void notifyOrchestratorForWorker(w);
           }
         }
       }

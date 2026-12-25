@@ -46,7 +46,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 ```text
 .workstream/
-├── state.json                  # Active orchestrator conversationId, workspaceRoot, Rail config, autoNotify
+├── state.json                  # Active orchestrator conversationId, workspaceRoot, Rail config
 ├── worker-profiles.json        # Default & per-role CLI / model / reasoningEffort selections
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
@@ -122,7 +122,6 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 - Default & per-role **Provider** (`codex` / `droid` / `pi` / `claude` / `antigravity`)
 - **Model** (editable preset or custom ID)
 - **Reasoning / Thinking Effort** (`low` / `medium` / `high` / `xhigh`)
-- **Auto-Notify Orchestrator** toggle
 
 ### Closed-Loop Handoff & Wake-Up
 
@@ -131,7 +130,7 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 3. Worker runs and exits; runner parses `last-message.txt` / JSONL output / `handoffs/<workerId>.json` and validates strictly against `HandoffSchema`.
    - Valid handoff → `state = "completed"`, task moves to `in_review` (if `returnToOrchestrator` or `partial`) or keeps ready for orchestrator acceptance, Rail badge updates to `review`.
    - Missing or invalid handoff → `state = "failed"`, `failureReason = "worker_exited_without_handoff"` (Orchestrator should prefer `send_worker_message` / resume over spawning a brand-new worker).
-4. The right-sidebar MCP App polls `app_get_snapshot`. When `autoNotifyOrchestrator` is enabled and a worker finishes with an unacknowledged event, it marks the notification delivered (via `app_ack_worker_event`) and invokes `app.sendMessage()` to wake the main AGY Orchestrator conversation with the concise structured summary.
+4. The right-sidebar MCP App polls `app_get_snapshot`. When a worker finishes with an unacknowledged event, it always marks the notification delivered (via `app_ack_worker_event`) and invokes `app.sendMessage()` to wake the main AGY Orchestrator conversation with the concise structured summary.
 
 ## 5. Non-Blocking AskUser Queue & Ownership
 

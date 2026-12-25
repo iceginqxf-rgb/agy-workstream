@@ -74,7 +74,7 @@ pnpm dev:ui         # Vite dev server for UI iteration
      `<!-- rail:agent {"provider":"...","session":"...","status":"running|review|idle|done"} -->`.
 4. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.
-   - Users only select **Coding Agent CLI**, **Model**, **Thinking/Reasoning Effort**, **Auto-Notify Orchestrator**, and **Rail GitHub Project binding**. All directories and worktrees are managed automatically by the backend.
+   - Users only select **Coding Agent CLI**, **Model**, **Thinking/Reasoning Effort**, and **Rail GitHub Project binding**. Auto-waking the Orchestrator on worker completion is always enabled as a core loop invariant; all directories and worktrees are managed automatically by the backend.
 5. **MCP App CSP & Isolation**:
    - `dist/ui/index.html` MUST compile to a single self-contained HTML document via `vite-plugin-singlefile` (under 10 MiB).
    - Register `app.ontoolinput`, `app.ontoolresult`, `app.onhostcontextchanged` BEFORE calling `app.connect()`.
