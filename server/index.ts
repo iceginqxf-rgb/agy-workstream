@@ -24,6 +24,7 @@ import { WorkstreamStore } from './storage.js';
 import type { WorkstreamSnapshot } from './types.js';
 import { detectAllClis } from './workers/adapters.js';
 import { WorkerRunner } from './workers/runner.js';
+import { parseWorkerTranscript } from './workers/transcript.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -732,6 +733,94 @@ server.registerTool(
   async () => {
     const clis = detectAllClis();
     return jsonResult(`Detected ${clis.filter((c) => c.available).length} available CLI(s).`, { clis });
+  }
+);
+
+server.registerTool(
+  'app_get_worker_transcript',
+  {
+    title: 'Get Worker Transcript',
+    description: 'Parse a worker JSONL event stream into structured chat entries, action groups, and produced files.',
+    inputSchema: { workerId: z.string().min(1) },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workerId }) => {
+    const worker = activeStore.readWorkerMeta(workerId);
+    if (!worker) throw new Error(`Worker ${workerId} not found`);
+    const eventsPath = path.join(activeStore.workerRunDir(workerId), 'events.jsonl');
+    const transcript = parseWorkerTranscript(
+      workerId,
+      eventsPath,
+      worker.worktreePath,
+      activeStore.workspaceRoot
+    );
+    const handoff = activeStore.readHandoff(workerId);
+    return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
+      worker,
+      handoff,
+      transcript,
+    });
+  }
+);
+
+server.registerTool(
+  'app_send_worker_message',
+  {
+    title: 'Send Follow-up to Worker',
+    description: 'Resume a worker CLI session directly from the sidebar Agent Session tab.',
+    inputSchema: {
+      workerId: z.string().min(1),
+      message: z.string().min(1),
+      model: z.string().optional(),
+      reasoningEffort: ReasoningEffortSchema.optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workerId, message, model, reasoningEffort }) => {
+    const worker = await activeRunner.resumeWorker(workerId, message, {
+      model,
+      reasoningEffort,
+      onStatusChange: onWorkerUpdate,
+    });
+    return jsonResult(`Resumed ${workerId}.`, { worker });
+  }
+);
+
+server.registerTool(
+  'app_list_prs',
+  {
+    title: 'List Repository Pull Requests',
+    description: 'Fetch Pull Requests (Open/Merged/Closed) with diff stats and CI status via scoped gh CLI.',
+    inputSchema: { forceRefresh: z.boolean().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ forceRefresh }) => {
+    const result = await activeRail.listPullRequests(Boolean(forceRefresh));
+    return jsonResult(`Loaded ${result.prs.length} PR(s).`, result);
+  }
+);
+
+server.registerTool(
+  'app_update_task_status',
+  {
+    title: 'Update Task Status (UI)',
+    description: 'Update a task status from the sidebar Tasks Board/List view and sync to Rail if enabled.',
+    inputSchema: {
+      taskId: TaskIdSchema,
+      status: TaskStatusSchema,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ taskId, status }) => {
+    let task = activeStore.updateTask(taskId, { status });
+    if (activeStore.getState().rail.enabled && activeStore.getState().rail.autoSyncOnTaskUpdate) {
+      try {
+        task = await activeRail.syncTask(task);
+      } catch {
+        // Non-fatal; recorded in state.rail.lastError
+      }
+    }
+    return jsonResult(`Updated ${task.id} -> ${task.status}`, { task });
   }
 );
 

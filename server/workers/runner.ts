@@ -203,19 +203,34 @@ export class WorkerRunner {
   async resumeWorker(
     workerId: string,
     message: string,
-    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+    opts?:
+      | ((meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>)
+      | {
+          model?: string;
+          reasoningEffort?: ReasoningEffort;
+          onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
+        }
   ): Promise<WorkerRunMeta> {
+    const onStatusChange = typeof opts === 'function' ? opts : opts?.onStatusChange;
+    const overrideModel = typeof opts === 'object' && opts?.model ? opts.model : undefined;
+    const overrideEffort =
+      typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
+
     const meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     if (this.processes.has(workerId)) {
       throw new Error(`Worker ${workerId} is still running; interrupt it first before resuming.`);
     }
 
+    if (overrideModel) meta.model = overrideModel;
+    if (overrideEffort) meta.reasoningEffort = overrideEffort;
+
+    this.store.appendWorkerEvent(workerId, { type: 'user_followup', text: message });
+
     if (meta.provider === 'antigravity') {
       meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
       meta.status = 'running';
       this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'resume_hint', message });
       return meta;
     }
 

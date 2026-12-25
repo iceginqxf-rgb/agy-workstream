@@ -13,6 +13,7 @@ import {
 import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
+import { parseWorkerTranscript } from '../server/workers/transcript.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -278,6 +279,85 @@ describe('Lifecycle hooks', () => {
         encoding: 'utf8',
       });
       assert.equal(stopIdleOut.trim(), '{}');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Worker transcript parser', () => {
+  it('groups tool actions, extracts produced files, metrics, and user follow-ups', () => {
+    const tmp = makeTempDir('ws-tr-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T05:00:00Z',
+          raw: JSON.stringify({ type: 'message', role: 'user', text: 'Initial brief' }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:01Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'c1',
+            toolName: 'Create',
+            parameters: { file_path: path.join(tmp, 'scripts/doctor.mjs') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:02Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'c2',
+            toolName: 'Edit',
+            parameters: { file_path: path.join(tmp, 'README.md') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:03Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'c3',
+            toolName: 'Execute',
+            parameters: { command: 'node scripts/doctor.mjs' },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:04Z',
+          raw: JSON.stringify({ type: 'tool_result', id: 'c3', isError: false, value: 'PASS' }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:00:05Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Done! Created `scripts/doctor.mjs`.',
+            numTurns: 4,
+            durationMs: 12000,
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T05:01:00Z',
+          type: 'user_followup',
+          text: 'Please also add --json flag.',
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_demo', eventsFile, tmp, tmp);
+      assert.equal(tr.entries.length, 4);
+      assert.equal(tr.entries[0].type, 'orchestrator_brief');
+      assert.equal(tr.entries[1].type, 'action_group');
+      if (tr.entries[1].type === 'action_group') {
+        assert.equal(tr.entries[1].counts.created, 1);
+        assert.equal(tr.entries[1].counts.edited, 1);
+        assert.equal(tr.entries[1].counts.commands, 1);
+        assert.ok(tr.entries[1].summary.includes('Created 1 file'));
+      }
+      assert.equal(tr.entries[2].type, 'assistant_message');
+      assert.equal(tr.entries[3].type, 'user_followup');
+      assert.equal(tr.producedFiles.length, 2);
+      assert.equal(tr.metrics.durationMs, 12000);
+      assert.equal(tr.metrics.numTurns, 4);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

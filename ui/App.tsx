@@ -5,19 +5,28 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
+import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
+import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
+import { TabBar } from './components/TabBar';
 import { TasksTab } from './components/TasksTab';
 import { ThreadsLedgerTab } from './components/ThreadsLedgerTab';
 import type {
+  BuiltinTabKey,
+  DynamicTab,
+  HandoffRecord,
   PendingQuestionSet,
+  PullRequestSummary,
+  ReasoningEffort,
+  TaskStatus,
   WorkerProfileSelection,
   WorkerRunMeta,
+  WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
-
-type TabKey = 'tasks' | 'agents' | 'inbox' | 'threads' | 'settings';
 
 function createFallbackSnapshot(): WorkstreamSnapshot {
   return {
@@ -52,68 +61,22 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
       autoNotifyOrchestrator: true,
       updatedAt: new Date().toISOString(),
     },
-    detectedClis: [
-      {
-        provider: 'codex',
-        label: 'Codex CLI',
-        binary: 'codex',
-        available: true,
-        path: 'codex',
-        suggestedModels: ['gpt-5-codex', 'gpt-5', 'o3'],
-        supportsResume: true,
-        supportsOutputSchema: true,
-      },
-      {
-        provider: 'droid',
-        label: 'Factory Droid CLI',
-        binary: 'droid',
-        available: true,
-        path: 'droid',
-        suggestedModels: ['claude-opus-5-5', 'claude-sonnet-4-5'],
-        supportsResume: true,
-        supportsOutputSchema: false,
-      },
-      {
-        provider: 'pi',
-        label: 'Pi CLI',
-        binary: 'pi',
-        available: false,
-        path: null,
-        suggestedModels: ['deepseek/deepseek-reasoner', 'deepseek/deepseek-chat'],
-        supportsResume: true,
-        supportsOutputSchema: false,
-      },
-      {
-        provider: 'claude',
-        label: 'Claude Code CLI',
-        binary: 'claude',
-        available: false,
-        path: null,
-        suggestedModels: ['sonnet', 'opus'],
-        supportsResume: true,
-        supportsOutputSchema: false,
-      },
-      {
-        provider: 'antigravity',
-        label: 'Antigravity Subagent',
-        binary: null,
-        available: true,
-        path: 'builtin',
-        suggestedModels: ['inherit', 'flash', 'pro'],
-        supportsResume: true,
-        supportsOutputSchema: false,
-      },
-    ],
+    detectedClis: [],
   };
 }
+
+const DEFAULT_TABS: DynamicTab[] = [
+  { id: 'tasks', kind: 'builtin', title: 'Tasks' },
+  { id: 'agents', kind: 'builtin', title: 'Agents' },
+];
 
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const notifiedRef = useRef<Set<string>>(new Set());
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
-  const [tab, setTab] = useState<TabKey>('tasks');
+  const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
+  const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const flashNotice = useCallback((msg: string) => {
@@ -121,24 +84,27 @@ export function App() {
     setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3500);
   }, []);
 
-  const notifyOrchestratorForWorker = useCallback(async (worker: WorkerRunMeta) => {
-    const app = appRef.current;
-    if (!app) return;
-    try {
-      const text = `[Workstream Worker ${worker.status}] \`${worker.taskId}\` — ${worker.workerId} (${worker.provider}/${worker.model}): ${worker.latestActivity || worker.failureReason || 'Finished.'}. Review handoff via list_workers / get_worker_logs and update task status.`;
-      await app.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text }],
-      });
-      await app.callServerTool({
-        name: 'app_ack_worker_event',
-        arguments: { workerId: worker.workerId },
-      });
-      flashNotice(`Sent ${worker.workerId} update to Orchestrator.`);
-    } catch {
-      // Host may not advertise message capability on global surface
-    }
-  }, [flashNotice]);
+  const notifyOrchestratorForWorker = useCallback(
+    async (worker: WorkerRunMeta) => {
+      const app = appRef.current;
+      if (!app) return;
+      try {
+        const text = `[Workstream Worker ${worker.status}] \`${worker.taskId}\` — ${worker.workerId} (${worker.provider}/${worker.model}): ${worker.latestActivity || worker.failureReason || 'Finished.'}. Review handoff via list_workers / get_worker_logs and update task status.`;
+        await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text }],
+        });
+        await app.callServerTool({
+          name: 'app_ack_worker_event',
+          arguments: { workerId: worker.workerId },
+        });
+        flashNotice(`Sent ${worker.workerId} update to Orchestrator.`);
+      } catch {
+        // Surface may not support sendMessage
+      }
+    },
+    [flashNotice]
+  );
 
   const refreshSnapshot = useCallback(async () => {
     const app = appRef.current;
@@ -166,15 +132,14 @@ export function App() {
         }
       }
     } catch {
-      // Ignore transient polling error
+      // Ignore transient poll errors
     }
   }, [notifyOrchestratorForWorker]);
 
   useEffect(() => {
-    const mcpApp = new McpApp({ name: 'Workstream', version: '0.1.0' }, {});
+    const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
     appRef.current = mcpApp;
 
-    // Register handlers BEFORE connecting so no notification is missed.
     mcpApp.ontoolinput = () => {};
     mcpApp.ontoolresult = (result) => {
       if (result.structuredContent && typeof result.structuredContent === 'object') {
@@ -193,7 +158,6 @@ export function App() {
     mcpApp
       .connect()
       .then(() => {
-        setConnected(true);
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
@@ -201,13 +165,43 @@ export function App() {
         timer = setInterval(() => void refreshSnapshot(), 3000);
       })
       .catch(() => {
-        setConnected(false);
+        // Standalone preview mode
       });
 
     return () => {
       if (timer) clearInterval(timer);
     };
   }, [refreshSnapshot]);
+
+  const openBuiltinTab = (key: BuiltinTabKey, title: string) => {
+    setTabs((prev) =>
+      prev.some((t) => t.id === key) ? prev : [...prev, { id: key, kind: 'builtin', title }]
+    );
+    setActiveTabId(key);
+  };
+
+  const openAgentSession = (worker: WorkerRunMeta) => {
+    const tabId = `agent:${worker.workerId}`;
+    setTabs((prev) =>
+      prev.some((t) => t.id === tabId)
+        ? prev
+        : [...prev, { id: tabId, kind: 'agent_session', workerId: worker.workerId, title: worker.title }]
+    );
+    setActiveTabId(tabId);
+  };
+
+  const closeTab = (id: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      if (idx < 0) return prev;
+      const next = prev.filter((t) => t.id !== id);
+      if (activeTabId === id) {
+        const fallback = next[Math.max(0, idx - 1)] || next[0];
+        if (fallback) setActiveTabId(fallback.id);
+      }
+      return next;
+    });
+  };
 
   const handleOpenFile = async (absPath: string) => {
     const app = appRef.current;
@@ -222,7 +216,7 @@ export function App() {
         z.object({ isError: z.boolean().optional() }).passthrough()
       );
     } catch {
-      flashNotice(`File path: ${absPath}`);
+      flashNotice(`File: ${absPath}`);
     }
   };
 
@@ -239,6 +233,77 @@ export function App() {
     }
   };
 
+  const loadWorkerTranscript = useCallback(
+    async (
+      workerId: string
+    ): Promise<{ worker: WorkerRunMeta; handoff: HandoffRecord | null; transcript: WorkerTranscript } | null> => {
+      const app = appRef.current;
+      if (!app) return null;
+      try {
+        const res = await app.callServerTool({
+          name: 'app_get_worker_transcript',
+          arguments: { workerId },
+        });
+        if (res.structuredContent && typeof res.structuredContent === 'object') {
+          return res.structuredContent as unknown as {
+            worker: WorkerRunMeta;
+            handoff: HandoffRecord | null;
+            transcript: WorkerTranscript;
+          };
+        }
+      } catch {
+        // Ignore
+      }
+      return null;
+    },
+    []
+  );
+
+  const handleSendWorkerMessage = async (
+    workerId: string,
+    message: string,
+    model?: string,
+    reasoningEffort?: ReasoningEffort
+  ) => {
+    const app = appRef.current;
+    if (!app) return;
+    await app.callServerTool({
+      name: 'app_send_worker_message',
+      arguments: { workerId, message, model, reasoningEffort },
+    });
+    await refreshSnapshot();
+  };
+
+  const loadPrs = useCallback(
+    async (forceRefresh = false): Promise<{ repo: string | null; prs: PullRequestSummary[] }> => {
+      const app = appRef.current;
+      if (!app) return { repo: null, prs: [] };
+      try {
+        const res = await app.callServerTool({
+          name: 'app_list_prs',
+          arguments: { forceRefresh },
+        });
+        if (res.structuredContent && typeof res.structuredContent === 'object') {
+          return res.structuredContent as unknown as { repo: string | null; prs: PullRequestSummary[] };
+        }
+      } catch {
+        // Ignore
+      }
+      return { repo: null, prs: [] };
+    },
+    []
+  );
+
+  const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
+    const app = appRef.current;
+    if (!app) return;
+    await app.callServerTool({
+      name: 'app_update_task_status',
+      arguments: { taskId, status },
+    });
+    await refreshSnapshot();
+  };
+
   const handleAnswerQuestion = async (
     set: PendingQuestionSet,
     answers: Array<{ header: string; question: string; answer: string | string[] }>
@@ -250,7 +315,9 @@ export function App() {
       arguments: { questionSetId: set.id, answers },
     });
     try {
-      const formatted = answers.map((a) => `- ${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`).join('\n');
+      const formatted = answers
+        .map((a) => `- ${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`)
+        .join('\n');
       await app.sendMessage({
         role: 'user',
         content: [
@@ -261,7 +328,7 @@ export function App() {
         ],
       });
     } catch {
-      // Surface may not support sendMessage (e.g. global view)
+      // Surface may not support sendMessage
     }
     flashNotice(`Submitted answer for ${set.id}.`);
     await refreshSnapshot();
@@ -318,102 +385,88 @@ export function App() {
     snapshot.pendingQuestions.filter((q) => q.status === 'pending').length +
     snapshot.attentionItems.filter((a) => !a.dismissed).length;
   const runningCount = snapshot.workers.filter((w) => w.status === 'running').length;
+  const waitingCount = snapshot.workers.filter(
+    (w) =>
+      w.status === 'waiting' ||
+      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
+  ).length;
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
 
   return (
     <div className="ws-shell">
-      <header className="ws-header">
-        <div className="ws-title-group">
-          <h1 className="ws-title">{snapshot.state.title}</h1>
-          <div className="ws-subtitle">
-            <span className={`ws-live-dot ${connected ? '' : 'idle'}`} />
-            <span>
-              {connected ? (runningCount > 0 ? `${runningCount} running` : 'Live') : 'Standalone'}
-            </span>
-            <span>· {snapshot.tasks.length} tasks</span>
-            <span>· {snapshot.profiles.defaultProfile.provider}</span>
-          </div>
-        </div>
-        <button className="ws-btn ws-btn-sm" onClick={() => void refreshSnapshot()}>
-          Refresh
-        </button>
-      </header>
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        runningCount={runningCount}
+        waitingCount={waitingCount}
+        inboxCount={inboxCount}
+        onSelect={setActiveTabId}
+        onOpenBuiltin={openBuiltinTab}
+        onCloseTab={closeTab}
+      />
 
-      <nav className="ws-tabs" role="tablist">
-        <button
-          className={`ws-tab ${tab === 'tasks' ? 'active' : ''}`}
-          onClick={() => setTab('tasks')}
-        >
-          Tasks <span className="ws-badge">{snapshot.tasks.length}</span>
-        </button>
-        <button
-          className={`ws-tab ${tab === 'agents' ? 'active' : ''}`}
-          onClick={() => setTab('agents')}
-        >
-          Agents{' '}
-          <span className={`ws-badge ${runningCount > 0 ? 'ok' : ''}`}>
-            {snapshot.workers.length}
-          </span>
-        </button>
-        <button
-          className={`ws-tab ${tab === 'inbox' ? 'active' : ''}`}
-          onClick={() => setTab('inbox')}
-        >
-          Inbox{' '}
-          {inboxCount > 0 && <span className="ws-badge warn">{inboxCount}</span>}
-        </button>
-        <button
-          className={`ws-tab ${tab === 'threads' ? 'active' : ''}`}
-          onClick={() => setTab('threads')}
-        >
-          Threads
-        </button>
-        <button
-          className={`ws-tab ${tab === 'settings' ? 'active' : ''}`}
-          onClick={() => setTab('settings')}
-        >
-          Settings
-        </button>
-      </nav>
+      {notice && <div className="ws-notice">{notice}</div>}
 
       <main className="ws-content">
-        {notice && <div className="ws-notice">{notice}</div>}
-        {tab === 'tasks' && (
+        {activeTab.kind === 'agent_session' ? (
+          <AgentSessionTab
+            workerId={activeTab.workerId}
+            snapshot={snapshot}
+            loadTranscript={loadWorkerTranscript}
+            onSendMessage={handleSendWorkerMessage}
+            onInterrupt={handleInterrupt}
+            onNotifyOrchestrator={notifyOrchestratorForWorker}
+            onOpenFile={handleOpenFile}
+            onOpenExternal={handleOpenExternal}
+            onJumpToTask={() => openBuiltinTab('tasks', 'Tasks')}
+          />
+        ) : activeTab.id === 'tasks' ? (
           <TasksTab
             snapshot={snapshot}
             onOpenFile={handleOpenFile}
             onOpenExternal={handleOpenExternal}
+            onOpenAgentSession={openAgentSession}
+            onUpdateTaskStatus={handleUpdateTaskStatus}
           />
-        )}
-        {tab === 'agents' && (
+        ) : activeTab.id === 'agents' ? (
           <AgentsTab
             snapshot={snapshot}
+            onOpenSession={openAgentSession}
             onInterrupt={handleInterrupt}
             onNotifyOrchestrator={notifyOrchestratorForWorker}
           />
-        )}
-        {tab === 'inbox' && (
-          <InboxTab
-            snapshot={snapshot}
-            onAnswerQuestion={handleAnswerQuestion}
-            onDismissAttention={handleDismissAttention}
-            onOpenFile={handleOpenFile}
-          />
-        )}
-        {tab === 'threads' && (
-          <ThreadsLedgerTab
-            snapshot={snapshot}
-            onOpenFile={handleOpenFile}
-            onJumpToTasks={() => setTab('tasks')}
-          />
-        )}
-        {tab === 'settings' && (
-          <SettingsTab
-            snapshot={snapshot}
-            onSaveProfile={handleSaveProfile}
-            onTriggerRailSync={handleTriggerRailSync}
-            onRefreshClis={handleRefreshClis}
-            saving={saving}
-          />
+        ) : activeTab.id === 'prs' ? (
+          <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} />
+        ) : activeTab.id === 'files' ? (
+          <FilesTab snapshot={snapshot} onOpenFile={handleOpenFile} />
+        ) : activeTab.id === 'inbox' ? (
+          <div className="ws-pane-pad">
+            <InboxTab
+              snapshot={snapshot}
+              onAnswerQuestion={handleAnswerQuestion}
+              onDismissAttention={handleDismissAttention}
+              onOpenFile={handleOpenFile}
+            />
+          </div>
+        ) : activeTab.id === 'threads' ? (
+          <div className="ws-pane-pad">
+            <ThreadsLedgerTab
+              snapshot={snapshot}
+              onOpenFile={handleOpenFile}
+              onJumpToTasks={() => openBuiltinTab('tasks', 'Tasks')}
+            />
+          </div>
+        ) : (
+          <div className="ws-pane-pad">
+            <SettingsTab
+              snapshot={snapshot}
+              onSaveProfile={handleSaveProfile}
+              onTriggerRailSync={handleTriggerRailSync}
+              onRefreshClis={handleRefreshClis}
+              saving={saving}
+            />
+          </div>
         )}
       </main>
     </div>

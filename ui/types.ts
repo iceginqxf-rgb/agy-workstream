@@ -47,6 +47,7 @@ export interface WorkerRunMeta {
   latestActivity?: string | null;
   orchestratorNotified: boolean;
   createdAt: string;
+  updatedAt?: string;
   finishedAt?: string | null;
 }
 
@@ -113,6 +114,73 @@ export interface SharedFileEntry {
   sizeBytes: number;
   updatedAt: string;
 }
+
+export type TranscriptActionKind = 'create' | 'edit' | 'command' | 'read' | 'search' | 'other';
+
+export interface TranscriptAction {
+  id: string;
+  kind: TranscriptActionKind;
+  toolName: string;
+  label: string;
+  detail?: string;
+  isError?: boolean;
+  outputPreview?: string;
+  ts?: string;
+}
+
+export type TranscriptEntry =
+  | { type: 'orchestrator_brief'; text: string; ts?: string }
+  | { type: 'user_followup'; text: string; ts?: string }
+  | {
+      type: 'action_group';
+      summary: string;
+      counts: { created: number; edited: number; commands: number; other: number };
+      actions: TranscriptAction[];
+      ts?: string;
+    }
+  | { type: 'assistant_message'; text: string; ts?: string }
+  | { type: 'error'; text: string; ts?: string };
+
+export interface ProducedFileRef {
+  name: string;
+  relativePath: string;
+  absPath: string;
+  kind: 'created' | 'edited';
+  ext: string;
+}
+
+export interface WorkerTranscript {
+  workerId: string;
+  entries: TranscriptEntry[];
+  producedFiles: ProducedFileRef[];
+  metrics: {
+    durationMs?: number;
+    numTurns?: number;
+    inputTokens?: number;
+    outputTokens?: number;
+  };
+  eventCount: number;
+}
+
+export interface PullRequestSummary {
+  number: number;
+  title: string;
+  state: 'OPEN' | 'MERGED' | 'CLOSED';
+  isDraft: boolean;
+  url: string;
+  headRefName: string;
+  repo: string;
+  additions: number;
+  deletions: number;
+  updatedAt: string;
+  ciStatus: 'pass' | 'fail' | 'pending' | 'none';
+}
+
+export type BuiltinTabKey = 'tasks' | 'agents' | 'prs' | 'files' | 'inbox' | 'threads' | 'settings';
+
+export type DynamicTab =
+  | { id: BuiltinTabKey; kind: 'builtin'; title: string }
+  | { id: string; kind: 'agent_session'; workerId: string; title: string };
 
 export interface DetectedCliInfo {
   provider: WorkerProvider;

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { WorkstreamStore } from '../storage.js';
 import type {
+  PullRequestSummary,
   RailProjectConfig,
   RailStatusOption,
   TaskPriority,
@@ -343,6 +344,88 @@ export class RailGitHubSync {
       }
     }
     return { synced, errors };
+  }
+
+  private prCache: { repo: string; at: number; prs: PullRequestSummary[] } | null = null;
+
+  async listPullRequests(forceRefresh = false): Promise<{
+    repo: string | null;
+    prs: PullRequestSummary[];
+  }> {
+    const rail = this.store.getState().rail;
+    let owner = rail.owner;
+    let repo = rail.repo;
+    if (!owner || !repo) {
+      const detected = await this.detectRepo();
+      owner = detected?.owner;
+      repo = detected?.repo;
+    }
+    if (!owner || !repo) return { repo: null, prs: [] };
+    const fullRepo = `${owner}/${repo}`;
+    if (!forceRefresh && this.prCache && this.prCache.repo === fullRepo && Date.now() - this.prCache.at < 15000) {
+      return { repo: fullRepo, prs: this.prCache.prs };
+    }
+    try {
+      const raw = await this.runGh(
+        [
+          'pr',
+          'list',
+          '-R',
+          fullRepo,
+          '--state',
+          'all',
+          '--limit',
+          '40',
+          '--json',
+          'number,title,state,url,headRefName,additions,deletions,updatedAt,isDraft,statusCheckRollup',
+        ],
+        owner
+      );
+      const parsed = JSON.parse(raw) as Array<{
+        number: number;
+        title: string;
+        state: 'OPEN' | 'MERGED' | 'CLOSED';
+        url: string;
+        headRefName: string;
+        additions?: number;
+        deletions?: number;
+        updatedAt: string;
+        isDraft?: boolean;
+        statusCheckRollup?: Array<{ state?: string; conclusion?: string; status?: string }> | null;
+      }>;
+      const prs: PullRequestSummary[] = parsed.map((p) => {
+        const checks = Array.isArray(p.statusCheckRollup) ? p.statusCheckRollup : [];
+        let ciStatus: PullRequestSummary['ciStatus'] = 'none';
+        if (checks.length > 0) {
+          const hasFail = checks.some((c) => {
+            const v = (c.conclusion || c.state || '').toUpperCase();
+            return v === 'FAILURE' || v === 'ERROR' || v === 'CANCELLED' || v === 'TIMED_OUT';
+          });
+          const hasPending = checks.some((c) => {
+            const s = (c.status || c.state || '').toUpperCase();
+            return s === 'PENDING' || s === 'IN_PROGRESS' || s === 'QUEUED';
+          });
+          ciStatus = hasFail ? 'fail' : hasPending ? 'pending' : 'pass';
+        }
+        return {
+          number: p.number,
+          title: p.title,
+          state: p.state,
+          isDraft: Boolean(p.isDraft),
+          url: p.url,
+          headRefName: p.headRefName || '',
+          repo: repo!,
+          additions: typeof p.additions === 'number' ? p.additions : 0,
+          deletions: typeof p.deletions === 'number' ? p.deletions : 0,
+          updatedAt: p.updatedAt,
+          ciStatus,
+        };
+      });
+      this.prCache = { repo: fullRepo, at: Date.now(), prs };
+      return { repo: fullRepo, prs };
+    } catch {
+      return { repo: fullRepo, prs: this.prCache?.prs || [] };
+    }
   }
 }
 
