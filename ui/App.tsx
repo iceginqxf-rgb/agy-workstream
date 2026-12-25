@@ -72,7 +72,6 @@ const DEFAULT_TABS: DynamicTab[] = [
 
 export function App() {
   const appRef = useRef<McpApp | null>(null);
-  const notifiedRef = useRef<Set<string>>(new Set());
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -115,24 +114,15 @@ export function App() {
         arguments: {},
       });
       if (res.structuredContent && typeof res.structuredContent === 'object') {
-        const next = res.structuredContent as unknown as WorkstreamSnapshot;
-        setSnapshot(next);
-
-        for (const w of next.workers) {
-          if (
-            (w.status === 'completed' || w.status === 'failed') &&
-            !w.orchestratorNotified &&
-            !notifiedRef.current.has(w.workerId)
-          ) {
-            notifiedRef.current.add(w.workerId);
-            void notifyOrchestratorForWorker(w);
-          }
-        }
+        // Worker completion is surfaced to the Orchestrator via the AGY native
+        // background task (`node scripts/watch-worker.mjs`), not via chat bubbles.
+        // The manual "Report" button still calls notifyOrchestratorForWorker.
+        setSnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
       }
     } catch {
       // Ignore transient poll errors
     }
-  }, [notifyOrchestratorForWorker]);
+  }, []);
 
   useEffect(() => {
     const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
