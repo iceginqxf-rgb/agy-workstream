@@ -29,6 +29,43 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+// Truncate oversized string fields inside a parsed JSON event so the JSONL line
+// stays valid JSON even when a single field (e.g. a giant brief or tool output)
+// exceeds the readline buffer. Falls back to a raw slice only for non-JSON lines.
+function compactEventLine(line: string): string {
+  if (line.length <= 65536) return line;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return line.slice(0, 16000);
+  }
+  if (!isPlainObject(parsed)) return line.slice(0, 16000);
+
+  const MAX_STRING = 4000;
+  const truncateValue = (value: unknown): unknown => {
+    if (typeof value === 'string') return value.length > MAX_STRING ? value.slice(0, MAX_STRING) : value;
+    if (Array.isArray(value)) return value.map(truncateValue);
+    if (isPlainObject(value)) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) out[k] = truncateValue(v);
+      return out;
+    }
+    return value;
+  };
+
+  try {
+    return JSON.stringify(truncateValue(parsed));
+  } catch {
+    return line.slice(0, 16000);
+  }
+}
+
 function extractJsonObject(raw: string): unknown | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -196,6 +233,7 @@ export class WorkerRunner {
     this.store.saveWorkerMeta(meta);
     await opts.onStatusChange?.(meta);
 
+    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: opts.prompt });
     this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
     return meta;
   }
@@ -228,7 +266,10 @@ export class WorkerRunner {
     if (overrideEffort) meta.reasoningEffort = overrideEffort;
     meta.directUserTurn = directUserTurn;
 
-    this.store.appendWorkerEvent(workerId, { type: 'user_followup', text: message });
+    const eventType: 'orchestrator_rework' | 'user_followup' = directUserTurn
+      ? 'user_followup'
+      : 'orchestrator_rework';
+    this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
 
     if (meta.provider === 'antigravity') {
       meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
@@ -303,7 +344,7 @@ export class WorkerRunner {
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (!line.trim()) return;
       const parsed = adapter.parseEventLine(line);
-      this.store.appendWorkerEvent(meta.workerId, { stream, raw: line.slice(0, 4000) });
+      this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
 
       let changed = false;
       if (parsed.sessionId && parsed.sessionId !== meta.sessionId) {

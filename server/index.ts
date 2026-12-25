@@ -109,6 +109,25 @@ function jsonResult(text: string, data: unknown) {
   };
 }
 
+// Mark a terminal (completed/failed) worker as acknowledged by the Orchestrator
+// so it stops surfacing as a pending completion in the Inbox.
+function ackTerminalWorker(store: WorkstreamStore, workerId: string): void {
+  const meta = store.readWorkerMeta(workerId);
+  if (meta && (meta.status === 'completed' || meta.status === 'failed') && !meta.orchestratorNotified) {
+    meta.orchestratorNotified = true;
+    store.saveWorkerMeta(meta);
+  }
+}
+
+function ackTerminalWorkersForTask(store: WorkstreamStore, taskId: string): void {
+  for (const meta of store.listWorkers()) {
+    if (meta.taskId === taskId && (meta.status === 'completed' || meta.status === 'failed') && !meta.orchestratorNotified) {
+      meta.orchestratorNotified = true;
+      store.saveWorkerMeta(meta);
+    }
+  }
+}
+
 const server = new McpServer({
   name: 'agy-workstream',
   version: '0.1.0',
@@ -270,6 +289,13 @@ server.registerTool(
   async ({ taskId, workspaceRoot, ...patch }) => {
     const store = ensureWorkspace(workspaceRoot);
     let task = store.updateTask(taskId, patch);
+    if (
+      patch.status === 'in_review' ||
+      patch.status === 'done' ||
+      patch.status === 'canceled'
+    ) {
+      ackTerminalWorkersForTask(store, taskId);
+    }
     if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
       try {
         task = await activeRail.syncTask(task);
@@ -358,6 +384,9 @@ server.registerTool(
   },
   async ({ workspaceRoot }) => {
     const store = ensureWorkspace(workspaceRoot);
+    for (const w of store.listWorkers()) {
+      ackTerminalWorker(store, w.workerId);
+    }
     const workers = store.listWorkers();
     const handoffs = store.listHandoffs();
     const summary =
@@ -416,6 +445,7 @@ server.registerTool(
   },
   async ({ workerId, tail, workspaceRoot }) => {
     const store = ensureWorkspace(workspaceRoot);
+    ackTerminalWorker(store, workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
     const handoff = store.readHandoff(workerId);
     return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
