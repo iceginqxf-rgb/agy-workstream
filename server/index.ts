@@ -50,10 +50,14 @@ let activeRunner = new WorkerRunner(activeStore);
 let activeRail = new RailGitHubSync(activeStore);
 
 function ensureWorkspace(workspaceRoot?: string, orchestratorConversationId?: string): WorkstreamStore {
-  if (workspaceRoot && path.resolve(workspaceRoot) !== activeStore.workspaceRoot) {
-    activeStore = new WorkstreamStore({ workspaceRoot });
-    activeRunner = new WorkerRunner(activeStore);
-    activeRail = new RailGitHubSync(activeStore);
+  if (workspaceRoot) {
+    const resolved = path.resolve(workspaceRoot);
+    const expectedDir = path.join(resolved, '.workstream');
+    if (resolved !== activeStore.workspaceRoot || activeStore.workstreamDir !== expectedDir) {
+      activeStore = new WorkstreamStore({ workspaceRoot: resolved });
+      activeRunner = new WorkerRunner(activeStore);
+      activeRail = new RailGitHubSync(activeStore);
+    }
   }
   if (orchestratorConversationId) {
     activeStore.saveState({ active: true, orchestratorConversationId });

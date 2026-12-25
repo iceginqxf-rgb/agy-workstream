@@ -126,9 +126,29 @@ export class WorkstreamStore {
       this.workspaceRoot = path.resolve(options.workspaceRoot);
       this.workstreamDir = path.join(this.workspaceRoot, '.workstream');
     } else {
-      this.workspaceRoot = process.cwd();
-      const hash = crypto.createHash('sha1').update(this.workspaceRoot).digest('hex').slice(0, 12);
-      this.workstreamDir = path.join(this.pluginDataDir, 'workstreams', hash);
+      const cwd = process.cwd();
+      const cwdState = path.join(cwd, '.workstream', 'state.json');
+      const lastWsPath = path.join(this.pluginDataDir, 'last-workspace.json');
+      const lastWs = readJsonSafe<{ workspaceRoot?: string } | null>(lastWsPath, null);
+      const lastWsRoot =
+        lastWs?.workspaceRoot && typeof lastWs.workspaceRoot === 'string'
+          ? path.resolve(lastWs.workspaceRoot)
+          : null;
+      const lastWsState = lastWsRoot
+        ? path.join(lastWsRoot, '.workstream', 'state.json')
+        : null;
+
+      if (fs.existsSync(cwdState)) {
+        this.workspaceRoot = cwd;
+        this.workstreamDir = path.join(cwd, '.workstream');
+      } else if (lastWsRoot && lastWsState && fs.existsSync(lastWsState)) {
+        this.workspaceRoot = lastWsRoot;
+        this.workstreamDir = path.join(lastWsRoot, '.workstream');
+      } else {
+        this.workspaceRoot = cwd;
+        const hash = crypto.createHash('sha1').update(this.workspaceRoot).digest('hex').slice(0, 12);
+        this.workstreamDir = path.join(this.pluginDataDir, 'workstreams', hash);
+      }
     }
     this.ensureLayout();
   }
@@ -182,6 +202,15 @@ export class WorkstreamStore {
       updatedAt: nowIso(),
     };
     writeJsonAtomic(this.statePath, next);
+    try {
+      const lastWsPath = path.join(this.pluginDataDir, 'last-workspace.json');
+      writeJsonAtomic(lastWsPath, {
+        workspaceRoot: this.workspaceRoot,
+        workstreamDir: this.workstreamDir,
+      });
+    } catch {
+      // Non-fatal last workspace pointer update
+    }
     if (next.orchestratorConversationId) {
       this.registerOrchestratorConversation(next.orchestratorConversationId);
     }
