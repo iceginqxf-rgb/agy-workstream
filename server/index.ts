@@ -20,7 +20,15 @@ import {
   WorkerProviderSchema,
   WorkerRoleSchema,
 } from './schemas.js';
-import { WorkstreamStore } from './storage.js';
+import {
+  defaultLedger,
+  defaultRailConfig,
+  listKnownProjects,
+  readActiveWorkspaceContext,
+  readGlobalProfiles,
+  recordConversationWorkspace,
+  WorkstreamStore,
+} from './storage.js';
 import type { WorkstreamSnapshot } from './types.js';
 import { detectAllClis } from './workers/adapters.js';
 import { WorkerRunner } from './workers/runner.js';
@@ -37,7 +45,6 @@ const PANE_META = {
   'com.google.antigravity/ui': {
     entrypoints: [
       { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: false },
-      { type: 'global', title: 'Workstream' },
     ],
   },
 };
@@ -46,43 +53,199 @@ const APP_ONLY_META = {
   ui: { visibility: ['app'] },
 };
 
-let activeStore = new WorkstreamStore({});
-let activeRunner = new WorkerRunner(activeStore);
-let activeRail = new RailGitHubSync(activeStore);
+// === Per-Project Runtime Cache ===
 
-function ensureWorkspace(workspaceRoot?: string, orchestratorConversationId?: string): WorkstreamStore {
-  if (workspaceRoot) {
-    const resolved = path.resolve(workspaceRoot);
-    const expectedDir = path.join(resolved, '.workstream');
-    if (resolved !== activeStore.workspaceRoot || activeStore.workstreamDir !== expectedDir) {
-      activeStore = new WorkstreamStore({ workspaceRoot: resolved });
-      activeRunner = new WorkerRunner(activeStore);
-      activeRail = new RailGitHubSync(activeStore);
-    }
-  }
-  if (orchestratorConversationId) {
-    activeStore.saveState({ active: true, orchestratorConversationId });
-  }
-  return activeStore;
+function pluginDataDir(): string {
+  return (
+    process.env.WORKSTREAM_DATA_DIR ||
+    process.env.PLUGIN_DATA ||
+    path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'agy-workstream')
+  );
 }
 
-function buildSnapshot(): WorkstreamSnapshot {
-  const state = activeStore.getState();
-  const { tasks } = activeStore.listTasks();
-  const workers = activeStore.listWorkers();
-  const handoffs = activeStore.listHandoffs();
-  const pendingQuestions = activeStore.listQuestionSets();
-  const attentionItems = activeStore.listAttentionItems();
-  const threads = activeStore.listThreadPosts(200);
-  const sharedFiles = activeStore.listSharedFiles();
-  const profiles = activeStore.getProfiles();
-  const detectedClis = detectAllClis();
-  const waitingTaskIds = activeStore.computeWaitingTaskIds(workers, pendingQuestions);
+interface WorkstreamRuntime {
+  store: WorkstreamStore;
+  runner: WorkerRunner;
+  rail: RailGitHubSync;
+}
+
+const runtimes = new Map<string, WorkstreamRuntime>();
+
+function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
-    state,
+    store,
+    runner: new WorkerRunner(store),
+    rail: new RailGitHubSync(store),
+  };
+}
+
+function getOrCreateRuntime(
+  workspaceRoot: string,
+  opts?: { createIfMissing?: boolean }
+): WorkstreamRuntime {
+  const resolved = path.resolve(workspaceRoot);
+  const dataDir = pluginDataDir();
+  if (opts?.createIfMissing === false) {
+    const stateFile = path.join(resolved, '.workstream', 'state.json');
+    if (!fs.existsSync(stateFile)) {
+      // Ephemeral read-only runtime: never create directories on disk.
+      return createRuntime(
+        new WorkstreamStore({ workspaceRoot: resolved, pluginDataDir: dataDir, createIfMissing: false })
+      );
+    }
+  }
+  const cached = runtimes.get(resolved);
+  if (cached) return cached;
+  const runtime = createRuntime(
+    new WorkstreamStore({ workspaceRoot: resolved, pluginDataDir: dataDir })
+  );
+  runtimes.set(resolved, runtime);
+  return runtime;
+}
+
+// === Workspace Resolution ===
+
+let cachedHostRoot: string | null | undefined;
+
+function onRootsChanged(): void {
+  cachedHostRoot = undefined;
+}
+
+function registerRootsListener(): void {
+  try {
+    const inner = server.server as unknown as {
+      onnotification?: (method: string, listener: () => void) => void;
+      _transport?: { onmessage?: unknown };
+    };
+    if (typeof inner.onnotification === 'function') {
+      inner.onnotification('notifications/roots/list_changed', () => onRootsChanged());
+      return;
+    }
+    // SDK Protocol stores handlers keyed by method; setNotificationHandler is
+    // the public path but requires a schema. Fall back to the raw handler map.
+    const proto = server.server as unknown as {
+      setNotificationHandler?: (schema: unknown, handler: () => void) => void;
+      _requestHandlers?: Map<string, unknown>;
+      _notificationHandlers?: Map<string, unknown>;
+    };
+    if (proto._notificationHandlers instanceof Map) {
+      proto._notificationHandlers.set('notifications/roots/list_changed', () => onRootsChanged());
+    }
+  } catch {
+    // Notification subscription is best-effort.
+  }
+}
+
+async function resolveHostRootWorkspace(): Promise<string | null> {
+  if (cachedHostRoot !== undefined) return cachedHostRoot;
+  try {
+    const caps = server.server.getClientCapabilities?.();
+    const rootsCap = caps && 'roots' in caps ? caps.roots : undefined;
+    if (!rootsCap) {
+      cachedHostRoot = null;
+      return null;
+    }
+    const result = await Promise.race([
+      server.server.listRoots(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+    ]);
+    if (!result || !Array.isArray(result.roots)) {
+      cachedHostRoot = null;
+      return null;
+    }
+    for (const root of result.roots) {
+      const uri = root?.uri;
+      if (typeof uri === 'string' && uri.startsWith('file://')) {
+        const p = fileURLToPath(uri);
+        cachedHostRoot = p;
+        return p;
+      }
+    }
+    cachedHostRoot = null;
+    return null;
+  } catch {
+    cachedHostRoot = null;
+    return null;
+  }
+}
+
+async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
+  if (explicitWorkspaceRoot) {
+    const resolved = path.resolve(explicitWorkspaceRoot);
+    if (fs.existsSync(resolved)) return resolved;
+    return null;
+  }
+  const dataDir = pluginDataDir();
+  const ctx = readActiveWorkspaceContext(dataDir);
+  if (ctx && ctx.workspaceRoot && fs.existsSync(ctx.workspaceRoot)) {
+    return path.resolve(ctx.workspaceRoot);
+  }
+  const hostRoot = await resolveHostRootWorkspace();
+  if (hostRoot) return path.resolve(hostRoot);
+  const cwd = process.cwd();
+  if (fs.existsSync(path.join(cwd, '.workstream', 'state.json'))) {
+    return cwd;
+  }
+  return null;
+}
+
+async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<WorkstreamRuntime> {
+  const resolved = await resolveTargetWorkspace(explicitWorkspaceRoot);
+  if (!resolved) {
+    throw new Error(
+      'No workstream project resolved. Pass workspaceRoot or open the sidebar from a workspace folder.'
+    );
+  }
+  return getOrCreateRuntime(resolved);
+}
+
+function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
+  const now = new Date().toISOString();
+  const dataDir = pluginDataDir();
+  return {
+    state: {
+      active: false,
+      initialized: false,
+      title: 'Workstream',
+      workspaceRoot: '',
+      workstreamDir: '',
+      rail: defaultRailConfig(),
+      createdAt: now,
+      updatedAt: now,
+    },
+    tasks: [],
+    waitingTaskIds: [],
+    ledger: { ...defaultLedger(), current: 'No workstream project is bound to this conversation.' },
+    workers: [],
+    handoffs: {},
+    pendingQuestions: [],
+    attentionItems: [],
+    threads: [],
+    sharedFiles: [],
+    profiles: readGlobalProfiles(dataDir),
+    detectedClis: detectAllClis(),
+    knownProjects: listKnownProjects(dataDir),
+  };
+}
+
+function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
+  const { store } = runtime;
+  const state = store.getState();
+  const { tasks } = store.listTasks();
+  const workers = store.listWorkers();
+  const handoffs = store.listHandoffs();
+  const pendingQuestions = store.listQuestionSets();
+  const attentionItems = store.listAttentionItems();
+  const threads = store.listThreadPosts(200);
+  const sharedFiles = store.listSharedFiles();
+  const profiles = store.getProfiles();
+  const detectedClis = detectAllClis();
+  const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
+  return {
+    state: { ...state, initialized: store.isInitialized() },
     tasks,
     waitingTaskIds,
-    ledger: activeStore.getLedger(),
+    ledger: store.getLedger(),
     workers,
     handoffs,
     pendingQuestions,
@@ -91,6 +254,7 @@ function buildSnapshot(): WorkstreamSnapshot {
     sharedFiles,
     profiles,
     detectedClis,
+    knownProjects: listKnownProjects(pluginDataDir()),
   };
 }
 
@@ -133,6 +297,8 @@ const server = new McpServer({
   version: '0.1.0',
 });
 
+registerRootsListener();
+
 // UI Resource (single-file HTML rendered in Antigravity aux_pane / global view)
 server.registerResource(
   'workstream-ui',
@@ -169,15 +335,60 @@ server.registerTool(
     _meta: PANE_META,
   },
   async ({ workspaceRoot, title, orchestratorConversationId }) => {
-    const store = ensureWorkspace(workspaceRoot, orchestratorConversationId);
-    if (title || orchestratorConversationId || workspaceRoot) {
-      store.saveState({
+    if (workspaceRoot) {
+      const resolved = path.resolve(workspaceRoot);
+      const runtime = getOrCreateRuntime(resolved);
+      if (!runtime.store.isInitialized()) {
+        runtime.store.initializeProject(title);
+      } else if (title) {
+        runtime.store.saveState({ title });
+      }
+      runtime.store.saveState({
         active: true,
-        ...(title ? { title } : {}),
         ...(orchestratorConversationId ? { orchestratorConversationId } : {}),
       });
+      if (orchestratorConversationId) {
+        try {
+          recordConversationWorkspace(pluginDataDir(), orchestratorConversationId, resolved);
+        } catch {
+          // Non-fatal
+        }
+      }
+      const snap = buildSnapshot(runtime);
+      return jsonResult(
+        `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).`,
+        snap
+      );
     }
-    const snap = buildSnapshot();
+
+    const resolved = await resolveTargetWorkspace();
+    if (!resolved) {
+      const snap = buildEmptyUnboundSnapshot();
+      return jsonResult('No workstream project is bound yet. Pick or open a project.', snap);
+    }
+    const stateFile = path.join(resolved, '.workstream', 'state.json');
+    if (!fs.existsSync(stateFile)) {
+      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
+      const snap = buildSnapshot(runtime);
+      return jsonResult(
+        `Workspace "${snap.state.title}" is not initialized yet. Initialize Workstream to start.`,
+        snap
+      );
+    }
+    const runtime = getOrCreateRuntime(resolved);
+    runtime.store.saveState({
+      active: true,
+      ...(title ? { title } : {}),
+      ...(orchestratorConversationId ? { orchestratorConversationId } : {}),
+    });
+    if (orchestratorConversationId) {
+      try {
+        recordConversationWorkspace(pluginDataDir(), orchestratorConversationId, resolved);
+      } catch {
+        // Non-fatal
+      }
+    }
+    const snap = buildSnapshot(runtime);
     return jsonResult(
       `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).`,
       snap
@@ -204,7 +415,8 @@ server.registerTool(
     },
   },
   async (args) => {
-    const store = ensureWorkspace(args.workspaceRoot);
+    const runtime = await resolveRuntime(args.workspaceRoot);
+    const { store } = runtime;
     let task = store.createTask({
       title: args.title,
       notes: args.notes,
@@ -217,7 +429,7 @@ server.registerTool(
     });
     if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
       try {
-        task = await activeRail.syncTask(task);
+        task = await runtime.rail.syncTask(task);
       } catch {
         // Sync failure recorded in state.rail.lastError
       }
@@ -240,7 +452,7 @@ server.registerTool(
     },
   },
   async ({ taskId, workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const task = store.readTask(taskId);
     if (!task) throw new Error(`Task ${taskId} not found`);
     const planPath = store.taskPlanPath(taskId);
@@ -260,7 +472,7 @@ server.registerTool(
     },
   },
   async ({ statuses, workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const result = store.listTasks(statuses);
     const summary = result.tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
     return jsonResult(summary, result);
@@ -287,7 +499,8 @@ server.registerTool(
     },
   },
   async ({ taskId, workspaceRoot, ...patch }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
     let task = store.updateTask(taskId, patch);
     if (
       patch.status === 'in_review' ||
@@ -298,7 +511,7 @@ server.registerTool(
     }
     if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
       try {
-        task = await activeRail.syncTask(task);
+        task = await runtime.rail.syncTask(task);
       } catch {
         // Sync failure recorded in state.rail.lastError
       }
@@ -318,23 +531,25 @@ server.registerTool(
     },
   },
   async ({ taskId, workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const res = store.deleteTask(taskId);
     return jsonResult(res.deleted ? `Deleted ${taskId} (${res.files.length} files).` : `${taskId} not found.`, res);
   }
 );
 
 // === Worker Orchestration Tools ===
-const onWorkerUpdate = async (meta: ReturnType<WorkstreamStore['listWorkers']>[number]) => {
-  const badgeStatus =
-    meta.status === 'running' ? 'running' : meta.status === 'completed' ? 'review' : 'idle';
-  await activeRail.postAgentBadge(meta.taskId, {
-    provider: meta.provider,
-    session: meta.workerId,
-    status: badgeStatus,
-    summary: meta.latestActivity || undefined,
-  });
-};
+function makeOnWorkerUpdate(rail: RailGitHubSync) {
+  return async (meta: ReturnType<WorkstreamStore['listWorkers']>[number]) => {
+    const badgeStatus =
+      meta.status === 'running' ? 'running' : meta.status === 'completed' ? 'review' : 'idle';
+    await rail.postAgentBadge(meta.taskId, {
+      provider: meta.provider,
+      session: meta.workerId,
+      status: badgeStatus,
+      summary: meta.latestActivity || undefined,
+    });
+  };
+}
 
 server.registerTool(
   'spawn_worker',
@@ -354,8 +569,9 @@ server.registerTool(
     },
   },
   async (args) => {
-    ensureWorkspace(args.workspaceRoot);
-    const meta = await activeRunner.spawnWorker({
+    const runtime = await resolveRuntime(args.workspaceRoot);
+    const { store } = runtime;
+    const meta = await runtime.runner.spawnWorker({
       taskId: args.taskId,
       title: args.title,
       prompt: args.prompt,
@@ -363,7 +579,7 @@ server.registerTool(
       provider: args.provider,
       model: args.model,
       reasoningEffort: args.reasoningEffort,
-      onStatusChange: onWorkerUpdate,
+      onStatusChange: makeOnWorkerUpdate(runtime.rail),
     });
     const text =
       meta.provider === 'antigravity'
@@ -383,7 +599,7 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     for (const w of store.listWorkers()) {
       ackTerminalWorker(store, w.workerId);
     }
@@ -409,8 +625,8 @@ server.registerTool(
     },
   },
   async ({ workerId, message, workspaceRoot }) => {
-    ensureWorkspace(workspaceRoot);
-    const meta = await activeRunner.resumeWorker(workerId, message, onWorkerUpdate);
+    const runtime = await resolveRuntime(workspaceRoot);
+    const meta = await runtime.runner.resumeWorker(workerId, message, makeOnWorkerUpdate(runtime.rail));
     return jsonResult(`Resumed ${workerId} (${meta.status}).`, { worker: meta });
   }
 );
@@ -426,8 +642,8 @@ server.registerTool(
     },
   },
   async ({ workerId, workspaceRoot }) => {
-    ensureWorkspace(workspaceRoot);
-    const meta = activeRunner.interruptWorker(workerId);
+    const runtime = await resolveRuntime(workspaceRoot);
+    const meta = runtime.runner.interruptWorker(workerId);
     return jsonResult(`Interrupted ${workerId}.`, { worker: meta });
   }
 );
@@ -444,7 +660,7 @@ server.registerTool(
     },
   },
   async ({ workerId, tail, workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     ackTerminalWorker(store, workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
     const handoff = store.readHandoff(workerId);
@@ -457,27 +673,33 @@ server.registerTool(
   {
     title: 'Submit Worker Handoff',
     description: 'Validate and record a worker structured handoff (mandatory for workers before exiting).',
-    inputSchema: HandoffSubmissionSchema.shape,
+    inputSchema: {
+      ...HandoffSubmissionSchema.shape,
+      workspaceRoot: z.string().optional(),
+    },
   },
   async (args) => {
+    const { workspaceRoot, ...submission } = args;
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
     const handoffRecord = {
-      ...args,
+      ...submission,
       timestamp: new Date().toISOString(),
     };
-    const file = activeStore.saveHandoff(handoffRecord);
-    const meta = activeStore.readWorkerMeta(args.workerId);
+    const file = store.saveHandoff(handoffRecord);
+    const meta = store.readWorkerMeta(args.workerId);
     if (meta) {
       meta.handoffPath = file;
       meta.status = args.successState === 'failure' ? 'failed' : 'completed';
       meta.failureReason = null;
       meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
       meta.finishedAt = new Date().toISOString();
-      activeStore.saveWorkerMeta(meta);
-      await onWorkerUpdate(meta);
+      store.saveWorkerMeta(meta);
+      await makeOnWorkerUpdate(runtime.rail)(meta);
     }
     if (args.returnToOrchestrator || args.successState !== 'success') {
-      if (activeStore.readTask(args.taskId)) {
-        activeStore.updateTask(args.taskId, { status: 'in_review' });
+      if (store.readTask(args.taskId)) {
+        store.updateTask(args.taskId, { status: 'in_review' });
       }
     }
     return jsonResult(`Handoff recorded for ${args.workerId} (${args.successState}).`, {
@@ -501,7 +723,7 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot, ...input }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const ledger = store.updateLedger(input);
     return jsonResult(`Ledger updated: ${ledger.progressEstimate}% — ${ledger.current}`, { ledger });
   }
@@ -520,7 +742,7 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot, text, threadId, attachments }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const post = store.postThreadUpdate({ text, threadId, attachments, author: 'orchestrator' });
     return jsonResult(`Posted update in thread ${post.threadId}`, { post });
   }
@@ -540,7 +762,7 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot, note, target, threadId, taskId }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const item = store.addAttentionItem({ note, target, threadId, taskId });
     return jsonResult(`Requested attention on ${item.target}`, { item });
   }
@@ -561,7 +783,7 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot, questions, threadId, taskId, owner }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     const set = store.queueQuestions({ questions, threadId, taskId, owner });
     if (taskId && store.readTask(taskId)) {
       store.updateTask(taskId, { status: 'in_review' });
@@ -581,7 +803,7 @@ server.registerTool(
     },
   },
   async ({ questionSetId, workspaceRoot }) => {
-    const store = ensureWorkspace(workspaceRoot);
+    const { store } = await resolveRuntime(workspaceRoot);
     if (!questionSetId) {
       const pending = store.listQuestionSets().filter((s) => s.status === 'pending');
       return jsonResult(`${pending.length} pending question set(s).`, { pending });
@@ -606,8 +828,8 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot, ...input }) => {
-    ensureWorkspace(workspaceRoot);
-    const rail = await activeRail.bindProject(input);
+    const runtime = await resolveRuntime(workspaceRoot);
+    const rail = await runtime.rail.bindProject(input);
     return jsonResult(
       `Bound Rail GitHub Project #${rail.projectNumber} (${rail.projectTitle}) on ${rail.owner}/${rail.repo}.`,
       { rail }
@@ -625,8 +847,8 @@ server.registerTool(
     },
   },
   async ({ workspaceRoot }) => {
-    ensureWorkspace(workspaceRoot);
-    const res = await activeRail.syncAllTasks();
+    const runtime = await resolveRuntime(workspaceRoot);
+    const res = await runtime.rail.syncAllTasks();
     return jsonResult(`Synced ${res.synced} task(s) (${res.errors.length} error(s)).`, res);
   }
 );
@@ -637,11 +859,24 @@ server.registerTool(
   {
     title: 'Get Workstream Snapshot',
     description: 'Return the complete current Workstream state for the sidebar UI.',
-    inputSchema: {},
+    inputSchema: {
+      workspaceRoot: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async () => {
-    const snap = buildSnapshot();
+  async ({ workspaceRoot }) => {
+    const resolved = await resolveTargetWorkspace(workspaceRoot);
+    if (!resolved) {
+      const snap = buildEmptyUnboundSnapshot();
+      return jsonResult('No workstream project is bound yet.', snap);
+    }
+    const stateFile = path.join(resolved, '.workstream', 'state.json');
+    if (!fs.existsSync(stateFile)) {
+      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
+      const snap = buildSnapshot(runtime);
+      return jsonResult('Workspace is not initialized yet.', snap);
+    }
+    const snap = buildSnapshot(getOrCreateRuntime(resolved));
     return jsonResult('Snapshot loaded.', snap);
   }
 );
@@ -660,11 +895,13 @@ server.registerTool(
           answer: z.union([z.string(), z.array(z.string())]),
         })
       ),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ questionSetId, answers }) => {
-    const updated = activeStore.answerQuestionSet(questionSetId, answers);
+  async ({ questionSetId, answers, workspaceRoot }) => {
+    const { store } = await resolveRuntime(workspaceRoot);
+    const updated = store.answerQuestionSet(questionSetId, answers);
     return jsonResult(`Answered ${updated.id}`, { questionSet: updated });
   }
 );
@@ -674,11 +911,12 @@ server.registerTool(
   {
     title: 'Dismiss Attention Item',
     description: 'Mark a RequestAttention document review item as dismissed.',
-    inputSchema: { id: z.string().min(1) },
+    inputSchema: { id: z.string().min(1), workspaceRoot: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async ({ id }) => {
-    const item = activeStore.dismissAttentionItem(id);
+  async ({ id, workspaceRoot }) => {
+    const { store } = await resolveRuntime(workspaceRoot);
+    const item = store.dismissAttentionItem(id);
     return jsonResult(`Dismissed ${id}`, { item });
   }
 );
@@ -694,14 +932,17 @@ server.registerTool(
         .record(WorkerProfileSelectionSchema.nullable())
         .optional(),
       autoNotifyOrchestrator: z.boolean().optional(),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (patch) => {
-    const profiles = activeStore.updateProfiles({
-      defaultProfile: patch.defaultProfile,
-      roleOverrides: patch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
-      autoNotifyOrchestrator: patch.autoNotifyOrchestrator,
+    const runtime = await resolveRuntime(patch.workspaceRoot);
+    const { workspaceRoot: _ws, ...profilePatch } = patch;
+    const profiles = runtime.store.updateProfiles({
+      defaultProfile: profilePatch.defaultProfile,
+      roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
+      autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
     });
     return jsonResult('Worker profile updated.', { profiles });
   }
@@ -712,11 +953,14 @@ server.registerTool(
   {
     title: 'Trigger Rail Project Sync',
     description: 'Sync all tasks to the bound Rail GitHub Project v2.',
-    inputSchema: {},
+    inputSchema: {
+      workspaceRoot: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async () => {
-    const result = await activeRail.syncAllTasks();
+  async ({ workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const result = await runtime.rail.syncAllTasks();
     return jsonResult(`Synced ${result.synced} task(s).`, result);
   }
 );
@@ -726,11 +970,14 @@ server.registerTool(
   {
     title: 'List GitHub Projects v2',
     description: 'List GitHub Projects v2 boards available for the detected repository owner.',
-    inputSchema: {},
+    inputSchema: {
+      workspaceRoot: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async () => {
-    const result = await activeRail.listRepoProjects();
+  async ({ workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const result = await runtime.rail.listRepoProjects();
     return jsonResult(
       `Found ${result.projects.length} project(s).`,
       result
@@ -747,12 +994,14 @@ server.registerTool(
       projectNumber: z.number().int().positive(),
       owner: z.string().optional(),
       repo: z.string().optional(),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ projectNumber, owner, repo }) => {
-    const rail = await activeRail.bindProject({ projectNumber, owner, repo });
-    const sync = await activeRail.syncAllTasks();
+  async ({ projectNumber, owner, repo, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const rail = await runtime.rail.bindProject({ projectNumber, owner, repo });
+    const sync = await runtime.rail.syncAllTasks();
     return jsonResult(
       `Bound GitHub Project #${rail.projectNumber} (${rail.projectTitle}) and synced ${sync.synced} task(s).`,
       { rail, sync }
@@ -765,11 +1014,12 @@ server.registerTool(
   {
     title: 'Interrupt Worker (UI)',
     description: 'Interrupt a running worker from the sidebar Agents tab.',
-    inputSchema: { workerId: z.string().min(1) },
+    inputSchema: { workerId: z.string().min(1), workspaceRoot: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId }) => {
-    const worker = activeRunner.interruptWorker(workerId);
+  async ({ workerId, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const worker = runtime.runner.interruptWorker(workerId);
     return jsonResult(`Interrupted ${workerId}.`, { worker });
   }
 );
@@ -779,14 +1029,15 @@ server.registerTool(
   {
     title: 'Acknowledge Worker Completion Notification',
     description: 'Mark a completed/failed worker as notified to the Orchestrator.',
-    inputSchema: { workerId: z.string().min(1) },
+    inputSchema: { workerId: z.string().min(1), workspaceRoot: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId }) => {
-    const meta = activeStore.readWorkerMeta(workerId);
+  async ({ workerId, workspaceRoot }) => {
+    const { store } = await resolveRuntime(workspaceRoot);
+    const meta = store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     meta.orchestratorNotified = true;
-    activeStore.saveWorkerMeta(meta);
+    store.saveWorkerMeta(meta);
     return jsonResult(`Acknowledged ${workerId}.`, { worker: meta });
   }
 );
@@ -810,20 +1061,22 @@ server.registerTool(
   {
     title: 'Get Worker Transcript',
     description: 'Parse a worker JSONL event stream into structured chat entries, action groups, and produced files.',
-    inputSchema: { workerId: z.string().min(1) },
+    inputSchema: { workerId: z.string().min(1), workspaceRoot: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId }) => {
-    const worker = activeStore.readWorkerMeta(workerId);
+  async ({ workerId, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
+    const worker = store.readWorkerMeta(workerId);
     if (!worker) throw new Error(`Worker ${workerId} not found`);
-    const eventsPath = path.join(activeStore.workerRunDir(workerId), 'events.jsonl');
+    const eventsPath = path.join(store.workerRunDir(workerId), 'events.jsonl');
     const transcript = parseWorkerTranscript(
       workerId,
       eventsPath,
       worker.worktreePath,
-      activeStore.workspaceRoot
+      store.workspaceRoot
     );
-    const handoff = activeStore.readHandoff(workerId);
+    const handoff = store.readHandoff(workerId);
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
       worker,
       handoff,
@@ -842,15 +1095,17 @@ server.registerTool(
       message: z.string().min(1),
       model: z.string().optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId, message, model, reasoningEffort }) => {
-    const worker = await activeRunner.resumeWorker(workerId, message, {
+  async ({ workerId, message, model, reasoningEffort, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const worker = await runtime.runner.resumeWorker(workerId, message, {
       model,
       reasoningEffort,
       directUserTurn: true,
-      onStatusChange: onWorkerUpdate,
+      onStatusChange: makeOnWorkerUpdate(runtime.rail),
     });
     return jsonResult(`Resumed ${workerId}.`, { worker });
   }
@@ -864,14 +1119,16 @@ server.registerTool(
     inputSchema: {
       workerId: z.string().min(1),
       archived: z.boolean(),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId, archived }) => {
-    const meta = activeStore.readWorkerMeta(workerId);
+  async ({ workerId, archived, workspaceRoot }) => {
+    const { store } = await resolveRuntime(workspaceRoot);
+    const meta = store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     meta.archived = archived;
-    activeStore.saveWorkerMeta(meta);
+    store.saveWorkerMeta(meta);
     return jsonResult(`${archived ? 'Archived' : 'Unarchived'} ${workerId}.`, { worker: meta });
   }
 );
@@ -881,11 +1138,12 @@ server.registerTool(
   {
     title: 'List Repository Pull Requests',
     description: 'Fetch Pull Requests (Open/Merged/Closed) with diff stats and CI status via scoped gh CLI.',
-    inputSchema: { forceRefresh: z.boolean().optional() },
+    inputSchema: { forceRefresh: z.boolean().optional(), workspaceRoot: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async ({ forceRefresh }) => {
-    const result = await activeRail.listPullRequests(Boolean(forceRefresh));
+  async ({ forceRefresh, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const result = await runtime.rail.listPullRequests(Boolean(forceRefresh));
     return jsonResult(`Loaded ${result.prs.length} PR(s).`, result);
   }
 );
@@ -900,11 +1158,13 @@ server.registerTool(
       prNumber: z.number().int().positive(),
       method: z.enum(['squash', 'merge', 'rebase']).optional(),
       deleteBranch: z.boolean().optional(),
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ prNumber, method, deleteBranch }) => {
-    const result = await activeRail.mergePullRequest({
+  async ({ prNumber, method, deleteBranch, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const result = await runtime.rail.mergePullRequest({
       prNumber,
       method: method ?? 'squash',
       deleteBranch: deleteBranch ?? true,
@@ -925,19 +1185,94 @@ server.registerTool(
     inputSchema: {
       taskId: TaskIdSchema,
       status: TaskStatusSchema,
+      workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ taskId, status }) => {
-    let task = activeStore.updateTask(taskId, { status });
-    if (activeStore.getState().rail.enabled && activeStore.getState().rail.autoSyncOnTaskUpdate) {
+  async ({ taskId, status, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
+    let task = store.updateTask(taskId, { status });
+    if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
       try {
-        task = await activeRail.syncTask(task);
+        task = await runtime.rail.syncTask(task);
       } catch {
         // Non-fatal; recorded in state.rail.lastError
       }
     }
     return jsonResult(`Updated ${task.id} -> ${task.status}`, { task });
+  }
+);
+
+// === Project Management Tools (sidebar project picker / switcher) ===
+server.registerTool(
+  'app_init_workstream',
+  {
+    title: 'Initialize Workstream Project',
+    description:
+      'Create .workstream/ inside the given workspace root, register the project, and return a fresh snapshot.',
+    inputSchema: {
+      workspaceRoot: z.string().min(1),
+      title: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workspaceRoot, title }) => {
+    const resolved = path.resolve(workspaceRoot);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Workspace path does not exist: ${resolved}`);
+    }
+    const runtime = getOrCreateRuntime(resolved);
+    if (!runtime.store.isInitialized()) {
+      runtime.store.initializeProject(title);
+    } else if (title) {
+      runtime.store.saveState({ title });
+    }
+    runtime.store.saveState({ active: true });
+    const snap = buildSnapshot(runtime);
+    return jsonResult(`Workstream initialized at ${resolved}.`, snap);
+  }
+);
+
+server.registerTool(
+  'app_switch_project',
+  {
+    title: 'Switch Workstream Project',
+    description:
+      'Switch the sidebar to a different known or arbitrary workspace. Returns an uninitialized snapshot without creating .workstream/ when the target is not initialized.',
+    inputSchema: {
+      workspaceRoot: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workspaceRoot }) => {
+    const resolved = path.resolve(workspaceRoot);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Workspace path does not exist: ${resolved}`);
+    }
+    const stateFile = path.join(resolved, '.workstream', 'state.json');
+    if (!fs.existsSync(stateFile)) {
+      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
+      const snap = buildSnapshot(runtime);
+      return jsonResult(`Workspace "${snap.state.title}" is not initialized yet.`, snap);
+    }
+    const runtime = getOrCreateRuntime(resolved);
+    const snap = buildSnapshot(runtime);
+    return jsonResult(`Switched to "${snap.state.title}".`, snap);
+  }
+);
+
+server.registerTool(
+  'app_list_projects',
+  {
+    title: 'List Known Workstream Projects',
+    description: 'List all workstream projects previously opened on this machine, enriched with task and worker counts.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const projects = listKnownProjects(pluginDataDir());
+    return jsonResult(`Found ${projects.length} project(s).`, { projects });
   }
 );
 

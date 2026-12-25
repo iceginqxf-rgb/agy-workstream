@@ -1,4 +1,20 @@
 {
+  "workstream-workspace-tracker": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/track-workspace.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/track-workspace.mjs",
+        "timeout": 5
+      }
+    ]
+  },
   "workstream-orchestrator-guard": {
     "PreToolUse": [
       {

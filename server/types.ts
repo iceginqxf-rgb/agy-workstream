@@ -237,9 +237,19 @@ export interface WorkstreamState {
   workspaceRoot: string;
   workstreamDir: string;
   orchestratorConversationId?: string | null;
+  /** true when .workstream/state.json exists on disk; false when inspecting an uninitialized project. */
+  initialized?: boolean;
   rail: RailProjectConfig;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface KnownProjectSummary {
+  workspaceRoot: string;
+  title: string;
+  lastOpenedAt: string;
+  taskCount: number;
+  runningWorkerCount: number;
 }
 
 export interface DetectedCliInfo {
@@ -383,4 +393,5 @@ export interface WorkstreamSnapshot {
   sharedFiles: SharedFileEntry[];
   profiles: WorkerProfilesConfig;
   detectedClis: DetectedCliInfo[];
+  knownProjects?: KnownProjectSummary[];
 }

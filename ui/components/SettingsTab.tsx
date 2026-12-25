@@ -25,6 +25,7 @@ interface SettingsTabProps {
   onRefreshClis: () => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
+  onSwitchProject?: (workspaceRoot: string) => void;
   saving?: boolean;
 }
 
@@ -43,6 +44,7 @@ export function SettingsTab({
   onRefreshClis,
   onListGitHubProjects,
   onBindGitHubProject,
+  onSwitchProject,
   saving,
 }: SettingsTabProps) {
   const [provider, setProvider] = useState<WorkerProvider>(snapshot.profiles.defaultProfile.provider);
@@ -125,8 +127,53 @@ export function SettingsTab({
     setTimeout(() => setScanning(false), 600);
   };
 
+  const workspaceRoot = snapshot.state.workspaceRoot || '';
+  const initialized = snapshot.state.initialized !== false && Boolean(workspaceRoot);
+  const projectStatus = !workspaceRoot ? 'none' : initialized ? 'active' : 'uninitialized';
+  const statusBadge =
+    projectStatus === 'active' ? 'ok' : projectStatus === 'uninitialized' ? 'warn' : '';
+  const statusLabel =
+    projectStatus === 'active' ? 'active' : projectStatus === 'uninitialized' ? 'uninitialized' : 'none';
+  const knownProjects = snapshot.knownProjects || [];
+
   return (
     <div>
+      <div className="ws-section">
+        <div className="ws-section-title">
+          <span>Project</span>
+        </div>
+        <div className="ws-card">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+              {snapshot.state.title || 'Workstream'}
+            </div>
+            <span className={`ws-badge ${statusBadge}`}>{statusLabel}</span>
+          </div>
+          <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
+            {workspaceRoot || 'No workspace selected'}
+          </div>
+          {knownProjects.length > 0 && onSwitchProject && (
+            <div className="ws-field" style={{ marginTop: 10 }}>
+              <label className="ws-label">Switch project</label>
+              <SelectMenu
+                searchable
+                value={workspaceRoot}
+                options={knownProjects.map((p) => ({
+                  value: p.workspaceRoot,
+                  label: p.title,
+                  sublabel: p.workspaceRoot,
+                  badge: `${p.taskCount} task${p.taskCount === 1 ? '' : 's'}`,
+                }))}
+                menuWidth={300}
+                onChange={(val) => {
+                  if (val && val !== workspaceRoot) onSwitchProject(val);
+                }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="ws-section">
         <div className="ws-section-title">
           <span>Default Worker</span>

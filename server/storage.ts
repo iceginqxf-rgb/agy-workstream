@@ -5,6 +5,7 @@ import type {
   AttentionItem,
   AskQuestionItem,
   HandoffRecord,
+  KnownProjectSummary,
   LedgerRecord,
   PendingQuestionSet,
   RailProjectConfig,
@@ -84,6 +85,206 @@ export function defaultLedger(): LedgerRecord {
   };
 }
 
+function writeJsonAtomicIfChanged(filePath: string, data: unknown): void {
+  const serialized = JSON.stringify(data, null, 2) + '\n';
+  try {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === serialized) {
+      return;
+    }
+  } catch {
+    // Fall through to write
+  }
+  writeJsonAtomic(filePath, data);
+}
+
+// === Known Projects Registry (machine-global, under pluginDataDir) ===
+
+interface KnownProjectRecord {
+  workspaceRoot: string;
+  title: string;
+  lastOpenedAt: string;
+  initializedAt?: string;
+}
+
+function projectsRegistryPath(pluginDataDir: string): string {
+  return path.join(pluginDataDir, 'projects.json');
+}
+
+function activeContextPath(pluginDataDir: string): string {
+  return path.join(pluginDataDir, 'active-context.json');
+}
+
+function conversationWorkspacesPath(pluginDataDir: string): string {
+  return path.join(pluginDataDir, 'conversation-workspaces.json');
+}
+
+function globalProfilesPath(pluginDataDir: string): string {
+  return path.join(pluginDataDir, 'profiles.json');
+}
+
+function readProjectsRegistry(pluginDataDir: string): KnownProjectRecord[] {
+  const raw = readJsonSafe<KnownProjectRecord[] | null>(projectsRegistryPath(pluginDataDir), null);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function writeProjectsRegistry(pluginDataDir: string, records: KnownProjectRecord[]): void {
+  writeJsonAtomicIfChanged(projectsRegistryPath(pluginDataDir), records);
+}
+
+function projectTitleFor(workspaceRoot: string): string {
+  return path.basename(workspaceRoot) || 'Workstream';
+}
+
+function countTaskDirs(workspaceRoot: string): number {
+  try {
+    const tasksDir = path.join(workspaceRoot, '.workstream', 'tasks');
+    if (!fs.existsSync(tasksDir)) return 0;
+    return fs.readdirSync(tasksDir).filter((entry) => {
+      const p = path.join(tasksDir, entry);
+      try {
+        return fs.statSync(p).isDirectory();
+      } catch {
+        return false;
+      }
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+
+function countRunningWorkers(workspaceRoot: string): number {
+  try {
+    const runsDir = path.join(workspaceRoot, '.workstream', 'runs');
+    if (!fs.existsSync(runsDir)) return 0;
+    let count = 0;
+    for (const entry of fs.readdirSync(runsDir)) {
+      try {
+        const meta = readJsonSafe<WorkerRunMeta | null>(path.join(runsDir, entry, 'meta.json'), null);
+        if (meta && meta.status === 'running') count += 1;
+      } catch {
+        // Ignore malformed meta
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+export function registerKnownProject(
+  pluginDataDir: string,
+  input: { workspaceRoot: string; title?: string }
+): void {
+  try {
+    const workspaceRoot = path.resolve(input.workspaceRoot);
+    const records = readProjectsRegistry(pluginDataDir);
+    const timestamp = nowIso();
+    const existing = records.find((r) => r.workspaceRoot === workspaceRoot);
+    if (existing) {
+      existing.title = input.title || existing.title || projectTitleFor(workspaceRoot);
+      existing.lastOpenedAt = timestamp;
+    } else {
+      records.push({
+        workspaceRoot,
+        title: input.title || projectTitleFor(workspaceRoot),
+        lastOpenedAt: timestamp,
+        initializedAt: timestamp,
+      });
+    }
+    writeProjectsRegistry(pluginDataDir, records);
+  } catch {
+    // Non-fatal registry update
+  }
+}
+
+export function listKnownProjects(pluginDataDir: string): KnownProjectSummary[] {
+  const records = readProjectsRegistry(pluginDataDir);
+  const out: KnownProjectSummary[] = [];
+  for (const rec of records) {
+    if (!rec || typeof rec.workspaceRoot !== 'string' || !rec.workspaceRoot) continue;
+    const workspaceRoot = path.resolve(rec.workspaceRoot);
+    const stateFile = path.join(workspaceRoot, '.workstream', 'state.json');
+    if (!fs.existsSync(workspaceRoot) || !fs.existsSync(stateFile)) continue;
+    out.push({
+      workspaceRoot,
+      title: rec.title || projectTitleFor(workspaceRoot),
+      lastOpenedAt: rec.lastOpenedAt || '',
+      taskCount: countTaskDirs(workspaceRoot),
+      runningWorkerCount: countRunningWorkers(workspaceRoot),
+    });
+  }
+  out.sort((a, b) => (b.lastOpenedAt || '').localeCompare(a.lastOpenedAt || ''));
+  return out;
+}
+
+export interface ActiveWorkspaceContext {
+  workspaceRoot: string | null;
+  conversationId?: string | null;
+  updatedAt?: string;
+}
+
+export function readActiveWorkspaceContext(pluginDataDir: string): ActiveWorkspaceContext | null {
+  const ctx = readJsonSafe<ActiveWorkspaceContext | null>(activeContextPath(pluginDataDir), null);
+  if (!ctx || typeof ctx !== 'object') return null;
+  return {
+    workspaceRoot: typeof ctx.workspaceRoot === 'string' && ctx.workspaceRoot ? ctx.workspaceRoot : null,
+    conversationId: typeof ctx.conversationId === 'string' ? ctx.conversationId : null,
+    updatedAt: typeof ctx.updatedAt === 'string' ? ctx.updatedAt : undefined,
+  };
+}
+
+export function writeActiveWorkspaceContext(
+  pluginDataDir: string,
+  input: { workspaceRoot: string | null; conversationId?: string | null }
+): void {
+  try {
+    writeJsonAtomic(activeContextPath(pluginDataDir), {
+      workspaceRoot: input.workspaceRoot ? path.resolve(input.workspaceRoot) : null,
+      conversationId: input.conversationId ?? null,
+      updatedAt: nowIso(),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function recordConversationWorkspace(
+  pluginDataDir: string,
+  conversationId: string,
+  workspaceRoot: string
+): void {
+  try {
+    if (!conversationId) return;
+    const mapPath = conversationWorkspacesPath(pluginDataDir);
+    const map = readJsonSafe<Record<string, string>>(mapPath, {});
+    map[conversationId] = path.resolve(workspaceRoot);
+    writeJsonAtomic(mapPath, map);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function readConversationWorkspace(
+  pluginDataDir: string,
+  conversationId: string
+): string | null {
+  try {
+    const map = readJsonSafe<Record<string, string>>(conversationWorkspacesPath(pluginDataDir), {});
+    const root = map?.[conversationId];
+    return typeof root === 'string' && root ? path.resolve(root) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readGlobalProfiles(pluginDataDir: string): WorkerProfilesConfig {
+  const profiles = readJsonSafe<WorkerProfilesConfig | null>(globalProfilesPath(pluginDataDir), null);
+  if (profiles && typeof profiles === 'object' && profiles.defaultProfile) {
+    return profiles;
+  }
+  return defaultWorkerProfiles();
+}
+
 export interface CreateTaskInput {
   id?: string;
   title: string;
@@ -114,13 +315,21 @@ export class WorkstreamStore {
   readonly workspaceRoot: string;
   readonly workstreamDir: string;
   readonly pluginDataDir: string;
+  readonly createIfMissing: boolean;
+  private readonly globalProfilesFile: string;
 
-  constructor(options: { workspaceRoot?: string; pluginDataDir?: string }) {
+  constructor(options: {
+    workspaceRoot?: string;
+    pluginDataDir?: string;
+    createIfMissing?: boolean;
+  }) {
     this.pluginDataDir =
       options.pluginDataDir ||
       process.env.WORKSTREAM_DATA_DIR ||
       process.env.PLUGIN_DATA ||
       path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'agy-workstream');
+    this.createIfMissing = options.createIfMissing !== false;
+    this.globalProfilesFile = globalProfilesPath(this.pluginDataDir);
 
     if (options.workspaceRoot) {
       this.workspaceRoot = path.resolve(options.workspaceRoot);
@@ -128,29 +337,75 @@ export class WorkstreamStore {
     } else {
       const cwd = process.cwd();
       const cwdState = path.join(cwd, '.workstream', 'state.json');
-      const lastWsPath = path.join(this.pluginDataDir, 'last-workspace.json');
-      const lastWs = readJsonSafe<{ workspaceRoot?: string } | null>(lastWsPath, null);
-      const lastWsRoot =
-        lastWs?.workspaceRoot && typeof lastWs.workspaceRoot === 'string'
-          ? path.resolve(lastWs.workspaceRoot)
-          : null;
-      const lastWsState = lastWsRoot
-        ? path.join(lastWsRoot, '.workstream', 'state.json')
-        : null;
-
       if (fs.existsSync(cwdState)) {
         this.workspaceRoot = cwd;
         this.workstreamDir = path.join(cwd, '.workstream');
-      } else if (lastWsRoot && lastWsState && fs.existsSync(lastWsState)) {
-        this.workspaceRoot = lastWsRoot;
-        this.workstreamDir = path.join(lastWsRoot, '.workstream');
       } else {
+        const hash = crypto.createHash('sha1').update(cwd).digest('hex').slice(0, 12);
         this.workspaceRoot = cwd;
-        const hash = crypto.createHash('sha1').update(this.workspaceRoot).digest('hex').slice(0, 12);
         this.workstreamDir = path.join(this.pluginDataDir, 'workstreams', hash);
       }
     }
+    if (this.createIfMissing || this.isInitialized()) {
+      this.ensureLayout();
+    }
+  }
+
+  isInitialized(): boolean {
+    return fs.existsSync(this.statePath);
+  }
+
+  initializeProject(title?: string): WorkstreamState {
     this.ensureLayout();
+    const current = this.getState();
+    const timestamp = nowIso();
+    const next: WorkstreamState = {
+      ...current,
+      active: true,
+      initialized: true,
+      title: title || current.title,
+      workspaceRoot: this.workspaceRoot,
+      workstreamDir: this.workstreamDir,
+      createdAt: current.createdAt || timestamp,
+      updatedAt: timestamp,
+    };
+    writeJsonAtomic(this.statePath, next);
+    try {
+      registerKnownProject(this.pluginDataDir, {
+        workspaceRoot: this.workspaceRoot,
+        title: next.title,
+      });
+    } catch {
+      // Non-fatal registry update
+    }
+    this.excludeWorkstreamDirFromGit();
+    return next;
+  }
+
+  private excludeWorkstreamDirFromGit(): void {
+    try {
+      const dotGit = path.join(this.workspaceRoot, '.git');
+      let gitDir = dotGit;
+      if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
+        const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+        if (!match) return;
+        gitDir = path.resolve(this.workspaceRoot, match[1].trim());
+      }
+      const infoDir = path.join(gitDir, 'info');
+      if (!fs.existsSync(infoDir)) return;
+      const excludePath = path.join(infoDir, 'exclude');
+      const gitignorePath = path.join(this.workspaceRoot, '.gitignore');
+      const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+      const gitignore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+      const covered =
+        /^\.workstream\/?\s*$/m.test(existing) || /^\.workstream\/?\s*$/m.test(gitignore);
+      if (covered) return;
+      const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+      const suffix = existing.length > 0 && !existing.endsWith('\n\n') && existing.length > 0 ? '\n' : '';
+      fs.appendFileSync(excludePath, `${prefix}${suffix}.workstream/\n`, 'utf8');
+    } catch {
+      // Non-fatal git exclude update
+    }
   }
 
   ensureLayout(): void {
@@ -202,17 +457,27 @@ export class WorkstreamStore {
       updatedAt: nowIso(),
     };
     writeJsonAtomic(this.statePath, next);
-    try {
-      const lastWsPath = path.join(this.pluginDataDir, 'last-workspace.json');
-      writeJsonAtomic(lastWsPath, {
-        workspaceRoot: this.workspaceRoot,
-        workstreamDir: this.workstreamDir,
-      });
-    } catch {
-      // Non-fatal last workspace pointer update
+    if (this.isInitialized()) {
+      try {
+        registerKnownProject(this.pluginDataDir, {
+          workspaceRoot: this.workspaceRoot,
+          title: next.title,
+        });
+      } catch {
+        // Non-fatal registry update
+      }
     }
     if (next.orchestratorConversationId) {
       this.registerOrchestratorConversation(next.orchestratorConversationId);
+      try {
+        recordConversationWorkspace(
+          this.pluginDataDir,
+          next.orchestratorConversationId,
+          this.workspaceRoot
+        );
+      } catch {
+        // Non-fatal workspace binding update
+      }
     }
     return next;
   }
@@ -505,7 +770,23 @@ export class WorkstreamStore {
   }
 
   getProfiles(): WorkerProfilesConfig {
-    return readJsonSafe<WorkerProfilesConfig>(this.profilesPath, defaultWorkerProfiles());
+    if (fs.existsSync(this.profilesPath)) {
+      const profiles = readJsonSafe<WorkerProfilesConfig | null>(this.profilesPath, null);
+      if (profiles && typeof profiles === 'object' && profiles.defaultProfile) {
+        if (!fs.existsSync(this.globalProfilesFile)) {
+          try {
+            writeJsonAtomicIfChanged(this.globalProfilesFile, profiles);
+          } catch {
+            // Non-fatal global profile seed
+          }
+        }
+        return profiles;
+      }
+    }
+    if (fs.existsSync(this.globalProfilesFile)) {
+      return readGlobalProfiles(this.pluginDataDir);
+    }
+    return defaultWorkerProfiles();
   }
 
   updateProfiles(patch: {
@@ -531,7 +812,13 @@ export class WorkstreamStore {
           : current.autoNotifyOrchestrator,
       updatedAt: nowIso(),
     };
-    writeJsonAtomic(this.profilesPath, next);
+    // Worker CLI profiles are machine-global: always persist to profiles.json,
+    // and mirror into the project-scoped file when one already exists (or when
+    // the project is initialized) so older readers keep working.
+    writeJsonAtomic(this.globalProfilesFile, next);
+    if (fs.existsSync(this.profilesPath) || this.isInitialized()) {
+      writeJsonAtomic(this.profilesPath, next);
+    }
     return next;
   }
 

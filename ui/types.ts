@@ -229,6 +229,14 @@ export interface DetectedCliInfo {
   notes?: string;
 }
 
+export interface KnownProjectSummary {
+  workspaceRoot: string;
+  title: string;
+  lastOpenedAt: string;
+  taskCount: number;
+  runningWorkerCount: number;
+}
+
 export interface WorkstreamSnapshot {
   state: {
     active: boolean;
@@ -236,6 +244,7 @@ export interface WorkstreamSnapshot {
     workspaceRoot: string;
     workstreamDir: string;
     orchestratorConversationId?: string | null;
+    initialized?: boolean;
     rail: {
       enabled: boolean;
       owner?: string;
@@ -273,4 +282,5 @@ export interface WorkstreamSnapshot {
     updatedAt: string;
   };
   detectedClis: DetectedCliInfo[];
+  knownProjects?: KnownProjectSummary[];
 }
