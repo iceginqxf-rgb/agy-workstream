@@ -915,6 +915,81 @@ describe('watch-worker script', () => {
     });
   }
 
+  function runWaveWatcher(
+    workspace: string,
+    workerIds: string[],
+    extraArgs: string[] = []
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        'node',
+        [scriptPath, ...workerIds, '--workspace', workspace, ...extraArgs],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d.toString()));
+      child.stderr.on('data', (d) => (stderr += d.toString()));
+      const killer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error(`watch-worker wave timed out; stderr=${stderr}`));
+      }, 15000);
+      child.on('error', (err) => {
+        clearTimeout(killer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(killer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+  }
+
+  function writeRunningMeta(workspace: string, workerId: string, taskId: string) {
+    writeMeta(workspace, workerId, {
+      workerId,
+      taskId,
+      title: `Wave worker ${workerId}`,
+      role: 'default',
+      provider: 'codex',
+      model: 'gpt-5-codex',
+      reasoningEffort: 'high',
+      status: 'running',
+      failureReason: null,
+      branchName: `ws/${workerId}`,
+      latestActivity: 'Working...',
+      orchestratorNotified: false,
+      createdAt: '2026-12-25T00:00:00Z',
+      updatedAt: '2026-12-25T00:00:00Z',
+      finishedAt: null,
+    });
+  }
+
+  function writeTerminalMeta(
+    workspace: string,
+    workerId: string,
+    taskId: string,
+    status: 'completed' | 'failed' | 'interrupted'
+  ) {
+    writeMeta(workspace, workerId, {
+      workerId,
+      taskId,
+      title: `Wave worker ${workerId}`,
+      role: 'default',
+      provider: 'codex',
+      model: 'gpt-5-codex',
+      reasoningEffort: 'high',
+      status,
+      failureReason: status === 'failed' ? 'boom' : null,
+      branchName: `ws/${workerId}`,
+      latestActivity: status === 'completed' ? 'Done' : `Stopped: ${status}`,
+      orchestratorNotified: false,
+      createdAt: '2026-12-25T00:00:00Z',
+      updatedAt: '2026-12-25T00:00:01Z',
+      finishedAt: '2026-12-25T00:00:01Z',
+    });
+  }
+
   it('exits 0 and prints the structured summary when meta flips running -> completed', async () => {
     const tmp = makeTempDir('ws-watch-');
     try {
@@ -1009,6 +1084,97 @@ describe('watch-worker script', () => {
         '2',
       ]);
       assert.equal(res.code, 1, `expected exit 1, got ${res.code}; stdout=${res.stdout}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('wave barrier exits 0 with all_completed after staggered completions', async () => {
+    const tmp = makeTempDir('ws-watch-wave-all-');
+    try {
+      const workerA = 'wrk_wave_a';
+      const workerB = 'wrk_wave_b';
+      writeRunningMeta(tmp, workerA, 'TASK-1');
+      writeRunningMeta(tmp, workerB, 'TASK-2');
+
+      // Staggered: B completes ~200ms before A.
+      setTimeout(() => writeTerminalMeta(tmp, workerB, 'TASK-2', 'completed'), 150);
+      setTimeout(() => writeTerminalMeta(tmp, workerA, 'TASK-1', 'completed'), 400);
+
+      const res = await runWaveWatcher(tmp, [workerA, workerB], [
+        '--mode',
+        'barrier',
+        '--tail-grace-sec',
+        '0',
+        '--interval-ms',
+        '50',
+        '--timeout-sec',
+        '10',
+      ]);
+      assert.equal(res.code, 0, `expected exit 0, got ${res.code}; stderr=${res.stderr}`);
+      assert.ok(res.stdout.includes('WAVE_REASON=all_completed'), `missing all_completed; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_COMPLETED=2'), `missing WAVE_COMPLETED=2; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_TOTAL=2'), `missing WAVE_TOTAL=2; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes(`WORKER_ID=${workerA}`), `missing worker A block; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes(`WORKER_ID=${workerB}`), `missing worker B block; got:\n${res.stdout}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('wave barrier exits 0 with fail_fast when one worker fails while another runs', async () => {
+    const tmp = makeTempDir('ws-watch-wave-fail-');
+    try {
+      const workerA = 'wrk_wave_fail_a';
+      const workerB = 'wrk_wave_fail_b';
+      writeRunningMeta(tmp, workerA, 'TASK-1');
+      writeRunningMeta(tmp, workerB, 'TASK-2');
+
+      // A fails quickly; B stays running the whole time.
+      setTimeout(() => writeTerminalMeta(tmp, workerA, 'TASK-1', 'failed'), 150);
+
+      const res = await runWaveWatcher(tmp, [workerA, workerB], [
+        '--mode',
+        'barrier',
+        '--interval-ms',
+        '50',
+        '--timeout-sec',
+        '10',
+      ]);
+      assert.equal(res.code, 0, `expected exit 0, got ${res.code}; stderr=${res.stderr}`);
+      assert.ok(res.stdout.includes('WAVE_REASON=fail_fast'), `missing fail_fast; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_FAILED=1'), `missing WAVE_FAILED=1; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_RUNNING=1'), `missing WAVE_RUNNING=1; got:\n${res.stdout}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('wave barrier exits 0 with tail_grace after first completion plus grace window', async () => {
+    const tmp = makeTempDir('ws-watch-wave-tail-');
+    try {
+      const workerA = 'wrk_wave_tail_a';
+      const workerB = 'wrk_wave_tail_b';
+      writeRunningMeta(tmp, workerA, 'TASK-1');
+      writeRunningMeta(tmp, workerB, 'TASK-2');
+
+      // A completes; B keeps running so tail grace must settle the wave.
+      setTimeout(() => writeTerminalMeta(tmp, workerA, 'TASK-1', 'completed'), 100);
+
+      const res = await runWaveWatcher(tmp, [workerA, workerB], [
+        '--mode',
+        'barrier',
+        '--tail-grace-sec',
+        '0.2',
+        '--interval-ms',
+        '50',
+        '--timeout-sec',
+        '10',
+      ]);
+      assert.equal(res.code, 0, `expected exit 0, got ${res.code}; stderr=${res.stderr}`);
+      assert.ok(res.stdout.includes('WAVE_REASON=tail_grace'), `missing tail_grace; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_COMPLETED=1'), `missing WAVE_COMPLETED=1; got:\n${res.stdout}`);
+      assert.ok(res.stdout.includes('WAVE_RUNNING=1'), `missing WAVE_RUNNING=1; got:\n${res.stdout}`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
