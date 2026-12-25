@@ -14,7 +14,6 @@ import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
 import { TasksTab } from './components/TasksTab';
-import { ThreadsLedgerTab } from './components/ThreadsLedgerTab';
 import type {
   BuiltinTabKey,
   DynamicTab,
@@ -562,14 +561,6 @@ export function App() {
             bufferedCount={bufferedAnswers.length}
             onFlushBuffered={() => void flushBufferedAnswers(bufferedAnswers)}
           />
-        ) : activeTab.id === 'threads' ? (
-          <div className="ws-pane-pad">
-            <ThreadsLedgerTab
-              snapshot={snapshot}
-              onOpenFile={handleOpenFile}
-              onJumpToTasks={() => openBuiltinTab('tasks', 'Tasks')}
-            />
-          </div>
         ) : (
           <div className="ws-pane-pad">
             <SettingsTab

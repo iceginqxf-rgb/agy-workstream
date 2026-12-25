@@ -210,7 +210,7 @@ export interface PullRequestSummary {
   ciStatus: 'pass' | 'fail' | 'pending' | 'none';
 }
 
-export type BuiltinTabKey = 'tasks' | 'agents' | 'prs' | 'files' | 'inbox' | 'threads' | 'settings';
+export type BuiltinTabKey = 'tasks' | 'agents' | 'prs' | 'files' | 'inbox' | 'settings';
 
 export type DynamicTab =
   | { id: BuiltinTabKey; kind: 'builtin'; title: string }

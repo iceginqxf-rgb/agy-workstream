@@ -199,14 +199,6 @@ export function IconInbox() {
   );
 }
 
-export function IconThreads() {
-  return (
-    <svg {...p}>
-      <path d="M3 4a1.5 1.5 0 0 1 1.5-1.5h7A1.5 1.5 0 0 1 13 4v5.5A1.5 1.5 0 0 1 11.5 11H6l-3 2.5V4z" />
-    </svg>
-  );
-}
-
 export function IconSettings() {
   return (
     <svg {...p}>
