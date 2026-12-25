@@ -10,6 +10,7 @@
   --bg-selected: rgba(62, 99, 221, 0.08);
   --border-primary: var(--color-border-primary, rgba(15, 23, 42, 0.075));
   --border-secondary: var(--color-border-secondary, rgba(15, 23, 42, 0.12));
+  --border-subtle: rgba(15, 23, 42, 0.055);
   --tree-line: #dadde3;
   --text-primary: var(--color-text-primary, #22252a);
   --text-secondary: var(--color-text-secondary, #5c6270);
@@ -33,7 +34,8 @@
   --status-cutout: #ffffff;
   --priority-active: #5c6270;
   --priority-inactive: rgba(15, 23, 42, 0.16);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.035), 0 2px 6px rgba(0, 0, 0, 0.02), 0 0 0 1px rgba(0, 0, 0, 0.035);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.045), 0 0 0 1px rgba(15, 23, 42, 0.038);
+  --shadow-floating-card: 0 2px 4px rgba(15, 23, 42, 0.04), 0 8px 20px rgba(15, 23, 42, 0.065), 0 0 0 1px rgba(15, 23, 42, 0.045);
   --shadow-popover: 0 8px 28px rgba(0, 0, 0, 0.11), 0 0 0 1px rgba(15, 23, 42, 0.06);
   --font: "Inter Variable", "Inter", "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", sans-serif;
 }
@@ -41,14 +43,15 @@
 [data-theme="dark"] {
   color-scheme: dark;
   --bg-primary: var(--color-background-primary, #111113);
-  --bg-secondary: var(--color-background-secondary, #161618);
-  --bg-tertiary: var(--color-background-tertiary, #1f1f24);
-  --bg-group: #161618;
-  --bg-board-col: #141416;
-  --bg-elevated: #17171a;
+  --bg-secondary: #151518;
+  --bg-tertiary: #1e1e23;
+  --bg-group: #1d1d22;
+  --bg-board-col: #141417;
+  --bg-elevated: #1c1c21;
   --bg-hover: rgba(255, 255, 255, 0.045);
   --bg-selected: rgba(62, 99, 221, 0.16);
-  --border-primary: var(--color-border-primary, rgba(255, 255, 255, 0.07));
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-primary: var(--color-border-primary, rgba(255, 255, 255, 0.075));
   --border-secondary: var(--color-border-secondary, rgba(255, 255, 255, 0.13));
   --tree-line: rgba(255, 255, 255, 0.15);
   --text-primary: var(--color-text-primary, #ededef);
@@ -61,6 +64,8 @@
   --success-bg: rgba(38, 181, 98, 0.14);
   --warning: #e5a00d;
   --warning-bg: rgba(229, 160, 13, 0.14);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
   --pr-merged: #a78bfa;
   --status-backlog: #a6aab6;
   --status-todo: #d4d6dc;
@@ -71,8 +76,55 @@
   --status-cutout: #141417;
   --priority-active: #a0a4b0;
   --priority-inactive: rgba(255, 255, 255, 0.2);
-  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --shadow-popover: 0 12px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.44), 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 0 0 1px rgba(255, 255, 255, 0.045);
+  --shadow-floating-card: 0 6px 22px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --shadow-popover: 0 12px 36px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+/* Standalone / pre-connect dark mode: mirror the [data-theme="dark"] tokens so
+   the surface hierarchy and shadows are correct even before the host applies
+   applyDocumentTheme, or in a plain browser preview honoring the OS scheme. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-primary: var(--color-background-primary, #111113);
+    --bg-secondary: #151518;
+    --bg-tertiary: #1e1e23;
+    --bg-group: #1d1d22;
+    --bg-board-col: #141417;
+    --bg-elevated: #1c1c21;
+    --bg-hover: rgba(255, 255, 255, 0.045);
+    --bg-selected: rgba(62, 99, 221, 0.16);
+    --border-subtle: rgba(255, 255, 255, 0.06);
+    --border-primary: var(--color-border-primary, rgba(255, 255, 255, 0.075));
+    --border-secondary: var(--color-border-secondary, rgba(255, 255, 255, 0.13));
+    --tree-line: rgba(255, 255, 255, 0.15);
+    --text-primary: var(--color-text-primary, #ededef);
+    --text-secondary: var(--color-text-secondary, #9c9ea6);
+    --text-id: #8b8d98;
+    --text-tertiary: var(--color-text-tertiary, #666872);
+    --accent: #4c72eb;
+    --accent-bg: rgba(62, 99, 221, 0.18);
+    --success: #26b562;
+    --success-bg: rgba(38, 181, 98, 0.14);
+    --warning: #e5a00d;
+    --warning-bg: rgba(229, 160, 13, 0.14);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.14);
+    --pr-merged: #a78bfa;
+    --status-backlog: #a6aab6;
+    --status-todo: #d4d6dc;
+    --status-progress: #f2c94c;
+    --status-review: #26b562;
+    --status-done: #3e63dd;
+    --status-canceled: #8e929b;
+    --status-cutout: #141417;
+    --priority-active: #a0a4b0;
+    --priority-inactive: rgba(255, 255, 255, 0.2);
+    --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.44), 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 0 0 1px rgba(255, 255, 255, 0.045);
+    --shadow-floating-card: 0 6px 22px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    --shadow-popover: 0 12px 36px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  }
 }
 
 * { box-sizing: border-box; }
@@ -184,6 +236,7 @@ html, body, #root {
   right: 0;
   width: 248px;
   background: var(--bg-elevated);
+  border: none;
   border-radius: 10px;
   box-shadow: var(--shadow-popover);
   padding: 5px;
@@ -510,6 +563,7 @@ html, body, #root {
 }
 
 .ws-board-card {
+  border: none;
   border-radius: 8px;
   background: var(--bg-elevated);
   padding: 10px 11px;
@@ -518,7 +572,7 @@ html, body, #root {
   transition: box-shadow 0.12s ease, opacity 0.12s ease;
 }
 .ws-board-card:hover {
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06), 0 0 0 1px var(--border-secondary);
+  box-shadow: var(--shadow-floating-card);
 }
 .ws-board-card.dragging { opacity: 0.45; }
 
@@ -675,6 +729,7 @@ html, body, #root {
   min-width: 100%;
   max-width: 300px;
   background: var(--bg-elevated);
+  border: none;
   border-radius: 9px;
   box-shadow: var(--shadow-popover);
   padding: 4px;
@@ -886,13 +941,14 @@ html, body, #root {
 }
 
 .ws-bubble-strip {
-  border: 1px solid var(--border-primary);
+  border: none;
   border-radius: 8px;
-  background: var(--bg-secondary);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 .ws-bubble-strip.failed {
-  border-color: var(--danger);
+  box-shadow: var(--shadow-card), 0 0 0 1px var(--danger);
 }
 .ws-bubble-strip-head {
   width: 100%;
@@ -1157,6 +1213,7 @@ html, body, #root {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
+  border: none;
   border-radius: 8px;
   background: var(--bg-elevated);
   box-shadow: var(--shadow-card);
@@ -1185,10 +1242,15 @@ html, body, #root {
   flex-shrink: 0;
 }
 .ws-composer-box {
-  border: 1px solid var(--border-secondary);
+  border: none;
   border-radius: 11px;
-  background: var(--bg-secondary);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
   padding: 7px 9px 6px;
+  transition: box-shadow 0.12s ease;
+}
+.ws-composer-box:focus-within {
+  box-shadow: var(--shadow-floating-card);
 }
 .ws-composer-box textarea {
   width: 100%;
@@ -1349,6 +1411,7 @@ html, body, #root {
 .ws-card {
   background: var(--bg-elevated);
   box-shadow: var(--shadow-card);
+  border: none;
   border-radius: 8px;
   padding: 9px 11px;
   margin-bottom: 7px;
@@ -1456,12 +1519,17 @@ html, body, #root {
   gap: 8px;
   box-sizing: border-box;
 }
+[data-theme="dark"] .ws-inbox-root { background: var(--bg-primary); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ws-inbox-root { background: var(--bg-primary); }
+}
 
 /* --- Triage queue strip --- */
 .ws-inbox-queue {
-  border: 1px solid var(--border-primary);
+  border: none;
   border-radius: 8px;
   background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
   flex-shrink: 0;
 }
@@ -1474,7 +1542,7 @@ html, body, #root {
   height: 30px;
   padding: 0 9px;
   border: none;
-  border-bottom: 1px solid var(--border-primary);
+  border-bottom: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
   font-family: inherit;
@@ -1520,17 +1588,17 @@ html, body, #root {
 /* --- Three-band elevated decision card --- */
 .ws-decision-card {
   background: var(--bg-elevated);
-  border: 1px solid var(--border-primary);
+  border: none;
   border-radius: 10px;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.035);
+  box-shadow: var(--shadow-floating-card);
 }
 
 /* Band 1 — Header band */
 .ws-decision-head {
   padding: 7px 11px;
   background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border-primary);
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1663,7 +1731,8 @@ html, body, #root {
 
 /* Unified option group container */
 .ws-decision-options {
-  border: 1px solid var(--border-primary);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
   border-radius: 8px;
   overflow: hidden;
   background: var(--bg-elevated);
@@ -1679,7 +1748,7 @@ html, body, #root {
   width: 100%;
   padding: 7px 9px;
   border: none;
-  border-bottom: 1px solid var(--border-primary);
+  border-bottom: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
@@ -1766,7 +1835,7 @@ html, body, #root {
   gap: 8px;
   width: 100%;
   padding: 6px 9px;
-  border-top: 1px solid var(--border-primary);
+  border-top: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-tertiary);
   box-sizing: border-box;
@@ -1797,12 +1866,20 @@ html, body, #root {
 .ws-decision-footer {
   padding: 7px 11px;
   background: var(--bg-secondary);
-  border-top: 1px solid var(--border-primary);
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-top: 0;
+}
+/* In dark mode the head/footer bands sit on a faint white wash so they subtly
+   frame the elevated #1c1c21 body band instead of blending into it. */
+[data-theme="dark"] .ws-decision-head,
+[data-theme="dark"] .ws-decision-footer { background: rgba(255, 255, 255, 0.025); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ws-decision-head,
+  :root:not([data-theme="light"]) .ws-decision-footer { background: rgba(255, 255, 255, 0.025); }
 }
 .ws-decision-hint {
   font-size: 10px;
