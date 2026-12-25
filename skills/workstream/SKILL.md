@@ -27,14 +27,25 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - If the provider is `antigravity`, `spawn_worker` returns a prepared brief — dispatch it immediately with `invoke_subagent` (using `ws-worker` role/instructions).
    - Never ask the user to configure worktree paths, shared folder directories, or handoff schema files; users choose only CLI / model / thinking effort in the sidebar Settings panel.
 4. **Watch every external worker via an AGY native background task (mandatory).**
-   - Immediately after `spawn_worker` (and after every `send_worker_message` that resumes an external CLI worker `codex` / `droid` / `pi` / `claude`), launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
+   - For a single worker, immediately after `spawn_worker` (and after every `send_worker_message` that resumes an external CLI worker `codex` / `droid` / `pi` / `claude`), launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
 
      ```bash
      node scripts/watch-worker.mjs <workerId> --workspace <workspaceRoot>
      ```
 
-   - `<workspaceRoot>` is the same root passed to `open_workstream`. The watcher polls `.workstream/runs/<workerId>/meta.json` and exits when the worker reaches `completed` / `failed` / `interrupted`, printing a structured summary (`WORKER_ID`, `TASK_ID`, `STATUS`, `FAILURE_REASON`, `PROVIDER`, `MODEL`, `BRANCH`, `SALIENT_SUMMARY`, `HANDOFF_PATH`).
+   - For **2+ parallel workers spawned for one milestone/wave**, always prefer the Wave Barrier watcher with a single background task listing every worker id:
+
+     ```bash
+     node scripts/watch-worker.mjs <wrk1> <wrk2> ... --workspace <workspaceRoot>
+     ```
+
+     Defaults: `--mode barrier`, `--fail-fast`, `--tail-grace-sec 180`, `--interval-ms 1500`, `--timeout-sec 900`. Optional flags: `--mode first` (exit on the first terminal worker), `--no-fail-fast`, `--tail-grace-sec <N>` (floats allowed; `0` disables).
+   - The watcher polls `.workstream/runs/<workerId>/meta.json`. Single-worker mode prints the classic summary (`WORKER_ID`, `TASK_ID`, `STATUS`, `FAILURE_REASON`, `PROVIDER`, `MODEL`, `BRANCH`, `SALIENT_SUMMARY`, `HANDOFF_PATH`); wave mode prints `WAVE_MODE`/`WAVE_REASON`/`WAVE_TOTAL`/`WAVE_COMPLETED`/`WAVE_FAILED`/`WAVE_RUNNING` counts followed by a `---`-separated block per worker.
    - When the background task finishes, review the handoff/logs (`list_workers` / `get_worker_logs`), update task status + ledger, and decide the next step — this replaces the old fake chat-bubble notifications and works even when the sidebar is closed.
+   - **Handle the wave outcome by `WAVE_REASON`:**
+     - `all_completed` → write ONE aggregated milestone report (`post_update` + `update_ledger`) and surface a single Inbox decision card for the whole wave instead of one card per worker.
+     - `fail_fast` → a worker hit `failed`/`interrupted` while others still run. Quietly `send_worker_message` to resume the failed worker with corrective instructions, then re-attach a combined watcher for the resumed worker plus the still-running tail workers.
+     - `tail_grace` → at least one worker completed and the grace window expired while others still run. Review the finished workers' handoffs now, then re-watch only the remaining tail workers (`node scripts/watch-worker.mjs <remainingIds...> --workspace <workspaceRoot>`).
 5. **Structured Handoff review & Resume-first policy:**
    - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
