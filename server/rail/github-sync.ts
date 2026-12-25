@@ -2,9 +2,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { WorkstreamStore } from '../storage.js';
 import type {
+  GitHubIssueRef,
   PullRequestSummary,
   RailProjectConfig,
   RailStatusOption,
+  TaskLink,
   TaskPriority,
   TaskRecord,
   TaskStatus,
@@ -54,6 +56,216 @@ export function parseGitHubRemote(remoteUrl: string): { owner: string; repo: str
   return { owner: httpsMatch[1], repo: httpsMatch[2] };
 }
 
+/** A GitHub Projects v2 item fetched from the remote board. */
+export interface RemoteProjectItem {
+  /** ProjectV2Item node ID (PVTI_...). */
+  itemId: string;
+  /** Issue node ID (I_...) when the item is backed by an Issue. */
+  issueNodeId?: string;
+  /** Issue number on GitHub. */
+  number?: number;
+  title: string;
+  body?: string;
+  url?: string;
+  state?: string; // 'OPEN' | 'CLOSED' | 'MERGED'?
+  /** owner/repo of the backing issue repository. */
+  repo?: string;
+  /** Raw Status field option name, e.g. 'In Progress'. */
+  statusName?: string;
+  /** Raw Priority field option name, e.g. 'High'. */
+  priorityName?: string;
+}
+
+export interface RemoteProjectItemPatch {
+  title?: string;
+  notes?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  githubIssue?: GitHubIssueRef;
+}
+
+export interface ReconcileResult {
+  updates: Array<{ taskId: string; patch: RemoteProjectItemPatch }>;
+  creates: Array<{
+    title: string;
+    notes: string;
+    status: TaskStatus;
+    priority?: TaskPriority;
+    githubIssue: GitHubIssueRef;
+  }>;
+}
+
+const TASK_PREFIX_RE = /^\[(TASK-\d+)\]\s*/;
+
+export function stripTaskPrefix(title: string): string {
+  return title.replace(TASK_PREFIX_RE, '').trim();
+}
+
+function taskIdFromTitle(title: string): string | null {
+  const m = TASK_PREFIX_RE.exec(title);
+  return m ? m[1] : null;
+}
+
+function sameRepo(a: { owner: string; repo: string }, b: { owner: string; repo: string }): boolean {
+  return a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
+}
+
+/**
+ * Pure reconciliation between local task records and remote GitHub Projects v2 items.
+ *
+ * Matching precedence for a remote item:
+ *  1. `githubIssue.number` on a local task when the item repo matches (same repo).
+ *  2. `[TASK-N]` prefix in the remote title (stripped before storing/patching).
+ *
+ * Remote `Status` is mapped via `RAIL_TO_STATUS`; remote `Priority` is applied when it
+ * is one of `Urgent|High|Medium|Low`. Local links (plan.md, session_id, pr_url, docs,
+ * etc.) are never touched by this helper — `patch` only carries scalar fields and a
+ * `githubIssue` ref for newly-linked or refreshed links.
+ */
+export function reconcileRemoteProjectItems(
+  localTasks: TaskRecord[],
+  remoteItems: RemoteProjectItem[],
+  context?: { owner?: string; repo?: string }
+): ReconcileResult {
+  const result: ReconcileResult = { updates: [], creates: [] };
+  if (remoteItems.length === 0) return result;
+
+  const byIssueNumber = new Map<string, TaskRecord>();
+  const byTaskId = new Map<string, TaskRecord>();
+  for (const t of localTasks) {
+    byTaskId.set(t.id.toUpperCase(), t);
+    if (t.githubIssue && t.githubIssue.number) {
+      const key = `${t.githubIssue.owner.toLowerCase()}/${t.githubIssue.repo.toLowerCase()}#${t.githubIssue.number}`;
+      byIssueNumber.set(key, t);
+    }
+  }
+
+  const claimed = new Set<string>();
+
+  for (const item of remoteItems) {
+    if (!item.number) continue; // PRs/drafts have no issue number; skip
+
+    let matched: TaskRecord | undefined;
+    if (item.repo && context?.owner && context?.repo) {
+      matched = byIssueNumber.get(`${context.owner.toLowerCase()}/${context.repo.toLowerCase()}#${item.number}`);
+    }
+    if (!matched && item.repo) {
+      const [owner, repo] = item.repo.split('/');
+      if (owner && repo) {
+        matched = byIssueNumber.get(`${owner.toLowerCase()}/${repo.toLowerCase()}#${item.number}`);
+      }
+    }
+    if (!matched) {
+      const tid = taskIdFromTitle(item.title);
+      if (tid) matched = byTaskId.get(tid.toUpperCase());
+    }
+    if (!matched || claimed.has(matched.id)) continue;
+    claimed.add(matched.id);
+
+    const patch: RemoteProjectItemPatch = {};
+    const cleanTitle = stripTaskPrefix(item.title);
+    if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
+
+    const mappedStatus = item.statusName ? RAIL_TO_STATUS[item.statusName.toLowerCase()] : undefined;
+    if (mappedStatus && mappedStatus !== matched.status) patch.status = mappedStatus;
+
+    const prio = item.priorityName as TaskPriority | undefined;
+    if (prio && ['Urgent', 'High', 'Medium', 'Low'].includes(prio) && prio !== matched.priority) {
+      patch.priority = prio;
+    }
+
+    if (!matched.githubIssue && item.number && item.url) {
+      const [owner, repo] = (item.repo || `${context?.owner}/${context?.repo}`).split('/');
+      if (owner && repo) {
+        patch.githubIssue = {
+          owner,
+          repo,
+          number: item.number,
+          url: item.url,
+          nodeId: item.issueNodeId,
+          projectItemId: item.itemId,
+          lastSyncedAt: new Date().toISOString(),
+        };
+      }
+    } else if (matched.githubIssue) {
+      // Refresh node/item ids if they changed remotely, keep local links intact.
+      const gi = matched.githubIssue;
+      const nextGi: GitHubIssueRef = { ...gi };
+      let changed = false;
+      if (item.issueNodeId && item.issueNodeId !== gi.nodeId) {
+        nextGi.nodeId = item.issueNodeId;
+        changed = true;
+      }
+      if (item.itemId && item.itemId !== gi.projectItemId) {
+        nextGi.projectItemId = item.itemId;
+        changed = true;
+      }
+      if (item.url && item.url !== gi.url) {
+        nextGi.url = item.url;
+        changed = true;
+      }
+      if (changed) {
+        nextGi.lastSyncedAt = new Date().toISOString();
+        patch.githubIssue = nextGi;
+      }
+    }
+
+    if (Object.keys(patch).length > 0) {
+      result.updates.push({ taskId: matched.id, patch });
+    }
+  }
+
+  // Create new tasks for remote items not claimed by any local task.
+  for (const item of remoteItems) {
+    if (!item.number) continue;
+    // Determine if this item was already matched (or skipped because dup).
+    let matched: TaskRecord | undefined;
+    if (item.repo && context?.owner && context?.repo) {
+      matched = byIssueNumber.get(`${context.owner.toLowerCase()}/${context.repo.toLowerCase()}#${item.number}`);
+    }
+    if (!matched && item.repo) {
+      const [owner, repo] = item.repo.split('/');
+      if (owner && repo) {
+        matched = byIssueNumber.get(`${owner.toLowerCase()}/${repo.toLowerCase()}#${item.number}`);
+      }
+    }
+    if (!matched) {
+      const tid = taskIdFromTitle(item.title);
+      if (tid) matched = byTaskId.get(tid.toUpperCase());
+    }
+    if (matched) continue; // already handled above
+
+    const tidFromTitle = taskIdFromTitle(item.title);
+    if (tidFromTitle && byTaskId.has(tidFromTitle.toUpperCase())) continue; // local task exists but wasn't matched by issue
+
+    const [owner, repo] = (item.repo || `${context?.owner || ''}/${context?.repo || ''}`).split('/');
+    if (!owner || !repo || !item.url) continue;
+
+    const status = item.statusName ? (RAIL_TO_STATUS[item.statusName.toLowerCase()] ?? 'todo') : 'todo';
+    const priority = item.priorityName && ['Urgent', 'High', 'Medium', 'Low'].includes(item.priorityName)
+      ? (item.priorityName as TaskPriority)
+      : undefined;
+
+    result.creates.push({
+      title: stripTaskPrefix(item.title),
+      notes: item.body || '',
+      status,
+      priority,
+      githubIssue: {
+        owner,
+        repo,
+        number: item.number,
+        url: item.url,
+        nodeId: item.issueNodeId,
+        projectItemId: item.itemId,
+        lastSyncedAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  return result;
+}
+
 export class RailGitHubSync {
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -95,6 +307,191 @@ export class RailGitHubSync {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * List GitHub Projects v2 boards visible to `owner` (defaults to the detected
+   * repo owner). Uses scoped `GH_TOKEN` per call; never invokes `gh auth switch`.
+   */
+  async listRepoProjects(owner?: string): Promise<{
+    owner: string | null;
+    repo: string | null;
+    projects: Array<{ number: number; title: string; url: string; closed: boolean }>;
+  }> {
+    let resolvedOwner: string | null = owner ?? null;
+    let resolvedRepo: string | null = null;
+    if (!resolvedOwner) {
+      const detected = await this.detectRepo();
+      resolvedOwner = detected?.owner ?? null;
+      resolvedRepo = detected?.repo ?? null;
+    }
+    if (!resolvedOwner) return { owner: null, repo: resolvedRepo, projects: [] };
+
+    try {
+      const raw = await this.runGh(
+        ['project', 'list', '--owner', resolvedOwner, '--format', 'json', '--limit', '50'],
+        resolvedOwner
+      );
+      const parsed = JSON.parse(raw) as Array<{
+        number?: number;
+        title?: string;
+        url?: string;
+        closed?: boolean;
+      }>;
+      const projects = (Array.isArray(parsed) ? parsed : [])
+        .filter((p) => typeof p.number === 'number' && p.title)
+        .map((p) => ({
+          number: p.number as number,
+          title: p.title as string,
+          url: p.url || `https://github.com/${resolvedOwner}?project=${p.number}`,
+          closed: Boolean(p.closed),
+        }));
+      return { owner: resolvedOwner, repo: resolvedRepo, projects };
+    } catch {
+      return { owner: resolvedOwner, repo: resolvedRepo, projects: [] };
+    }
+  }
+
+  /**
+   * Fetch all items on the bound GitHub Projects v2 board. Tries `user` first,
+   * then `organization` as separate GraphQL queries (user logins return NOT_FOUND
+   * for `organization`, and combining both in one query fails).
+   */
+  async pullFromProject(): Promise<RemoteProjectItem[]> {
+    const rail = this.store.getState().rail;
+    if (!rail.enabled || !rail.owner || !rail.repo || !rail.projectNumber || !rail.projectId) {
+      return [];
+    }
+    const owner = rail.owner;
+    const repo = rail.repo;
+
+    const fetchPageFields = async (
+      rootType: 'user' | 'organization',
+      cursor?: string
+    ): Promise<{ items: RemoteProjectItem[]; endCursor?: string; hasNextPage: boolean } | null> => {
+      const query = `
+        query($owner: String!, $number: Int!, $cursor: String) {
+          ${rootType}(login: $owner) {
+            projectV2(number: $number) {
+              items(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  id
+                  fieldValues(first: 20) {
+                    nodes {
+                      ... on ProjectV2ItemFieldSingleSelectValue {
+                        name
+                        field { ... on ProjectV2SingleSelectField { name } }
+                      }
+                    }
+                  }
+                  content {
+                    ... on Issue {
+                      id number title body url state
+                      repository { nameWithOwner }
+                    }
+                    ... on PullRequest {
+                      id number title body url state
+                      repository { nameWithOwner }
+                    }
+                    ... on DraftIssue { id title body }
+                  }
+                }
+              }
+            }
+          }
+        }
+      `;
+      const args = [
+        'api',
+        'graphql',
+        '-f',
+        `query=${query}`,
+        '-f',
+        `owner=${owner}`,
+        '-F',
+        `number=${rail.projectNumber}`,
+      ];
+      if (cursor) args.push('-f', `cursor=${cursor}`);
+      let raw: string;
+      try {
+        raw = await this.runGh(args, owner);
+      } catch {
+        return null;
+      }
+      const parsed = JSON.parse(raw) as {
+        data?: {
+          user?: { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; nodes?: unknown[] } } | null };
+          organization?: { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; nodes?: unknown[] } } | null };
+        };
+        errors?: Array<{ message?: string }>;
+      };
+      const project = parsed.data?.[rootType]?.projectV2;
+      if (!project?.items) return null;
+      const nodes = (project.items.nodes || []) as Array<Record<string, unknown>>;
+      const items: RemoteProjectItem[] = [];
+      for (const node of nodes) {
+        const content = node?.content as Record<string, unknown> | null | undefined;
+        if (!content || typeof content !== 'object') continue;
+        const typename = (content.__typename as string) || '';
+        const isIssue = typename === 'Issue';
+        const isPr = typename === 'PullRequest';
+        const isDraft = typename === 'DraftIssue';
+        if (!isIssue && !isPr && !isDraft) continue;
+
+        let statusName: string | undefined;
+        let priorityName: string | undefined;
+        const fv = node.fieldValues as { nodes?: Array<Record<string, unknown>> } | undefined;
+        for (const fvn of fv?.nodes || []) {
+          const fieldObj = fvn.field as { name?: string } | undefined;
+          const fname = fieldObj?.name?.toLowerCase();
+          const valName = fvn.name as string | undefined;
+          if (!valName) continue;
+          if (fname === 'status') statusName = valName;
+          else if (fname === 'priority') priorityName = valName;
+        }
+
+        items.push({
+          itemId: String(node.id || ''),
+          issueNodeId: isIssue || isPr ? String(content.id || '') : undefined,
+          number: typeof content.number === 'number' ? content.number : undefined,
+          title: String(content.title || ''),
+          body: typeof content.body === 'string' ? content.body : undefined,
+          url: typeof content.url === 'string' ? content.url : undefined,
+          state: typeof content.state === 'string' ? content.state : undefined,
+          repo: (content.repository as { nameWithOwner?: string } | undefined)?.nameWithOwner,
+          statusName,
+          priorityName,
+        });
+      }
+      return {
+        items,
+        endCursor: project.items.pageInfo?.endCursor,
+        hasNextPage: Boolean(project.items.pageInfo?.hasNextPage),
+      };
+    };
+
+    // Try user first, then organization. Each is a separate GraphQL query because
+    // a login that is not an organization returns NOT_FOUND for `organization`.
+    for (const rootType of ['user', 'organization'] as const) {
+      const allItems: RemoteProjectItem[] = [];
+      let cursor: string | undefined;
+      let ok = true;
+      let guard = 0;
+      while (guard < 20) {
+        guard += 1;
+        const page = await fetchPageFields(rootType, cursor);
+        if (!page) {
+          ok = false;
+          break;
+        }
+        allItems.push(...page.items);
+        if (!page.hasNextPage || !page.endCursor) break;
+        cursor = page.endCursor;
+      }
+      if (ok) return allItems;
+    }
+    return [];
   }
 
   async bindProject(input: {
@@ -331,19 +728,99 @@ export class RailGitHubSync {
     });
   }
 
-  async syncAllTasks(): Promise<{ synced: number; errors: Array<{ taskId: string; error: string }> }> {
+  /**
+   * Bidirectional sync: pull remote Project v2 items first (creating/updating
+   * local tasks via `reconcileRemoteProjectItems`), then push local tasks that
+   * are not yet linked to a GitHub Issue.
+   *
+   * Returns `{ synced, pulledCreated, pulledUpdated, pushed, errors }` where
+   * `synced` is the total number of tasks touched for backward compatibility.
+   */
+  async syncAllTasks(): Promise<{
+    synced: number;
+    pulledCreated: number;
+    pulledUpdated: number;
+    pushed: number;
+    errors: Array<{ taskId: string; error: string }>;
+  }> {
+    const rail = this.store.getState().rail;
+    const errors: Array<{ taskId: string; error: string }> = [];
+    let pulledCreated = 0;
+    let pulledUpdated = 0;
+    let pushed = 0;
+
+    // --- Pull: remote -> local ---
+    if (rail.enabled && rail.owner && rail.repo && rail.projectNumber && rail.projectId) {
+      try {
+        const remoteItems = await this.pullFromProject();
+        const { tasks } = this.store.listTasks();
+        const { updates, creates } = reconcileRemoteProjectItems(tasks, remoteItems, {
+          owner: rail.owner,
+          repo: rail.repo,
+        });
+
+        for (const u of updates) {
+          try {
+            const patch = u.patch;
+            const input: Parameters<WorkstreamStore['updateTask']>[1] = {};
+            if (patch.title !== undefined) input.title = patch.title;
+            if (patch.status !== undefined) input.status = patch.status;
+            if (patch.priority !== undefined) input.priority = patch.priority;
+            if (patch.githubIssue !== undefined) input.githubIssue = patch.githubIssue;
+            this.store.updateTask(u.taskId, input);
+            pulledUpdated += 1;
+          } catch (err) {
+            errors.push({ taskId: u.taskId, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+
+        for (const c of creates) {
+          try {
+            const created = this.store.createTask({
+              title: c.title,
+              notes: c.notes,
+              status: c.status,
+              priority: c.priority,
+              links: c.githubIssue?.url
+                ? [{ url: { url: c.githubIssue.url, label: `#${c.githubIssue.number}` } }]
+                : [],
+            });
+            this.store.updateTask(created.id, { githubIssue: c.githubIssue });
+            pulledCreated += 1;
+          } catch (err) {
+            errors.push({ taskId: 'remote', error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+      } catch (err) {
+        errors.push({ taskId: 'pull', error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    // --- Push: local -> remote (only tasks without a githubIssue) ---
     const { tasks } = this.store.listTasks();
     let synced = 0;
-    const errors: Array<{ taskId: string; error: string }> = [];
     for (const task of tasks) {
+      if (task.githubIssue) {
+        // Already linked; still refresh status/fields on the remote board.
+        try {
+          await this.syncTask(task);
+          synced += 1;
+        } catch (err) {
+          errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
+        }
+        continue;
+      }
       try {
         await this.syncTask(task);
         synced += 1;
+        pushed += 1;
       } catch (err) {
         errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
-    return { synced, errors };
+
+    const totalTouched = synced + pulledCreated + pulledUpdated;
+    return { synced: totalTouched, pulledCreated, pulledUpdated, pushed, errors };
   }
 
   private prCache: { repo: string; at: number; prs: PullRequestSummary[] } | null = null;

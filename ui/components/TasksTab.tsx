@@ -8,6 +8,7 @@ import {
   IconIssue,
   IconPr,
   IconPriorityBars,
+  IconRefresh,
   IconSearch,
   IconStatus,
 } from './Icons';
@@ -18,6 +19,7 @@ interface TasksTabProps {
   onOpenExternal: (url: string) => void;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
   onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
+  onSyncTasks?: () => void;
 }
 
 const GROUPS: Array<{
@@ -67,6 +69,7 @@ export function TasksTab({
   onOpenExternal,
   onOpenAgentSession,
   onUpdateTaskStatus,
+  onSyncTasks,
 }: TasksTabProps) {
   const [view, setView] = useState<'list' | 'board'>('list');
   const [query, setQuery] = useState('');
@@ -77,6 +80,7 @@ export function TasksTab({
   const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
   const waitingSet = useMemo(() => new Set(snapshot.waitingTaskIds), [snapshot.waitingTaskIds]);
   const taskById = useMemo(() => {
@@ -277,6 +281,24 @@ export function TasksTab({
             Board
           </button>
         </div>
+
+        {onSyncTasks && (
+          <button
+            className="ws-icon-btn"
+            onClick={async () => {
+              setSyncing(true);
+              try {
+                await onSyncTasks();
+              } finally {
+                setSyncing(false);
+              }
+            }}
+            title="Sync with GitHub Project"
+            disabled={syncing}
+          >
+            <IconRefresh spin={syncing} />
+          </button>
+        )}
       </div>
 
       {filteredTasks.length === 0 ? (

@@ -8,7 +8,10 @@ import {
   formatRailAgentComment,
   parseGitHubRemote,
   RAIL_TO_STATUS,
+  reconcileRemoteProjectItems,
   STATUS_TO_RAIL,
+  stripTaskPrefix,
+  type RemoteProjectItem,
 } from '../server/rail/github-sync.js';
 import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
@@ -222,6 +225,141 @@ describe('Rail GitHub helpers', () => {
       owner: 'iceginqxf-rgb',
       repo: 'rail',
     });
+  });
+});
+
+describe('reconcileRemoteProjectItems', () => {
+  const ctx = { owner: 'acme', repo: 'widgets' };
+
+  function makeTask(overrides: Partial<import('../server/types.js').TaskRecord> = {}) {
+    return {
+      id: 'TASK-1',
+      title: 'Local title',
+      notes: 'local notes',
+      status: 'todo' as const,
+      stage: null,
+      priority: 'Medium' as const,
+      parentTaskId: null,
+      fields: {},
+      links: [
+        { document: { path: '.workstream/tasks/TASK-1/plan.md', label: 'plan.md' } },
+        { session_id: 'sess-1' },
+        { pr_url: 'https://github.com/acme/widgets/pull/7' },
+      ],
+      githubIssue: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  it('imports a brand-new remote issue as a create entry', () => {
+    const remote: RemoteProjectItem[] = [
+      {
+        itemId: 'PVTI_1',
+        issueNodeId: 'I_1',
+        number: 42,
+        title: 'Remote-only task',
+        body: 'Created in GitHub',
+        url: 'https://github.com/acme/widgets/issues/42',
+        repo: 'acme/widgets',
+        statusName: 'In Progress',
+        priorityName: 'High',
+      },
+    ];
+    const res = reconcileRemoteProjectItems([], remote, ctx);
+    assert.equal(res.updates.length, 0);
+    assert.equal(res.creates.length, 1);
+    assert.equal(res.creates[0].title, 'Remote-only task');
+    assert.equal(res.creates[0].status, 'in_progress');
+    assert.equal(res.creates[0].priority, 'High');
+    assert.equal(res.creates[0].githubIssue.number, 42);
+    assert.equal(res.creates[0].githubIssue.projectItemId, 'PVTI_1');
+  });
+
+  it('updates matched task status/priority while preserving local links', () => {
+    const local = makeTask({
+      id: 'TASK-9',
+      title: 'Already synced',
+      status: 'todo',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 55,
+        url: 'https://github.com/acme/widgets/issues/55',
+      },
+    });
+    const remote: RemoteProjectItem[] = [
+      {
+        itemId: 'PVTI_9',
+        issueNodeId: 'I_9',
+        number: 55,
+        title: 'Already synced',
+        repo: 'acme/widgets',
+        statusName: 'Done',
+        priorityName: 'Urgent',
+      },
+    ];
+    const res = reconcileRemoteProjectItems([local], remote, ctx);
+    assert.equal(res.creates.length, 0);
+    assert.equal(res.updates.length, 1);
+    const patch = res.updates[0].patch;
+    assert.equal(patch.status, 'done');
+    assert.equal(patch.priority, 'Urgent');
+    // Local links must not appear in the patch (they are preserved by updateTask).
+    assert.equal('links' in patch, false);
+    assert.equal('notes' in patch, false);
+  });
+
+  it('strips [TASK-N] prefix and matches by task id when issue link missing', () => {
+    const local = makeTask({ id: 'TASK-3', title: 'Clean title', githubIssue: null });
+    const remote: RemoteProjectItem[] = [
+      {
+        itemId: 'PVTI_3',
+        issueNodeId: 'I_3',
+        number: 77,
+        title: '[TASK-3] Clean title',
+        repo: 'acme/widgets',
+        statusName: 'In Review',
+        url: 'https://github.com/acme/widgets/issues/77',
+      },
+    ];
+    const res = reconcileRemoteProjectItems([local], remote, ctx);
+    assert.equal(res.updates.length, 1);
+    assert.equal(res.updates[0].taskId, 'TASK-3');
+    assert.equal(res.updates[0].patch.status, 'in_review');
+    assert.equal(res.updates[0].patch.githubIssue?.number, 77);
+    assert.equal(res.creates.length, 0);
+    assert.equal(stripTaskPrefix('[TASK-3] Clean title'), 'Clean title');
+  });
+
+  it('does not create duplicates for items already claimed by issue number', () => {
+    const local = makeTask({
+      id: 'TASK-5',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 99,
+        url: 'https://github.com/acme/widgets/issues/99',
+      },
+    });
+    const remote: RemoteProjectItem[] = [
+      {
+        itemId: 'PVTI_5',
+        issueNodeId: 'I_5',
+        number: 99,
+        title: 'Synced issue',
+        repo: 'acme/widgets',
+        statusName: 'Todo',
+      },
+    ];
+    const res = reconcileRemoteProjectItems([local], remote, ctx);
+    assert.equal(res.creates.length, 0);
+    // No status/priority change, but projectItemId is refreshed on the link.
+    assert.equal(res.updates.length, 1);
+    assert.equal(res.updates[0].patch.githubIssue?.projectItemId, 'PVTI_5');
+    assert.equal(res.updates[0].patch.status, undefined);
+    assert.equal(res.updates[0].patch.priority, undefined);
   });
 });
 
