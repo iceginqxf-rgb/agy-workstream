@@ -202,8 +202,8 @@ export function AgentsTab({
                   >
                     <span>{group.label}</span>
                     <IconChevronDown collapsed={isCollapsed} />
-                    <span className="ws-hairline-rule" />
                     <span className="ws-hairline-count">{group.items.length}</span>
+                    <span className="ws-hairline-rule" />
                   </button>
                   {group.key === 'idle' && (
                     <div className="ws-idle-filter">
