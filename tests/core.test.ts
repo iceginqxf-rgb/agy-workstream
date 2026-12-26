@@ -22,6 +22,9 @@ import { WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS, buildWorkerBrief } from '../server/workers/adapters.js';
 import { parseWorkerTranscript } from '../server/workers/transcript.js';
 import { stripRawHandoffJson } from '../ui/utils/handoff-display.js';
+import { MarkdownView } from '../ui/components/MarkdownView.js';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createElement } from 'react';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -817,6 +820,9 @@ describe('Lifecycle hooks', () => {
 describe('Worker transcript parser', () => {
   it('groups tool actions, extracts produced files, metrics, and user follow-ups', () => {
     const tmp = makeTempDir('ws-tr-');
+    // The worktree root must live outside os.tmpdir() — recordProducedFile
+    // intentionally drops files inside temp dirs as non-deliverables.
+    const worktree = path.join(path.sep, 'srv', 'agy-ws', 'worktree-wrk_tr');
     try {
       const eventsFile = path.join(tmp, 'events.jsonl');
       const lines = [
@@ -838,7 +844,7 @@ describe('Worker transcript parser', () => {
             type: 'tool_call',
             id: 'c1',
             toolName: 'Create',
-            parameters: { file_path: path.join(tmp, 'scripts/doctor.mjs') },
+            parameters: { file_path: path.join(worktree, 'scripts/doctor.mjs') },
           }),
         }),
         JSON.stringify({
@@ -847,7 +853,7 @@ describe('Worker transcript parser', () => {
             type: 'tool_call',
             id: 'c2',
             toolName: 'Edit',
-            parameters: { file_path: path.join(tmp, 'README.md') },
+            parameters: { file_path: path.join(worktree, 'README.md') },
           }),
         }),
         JSON.stringify({
@@ -891,7 +897,7 @@ describe('Worker transcript parser', () => {
             type: 'tool_call',
             id: 'c4',
             toolName: 'Edit',
-            parameters: { file_path: path.join(tmp, 'scripts/doctor.mjs') },
+            parameters: { file_path: path.join(worktree, 'scripts/doctor.mjs') },
           }),
         }),
         JSON.stringify({
@@ -906,7 +912,7 @@ describe('Worker transcript parser', () => {
       ];
       fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
 
-      const tr = parseWorkerTranscript('wrk_demo', eventsFile, tmp, tmp);
+      const tr = parseWorkerTranscript('wrk_demo', eventsFile, worktree, worktree);
       assert.equal(tr.entries.length, 8);
       assert.equal(tr.entries[0].type, 'orchestrator_brief');
       assert.equal(tr.entries[1].type, 'assistant_message'); // intermediate note
@@ -1391,6 +1397,95 @@ describe('Worker transcript parser', () => {
       assert.equal(tr.rounds[2].prompt.kind, 'user');
       assert.equal(tr.rounds[2].prompt.isSteer, true);
       assert.equal(tr.rounds[2].prompt.text, 'User steered mid-run');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('filters /tmp and out-of-worktree files from producedFiles, keeps in-worktree files', () => {
+    const tmp = makeTempDir('ws-tr-filter-');
+    // Worktree/outside roots are synthetic absolute paths outside os.tmpdir()
+    // so the tmpdir filter does not swallow the in-worktree fixtures.
+    const worktree = path.join(path.sep, 'srv', 'agy-ws', 'worktree-wrk_filter');
+    const outsideDir = path.join(path.sep, 'srv', 'agy-ws', 'outside-wrk_filter');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T12:00:00Z',
+          raw: JSON.stringify({ type: 'message', role: 'user', text: 'Brief' }),
+        }),
+        // In-worktree created file -> should appear
+        JSON.stringify({
+          ts: '2026-12-25T12:00:01Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f1',
+            toolName: 'Create',
+            parameters: { file_path: path.join(worktree, 'src', 'app.ts') },
+          }),
+        }),
+        // Absolute /tmp scratch file -> skipped by tmpdir filter
+        JSON.stringify({
+          ts: '2026-12-25T12:00:02Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f2',
+            toolName: 'Create',
+            parameters: { file_path: '/tmp/scratch.txt' },
+          }),
+        }),
+        // Absolute file inside os.tmpdir() -> skipped by tmpdir filter
+        JSON.stringify({
+          ts: '2026-12-25T12:00:03Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f3',
+            toolName: 'Edit',
+            parameters: { file_path: path.join(os.tmpdir(), 'tmp-scratch-xyz.txt') },
+          }),
+        }),
+        // Absolute file outside the worktree root -> skipped by root check
+        JSON.stringify({
+          ts: '2026-12-25T12:00:04Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f4',
+            toolName: 'Create',
+            parameters: { file_path: path.join(outsideDir, 'stray.ts') },
+          }),
+        }),
+        // In-worktree edited file -> should appear
+        JSON.stringify({
+          ts: '2026-12-25T12:00:05Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f5',
+            toolName: 'Edit',
+            parameters: { file_path: path.join(worktree, 'README.md') },
+          }),
+        }),
+        // Relative path resolves inside worktree -> should appear
+        JSON.stringify({
+          ts: '2026-12-25T12:00:06Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'f6',
+            toolName: 'Create',
+            parameters: { file_path: 'docs/notes.md' },
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_filter', eventsFile, worktree, worktree);
+      const names = tr.producedFiles.map((f) => f.name).sort();
+      assert.deepEqual(names, ['README.md', 'app.ts', 'notes.md']);
+      assert.ok(!tr.producedFiles.some((f) => f.absPath.includes('/tmp/')));
+      assert.ok(!tr.producedFiles.some((f) => f.absPath.startsWith(outsideDir)));
+      // relativePath should be worktree-relative for in-worktree files
+      const app = tr.producedFiles.find((f) => f.name === 'app.ts');
+      assert.equal(app?.relativePath, path.join('src', 'app.ts'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1922,5 +2017,48 @@ describe('buildWorkerBrief finalResponseAsJson', () => {
     assert.ok(/--output-schema/.test(brief));
     assert.ok(/final response/i.test(brief));
     assert.ok(/JSON object/i.test(brief));
+  });
+});
+
+describe('MarkdownView', () => {
+  const render = (text: string) =>
+    renderToStaticMarkup(createElement(MarkdownView, { text }));
+
+  it('renders **`code`** as strong>code with zero literal backticks', () => {
+    const html = render('See **`ui/App.tsx`** for details.');
+    assert.ok(html.includes('<strong><code class="ws-inline-code">ui/App.tsx</code></strong>'));
+    assert.ok(!html.includes('`'));
+  });
+
+  it('preserves ordered list start number via <ol start>', () => {
+    const html = render('3. third\n4. fourth');
+    assert.ok(/<ol start="3" class="ws-md-ol">/.test(html));
+    assert.ok(html.includes('third'));
+    assert.ok(html.includes('fourth'));
+  });
+
+  it('keeps ordered list continuous across bullet sub-items between numbers', () => {
+    // "1. ...", "- sub", "2. ..." must stay one <ol> with sequential numbering
+    const html = render('1. first\n- sub note\n2. second');
+    const olMatches = html.match(/<ol[^>]*>/g) || [];
+    assert.equal(olMatches.length, 1);
+    assert.ok(/<ol start="1" class="ws-md-ol">/.test(html));
+    // bullet sub-item rendered as nested <ul> inside first <li>
+    assert.ok(html.includes('ws-md-sub'));
+    assert.ok(html.indexOf('first') < html.indexOf('sub note') && html.indexOf('sub note') < html.indexOf('second'));
+  });
+
+  it('keeps ordered list continuous across blank lines before next number', () => {
+    const html = render('1. first\n\n2. second');
+    const olMatches = html.match(/<ol[^>]*>/g) || [];
+    assert.equal(olMatches.length, 1);
+  });
+
+  it('markdown-style repeated "1." items stay in one ordered list', () => {
+    const html = render('1. alpha\n1. beta\n1. gamma');
+    const olMatches = html.match(/<ol[^>]*>/g) || [];
+    assert.equal(olMatches.length, 1);
+    const liCount = (html.match(/<li>/g) || []).length;
+    assert.equal(liCount, 3);
   });
 });
