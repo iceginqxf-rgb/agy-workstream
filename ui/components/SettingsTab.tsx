@@ -17,8 +17,10 @@ import {
   formatTimeShort,
   type MessageKey,
 } from '../i18n';
+import { MODES, resolvePendingMode } from '../utils/delegation-mode';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconChevronDown, IconRefresh } from './Icons';
+import { ModeConfirmDialog } from './ModeConfirmDialog';
 
 interface GitHubProjectOption {
   number: number;
@@ -60,24 +62,6 @@ const ROLES: Array<{ role: OverridableRole; labelKey: MessageKey }> = [
   { role: 'verification', labelKey: 'settings.roles.verification' },
 ];
 
-const MODES: Array<{ mode: DelegationMode; labelKey: MessageKey; pointKeys: MessageKey[] }> = [
-  {
-    mode: 'default',
-    labelKey: 'settings.mode.default',
-    pointKeys: ['settings.mode.default.desc1', 'settings.mode.default.desc2', 'settings.mode.default.desc3'],
-  },
-  {
-    mode: 'balanced',
-    labelKey: 'settings.mode.balanced',
-    pointKeys: ['settings.mode.balanced.desc1', 'settings.mode.balanced.desc2', 'settings.mode.balanced.desc3'],
-  },
-  {
-    mode: 'extreme',
-    labelKey: 'settings.mode.extreme',
-    pointKeys: ['settings.mode.extreme.desc1', 'settings.mode.extreme.desc2', 'settings.mode.extreme.desc3'],
-  },
-];
-
 function firstModel(cli: DetectedCliInfo | undefined): string | undefined {
   return cli?.modelOptions?.[0]?.id ?? cli?.suggestedModels[0];
 }
@@ -111,6 +95,14 @@ function ModeSelector({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const openMode = preview ?? pinned;
   const openInfo = MODES.find((m) => m.mode === openMode);
+  const [requested, setRequested] = useState<DelegationMode | null>(null);
+  const pending = resolvePendingMode(value, requested);
+
+  // Forget a request the snapshot has already satisfied, so a later external
+  // mode change cannot bring the dialog back.
+  useEffect(() => {
+    if (requested === value) setRequested(null);
+  }, [requested, value]);
 
   const close = () => {
     setPinned(null);
@@ -145,7 +137,7 @@ function ModeSelector({
               title={t(labelKey)}
               onClick={() => {
                 close();
-                onChange(mode);
+                setRequested(resolvePendingMode(value, mode));
               }}
             >
               {t(labelKey)}
@@ -182,6 +174,16 @@ function ModeSelector({
             ))}
           </ul>
         </div>
+      )}
+      {pending && (
+        <ModeConfirmDialog
+          mode={pending}
+          onConfirm={() => {
+            setRequested(null);
+            onChange(pending);
+          }}
+          onCancel={() => setRequested(null)}
+        />
       )}
     </div>
   );
