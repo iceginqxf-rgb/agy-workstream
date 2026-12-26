@@ -41,7 +41,8 @@ import {
   pickBestAvailableProfile,
   startCliInstall,
 } from './workers/adapters.js';
-import { selectWorkersForListing, WorkerRunner } from './workers/runner.js';
+import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './workers/merge-pipeline.js';
+import { buildValidatorPrompt, selectWorkersForListing, WorkerRunner } from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -661,6 +662,71 @@ server.registerTool(
       meta.provider === 'antigravity'
         ? `Prepared native subagent brief for ${meta.workerId} (${meta.taskId}). Call invoke_subagent with the returned nativeSubagentBrief.`
         : `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${meta.taskId}. Status: ${meta.status}.`;
+    return jsonResult(text, { worker: meta });
+  }
+);
+
+server.registerTool(
+  'spawn_validator',
+  {
+    title: 'Spawn Independent Validator',
+    description:
+      'Dispatch a read-only review worker (role "review", using the review role profile) for a task. It receives plan.md, the implementation worker handoff summary, and the branch/PR, and reports VERDICT: PASS or REJECT.',
+    inputSchema: {
+      taskId: TaskIdSchema,
+      workerId: z.string().optional(),
+      prUrl: z.string().url().optional(),
+      branchName: z.string().optional(),
+      workspaceRoot: z.string().optional(),
+    },
+  },
+  async ({ taskId, workerId, prUrl, branchName, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
+    const task = store.readTask(taskId);
+    if (!task) throw new Error(`Task ${taskId} not found.`);
+
+    let implementer = workerId ? store.readWorkerMeta(workerId) : null;
+    if (workerId && implementer?.taskId !== taskId) {
+      throw new Error(`Worker ${workerId} not found on ${taskId}.`);
+    }
+    if (!workerId) {
+      // Newest first; prefer a run that actually delivered a handoff.
+      const candidates = store
+        .listWorkers()
+        .filter((w) => w.taskId === taskId && (w.role === 'implementation' || w.role === 'default'));
+      implementer = candidates.find((w) => store.readHandoff(w.workerId)) ?? candidates[0] ?? null;
+    }
+    const handoff = implementer ? store.readHandoff(implementer.workerId) : null;
+    const linkedPr = task.links.flatMap((link) => ('pr_url' in link ? [link.pr_url] : [])).at(-1);
+    const planPath = store.taskPlanPath(taskId);
+
+    const meta = await runtime.runner.spawnWorker({
+      taskId,
+      title: `审查 ${taskId}`,
+      prompt: buildValidatorPrompt({
+        taskId,
+        taskTitle: task.title,
+        branchName: branchName ?? implementer?.branchName,
+        prUrl: prUrl ?? linkedPr,
+        planContent: fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null,
+        workerSummary: handoff
+          ? [
+              handoff.handoff.salientSummary,
+              handoff.handoff.whatWasImplemented,
+              handoff.handoff.whatWasLeftUndone && `Left undone: ${handoff.handoff.whatWasLeftUndone}`,
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : null,
+      }),
+      role: 'review',
+      includePlan: false,
+    });
+    const text =
+      meta.provider === 'antigravity'
+        ? `Prepared validator brief ${meta.workerId} for ${taskId}. Call invoke_subagent with the returned nativeSubagentBrief.`
+        : `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${taskId}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
   }
 );
@@ -1362,6 +1428,44 @@ server.registerTool(
     return jsonResult(
       `Merged PR #${result.prNumber} via ${result.method}.` +
         (result.taskId ? ` Linked task ${result.taskId} marked done.` : ' No linked task found.'),
+      result
+    );
+  }
+);
+
+server.registerTool(
+  'app_merge_and_verify',
+  {
+    title: 'Merge and Verify (UI)',
+    description:
+      'Merge one or more pull requests in order, clean up worker worktrees, fast-forward main, run the typecheck/build/test scripts, and record the result, without spending Orchestrator tokens.',
+    inputSchema: {
+      prNumbers: z.array(z.number().int().positive()).min(1),
+      method: z.enum(['squash', 'merge', 'rebase']).optional(),
+      deleteBranch: z.boolean().optional(),
+      verify: z.boolean().optional(),
+      questionSetId: z.string().optional(),
+      answers: z
+        .array(
+          z.object({
+            header: z.string(),
+            question: z.string(),
+            answer: z.union([z.string(), z.array(z.string())]),
+          })
+        )
+        .optional(),
+      workspaceRoot: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workspaceRoot, ...input }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
+    const merged = result.mergedPrs.map((n) => `#${n}`).join(', ') || 'none';
+    return jsonResult(
+      result.ok
+        ? `Merged ${merged}; main at ${result.headCommit ?? 'unknown'}.`
+        : `Merge and verify failed (merged: ${merged}): ${result.error}`,
       result
     );
   }

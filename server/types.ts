@@ -183,6 +183,7 @@ export interface WorkerRunMeta {
   orchestratorNotified: boolean;
   archived?: boolean;
   directUserTurn?: boolean;
+  autoRetryCount?: number;
   nativeSubagentBrief?: string | null;
   createdAt: string;
   updatedAt: string;

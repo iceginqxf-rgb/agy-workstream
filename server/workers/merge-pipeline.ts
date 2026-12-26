@@ -1,0 +1,266 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { GitHubProjectSync, MergeMethod } from '../github/github-sync.js';
+import type { WorkstreamStore } from '../storage.js';
+import { resolveBinary } from './adapters.js';
+import type { WorkerRunner } from './runner.js';
+
+export interface MergeVerifyStepResult {
+  command: string;
+  exitCode: number;
+  summary: string;
+}
+
+export interface MergeAndVerifyResult {
+  ok: boolean;
+  mergedPrs: number[];
+  cleanedTaskIds: string[];
+  headCommit?: string | null;
+  verifyResults: MergeVerifyStepResult[];
+  needsPluginReload: boolean;
+  error?: string | null;
+}
+
+type QuestionAnswers = Array<{ header: string; question: string; answer: string | string[] }>;
+
+export interface CommandResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface MergePipelineDeps {
+  workspaceRoot: string;
+  answerQuestionSet(questionSetId: string, answers: QuestionAnswers): void;
+  mergePullRequest(input: {
+    prNumber: number;
+    method?: MergeMethod;
+    deleteBranch?: boolean;
+  }): Promise<{ taskId: string | null }>;
+  cleanupWorktreesForTask(taskId: string): void;
+  runCommand(command: string, args: string[], options: { cwd: string; timeoutMs: number }): Promise<CommandResult>;
+  readFile(filePath: string): string | null;
+  fileExists(filePath: string): boolean;
+  postThreadUpdate(input: { text: string; author: 'system' }): void;
+  updateLedger(input: { current: string; historyEntry: string }): void;
+  prefersChinese?(taskIds: string[]): boolean;
+}
+
+const COMMAND_TIMEOUT_MS = 180_000;
+const OUTPUT_TAIL_CHARS = 16_000;
+const VERIFY_SCRIPTS = ['typecheck', 'build', 'test'];
+const TRANSIENT_GIT_ERROR =
+  /TLS|SSL|handshake|timed? ?out|connection (was )?(reset|refused|closed)|could not resolve host|unable to access|early EOF|RPC failed|ECONNRESET/i;
+
+function errorMessage(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).trim().slice(0, 600);
+}
+
+function summarize(result: CommandResult): string {
+  const lines = `${result.stdout}\n${result.stderr}`
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  if (result.exitCode === 0) return (lines.at(-1) ?? 'ok').slice(0, 200);
+  return lines.slice(-20).join('\n').slice(-1500) || `exit code ${result.exitCode}`;
+}
+
+export async function runMergeAndVerifyPipeline(
+  deps: MergePipelineDeps,
+  input: {
+    prNumbers: number[];
+    method?: MergeMethod;
+    deleteBranch?: boolean;
+    verify?: boolean;
+    questionSetId?: string;
+    answers?: QuestionAnswers;
+  }
+): Promise<MergeAndVerifyResult> {
+  const result: MergeAndVerifyResult = {
+    ok: false,
+    mergedPrs: [],
+    cleanedTaskIds: [],
+    headCommit: null,
+    verifyResults: [],
+    needsPluginReload: false,
+    error: null,
+  };
+  const fail = (error: string): MergeAndVerifyResult => ({ ...result, ok: false, error });
+  const cwd = deps.workspaceRoot;
+  const inRoot = (name: string) => path.join(cwd, name);
+  const run = (command: string, args: string[]) =>
+    deps.runCommand(command, args, { cwd, timeoutMs: COMMAND_TIMEOUT_MS });
+
+  if (input.questionSetId && input.answers) {
+    try {
+      deps.answerQuestionSet(input.questionSetId, input.answers);
+    } catch (err) {
+      return fail(`Failed to record answers: ${errorMessage(err)}`);
+    }
+  }
+
+  const linkedTaskIds: string[] = [];
+  for (const prNumber of new Set(input.prNumbers)) {
+    let taskId: string | null;
+    try {
+      ({ taskId } = await deps.mergePullRequest({
+        prNumber,
+        method: input.method ?? 'squash',
+        deleteBranch: input.deleteBranch ?? true,
+      }));
+    } catch (err) {
+      return fail(`Failed to merge PR #${prNumber}: ${errorMessage(err)}`);
+    }
+    result.mergedPrs.push(prNumber);
+    if (!taskId) continue;
+    if (!linkedTaskIds.includes(taskId)) linkedTaskIds.push(taskId);
+    try {
+      deps.cleanupWorktreesForTask(taskId);
+      if (!result.cleanedTaskIds.includes(taskId)) result.cleanedTaskIds.push(taskId);
+    } catch {
+      // The merge already succeeded; leftover worktrees are harmless.
+    }
+  }
+
+  const checkout = await run('git', ['checkout', 'main']);
+  if (checkout.exitCode !== 0) return fail(`git checkout main failed: ${summarize(checkout)}`);
+  const pullArgs = ['pull', '--ff-only', 'origin', 'main'];
+  let pull = await run('git', pullArgs);
+  if (pull.exitCode !== 0 && TRANSIENT_GIT_ERROR.test(`${pull.stderr}\n${pull.stdout}`)) {
+    pull = await run('git', pullArgs);
+  }
+  if (pull.exitCode !== 0) return fail(`git pull --ff-only origin main failed: ${summarize(pull)}`);
+  const head = await run('git', ['rev-parse', '--short', 'HEAD']);
+  result.headCommit = head.exitCode === 0 ? head.stdout.trim() || null : null;
+
+  if (input.verify !== false && deps.fileExists(inRoot('package.json'))) {
+    let scripts: Record<string, unknown>;
+    try {
+      scripts = JSON.parse(deps.readFile(inRoot('package.json')) ?? '').scripts ?? {};
+    } catch (err) {
+      return fail(`Could not read package.json: ${errorMessage(err)}`);
+    }
+    const packageManager = deps.fileExists(inRoot('pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+    for (const script of VERIFY_SCRIPTS) {
+      if (typeof scripts[script] !== 'string') continue;
+      const command = `${packageManager} run ${script}`;
+      const step = await run(packageManager, ['run', script]);
+      result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
+      if (step.exitCode !== 0) return fail(`${command} failed with exit code ${step.exitCode}.`);
+    }
+  }
+
+  result.needsPluginReload =
+    deps.fileExists(inRoot('plugin.json')) && deps.fileExists(inRoot('mcp_config.json'));
+  result.ok = true;
+
+  const zh = deps.prefersChinese?.(linkedTaskIds) ?? false;
+  const prs = result.mergedPrs.map((n) => `#${n}`).join(zh ? '、' : ', ');
+  const tasks = linkedTaskIds.map((id) => `\`${id}\``).join(' ');
+  const commit = result.headCommit ?? 'unknown';
+  const checks = result.verifyResults.map((r) => r.command).join(', ');
+  const current = zh
+    ? `已合并 PR ${prs}，main 位于 ${commit}。`
+    : `Merged PR ${prs}; main is at ${commit}.`;
+  const details = [
+    current,
+    tasks && (zh ? `任务：${tasks}` : `Tasks: ${tasks}`),
+    checks ? (zh ? `验证通过：${checks}` : `Verified: ${checks}`) : zh ? '未运行验证。' : 'Verification not run.',
+    result.needsPluginReload && (zh ? '需要重新加载插件。' : 'Reload the plugin.'),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  // Reporting must not turn a finished merge into a failure.
+  try {
+    deps.postThreadUpdate({ text: details, author: 'system' });
+    deps.updateLedger({ current, historyEntry: current });
+  } catch (err) {
+    result.error = `Merged, but the thread/ledger update failed: ${errorMessage(err)}`;
+  }
+  return result;
+}
+
+function runCommand(
+  command: string,
+  args: string[],
+  { cwd, timeoutMs }: { cwd: string; timeoutMs: number }
+): Promise<CommandResult> {
+  // The MCP server may be launched by a GUI app with a minimal PATH.
+  const binary = resolveBinary(command) ?? command;
+  const searchPath = [process.env.PATH, path.dirname(process.execPath), path.dirname(binary)]
+    .filter((entry) => entry && entry !== '.')
+    .join(path.delimiter);
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const child = spawn(binary, args, {
+      cwd,
+      env: { ...process.env, PATH: searchPath, CI: 'true', GIT_TERMINAL_PROMPT: '0' },
+      // stdin must not be inherited: it carries the MCP transport.
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // Own process group, so a timeout also stops grandchildren (test runners etc.).
+      detached: process.platform !== 'win32',
+    });
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout = (stdout + chunk).slice(-OUTPUT_TAIL_CHARS);
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-OUTPUT_TAIL_CHARS);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ exitCode: 127, stdout, stderr: err.message });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        stdout,
+        stderr: timedOut ? `${stderr}\nTimed out after ${timeoutMs}ms` : stderr,
+      });
+    });
+  });
+}
+
+export function createDefaultMergePipelineDeps(runtime: {
+  store: WorkstreamStore;
+  runner: WorkerRunner;
+  github: GitHubProjectSync;
+}): MergePipelineDeps {
+  const { store, runner, github } = runtime;
+  return {
+    workspaceRoot: store.workspaceRoot,
+    answerQuestionSet: (questionSetId, answers) => {
+      store.answerQuestionSet(questionSetId, answers);
+    },
+    mergePullRequest: (input) => github.mergePullRequest(input),
+    cleanupWorktreesForTask: (taskId) => {
+      runner.cleanupWorktreesForTask(taskId);
+    },
+    runCommand,
+    readFile: (filePath) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null),
+    fileExists: (filePath) => fs.existsSync(filePath),
+    postThreadUpdate: (input) => {
+      store.postThreadUpdate(input);
+    },
+    updateLedger: (input) => {
+      store.updateLedger(input);
+    },
+    prefersChinese: (taskIds) =>
+      Boolean(store.getProfiles().uiLanguage?.startsWith('zh')) ||
+      taskIds.some((id) => /[\u4e00-\u9fff]/.test(store.readTask(id)?.title ?? '')),
+  };
+}

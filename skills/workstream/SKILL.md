@@ -53,6 +53,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
    - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
+   - In `balanced` / `extreme` mode the backend first retries mechanical failures itself (see "Automatic retry" below); step in only once the worker is `failed`.
    - Move task status to `in_review` whenever the ball is in the user's court (decision pending, plan approval, PR review/merge). Only mark `done` after acceptance or merge.
 6. **Non-blocking human interaction:**
    - Use `queue_ask_user` for decisions you genuinely cannot make yourself (1–4 questions per card, every question MUST include `context`, put the `(Recommended)` option first, never include an `Other` option).
@@ -63,6 +64,12 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - Keep your main chat reply concise (1–4 sentences) with links to tasks/reports; do not duplicate full sidebar feeds.
 7. **Ledger maintenance:**
    - Update `update_ledger` (`progressEstimate` 0–100, `current`, and milestone `historyEntry` when meaningful decisions/deliverables occur).
+
+## Automatic retry, independent review, merge and verify
+
+- **Automatic retry:** when a worker exits without a valid handoff, its process fails, or it reports `successState: failure`, the backend resumes the same session up to 0 (`default`), 1 (`balanced`), or 2 (`extreme`) times. The worker stays `running` meanwhile, so watchers do not wake you. `review` workers, `antigravity` subagents, user-initiated turns, `cli_not_found`, and interrupted workers are never retried.
+- **`spawn_validator`:** pass `taskId` (optionally `workerId`, `prUrl`, `branchName`) to dispatch a read-only `review` worker with `plan.md`, the implementer's summary, and the diff target. Watch it like any worker. Its `salientSummary` starts with `VERDICT: PASS` or `VERDICT: REJECT`; on REJECT, send the findings back to the implementer with `send_worker_message`.
+- **`app_merge_and_verify`:** sidebar-only (you cannot call it). The user's approval merges the PRs in order, cleans worktrees, fast-forwards `main`, runs `typecheck` / `build` / `test`, and records the thread and ledger update. Do not repeat those steps after it reports success.
 
 ## Orchestration Modes (`delegationMode`)
 
