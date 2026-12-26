@@ -1075,6 +1075,9 @@ export class GitHubProjectSync {
           },
         });
         errors.push({ taskId: 'pull', error: classified.message });
+        // Pull failed — remoteItems is empty, so every linked task would look
+        // missing and trigger unnecessary pushes. Bail out early.
+        return { synced: 0, pulledCreated, pulledUpdated, pushed, errors };
       }
     }
 
@@ -1102,9 +1105,11 @@ export class GitHubProjectSync {
         githubProject: {
           ...current,
           lastSyncedAt: new Date().toISOString(),
-          lastError: null,
-          lastErrorCode: null,
-          lastErrorDetail: null,
+          // Only clear error fields when the whole run was clean; partial
+          // failures keep the last classified error visible.
+          ...(errors.length === 0
+            ? { lastError: null, lastErrorCode: null, lastErrorDetail: null }
+            : {}),
         },
       });
     }
