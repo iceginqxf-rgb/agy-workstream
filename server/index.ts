@@ -34,13 +34,13 @@ import {
   writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
-import type { WorkstreamSnapshot } from './types.js';
+import type { HandoffRecord, WorkstreamSnapshot } from './types.js';
 import {
   detectAllClis,
   pickBestAvailableProfile,
   startCliInstall,
 } from './workers/adapters.js';
-import { WorkerRunner } from './workers/runner.js';
+import { selectWorkersForListing, WorkerRunner } from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -639,6 +639,7 @@ server.registerTool(
       provider: WorkerProviderSchema.optional(),
       model: z.string().optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
+      includePlan: z.boolean().optional(),
       workspaceRoot: z.string().optional(),
     },
   },
@@ -653,6 +654,7 @@ server.registerTool(
       provider: args.provider,
       model: args.model,
       reasoningEffort: args.reasoningEffort,
+      includePlan: args.includePlan,
     });
     const text =
       meta.provider === 'antigravity'
@@ -666,21 +668,36 @@ server.registerTool(
   'list_workers',
   {
     title: 'List Workstream Workers',
-    description: 'List all spawned workers, their live status, CLI provider, model, and latest activity.',
+    description:
+      'List active, unacknowledged, and unarchived workers with status, CLI provider, model, and latest activity. Pass workerId for one worker and its handoff, includeArchived for all workers, includeHandoffs for the handoffs of the listed workers.',
     inputSchema: {
+      workerId: z.string().optional(),
+      includeArchived: z.boolean().optional(),
+      includeHandoffs: z.boolean().optional(),
       workspaceRoot: z.string().optional(),
     },
   },
-  async ({ workspaceRoot }) => {
+  async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    for (const w of store.listWorkers()) {
+    // Select before acknowledging, so archived but unacknowledged workers are returned once.
+    const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
+    for (const w of selected) {
       ackTerminalWorker(store, w.workerId);
     }
-    const workers = store.listWorkers();
-    const handoffs = store.listHandoffs();
+    const workers = selected.map((w) => store.readWorkerMeta(w.workerId) ?? w);
+    const handoffs: Record<string, HandoffRecord> = {};
+    if (workerId || includeHandoffs) {
+      for (const w of workers) {
+        const handoff = store.readHandoff(w.workerId);
+        if (handoff) handoffs[w.workerId] = handoff;
+      }
+    }
     const summary =
       workers
-        .map((w) => `- ${w.workerId} [${w.status}] ${w.taskId} (${w.provider}/${w.model}) ${w.latestActivity || ''}`)
+        .map((w) => {
+          const activity = (w.latestActivity || '').replace(/\s+/g, ' ').trim();
+          return `${w.workerId} [${w.status}] ${w.taskId} (${w.provider}/${w.model}) ${activity}`.trimEnd();
+        })
         .join('\n') || '(no workers)';
     return jsonResult(summary, { workers, handoffs });
   }
@@ -779,6 +796,47 @@ server.registerTool(
       handoff: handoffRecord,
       path: file,
     });
+  }
+);
+
+server.registerTool(
+  'finalize_task_review',
+  {
+    title: 'Finalize Task Review',
+    description:
+      'One-call wrap-up after accepting a worker handoff: move the task to in_review (linking prUrl), post a thread update, optionally update the ledger, and optionally queue one user question.',
+    inputSchema: {
+      taskId: TaskIdSchema,
+      prUrl: z.string().url().optional(),
+      summary: z.string().min(1),
+      ledgerCurrent: z.string().optional(),
+      ledgerHistoryEntry: z.string().optional(),
+      progressEstimate: z.number().min(0).max(100).optional(),
+      question: AskQuestionItemSchema.optional(),
+      workspaceRoot: z.string().optional(),
+    },
+  },
+  async ({ taskId, prUrl, summary, ledgerCurrent, ledgerHistoryEntry, progressEstimate, question, workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const { store } = runtime;
+    const task = store.updateTask(taskId, {
+      status: 'in_review',
+      addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
+    });
+    ackTerminalWorkersForTask(store, taskId);
+    if (store.getState().githubProject.enabled) {
+      // Interval 0: the default freshness gate would skip pushing this change.
+      runtime.github.maybeAutoSync(0);
+    }
+    store.postThreadUpdate({ text: summary, author: 'orchestrator' });
+    if (ledgerCurrent !== undefined || ledgerHistoryEntry !== undefined || progressEstimate !== undefined) {
+      store.updateLedger({ current: ledgerCurrent, historyEntry: ledgerHistoryEntry, progressEstimate });
+    }
+    const questionSet = question ? store.queueQuestions({ taskId, questions: [question] }) : null;
+    return jsonResult(
+      `Finalized ${task.id} (${task.status})${questionSet ? `; queued ${questionSet.id}` : ''}.`,
+      { task, questionSet }
+    );
   }
 );
 
@@ -1290,6 +1348,13 @@ server.registerTool(
       method: method ?? 'squash',
       deleteBranch: deleteBranch ?? true,
     });
+    if (result.taskId) {
+      try {
+        runtime.runner.cleanupWorktreesForTask(result.taskId);
+      } catch {
+        // The merge already succeeded; leftover worktrees are harmless.
+      }
+    }
     return jsonResult(
       `Merged PR #${result.prNumber} via ${result.method}.` +
         (result.taskId ? ` Linked task ${result.taskId} marked done.` : ' No linked task found.'),

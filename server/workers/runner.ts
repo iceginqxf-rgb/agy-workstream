@@ -22,11 +22,51 @@ export interface SpawnWorkerOptions {
   provider?: WorkerProvider;
   model?: string;
   reasoningEffort?: ReasoningEffort;
+  /** Inline the task's plan.md into the worker brief (default true). */
+  includePlan?: boolean;
   onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
+}
+
+const PLAN_HEADING = '## Task Plan (plan.md)';
+
+export function mergePromptWithPlan(
+  prompt: string,
+  planContent: string | null | undefined,
+  maxChars = 12000
+): string {
+  const plan = planContent?.trim();
+  if (!plan || prompt.includes(PLAN_HEADING)) return prompt;
+  // Never cut a surrogate pair in half.
+  const body =
+    plan.length > maxChars
+      ? `${plan.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '')}\n...(plan.md truncated)`
+      : plan;
+  return `${prompt}\n\n${PLAN_HEADING}\n\n${body}`;
+}
+
+export function selectWorkersForListing(
+  workers: WorkerRunMeta[],
+  opts?: { workerId?: string; includeArchived?: boolean }
+): WorkerRunMeta[] {
+  if (opts?.workerId) return workers.filter((w) => w.workerId === opts.workerId);
+  if (opts?.includeArchived === true) return [...workers];
+  return workers.filter(
+    (w) =>
+      w.archived !== true ||
+      w.status === 'running' ||
+      w.status === 'pending' ||
+      w.status === 'waiting' ||
+      !w.orchestratorNotified
+  );
 }
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function isInsideDir(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -129,6 +169,46 @@ export class WorkerRunner {
     }
   }
 
+  private readTaskPlan(taskId: string): string | null {
+    try {
+      return fs.readFileSync(this.store.taskPlanPath(taskId), 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  cleanupWorktreesForTask(taskId: string): { removedWorktrees: string[]; deletedBranches: string[] } {
+    const root = this.store.workspaceRoot;
+    const removedWorktrees: string[] = [];
+    const deletedBranches: string[] = [];
+    const git = (args: string[]): boolean => {
+      try {
+        execFileSync('git', ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    for (const meta of this.store.listWorkers()) {
+      if (meta.taskId !== taskId) continue;
+      if (meta.status === 'running' || meta.status === 'pending') continue;
+      if (this.processes.has(meta.workerId)) continue;
+
+      const wtPath = meta.worktreePath;
+      // Workers without their own worktree record the main workspace here.
+      if (wtPath && isInsideDir(this.store.worktreesDir, path.resolve(wtPath)) && fs.existsSync(wtPath)) {
+        if (git(['worktree', 'remove', '--force', wtPath])) removedWorktrees.push(wtPath);
+      }
+      const branch = meta.branchName;
+      if (branch && /^ws\//.test(branch) && git(['branch', '-D', branch])) {
+        deletedBranches.push(branch);
+      }
+    }
+    git(['worktree', 'prune']);
+    return { removedWorktrees, deletedBranches };
+  }
+
   private getStartPaths(workerId: string) {
     const runDir = this.store.workerRunDir(workerId);
     fs.mkdirSync(runDir, { recursive: true });
@@ -155,6 +235,11 @@ export class WorkerRunner {
     const model = opts.model || profile.model;
     const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;
     const adapter = WORKER_ADAPTERS[provider];
+
+    const prompt =
+      opts.includePlan === false
+        ? opts.prompt
+        : mergePromptWithPlan(opts.prompt, this.readTaskPlan(opts.taskId));
 
     const workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
     const { worktreePath, branchName } = this.prepareWorktree(workerId);
@@ -196,7 +281,7 @@ export class WorkerRunner {
       meta.nativeSubagentBrief = buildWorkerBrief({
         workerId,
         taskId: opts.taskId,
-        prompt: opts.prompt,
+        prompt,
         sharedDir: this.store.sharedDir,
         handoffOutputPath: paths.handoffOutputPath,
       });
@@ -222,7 +307,7 @@ export class WorkerRunner {
     const spec = adapter.buildStartCommand({
       workerId,
       taskId: opts.taskId,
-      prompt: opts.prompt,
+      prompt,
       model,
       reasoningEffort,
       worktreePath,
@@ -237,7 +322,7 @@ export class WorkerRunner {
     this.store.saveWorkerMeta(meta);
     await opts.onStatusChange?.(meta);
 
-    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: opts.prompt });
+    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: prompt });
     this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
     return meta;
   }

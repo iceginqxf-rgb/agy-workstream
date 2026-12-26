@@ -74,6 +74,17 @@ function isTransientError(raw: unknown): boolean {
   return TRANSIENT_PATTERN.test(text);
 }
 
+// 404/405/409/422 are GitHub's definitive answers (missing, not mergeable, head
+// moved, invalid); retrying them over REST cannot change the outcome.
+function shouldFallbackToRestMerge(raw: unknown): boolean {
+  // Drop execFile's "Command failed: gh ..." line so argv cannot match.
+  const text = rawErrorText(raw).replace(/^Command failed:.*$/gm, '');
+  if (/HTTP (404|405|409|422)\b/i.test(text)) return false;
+  // execFile timeouts carry no error text, only `killed`.
+  if ((raw as { killed?: boolean } | null)?.killed) return true;
+  return TRANSIENT_PATTERN.test(text) || /\bTLS\b|graphql/i.test(text);
+}
+
 /**
  * Map a raw `gh` failure (execFile error, stderr text, or thrown value) into a
  * clean, user-facing classification. Never throws.
@@ -1222,7 +1233,12 @@ export class GitHubProjectSync {
       '--' + method,
     ];
     if (deleteBranch) args.push('--delete-branch');
-    await this.runGh(args, owner);
+    try {
+      await this.runGh(args, owner);
+    } catch (err) {
+      if (!shouldFallbackToRestMerge(err)) throw err;
+      await this.mergePullRequestViaRest(fullRepo, input.prNumber, method, deleteBranch, owner);
+    }
 
     this.prCache = null;
 
@@ -1284,6 +1300,52 @@ export class GitHubProjectSync {
     }
 
     return { merged: true, prNumber: input.prNumber, method, taskId, issueClosed };
+  }
+
+  private async mergePullRequestViaRest(
+    fullRepo: string,
+    prNumber: number,
+    method: MergeMethod,
+    deleteBranch: boolean,
+    owner: string
+  ): Promise<void> {
+    const pullPath = `repos/${fullRepo}/pulls/${prNumber}`;
+
+    let headRefName = '';
+    let headRepo = '';
+    let alreadyMerged = false;
+    try {
+      const raw = await this.runGh(
+        ['api', pullPath, '--jq', '[.head.ref, .head.repo.full_name, .merged] | @json'],
+        owner
+      );
+      const [ref, repoName, merged] = JSON.parse(raw) as [string?, string?, boolean?];
+      headRefName = ref || '';
+      headRepo = repoName || '';
+      alreadyMerged = merged === true;
+    } catch {
+      // Only needed for branch deletion; the merge can proceed without it.
+    }
+
+    // The failed `gh pr merge` may have merged server-side before the response was lost.
+    if (!alreadyMerged) {
+      try {
+        await this.runGh(['api', '-X', 'PUT', `${pullPath}/merge`, '-f', `merge_method=${method}`], owner);
+      } catch (err) {
+        // Same for a retried PUT, which then answers 405 for the merged PR.
+        const state = await this.runGh(['api', pullPath, '--jq', '.merged'], owner).catch(() => '');
+        if (state !== 'true') throw err;
+      }
+    }
+
+    // A fork's head ref must not delete the same-named branch in the base repo.
+    if (deleteBranch && headRefName && headRepo.toLowerCase() === fullRepo.toLowerCase()) {
+      try {
+        await this.runGh(['api', '-X', 'DELETE', `repos/${fullRepo}/git/refs/heads/${headRefName}`], owner);
+      } catch {
+        // Branch already deleted (or protected); the merge itself succeeded.
+      }
+    }
   }
 
   private prCache: { repo: string; at: number; prs: PullRequestSummary[] } | null = null;
