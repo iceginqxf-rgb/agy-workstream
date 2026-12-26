@@ -1127,6 +1127,33 @@ html, body, #root {
 .ws-receipt {
   padding: 2px 4px 4px;
 }
+.ws-sticky-sentinel {
+  height: 1px;
+  width: 100%;
+  margin-bottom: -1px;
+  pointer-events: none;
+}
+.ws-receipt-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  margin: 0 -18px 6px;
+  padding: 6px 18px 6px;
+  background: var(--bg-primary);
+  border-bottom: 1px solid transparent;
+  transition: border-color 0.14s ease;
+}
+.ws-receipt-sticky.stuck {
+  border-bottom-color: var(--border-subtle);
+}
+.ws-receipt-sticky .ws-receipt-head {
+  margin-bottom: 0;
+}
+.ws-receipt-sticky .ws-receipt-verify-body {
+  max-height: 45vh;
+  overflow-y: auto;
+  margin-top: 8px;
+}
 .ws-receipt-head {
   display: flex;
   align-items: center;
