@@ -252,21 +252,21 @@ describe('Workspace Resolution Helpers', () => {
   it('isActiveContextFresh returns true for recent, false for stale/invalid/null', () => {
     const now = Date.now();
     const recent5s = new Date(now - 5_000).toISOString();
-    const recent45s = new Date(now - 45_000).toISOString();
-    const stale75s = new Date(now - 75_000).toISOString();
+    const recent4m = new Date(now - 4 * 60_000).toISOString();
+    const stale6m = new Date(now - 6 * 60_000).toISOString();
     const invalid = 'not-a-date';
 
-    // Default window is 60s.
+    // Default window is 5 minutes (300s).
     assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: recent5s }, now), true);
-    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: recent45s }, now), true);
-    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: stale75s }, now), false);
+    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: recent4m }, now), true);
+    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: stale6m }, now), false);
     assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: invalid }, now), false);
     assert.equal(isActiveContextFresh(null, now), false);
     assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp' }, now), false);
 
     // Custom maxAge
-    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: stale75s }, now, 90_000), true);
-    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: recent45s }, now, 30_000), false);
+    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: stale6m }, now, 420_000), true);
+    assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: recent4m }, now, 60_000), false);
   });
 
   it('writeActiveWorkspaceContext writes a fresh active-context.json that passes isActiveContextFresh', () => {

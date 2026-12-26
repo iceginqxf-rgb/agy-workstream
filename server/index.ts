@@ -243,7 +243,23 @@ async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<Workstrea
       'No workstream project resolved. Pass workspaceRoot or open the sidebar from a workspace folder.'
     );
   }
-  return getOrCreateRuntime(resolved);
+  const runtime = getOrCreateRuntime(resolved);
+  if (explicitWorkspaceRoot) {
+    try {
+      const dataDir = pluginDataDir();
+      const existing = readActiveWorkspaceContext(dataDir);
+      writeActiveWorkspaceContext(dataDir, {
+        workspaceRoot: resolved,
+        conversationId:
+          existing?.workspaceRoot === resolved
+            ? (existing.conversationId ?? runtime.store.getState().orchestratorConversationId ?? null)
+            : (runtime.store.getState().orchestratorConversationId ?? null),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+  return runtime;
 }
 
 function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
