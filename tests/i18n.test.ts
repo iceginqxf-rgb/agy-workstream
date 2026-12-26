@@ -107,6 +107,33 @@ describe('dictionaries', () => {
   });
 });
 
+describe('orchestration mode copy', () => {
+  const modeKeys = (Object.keys(DICTIONARIES.en) as MessageKey[]).filter((key) =>
+    key.startsWith('settings.mode.')
+  );
+
+  it('has no leftover keys from the old bullet layout', () => {
+    assert.deepEqual(
+      modeKeys.filter((key) => /\.(desc\d|workerCost)$/.test(key)),
+      []
+    );
+  });
+
+  it('keeps the Orchestrator and Worker role names in English in every locale', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      for (const key of modeKeys) {
+        for (const role of ['Orchestrator', 'Worker']) {
+          assert.equal(
+            DICTIONARIES[locale][key].includes(role),
+            DICTIONARIES.en[key].includes(role),
+            `${locale} ${key}: ${role}`
+          );
+        }
+      }
+    }
+  });
+});
+
 describe('translate', () => {
   it('returns English for en locale', () => {
     assert.equal(translate('en', 'tab.tasks'), 'Tasks');
