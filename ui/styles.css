@@ -934,12 +934,11 @@ html, body, #root {
   min-height: 0;
 }
 
-/* === Unified collapsible session bubble strips (Scheme A) === */
 .ws-round {
   margin-bottom: 14px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .ws-round-divider {
@@ -962,22 +961,17 @@ html, body, #root {
   flex-shrink: 0;
 }
 
-.ws-bubble-strip {
-  border: none;
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+/* === Frameless session rows (prompt / work disclosures) === */
+.ws-session-row {
+  display: flex;
+  flex-direction: column;
 }
-.ws-bubble-strip.failed {
-  box-shadow: var(--shadow-card), 0 0 0 1px var(--danger);
-}
-.ws-bubble-strip-head {
-  width: 100%;
+.ws-session-row-head {
   appearance: none;
   border: none;
   background: transparent;
-  padding: 5px 8px 5px 9px;
+  width: 100%;
+  padding: 3px 4px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -986,16 +980,17 @@ html, body, #root {
   color: var(--text-secondary);
   cursor: pointer;
   text-align: left;
-  min-height: 30px;
+  min-height: 24px;
+  border-radius: 5px;
 }
-.ws-bubble-strip-head:disabled {
-  cursor: default;
-}
-.ws-bubble-strip-head:not(:disabled):hover {
+.ws-session-row-head:not(:disabled):hover {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
-.ws-bubble-strip-icon {
+.ws-session-row-head:disabled {
+  cursor: default;
+}
+.ws-session-row-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1004,53 +999,21 @@ html, body, #root {
   flex-shrink: 0;
   color: var(--text-tertiary);
 }
-.ws-bubble-strip-actor {
+.ws-session-row-label {
   font-weight: 600;
   color: var(--text-primary);
   flex-shrink: 0;
-  max-width: 90px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ws-bubble-strip-event {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-tertiary);
-  border: 1px solid var(--border-primary);
-  border-radius: 999px;
-  padding: 0 6px;
-  line-height: 16px;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-.ws-bubble-strip-pill {
-  border: none;
-  padding: 0 6px;
-  line-height: 16px;
-}
-.ws-bubble-strip-summary {
+.ws-session-row-summary {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  color: var(--text-secondary);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.ws-bubble-strip-pill {
-  flex-shrink: 0;
-}
-.ws-bubble-strip-pill-summary {
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
+  color: var(--text-secondary);
 }
-.ws-bubble-strip-chevron {
+.ws-session-row-chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1059,64 +1022,161 @@ html, body, #root {
   flex-shrink: 0;
   color: var(--text-tertiary);
 }
-.ws-bubble-strip-chevron.static {
-  opacity: 0.4;
+.ws-session-row-chevron.static {
+  opacity: 0.35;
 }
-.ws-bubble-strip-body {
-  border-top: 1px solid var(--border-primary);
-  padding: 8px 10px 10px 33px;
-  background: var(--bg-primary);
+.ws-session-row-body {
+  margin: 2px 0 4px 27px;
 }
-.ws-bubble-strip-text {
+
+/* Soft scrollable card used inside prompt / error disclosures */
+.ws-session-card {
+  background: var(--bg-elevated);
+  border-radius: 8px;
+  box-shadow: var(--shadow-card);
+  padding: 8px 10px;
   font-size: 11.5px;
   color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
+  line-height: 1.5;
 }
-.ws-bubble-strip-error-text {
+.ws-session-card-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.ws-session-card-error {
   color: var(--danger);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
 }
-.ws-bubble-strip-details {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.ws-bubble-strip-notes {
+
+/* === Left-bordered chronological audit timeline === */
+.ws-timeline {
+  border-left: 1.5px solid var(--border-subtle);
+  margin-left: 7px;
+  padding-left: 10px;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
-.ws-bubble-strip-note {
+.ws-tl-item {
   font-size: 11px;
+  line-height: 1.45;
+}
+.ws-tl-meta {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  margin-bottom: 1px;
+}
+.ws-tl-note-text {
   color: var(--text-tertiary);
   font-style: italic;
-  line-height: 1.4;
 }
-.ws-bubble-strip-actions {
+.ws-tl-action {
+  color: var(--text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+.ws-tl-action.error {
+  color: var(--danger);
+}
+.ws-tl-action-verb {
+  display: inline;
+}
+.ws-tl-explore {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  margin-top: 2px;
 }
-.ws-bubble-strip-receipt .ws-md {
+.ws-tl-explore-head {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+.ws-tl-explore-head:hover {
+  color: var(--text-primary);
+}
+.ws-tl-explore-list {
+  margin-top: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+/* === Editorial receipt (default expanded, borderless) === */
+.ws-receipt {
+  padding: 2px 4px 4px;
+}
+.ws-receipt-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 5px;
+}
+.ws-receipt-brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.ws-receipt-role {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ws-receipt-pill {
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+}
+.ws-receipt-pill:hover {
+  filter: brightness(0.96);
+}
+.ws-receipt .ws-md {
   font-size: 12px;
 }
-.ws-receipt-verification {
+.ws-receipt-verify {
   margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-primary);
+}
+.ws-receipt-verify-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+.ws-receipt-verify-toggle:hover {
+  color: var(--text-secondary);
+}
+.ws-receipt-verify-body {
+  margin-top: 6px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-.ws-receipt-verification-title {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--text-tertiary);
 }
 .ws-receipt-command {
   display: flex;
@@ -1161,11 +1221,29 @@ html, body, #root {
   color: var(--text-tertiary);
   font-size: 11px;
 }
+
 .ws-round-files {
   display: flex;
   flex-direction: column;
   gap: 4px;
   margin-top: 2px;
+}
+.ws-files-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 3px 4px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  text-align: left;
+  border-radius: 5px;
+}
+.ws-files-toggle:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
 }
 
 .ws-session-head {
