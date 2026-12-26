@@ -2,9 +2,10 @@
 name: workstream
 description: >-
   Run a Factory-style Workstream orchestration loop where the main conversation
-  acts as Orchestrator, the right sidebar displays the live control plane, Rail
-  GitHub Projects v2 mirrors task status, and local coding agent CLIs (codex,
-  droid, pi, claude, or antigravity fallback) execute isolated tasks.
+  acts as Orchestrator, the right sidebar displays the live control plane,
+  GitHub Projects v2 mirrors task status via native incremental sync, and local
+  coding agent CLIs (codex, droid, pi, claude, or antigravity fallback) execute
+  isolated tasks.
 ---
 
 # Workstream Orchestrator Playbook
@@ -18,7 +19,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - Your context holds plans, task statuses, handoff summaries, and decisions — never large diffs or raw implementation logs.
 2. **Task-first discipline (mandatory order):**
    1. Call `open_workstream` with `workspaceRoot` and current `orchestratorConversationId` (if known) to activate the session and surface the right-sidebar panel.
-   2. Optionally call `rail_bind_project` / `rail_sync_tasks` to link the repo's GitHub Projects v2 board for Rail Desktop.
+   2. Optionally call `github_bind_project` / `github_sync_tasks` to link the repo's GitHub Projects v2 board for native Kanban sync.
    3. Call `create_task` for each independent **deliverable** (imperative short title, no PR numbers/file paths in the title; use `parentTaskId` for Fishbone sub-tasks).
    4. Write or refine `.workstream/tasks/<TASK-ID>/plan.md` (user goal, approach, "Choices I made", verification plan).
    5. Call `spawn_worker` with `taskId` (required) and a self-contained `prompt`.

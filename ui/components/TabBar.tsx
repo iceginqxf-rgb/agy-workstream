@@ -35,7 +35,7 @@ const MENU_ITEMS: Array<{
   { key: 'prs', title: 'PRs', description: 'Every PR opened by the repository', icon: <IconPr /> },
   { key: 'files', title: 'Files', description: 'Workstream files, plans, and outputs', icon: <IconFile /> },
   { key: 'inbox', title: 'Inbox', description: 'Decisions and reviews waiting on you', icon: <IconInbox /> },
-  { key: 'settings', title: 'Settings', description: 'Worker CLI, model, effort, and Rail sync', icon: <IconSettings /> },
+  { key: 'settings', title: 'Settings', description: 'Worker CLI, model, effort, and GitHub Project sync', icon: <IconSettings /> },
 ];
 
 export function TabBar({

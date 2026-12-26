@@ -3,9 +3,9 @@ import { promisify } from 'node:util';
 import type { WorkstreamStore } from '../storage.js';
 import type {
   GitHubIssueRef,
+  GitHubProjectConfig,
+  GitHubProjectStatusOption,
   PullRequestSummary,
-  RailProjectConfig,
-  RailStatusOption,
   TaskLink,
   TaskPriority,
   TaskRecord,
@@ -14,7 +14,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-export const STATUS_TO_RAIL: Record<TaskStatus, RailStatusOption> = {
+export const STATUS_TO_GITHUB: Record<TaskStatus, GitHubProjectStatusOption> = {
   todo: 'Todo',
   in_progress: 'In Progress',
   in_review: 'In Review',
@@ -22,7 +22,7 @@ export const STATUS_TO_RAIL: Record<TaskStatus, RailStatusOption> = {
   canceled: 'Canceled',
 };
 
-export const RAIL_TO_STATUS: Record<string, TaskStatus> = {
+export const GITHUB_TO_STATUS: Record<string, TaskStatus> = {
   backlog: 'todo',
   todo: 'todo',
   'in progress': 'in_progress',
@@ -32,21 +32,81 @@ export const RAIL_TO_STATUS: Record<string, TaskStatus> = {
   cancelled: 'canceled',
 };
 
-export function formatRailAgentComment(input: {
-  provider: string;
-  session: string;
-  status: 'running' | 'review' | 'idle' | 'done';
-  summary?: string;
-  url?: string;
-}): string {
-  const payload: Record<string, string> = {
-    provider: input.provider,
-    session: input.session,
-    status: input.status,
+export type GitHubErrorCode = 'network' | 'auth' | 'not_found' | 'unknown';
+
+export interface GitHubErrorClassification {
+  code: GitHubErrorCode;
+  message: string;
+  detail: string;
+}
+
+const TRANSIENT_PATTERN =
+  /EOF|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|network|timed?\s*out|temporarily unreachable|502|503|504|bad gateway|service unavailable|gateway timeout|connection reset|connection refused/i;
+const AUTH_PATTERN =
+  /HTTP 40[13]|401|403|authentication|bad credentials|unauthorized|forbidden|insufficient scope|resource not accessible|scope required|gh auth|not logged in|token/i;
+const NOT_FOUND_PATTERN =
+  /HTTP 404|404|not found|could not resolve|does not exist|no such|NOT_FOUND/i;
+
+function rawErrorText(raw: unknown): string {
+  if (raw instanceof Error) {
+    const e = raw as Error & { stderr?: string | Buffer; stdout?: string | Buffer };
+    const stderr = typeof e.stderr === 'string' ? e.stderr : e.stderr ? e.stderr.toString('utf8') : '';
+    const stdout = typeof e.stdout === 'string' ? e.stdout : e.stdout ? e.stdout.toString('utf8') : '';
+    const message = e.message || '';
+    // Prefer stderr (where gh writes errors); fall back to stdout + message.
+    const parts = [stderr.trim(), stdout.trim(), message.trim()].filter(Boolean);
+    return parts.join('\n');
+  }
+  if (raw && typeof raw === 'object') {
+    const o = raw as { stderr?: unknown; stdout?: unknown; message?: unknown };
+    const parts: string[] = [];
+    for (const v of [o.stderr, o.stdout, o.message]) {
+      if (typeof v === 'string' && v.trim()) parts.push(v.trim());
+      else if (v != null) parts.push(String(v));
+    }
+    if (parts.length) return parts.join('\n');
+  }
+  return String(raw ?? '');
+}
+
+function isTransientError(raw: unknown): boolean {
+  const text = rawErrorText(raw);
+  return TRANSIENT_PATTERN.test(text);
+}
+
+/**
+ * Map a raw `gh` failure (execFile error, stderr text, or thrown value) into a
+ * clean, user-facing classification. Never throws.
+ */
+export function classifyGitHubError(raw: unknown): GitHubErrorClassification {
+  const detail = rawErrorText(raw).trim().slice(0, 2000) || String(raw ?? 'unknown error');
+
+  if (TRANSIENT_PATTERN.test(detail) && !AUTH_PATTERN.test(detail) && !NOT_FOUND_PATTERN.test(detail)) {
+    return {
+      code: 'network',
+      message: 'GitHub temporarily unreachable — will retry automatically',
+      detail,
+    };
+  }
+  if (AUTH_PATTERN.test(detail)) {
+    return {
+      code: 'auth',
+      message: 'GitHub authentication or project scope required',
+      detail,
+    };
+  }
+  if (NOT_FOUND_PATTERN.test(detail)) {
+    return {
+      code: 'not_found',
+      message: 'GitHub project or repository not found',
+      detail,
+    };
+  }
+  return {
+    code: 'unknown',
+    message: 'GitHub sync failed',
+    detail,
   };
-  if (input.url) payload.url = input.url;
-  const tag = `<!-- rail:agent ${JSON.stringify(payload)} -->`;
-  return input.summary ? `${tag}\n${input.summary}` : tag;
 }
 
 export function parseGitHubRemote(remoteUrl: string): { owner: string; repo: string } | null {
@@ -220,7 +280,7 @@ export function findTaskForPullRequest(
  *  1. `githubIssue.number` on a local task when the item repo matches (same repo).
  *  2. `[TASK-N]` prefix in the remote title (stripped before storing/patching).
  *
- * Remote `Status` is mapped via `RAIL_TO_STATUS`; remote `Priority` is applied when it
+ * Remote `Status` is mapped via `GITHUB_TO_STATUS`; remote `Priority` is applied when it
  * is one of `Urgent|High|Medium|Low`. Local links (plan.md, session_id, pr_url, docs,
  * etc.) are never touched by this helper — `patch` only carries scalar fields and a
  * `githubIssue` ref for newly-linked or refreshed links.
@@ -269,7 +329,7 @@ export function reconcileRemoteProjectItems(
     const cleanTitle = stripTaskPrefix(item.title);
     if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
 
-    const mappedStatus = item.statusName ? RAIL_TO_STATUS[item.statusName.toLowerCase()] : undefined;
+    const mappedStatus = item.statusName ? GITHUB_TO_STATUS[item.statusName.toLowerCase()] : undefined;
     if (mappedStatus && mappedStatus !== matched.status) patch.status = mappedStatus;
 
     const prio = item.priorityName as TaskPriority | undefined;
@@ -344,7 +404,7 @@ export function reconcileRemoteProjectItems(
     const [owner, repo] = (item.repo || `${context?.owner || ''}/${context?.repo || ''}`).split('/');
     if (!owner || !repo || !item.url) continue;
 
-    const status = item.statusName ? (RAIL_TO_STATUS[item.statusName.toLowerCase()] ?? 'todo') : 'todo';
+    const status = item.statusName ? (GITHUB_TO_STATUS[item.statusName.toLowerCase()] ?? 'todo') : 'todo';
     const priority = item.priorityName && ['Urgent', 'High', 'Medium', 'Low'].includes(item.priorityName)
       ? (item.priorityName as TaskPriority)
       : undefined;
@@ -369,8 +429,83 @@ export function reconcileRemoteProjectItems(
   return result;
 }
 
-export class RailGitHubSync {
+/**
+ * Pure helper: given the local task list and the freshly fetched remote board
+ * items, return only the tasks that actually need a push to GitHub. A task is
+ * skipped (unchanged) when it already has a `githubIssue` ref whose matching
+ * remote item exists, has the same mapped `statusName`, and carries both
+ * `projectItemId` and `nodeId`. Unlinked tasks and tasks whose remote state
+ * drifted are included.
+ *
+ * `context` carries the bound project's owner/repo so issue numbers can be
+ * matched against remote items.
+ */
+export function selectTasksNeedingPush(
+  localTasks: TaskRecord[],
+  remoteItems: RemoteProjectItem[],
+  context?: { owner?: string; repo?: string }
+): TaskRecord[] {
+  const owner = context?.owner?.toLowerCase();
+  const repo = context?.repo?.toLowerCase();
+
+  // Index remote items by owner/repo#number for issue-backed lookup.
+  const remoteByIssue = new Map<string, RemoteProjectItem>();
+  for (const item of remoteItems) {
+    if (!item.number || !item.repo) continue;
+    const [o, r] = item.repo.split('/');
+    if (!o || !r) continue;
+    remoteByIssue.set(`${o.toLowerCase()}/${r.toLowerCase()}#${item.number}`, item);
+  }
+
+  const needing: TaskRecord[] = [];
+  for (const task of localTasks) {
+    const gi = task.githubIssue;
+    if (!gi || !gi.number) {
+      // No link yet — needs create + link.
+      needing.push(task);
+      continue;
+    }
+
+    const remote =
+      remoteByIssue.get(`${gi.owner.toLowerCase()}/${gi.repo.toLowerCase()}#${gi.number}`) ??
+      (owner && repo ? remoteByIssue.get(`${owner}/${repo}#${gi.number}`) : undefined);
+
+    if (!remote) {
+      // Linked locally but missing from the fetched board — needs re-push.
+      needing.push(task);
+      continue;
+    }
+
+    const remoteStatus = remote.statusName
+      ? GITHUB_TO_STATUS[remote.statusName.toLowerCase()]
+      : undefined;
+    const statusMatches = remoteStatus === task.status;
+    const hasIds = Boolean(remote.itemId) && Boolean(remote.issueNodeId);
+
+    if (!statusMatches || !hasIds || !gi.projectItemId || !gi.nodeId) {
+      needing.push(task);
+    }
+    // Otherwise unchanged — skip.
+  }
+  return needing;
+}
+
+export class GitHubProjectSync {
+  private syncInFlight: Promise<{
+    synced: number;
+    pulledCreated: number;
+    pulledUpdated: number;
+    pushed: number;
+    errors: Array<{ taskId: string; error: string }>;
+  }> | null = null;
+  private lastAutoSyncAt = 0;
+
   constructor(private readonly store: WorkstreamStore) {}
+
+  /** True while a sync run is in flight. */
+  isSyncing(): boolean {
+    return this.syncInFlight !== null;
+  }
 
   private async resolveScopedToken(owner?: string): Promise<string | null> {
     const argsList = owner ? [['auth', 'token', '-u', owner], ['auth', 'token']] : [['auth', 'token']];
@@ -386,7 +521,7 @@ export class RailGitHubSync {
     return null;
   }
 
-  private async runGh(args: string[], owner?: string): Promise<string> {
+  private async runGhOnce(args: string[], owner?: string): Promise<string> {
     const token = await this.resolveScopedToken(owner);
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (token) env.GH_TOKEN = token;
@@ -397,6 +532,30 @@ export class RailGitHubSync {
       maxBuffer: 10 * 1024 * 1024,
     });
     return stdout.trim();
+  }
+
+  /**
+   * Run a `gh` command with per-command scoped `GH_TOKEN` (never `gh auth
+   * switch`). Retries transient failures (EOF, timeouts, 5xx, ECONNRESET,
+   * ETIMEDOUT, network errors) up to 2 times with exponential backoff.
+   */
+  private async runGh(args: string[], owner?: string): Promise<string> {
+    const maxAttempts = 3; // initial + 2 retries
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await this.runGhOnce(args, owner);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts - 1 && isTransientError(err)) {
+          const delayMs = 250 * Math.pow(2, attempt); // 250ms, 500ms
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   async detectRepo(): Promise<{ owner: string; repo: string } | null> {
@@ -461,12 +620,12 @@ export class RailGitHubSync {
    * for `organization`, and combining both in one query fails).
    */
   async pullFromProject(): Promise<RemoteProjectItem[]> {
-    const rail = this.store.getState().rail;
-    if (!rail.enabled || !rail.owner || !rail.repo || !rail.projectNumber || !rail.projectId) {
+    const gh = this.store.getState().githubProject;
+    if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return [];
     }
-    const owner = rail.owner;
-    const repo = rail.repo;
+    const owner = gh.owner;
+    const repo = gh.repo;
 
     const fetchPageFields = async (
       rootType: 'user' | 'organization',
@@ -513,7 +672,7 @@ export class RailGitHubSync {
         '-f',
         `owner=${owner}`,
         '-F',
-        `number=${rail.projectNumber}`,
+        `number=${gh.projectNumber}`,
       ];
       if (cursor) args.push('-f', `cursor=${cursor}`);
       let raw: string;
@@ -602,7 +761,7 @@ export class RailGitHubSync {
     repo?: string;
     projectNumber: number;
     autoSyncOnTaskUpdate?: boolean;
-  }): Promise<RailProjectConfig> {
+  }): Promise<GitHubProjectConfig> {
     const detected = await this.detectRepo();
     const owner = input.owner || detected?.owner;
     const repo = input.repo || detected?.repo;
@@ -665,7 +824,7 @@ export class RailGitHubSync {
       throw new Error(`Project v2 #${input.projectNumber} not found under ${owner}`);
     }
 
-    const statusOptions: Partial<Record<RailStatusOption, string>> = {};
+    const statusOptions: Partial<Record<GitHubProjectStatusOption, string>> = {};
     const priorityOptions: Partial<Record<TaskPriority, string>> = {};
     let statusFieldId: string | undefined;
     let priorityFieldId: string | undefined;
@@ -675,7 +834,7 @@ export class RailGitHubSync {
       if (node.name.toLowerCase() === 'status') {
         statusFieldId = node.id;
         for (const opt of node.options || []) {
-          statusOptions[opt.name as RailStatusOption] = opt.id;
+          statusOptions[opt.name as GitHubProjectStatusOption] = opt.id;
         }
       } else if (node.name.toLowerCase() === 'priority') {
         priorityFieldId = node.id;
@@ -685,7 +844,7 @@ export class RailGitHubSync {
       }
     }
 
-    const railConfig: RailProjectConfig = {
+    const ghConfig: GitHubProjectConfig = {
       enabled: true,
       owner,
       repo,
@@ -699,15 +858,17 @@ export class RailGitHubSync {
       autoSyncOnTaskUpdate: input.autoSyncOnTaskUpdate ?? true,
       lastSyncedAt: new Date().toISOString(),
       lastError: null,
+      lastErrorCode: null,
+      lastErrorDetail: null,
     };
 
-    this.store.saveState({ rail: railConfig });
-    return railConfig;
+    this.store.saveState({ githubProject: ghConfig });
+    return ghConfig;
   }
 
   async syncTask(task: TaskRecord): Promise<TaskRecord> {
-    const rail = this.store.getState().rail;
-    if (!rail.enabled || !rail.owner || !rail.repo || !rail.projectNumber || !rail.projectId) {
+    const gh = this.store.getState().githubProject;
+    if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return task;
     }
 
@@ -719,27 +880,26 @@ export class RailGitHubSync {
           task.notes || 'Managed by agy-workstream.',
           '',
           `<!-- agy-workstream:task ${task.id} -->`,
-          `<!-- rail:agent {"provider":"antigravity","session":"${task.id}","status":"idle"} -->`,
         ].join('\n');
         const createdUrl = await this.runGh(
-          ['issue', 'create', '-R', `${rail.owner}/${rail.repo}`, '--title', `[${task.id}] ${task.title}`, '--body', body],
-          rail.owner
+          ['issue', 'create', '-R', `${gh.owner}/${gh.repo}`, '--title', `[${task.id}] ${task.title}`, '--body', body],
+          gh.owner
         );
         const numMatch = /\/issues\/(\d+)/.exec(createdUrl);
         if (!numMatch) throw new Error(`Unexpected gh issue create output: ${createdUrl}`);
         const number = Number(numMatch[1]);
         const nodeId = await this.runGh(
-          ['issue', 'view', String(number), '-R', `${rail.owner}/${rail.repo}`, '--json', 'id', '--jq', '.id'],
-          rail.owner
+          ['issue', 'view', String(number), '-R', `${gh.owner}/${gh.repo}`, '--json', 'id', '--jq', '.id'],
+          gh.owner
         );
         const itemJson = await this.runGh(
-          ['project', 'item-add', String(rail.projectNumber), '--owner', rail.owner, '--url', createdUrl, '--format', 'json'],
-          rail.owner
+          ['project', 'item-add', String(gh.projectNumber), '--owner', gh.owner, '--url', createdUrl, '--format', 'json'],
+          gh.owner
         );
         const itemParsed = JSON.parse(itemJson) as { id?: string };
         ref = {
-          owner: rail.owner,
-          repo: rail.repo,
+          owner: gh.owner,
+          repo: gh.repo,
           number,
           url: createdUrl,
           nodeId,
@@ -749,23 +909,23 @@ export class RailGitHubSync {
       }
 
       // Sync Project v2 Status
-      const railStatus = STATUS_TO_RAIL[task.status];
-      const optionId = rail.statusOptions?.[railStatus];
-      if (ref.projectItemId && rail.statusFieldId && optionId) {
+      const ghStatus = STATUS_TO_GITHUB[task.status];
+      const optionId = gh.statusOptions?.[ghStatus];
+      if (ref.projectItemId && gh.statusFieldId && optionId) {
         await this.runGh(
           [
             'project',
             'item-edit',
             '--project-id',
-            rail.projectId,
+            gh.projectId,
             '--id',
             ref.projectItemId,
             '--field-id',
-            rail.statusFieldId,
+            gh.statusFieldId,
             '--single-select-option-id',
             optionId,
           ],
-          rail.owner
+          gh.owner
         );
       }
 
@@ -786,7 +946,7 @@ export class RailGitHubSync {
               '-f',
               `subId=${ref.nodeId}`,
             ],
-            rail.owner
+            gh.owner
           ).catch(() => {
             // Already linked or unsupported on repo
           });
@@ -798,44 +958,37 @@ export class RailGitHubSync {
         githubIssue: ref,
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
       });
-      this.store.saveState({ rail: { ...rail, lastSyncedAt: ref.lastSyncedAt, lastError: null } });
+      this.store.saveState({
+        githubProject: {
+          ...gh,
+          lastSyncedAt: ref.lastSyncedAt,
+          lastError: null,
+          lastErrorCode: null,
+          lastErrorDetail: null,
+        },
+      });
       return updated;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.store.saveState({ rail: { ...rail, lastError: msg } });
+      const classified = classifyGitHubError(err);
+      this.store.saveState({
+        githubProject: {
+          ...gh,
+          lastError: classified.message,
+          lastErrorCode: classified.code,
+          lastErrorDetail: classified.detail,
+        },
+      });
       throw err;
     }
   }
 
-  async postAgentBadge(
-    taskId: string,
-    input: { provider: string; session: string; status: 'running' | 'review' | 'idle' | 'done'; summary?: string }
-  ): Promise<void> {
-    const rail = this.store.getState().rail;
-    const task = this.store.readTask(taskId);
-    if (!rail.enabled || !task?.githubIssue) return;
-    const comment = formatRailAgentComment(input);
-    await this.runGh(
-      [
-        'issue',
-        'comment',
-        String(task.githubIssue.number),
-        '-R',
-        `${task.githubIssue.owner}/${task.githubIssue.repo}`,
-        '--body',
-        comment,
-      ],
-      task.githubIssue.owner
-    ).catch(() => {
-      // Non-fatal badge sync failure
-    });
-  }
-
   /**
-   * Bidirectional sync: pull remote Project v2 items first (creating/updating
-   * local tasks via `reconcileRemoteProjectItems`), then push local tasks that
-   * are not yet linked to a GitHub Issue.
+   * Bidirectional incremental sync: pull remote Project v2 items first
+   * (creating/updating local tasks via `reconcileRemoteProjectItems`), then
+   * push only the tasks that actually need it (unlinked or drifted) as
+   * selected by `selectTasksNeedingPush`.
    *
+   * Single-flight: concurrent calls coalesce into one in-flight run.
    * Returns `{ synced, pulledCreated, pulledUpdated, pushed, errors }` where
    * `synced` is the total number of tasks touched for backward compatibility.
    */
@@ -846,20 +999,37 @@ export class RailGitHubSync {
     pushed: number;
     errors: Array<{ taskId: string; error: string }>;
   }> {
-    const rail = this.store.getState().rail;
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = this.runSyncAllTasks().finally(() => {
+      this.syncInFlight = null;
+    });
+    return this.syncInFlight;
+  }
+
+  private async runSyncAllTasks(): Promise<{
+    synced: number;
+    pulledCreated: number;
+    pulledUpdated: number;
+    pushed: number;
+    errors: Array<{ taskId: string; error: string }>;
+  }> {
+    const gh = this.store.getState().githubProject;
     const errors: Array<{ taskId: string; error: string }> = [];
     let pulledCreated = 0;
     let pulledUpdated = 0;
     let pushed = 0;
 
+    let remoteItems: RemoteProjectItem[] = [];
+    const bound = Boolean(gh.enabled && gh.owner && gh.repo && gh.projectNumber && gh.projectId);
+
     // --- Pull: remote -> local ---
-    if (rail.enabled && rail.owner && rail.repo && rail.projectNumber && rail.projectId) {
+    if (bound) {
       try {
-        const remoteItems = await this.pullFromProject();
+        remoteItems = await this.pullFromProject();
         const { tasks } = this.store.listTasks();
         const { updates, creates } = reconcileRemoteProjectItems(tasks, remoteItems, {
-          owner: rail.owner,
-          repo: rail.repo,
+          owner: gh.owner,
+          repo: gh.repo,
         });
 
         for (const u of updates) {
@@ -895,35 +1065,76 @@ export class RailGitHubSync {
           }
         }
       } catch (err) {
-        errors.push({ taskId: 'pull', error: err instanceof Error ? err.message : String(err) });
+        const classified = classifyGitHubError(err);
+        this.store.saveState({
+          githubProject: {
+            ...gh,
+            lastError: classified.message,
+            lastErrorCode: classified.code,
+            lastErrorDetail: classified.detail,
+          },
+        });
+        errors.push({ taskId: 'pull', error: classified.message });
+        // Pull failed — remoteItems is empty, so every linked task would look
+        // missing and trigger unnecessary pushes. Bail out early.
+        return { synced: 0, pulledCreated, pulledUpdated, pushed, errors };
       }
     }
 
-    // --- Push: local -> remote (only tasks without a githubIssue) ---
+    // --- Push: local -> remote, incremental subset only ---
     const { tasks } = this.store.listTasks();
+    const needingPush = selectTasksNeedingPush(tasks, remoteItems, {
+      owner: gh.owner,
+      repo: gh.repo,
+    });
     let synced = 0;
-    for (const task of tasks) {
-      if (task.githubIssue) {
-        // Already linked; still refresh status/fields on the remote board.
-        try {
-          await this.syncTask(task);
-          synced += 1;
-        } catch (err) {
-          errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
-        }
-        continue;
-      }
+    for (const task of needingPush) {
       try {
         await this.syncTask(task);
         synced += 1;
-        pushed += 1;
+        if (!task.githubIssue) pushed += 1;
       } catch (err) {
         errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
 
     const totalTouched = synced + pulledCreated + pulledUpdated;
+    if (totalTouched > 0 || errors.length === 0) {
+      const current = this.store.getState().githubProject;
+      this.store.saveState({
+        githubProject: {
+          ...current,
+          lastSyncedAt: new Date().toISOString(),
+          // Only clear error fields when the whole run was clean; partial
+          // failures keep the last classified error visible.
+          ...(errors.length === 0
+            ? { lastError: null, lastErrorCode: null, lastErrorDetail: null }
+            : {}),
+        },
+      });
+    }
     return { synced: totalTouched, pulledCreated, pulledUpdated, pushed, errors };
+  }
+
+  /**
+   * Non-blocking auto-sync trigger. Fires `syncAllTasks()` in the background
+   * when the project is bound/enabled, no sync is in flight, and the last
+   * successful sync is older than `minIntervalMs` (or never ran). Returns
+   * `true` when a sync was kicked off, `false` otherwise.
+   */
+  maybeAutoSync(minIntervalMs = 60_000): boolean {
+    const gh = this.store.getState().githubProject;
+    if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
+      return false;
+    }
+    if (this.syncInFlight) return false;
+    const last = gh.lastSyncedAt ? Date.parse(gh.lastSyncedAt) : 0;
+    if (Number.isFinite(last) && last > 0 && Date.now() - last < minIntervalMs) {
+      return false;
+    }
+    // Fire-and-forget; errors are captured inside syncAllTasks via lastError.
+    void this.syncAllTasks().catch(() => undefined);
+    return true;
   }
 
   /**
@@ -945,16 +1156,16 @@ export class RailGitHubSync {
   }> {
     const method: MergeMethod = input.method ?? 'squash';
     const deleteBranch = input.deleteBranch ?? true;
-    const rail = this.store.getState().rail;
-    let owner = rail.owner;
-    let repo = rail.repo;
+    const gh = this.store.getState().githubProject;
+    let owner = gh.owner;
+    let repo = gh.repo;
     if (!owner || !repo) {
       const detected = await this.detectRepo();
       owner = detected?.owner;
       repo = detected?.repo;
     }
     if (!owner || !repo) {
-      throw new Error('Could not infer GitHub owner/repo from git remote origin or Rail binding.');
+      throw new Error('Could not infer GitHub owner/repo from git remote origin or project binding.');
     }
     const fullRepo = `${owner}/${repo}`;
 
@@ -1036,9 +1247,9 @@ export class RailGitHubSync {
     repo: string | null;
     prs: PullRequestSummary[];
   }> {
-    const rail = this.store.getState().rail;
-    let owner = rail.owner;
-    let repo = rail.repo;
+    const gh = this.store.getState().githubProject;
+    let owner = gh.owner;
+    let repo = gh.repo;
     if (!owner || !repo) {
       const detected = await this.detectRepo();
       owner = detected?.owner;

@@ -252,7 +252,7 @@ export interface WorkstreamSnapshot {
     workstreamDir: string;
     orchestratorConversationId?: string | null;
     initialized?: boolean;
-    rail: {
+    githubProject: {
       enabled: boolean;
       owner?: string;
       repo?: string;
@@ -266,6 +266,9 @@ export interface WorkstreamSnapshot {
       autoSyncOnTaskUpdate: boolean;
       lastSyncedAt?: string | null;
       lastError?: string | null;
+      lastErrorCode?: 'network' | 'auth' | 'not_found' | 'unknown' | null;
+      lastErrorDetail?: string | null;
+      syncing?: boolean;
     };
   };
   tasks: TaskRecord[];

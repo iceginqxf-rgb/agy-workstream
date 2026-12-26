@@ -21,7 +21,7 @@ interface SettingsTabProps {
     defaultProfile?: WorkerProfileSelection;
     autoNotifyOrchestrator?: boolean;
   }) => void;
-  onTriggerRailSync: () => void;
+  onTriggerGitHubSync: () => void;
   onRefreshClis: () => void;
   onInstallCli: (provider: WorkerProvider) => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
@@ -40,7 +40,7 @@ function formatLocalTime(iso: string): string {
 export function SettingsTab({
   snapshot,
   onSaveProfile,
-  onTriggerRailSync,
+  onTriggerGitHubSync,
   onRefreshClis,
   onInstallCli,
   onListGitHubProjects,
@@ -88,7 +88,7 @@ export function SettingsTab({
       const res = await onListGitHubProjects();
       setProjects(res.projects);
       setProjectsOwner(res.owner);
-      const current = snapshot.state.rail.projectNumber;
+      const current = snapshot.state.githubProject.projectNumber;
       if (current && res.projects.some((p) => p.number === current)) {
         setSelectedProject(String(current));
       } else if (res.projects.length > 0) {
@@ -99,7 +99,7 @@ export function SettingsTab({
     } finally {
       setProjectsLoading(false);
     }
-  }, [onListGitHubProjects, snapshot.state.rail.projectNumber]);
+  }, [onListGitHubProjects, snapshot.state.githubProject.projectNumber]);
 
   useEffect(() => {
     void loadProjects();
@@ -349,29 +349,29 @@ export function SettingsTab({
           </button>
         </div>
         <div className="ws-card">
-          {snapshot.state.rail.enabled ? (
+          {snapshot.state.githubProject.enabled ? (
             <>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-                  {snapshot.state.rail.projectTitle || `Project #${snapshot.state.rail.projectNumber}`}
+                  {snapshot.state.githubProject.projectTitle || `Project #${snapshot.state.githubProject.projectNumber}`}
                 </div>
                 <span className="ws-badge ok">Connected</span>
               </div>
               <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4 }}>
-                {snapshot.state.rail.owner}/{snapshot.state.rail.repo} #{snapshot.state.rail.projectNumber}
+                {snapshot.state.githubProject.owner}/{snapshot.state.githubProject.repo} #{snapshot.state.githubProject.projectNumber}
               </div>
-              {snapshot.state.rail.lastError && (
+              {snapshot.state.githubProject.lastError && (
                 <div className="ws-notice" style={{ margin: '8px 0 0', background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                  {snapshot.state.rail.lastError}
+                  {snapshot.state.githubProject.lastError}
                 </div>
               )}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
                 <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontVariantNumeric: 'tabular-nums' }}>
-                  {snapshot.state.rail.lastSyncedAt
-                    ? `Synced ${formatLocalTime(snapshot.state.rail.lastSyncedAt)}`
+                  {snapshot.state.githubProject.lastSyncedAt
+                    ? `Synced ${formatLocalTime(snapshot.state.githubProject.lastSyncedAt)}`
                     : 'Not synced'}
                 </span>
-                <button className="ws-btn primary" onClick={onTriggerRailSync}>
+                <button className="ws-btn primary" onClick={onTriggerGitHubSync}>
                   Sync Now
                 </button>
               </div>

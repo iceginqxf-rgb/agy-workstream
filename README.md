@@ -1,6 +1,6 @@
 # agy-workstream
 
-Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，原生对接 **Rail（GitHub Projects v2 看板）** 并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
+Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，原生内置 **GitHub Projects v2 增量自动同步**（无需 Rail）并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
 
 ## 核心特性
 
@@ -11,12 +11,14 @@ Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏
    - **Agents**：实时查看后台 Worker 状态、所用 CLI / 模型 / 思考强度、耗时、最新日志活动、Handoff 校验结果及 Interrupt 操作。
    - **Inbox**：非阻塞排队式 `AskUser` 决策卡片 + `RequestAttention` 文档待审列表；作答后自动回传消息唤醒主会话。
    - **Threads & Ledger**：多主题线程流（`` `TASK-N` `` 渲染为可点击标签）、进度账本与共享文件夹浏览器。
-   - **Settings（Workers & Rail）**：直接选择 **Coding Agent CLI / 模型 / 思考强度** 以及 **Rail GitHub Projects v2 绑定与同步**。所有工作目录、Git Worktree、共享文件夹与 Schema 路径由后端全自动托管，不打扰用户决策。
-3. **原生打通 Rail（GitHub Projects v2）**
-   - 本地 `.workstream/` 提供毫秒级文件状态机，同时通过本机 `gh` CLI 与 GitHub Issues + Projects v2 双向同步：
+   - **Settings（Workers & GitHub）**：直接选择 **Coding Agent CLI / 模型 / 思考强度** 以及 **GitHub Projects v2 绑定与同步**。所有工作目录、Git Worktree、共享文件夹与 Schema 路径由后端全自动托管，不打扰用户决策。
+3. **原生 GitHub Projects v2 增量自动同步**
+   - 本地 `.workstream/` 提供毫秒级文件状态机，同时通过本机 `gh` CLI 与 GitHub Issues + Projects v2 双向增量同步：
      - 状态映射：`todo ↔ Todo`、`in_progress ↔ In Progress`、`in_review ↔ In Review`、`done ↔ Done`、`canceled ↔ Canceled`
      - 原生 Fishbone 子 Issue 关联（`addSubIssue` GraphQL mutation）
-     - 不可见 HTML 评论同步 Agent 实时徽章：`<!-- rail:agent {"provider":"codex","session":"...","status":"running"} -->`
+     - 增量单飞（single-flight）推送：仅同步新增/漂移任务，跳过未变化的历史任务
+     - `open_workstream` 命中已绑定项目时自动触发后台同步（默认 60s 节流）
+     - 瞬态网络错误指数退避重试（最多 2 次），并将 `lastError` / `lastErrorCode` / `lastErrorDetail` 持久化到 `state.githubProject`
      - 每次命令动态绑定 `GH_TOKEN`，绝不篡改全局 `gh auth switch`
 4. **多 CLI Worker 闭环（节省主模型额度）**
    - 内置适配器：`codex`、`droid`、`pi`、`claude`、`antigravity`
@@ -29,7 +31,7 @@ Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏
 
 - Node.js >= 20（推荐 v22）
 - `pnpm`
-- GitHub CLI `gh`（如需 Rail / GitHub Projects v2 同步，请确保已包含 `repo` 与 `project` scopes）
+- GitHub CLI `gh`（如需 GitHub Projects v2 同步，请确保已包含 `repo` 与 `project` scopes）
 - 按需安装任意本机 Coding Agent CLI：`codex`、`droid`、`pi`、`claude`（均未安装时可回退 `antigravity` 原生子代理）
 
 ### 构建与测试
@@ -56,4 +58,4 @@ ln -s /Users/g1n/dev/agy-workstream ~/.gemini/config/plugins/agy-workstream
 ## 文档
 
 - [AGENTS.md](./AGENTS.md) — 工程规范、目录地图与硬性约束
-- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 状态机、Rail 双写协议、多 CLI Runner 与消息闭环架构设计
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — 状态机、GitHub Projects v2 双写协议、多 CLI Runner 与消息闭环架构设计

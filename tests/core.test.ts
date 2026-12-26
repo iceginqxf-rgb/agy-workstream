@@ -5,17 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  classifyGitHubError,
   findTaskForPullRequest,
-  formatRailAgentComment,
+  GITHUB_TO_STATUS,
   githubIssueNumberFromUrl,
   normalizeGitHubIssueOrPrUrl,
   parseGitHubRemote,
-  RAIL_TO_STATUS,
   reconcileRemoteProjectItems,
-  STATUS_TO_RAIL,
+  selectTasksNeedingPush,
+  STATUS_TO_GITHUB,
   stripTaskPrefix,
   type RemoteProjectItem,
-} from '../server/rail/github-sync.js';
+} from '../server/github/github-sync.js';
 import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
@@ -139,7 +140,7 @@ describe('HandoffSubmissionSchema', () => {
       returnToOrchestrator: true,
       handoff: {
         whatWasImplemented:
-          'Implemented the Rail GitHub Project v2 status mapping helper and unit tests covering Fishbone linking.',
+          'Implemented the GitHub Projects v2 status mapping helper and unit tests covering Fishbone linking.',
         whatWasLeftUndone: '',
         verification: {
           commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'All 4 test cases passed' }],
@@ -204,21 +205,19 @@ describe('Worker CLI adapters', () => {
   });
 });
 
-describe('Rail GitHub helpers', () => {
-  it('maps statuses bidirectionally and formats invisible HTML agent comments', () => {
-    assert.equal(STATUS_TO_RAIL.in_progress, 'In Progress');
-    assert.equal(STATUS_TO_RAIL.in_review, 'In Review');
-    assert.equal(RAIL_TO_STATUS['in review'], 'in_review');
+describe('GitHub Project helpers', () => {
+  it('maps statuses bidirectionally between Workstream and GitHub Projects v2', () => {
+    assert.equal(STATUS_TO_GITHUB.in_progress, 'In Progress');
+    assert.equal(STATUS_TO_GITHUB.in_review, 'In Review');
+    assert.equal(GITHUB_TO_STATUS['in review'], 'in_review');
+    assert.equal(GITHUB_TO_STATUS['in progress'], 'in_progress');
+    assert.equal(GITHUB_TO_STATUS.done, 'done');
+    assert.equal(GITHUB_TO_STATUS.backlog, 'todo');
 
-    const comment = formatRailAgentComment({
-      provider: 'codex',
-      session: 'wrk_123',
-      status: 'running',
-      summary: 'Working on TASK-1',
-    });
-    assert.ok(comment.startsWith('<!-- rail:agent '));
-    assert.ok(comment.includes('"provider":"codex"'));
-    assert.ok(comment.includes('"status":"running"'));
+    // Round-trip every status.
+    for (const [status, option] of Object.entries(STATUS_TO_GITHUB)) {
+      assert.equal(GITHUB_TO_STATUS[option.toLowerCase()], status);
+    }
 
     assert.deepEqual(parseGitHubRemote('https://github.com/iceginqxf-rgb/agy-workstream.git'), {
       owner: 'iceginqxf-rgb',
@@ -228,6 +227,27 @@ describe('Rail GitHub helpers', () => {
       owner: 'iceginqxf-rgb',
       repo: 'rail',
     });
+  });
+
+  it('classifies raw gh errors into network/auth/not_found/unknown', () => {
+    const network = classifyGitHubError(new Error('read ECONNRESET'));
+    assert.equal(network.code, 'network');
+    assert.match(network.message, /unreachable|retry/i);
+
+    const eof = classifyGitHubError({ stderr: 'unexpected EOF' });
+    assert.equal(eof.code, 'network');
+
+    const auth = classifyGitHubError(new Error('HTTP 403: Resource not accessible by integration'));
+    assert.equal(auth.code, 'auth');
+    assert.match(auth.message, /authentication|scope/i);
+
+    const notFound = classifyGitHubError(new Error('HTTP 404: Not Found'));
+    assert.equal(notFound.code, 'not_found');
+    assert.match(notFound.message, /not found/i);
+
+    const unknown = classifyGitHubError(new Error('something weird happened'));
+    assert.equal(unknown.code, 'unknown');
+    assert.match(unknown.message, /sync failed/i);
   });
 });
 
@@ -363,6 +383,140 @@ describe('reconcileRemoteProjectItems', () => {
     assert.equal(res.updates[0].patch.githubIssue?.projectItemId, 'PVTI_5');
     assert.equal(res.updates[0].patch.status, undefined);
     assert.equal(res.updates[0].patch.priority, undefined);
+  });
+});
+
+describe('selectTasksNeedingPush', () => {
+  const ctx = { owner: 'acme', repo: 'widgets' };
+
+  function makeTask(overrides: Partial<import('../server/types.js').TaskRecord> = {}) {
+    return {
+      id: 'TASK-1',
+      title: 'Local title',
+      notes: '',
+      status: 'todo' as const,
+      stage: null,
+      priority: 'Medium' as const,
+      parentTaskId: null,
+      fields: {},
+      links: [],
+      githubIssue: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  function remoteItem(overrides: Partial<RemoteProjectItem> = {}): RemoteProjectItem {
+    return {
+      itemId: 'PVTI_1',
+      issueNodeId: 'I_1',
+      number: 10,
+      title: 'Task',
+      repo: 'acme/widgets',
+      statusName: 'Todo',
+      url: 'https://github.com/acme/widgets/issues/10',
+      ...overrides,
+    };
+  }
+
+  it('includes an unlinked task (needs create + link)', () => {
+    const task = makeTask({ id: 'TASK-1', githubIssue: null });
+    const res = selectTasksNeedingPush([task], [], ctx);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].id, 'TASK-1');
+  });
+
+  it('skips an unchanged remote task (status matches, ids present)', () => {
+    const task = makeTask({
+      id: 'TASK-2',
+      status: 'in_progress',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 20,
+        url: 'https://github.com/acme/widgets/issues/20',
+        nodeId: 'I_20',
+        projectItemId: 'PVTI_20',
+      },
+    });
+    const remote = [
+      remoteItem({
+        itemId: 'PVTI_20',
+        issueNodeId: 'I_20',
+        number: 20,
+        statusName: 'In Progress',
+      }),
+    ];
+    const res = selectTasksNeedingPush([task], remote, ctx);
+    assert.equal(res.length, 0);
+  });
+
+  it('includes a task whose remote status differs', () => {
+    const task = makeTask({
+      id: 'TASK-3',
+      status: 'todo',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 30,
+        url: 'https://github.com/acme/widgets/issues/30',
+        nodeId: 'I_30',
+        projectItemId: 'PVTI_30',
+      },
+    });
+    const remote = [
+      remoteItem({
+        itemId: 'PVTI_30',
+        issueNodeId: 'I_30',
+        number: 30,
+        statusName: 'Done',
+      }),
+    ];
+    const res = selectTasksNeedingPush([task], remote, ctx);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].id, 'TASK-3');
+  });
+
+  it('includes a task whose remote item is missing from the board', () => {
+    const task = makeTask({
+      id: 'TASK-4',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 40,
+        url: 'https://github.com/acme/widgets/issues/40',
+        nodeId: 'I_40',
+        projectItemId: 'PVTI_40',
+      },
+    });
+    const res = selectTasksNeedingPush([task], [], ctx);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].id, 'TASK-4');
+  });
+
+  it('includes a linked task missing projectItemId or nodeId even when status matches', () => {
+    const task = makeTask({
+      id: 'TASK-5',
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 50,
+        url: 'https://github.com/acme/widgets/issues/50',
+        // nodeId / projectItemId intentionally absent
+      },
+    });
+    const remote = [
+      remoteItem({
+        itemId: 'PVTI_50',
+        issueNodeId: 'I_50',
+        number: 50,
+        statusName: 'Todo',
+      }),
+    ];
+    const res = selectTasksNeedingPush([task], remote, ctx);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].id, 'TASK-5');
   });
 });
 
@@ -1261,6 +1415,106 @@ describe('watch-worker script', () => {
       assert.ok(res.stdout.includes('WAVE_REASON=tail_grace'), `missing tail_grace; got:\n${res.stdout}`);
       assert.ok(res.stdout.includes('WAVE_COMPLETED=1'), `missing WAVE_COMPLETED=1; got:\n${res.stdout}`);
       assert.ok(res.stdout.includes('WAVE_RUNNING=1'), `missing WAVE_RUNNING=1; got:\n${res.stdout}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GitHub Project state migration', () => {
+  it('migrates legacy state.rail to state.githubProject and strips rail on save', () => {
+    const tmp = makeTempDir('ws-migrate-');
+    try {
+      const project = path.join(tmp, 'project');
+      fs.mkdirSync(path.join(project, '.workstream'), { recursive: true });
+      const dataDir = path.join(tmp, 'plugin-data');
+
+      const legacyRail = {
+        enabled: true,
+        owner: 'iceginqxf-rgb',
+        repo: 'agy-workstream',
+        projectNumber: 11,
+        projectId: 'PVT_kwDOExample',
+        projectTitle: 'Workstream Board',
+        statusFieldId: 'PVSF_status',
+        statusOptions: { Todo: 'opt_todo', 'In Progress': 'opt_ip' },
+        priorityFieldId: 'PVSF_prio',
+        priorityOptions: { High: 'prio_high' },
+        autoSyncOnTaskUpdate: true,
+        lastSyncedAt: '2026-12-01T00:00:00Z',
+        lastError: null,
+      };
+      fs.writeFileSync(
+        path.join(project, '.workstream', 'state.json'),
+        JSON.stringify({
+          active: true,
+          title: 'Legacy Project',
+          workspaceRoot: project,
+          workstreamDir: path.join(project, '.workstream'),
+          orchestratorConversationId: 'conv-1',
+          rail: legacyRail,
+          createdAt: '2026-11-01T00:00:00Z',
+          updatedAt: '2026-11-01T00:00:00Z',
+        }),
+        'utf8'
+      );
+
+      const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+      const state = store.getState();
+      assert.equal(state.githubProject.enabled, true);
+      assert.equal(state.githubProject.owner, 'iceginqxf-rgb');
+      assert.equal(state.githubProject.repo, 'agy-workstream');
+      assert.equal(state.githubProject.projectNumber, 11);
+      assert.equal(state.githubProject.projectId, 'PVT_kwDOExample');
+      assert.equal(state.githubProject.statusFieldId, 'PVSF_status');
+      assert.equal(state.githubProject.statusOptions?.Todo, 'opt_todo');
+      // Legacy key must not leak through the typed state.
+      assert.equal((state as unknown as Record<string, unknown>).rail, undefined);
+
+      // saveState writes back without the legacy `rail` key.
+      store.saveState({ active: true });
+      const raw = JSON.parse(
+        fs.readFileSync(path.join(project, '.workstream', 'state.json'), 'utf8')
+      ) as Record<string, unknown>;
+      assert.equal(raw.rail, undefined);
+      const gh = raw.githubProject as Record<string, unknown>;
+      assert.equal(gh.projectNumber, 11);
+      assert.equal(gh.owner, 'iceginqxf-rgb');
+      assert.equal(gh.repo, 'agy-workstream');
+      assert.equal(gh.projectId, 'PVT_kwDOExample');
+      assert.equal(gh.statusFieldId, 'PVSF_status');
+      assert.deepEqual(gh.statusOptions, { Todo: 'opt_todo', 'In Progress': 'opt_ip' });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers githubProject over legacy rail when both exist', () => {
+    const tmp = makeTempDir('ws-migrate2-');
+    try {
+      const project = path.join(tmp, 'project');
+      fs.mkdirSync(path.join(project, '.workstream'), { recursive: true });
+      const dataDir = path.join(tmp, 'plugin-data');
+
+      fs.writeFileSync(
+        path.join(project, '.workstream', 'state.json'),
+        JSON.stringify({
+          active: true,
+          title: 'Both',
+          workspaceRoot: project,
+          workstreamDir: path.join(project, '.workstream'),
+          rail: { enabled: true, projectNumber: 99, owner: 'old', repo: 'old' },
+          githubProject: { enabled: true, projectNumber: 11, owner: 'new', repo: 'new' },
+          createdAt: '2026-11-01T00:00:00Z',
+          updatedAt: '2026-11-01T00:00:00Z',
+        }),
+        'utf8'
+      );
+
+      const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+      const state = store.getState();
+      assert.equal(state.githubProject.projectNumber, 11);
+      assert.equal(state.githubProject.owner, 'new');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

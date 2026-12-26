@@ -7,7 +7,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 `agy-workstream` is an Antigravity plugin implementing a Factory Workstream–style orchestrator workflow:
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
-- The **right sidebar (MCP App `aux_pane`)** acts as the **Workstream Control Plane** (Tasks Kanban synced with **Rail / GitHub Projects v2**, live Workers roster, non-blocking Inbox `AskUser` queue, Threads & Ledger, and Workers & Rail Settings).
+- The **right sidebar (MCP App `aux_pane`)** acts as the **Workstream Control Plane** (Tasks Kanban synced with **GitHub Projects v2**, live Workers roster, non-blocking Inbox `AskUser` queue, Threads & Ledger, and Workers & GitHub Settings).
 - **Local Coding Agent CLIs** (`codex`, `droid`, `pi`, `claude`, plus native `antigravity` subagent fallback) run as isolated background workers in backend-managed git worktrees so Gemini quota can be conserved and models/effort levels can be switched per role.
 
 ## Repository Map
@@ -27,9 +27,9 @@ agy-workstream/
 ├── server/
 │   ├── index.ts                # MCP Server + ui://workstream/app.html resource + tools
 │   ├── types.ts                # Shared TypeScript interfaces
-│   ├── schemas.ts              # Zod validation schemas (Task, Handoff, AskUser, Rail, etc.)
+│   ├── schemas.ts              # Zod validation schemas (Task, Handoff, AskUser, GitHub Project, etc.)
 │   ├── storage.ts              # File-as-truth WorkstreamStore
-│   ├── rail/github-sync.ts     # Rail-compatible GitHub Issues + Projects v2 sync via `gh`
+│   ├── github/github-sync.ts   # GitHub Issues + Projects v2 incremental sync via `gh`
 │   └── workers/
 │       ├── types.ts            # WorkerCliAdapter contracts
 │       ├── adapters.ts         # codex / droid / pi / claude / antigravity adapters
@@ -66,15 +66,14 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Inactive conversations (no active workstream state) MUST immediately return `{}`.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
-3. **Rail / GitHub CLI multi-account safety**:
+3. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
-   - Preserve canonical Rail Project v2 Status options: `Backlog`, `Todo`, `In Progress`, `In Review`, `Done`, `Canceled`.
-   - Always format agent attribution comments as invisible HTML:
-     `<!-- rail:agent {"provider":"...","session":"...","status":"running|review|idle|done"} -->`.
+   - Preserve canonical GitHub Project v2 Status options: `Backlog`, `Todo`, `In Progress`, `In Review`, `Done`, `Canceled`.
+   - Do NOT hardcode agent-attribution HTML comments (e.g. `<!-- rail:agent ... -->`) inside the plugin; that belongs in user-controlled skills such as `rail-kanban`.
 4. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.
-   - Users only select **Coding Agent CLI**, **Model**, **Thinking/Reasoning Effort**, and **Rail GitHub Project binding**. Auto-waking the Orchestrator on worker completion is always enabled as a core loop invariant; all directories and worktrees are managed automatically by the backend.
+   - Users only select **Coding Agent CLI**, **Model**, **Thinking/Reasoning Effort**, and **GitHub Project binding**. Auto-waking the Orchestrator on worker completion is always enabled as a core loop invariant; all directories and worktrees are managed automatically by the backend.
 5. **MCP App CSP & Isolation**:
    - `dist/ui/index.html` MUST compile to a single self-contained HTML document via `vite-plugin-singlefile` (under 10 MiB).
    - Register `app.ontoolinput`, `app.ontoolresult`, `app.onhostcontextchanged` BEFORE calling `app.connect()`.
@@ -83,6 +82,6 @@ pnpm dev:ui         # Vite dev server for UI iteration
 
 ## Roadmap
 
-- **Phase 1 (Current MVP Skeleton)**: Core MCP server, file-as-truth store, Handoff Zod gate, 5 CLI adapters + background worktree runner, Rail GitHub Projects v2 sync via `gh`, hooks, `/workstream` skill, and 5-tab right-sidebar MCP App UI.
-- **Phase 2 (Hardening & Live Loops)**: Real-time SSE/incremental transcript tailing, `pi` CLI native JSON event parser alignment, automated PR CI/review follow-through, Rail webhook/Actions sync installer helper, silent check-in cron templates.
+- **Phase 1 (Current MVP Skeleton)**: Core MCP server, file-as-truth store, Handoff Zod gate, 5 CLI adapters + background worktree runner, GitHub Projects v2 incremental sync via `gh`, hooks, `/workstream` skill, and 5-tab right-sidebar MCP App UI.
+- **Phase 2 (Hardening & Live Loops)**: Real-time SSE/incremental transcript tailing, `pi` CLI native JSON event parser alignment, automated PR CI/review follow-through, GitHub webhook/Actions sync installer helper, silent check-in cron templates.
 - **Phase 3 (Multi-Workstream & Fleet)**: Switching multiple workstreams in the sidebar, Fishbone Epic progress analytics, cost/quota telemetry per CLI provider.

@@ -1,6 +1,6 @@
 # agy-workstream Architecture
 
-This document defines the architecture of `agy-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating **Rail (GitHub Projects v2)** and **pluggable local Coding Agent CLIs**.
+This document defines the architecture of `agy-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating a **standalone GitHub Projects v2 incremental sync layer** and **pluggable local Coding Agent CLIs**.
 
 ## 1. High-Level Topology
 
@@ -11,11 +11,11 @@ This document defines the architecture of `agy-workstream`, adapting Factory Wor
 │  ┌──────────────────────────┐    ┌───────────────────────────┐  │
 │  │  Main Conversation       │◄───│  Right Sidebar (MCP App)  │  │
 │  │  (Orchestrator Role)     │    │  ui://workstream/app.html │  │
-│  │  • /workstream Skill     │    │  • Tasks (Rail Kanban)    │  │
+│  │  • /workstream Skill     │    │  • Tasks (GitHub Kanban)  │  │
 │  │  • PreToolUse/Stop Hooks │    │  • Agents Roster          │  │
 │  └────────────┬─────────────┘    │  • Inbox (AskUser Queue)  │  │
 │               │ MCP stdio        │  • Threads & Ledger       │  │
-│               ▼                  │  • Workers & Rail Config  │  │
+│               ▼                  │  • Workers & GitHub Config│  │
 │  ┌──────────────────────────────┐└────────────┬──────────────┘  │
 │  │  agy-workstream MCP Server   │◄────────────┘ app-only tools  │
 │  │  (dist/server/index.js)      │  + app.sendMessage() wake-up  │
@@ -33,10 +33,10 @@ This document defines the architecture of `agy-workstream`, adapting Factory Wor
 │  • threads.jsonl  │                      │
 │  • shared/        │                      ▼
 └─────────┬─────────┘  ┌──────────────────────────────────────────┐
-          └───────────►│  Rail GitHub Projects v2 Sync (`gh` CLI) │
+          └───────────►│  GitHub Projects v2 Sync (`gh` CLI)    │
                        │  • Scoped GH_TOKEN per owner             │
                        │  • Fishbone sub-issues (addSubIssue)     │
-                       │  • <!-- rail:agent {...} --> badges      │
+                       │  • Incremental single-flight auto-sync   │
                        └──────────────────────────────────────────┘
 ```
 
@@ -46,7 +46,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 ```text
 .workstream/
-├── state.json                  # Active orchestrator conversationId, workspaceRoot, Rail config
+├── state.json                  # Active orchestrator conversationId, workspaceRoot, GitHub Project config
 ├── worker-profiles.json        # Default & per-role CLI / model / reasoningEffort selections
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
@@ -70,11 +70,11 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
     └── <workerId>/
 ```
 
-## 3. Task State Machine & Rail Dual-Sync Contract
+## 3. Task State Machine & GitHub Projects v2 Sync Contract
 
 ### Canonical Mapping
 
-| Workstream `status` | Rail Project v2 `Status` | Meaning |
+| Workstream `status` | GitHub Project v2 `Status` | Meaning |
 | --- | --- | --- |
 | `todo` | `Todo` | Ready to be started |
 | `in_progress` | `In Progress` | Worker actively executing |
@@ -84,15 +84,13 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 UI additionally computes a derived `Waiting` group for tasks that have an active worker awaiting input or a pending AskUser question.
 
-### Rail Compatibility Rules
+### GitHub Projects v2 Compatibility Rules
 
 1. **Scoped `GH_TOKEN`**: Every `gh` call resolves `gh auth token -u <owner>` and injects it into the child process `env.GH_TOKEN`. `gh auth switch` is never called.
-2. **Fishbone Tree**: If a task specifies `parentTaskId` and both parent and child have GitHub Issue numbers, `RailGitHubSync` executes GraphQL `addSubIssue` (`GraphQL-Features: sub_issues`).
-3. **Live Agent Badges**: Spawning/updating a worker on a synced issue posts an invisible HTML comment:
-   ```html
-   <!-- rail:agent {"provider":"codex","session":"wrk_abc123","status":"running"} -->
-   ```
-   On completion or failure it posts a follow-up comment setting `"status":"review"` or `"status":"idle"` so Rail Desktop updates the live badge dot without overwriting issue body text.
+2. **Fishbone Tree**: If a task specifies `parentTaskId` and both parent and child have GitHub Issue numbers, `GitHubProjectSync` executes GraphQL `addSubIssue` (`GraphQL-Features: sub_issues`).
+3. **Incremental single-flight sync**: `syncAllTasks()` pulls remote board items, reconciles remote → local via `reconcileRemoteProjectItems`, then pushes only the subset selected by `selectTasksNeedingPush` (unlinked tasks, missing remote items, status mismatches, or missing `projectItemId`/`nodeId`). Concurrent triggers coalesce via `syncInFlight`; `isSyncing()` exposes the in-flight state and `maybeAutoSync(minIntervalMs)` fires a throttled background sync.
+4. **Transient retry & error classification**: `runGh` retries EOF/timeout/5xx/`ECONNRESET`/`ETIMEDOUT`/network errors up to 2 times with exponential backoff. `classifyGitHubError` maps raw stderr into `network` / `auth` / `not_found` / `unknown`, persisted as `lastError` / `lastErrorCode` / `lastErrorDetail` on `state.githubProject` and cleared on success.
+5. **No hardcoded agent badges**: The plugin never posts `<!-- rail:agent ... -->` or similar attribution comments; agent badges belong in user-controlled skills (e.g. `rail-kanban`).
 
 ## 4. Multi-CLI Worker Lifecycle & Closed Loop
 
@@ -126,9 +124,9 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 ### Closed-Loop Handoff & Wake-Up
 
 1. Orchestrator calls `create_task` → writes `plan.md` → calls `spawn_worker(taskId, prompt, role?)`.
-2. Backend creates an isolated git worktree under `.workstream/worktrees/<workerId>` (or falls back to workspace root if not a git repo), writes `handoff-schema.json`, injects shared-folder & handoff instructions into the brief, spawns the CLI detached in the background, updates the task status to `in_progress`, and updates the Rail GitHub badge to `running`.
+2. Backend creates an isolated git worktree under `.workstream/worktrees/<workerId>` (or falls back to workspace root if not a git repo), writes `handoff-schema.json`, injects shared-folder & handoff instructions into the brief, spawns the CLI detached in the background, and updates the task status to `in_progress`.
 3. Worker runs and exits; runner parses `last-message.txt` / JSONL output / `handoffs/<workerId>.json` and validates strictly against `HandoffSchema`.
-   - Valid handoff → `state = "completed"`, task moves to `in_review` (if `returnToOrchestrator` or `partial`) or keeps ready for orchestrator acceptance, Rail badge updates to `review`.
+   - Valid handoff → `state = "completed"`, task moves to `in_review` (if `returnToOrchestrator` or `partial`) or keeps ready for orchestrator acceptance.
    - Missing or invalid handoff → `state = "failed"`, `failureReason = "worker_exited_without_handoff"` (Orchestrator should prefer `send_worker_message` / resume over spawning a brand-new worker).
 4. The right-sidebar MCP App polls `app_get_snapshot`. When a worker finishes with an unacknowledged event, it always marks the notification delivered (via `app_ack_worker_event`) and invokes `app.sendMessage()` to wake the main AGY Orchestrator conversation with the concise structured summary.
 
