@@ -243,7 +243,23 @@ async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<Workstrea
       'No workstream project resolved. Pass workspaceRoot or open the sidebar from a workspace folder.'
     );
   }
-  return getOrCreateRuntime(resolved);
+  const runtime = getOrCreateRuntime(resolved);
+  if (explicitWorkspaceRoot) {
+    try {
+      const dataDir = pluginDataDir();
+      const existing = readActiveWorkspaceContext(dataDir);
+      writeActiveWorkspaceContext(dataDir, {
+        workspaceRoot: resolved,
+        conversationId:
+          existing?.workspaceRoot === resolved
+            ? (existing.conversationId ?? runtime.store.getState().orchestratorConversationId ?? null)
+            : (runtime.store.getState().orchestratorConversationId ?? null),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+  return runtime;
 }
 
 function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
@@ -1014,14 +1030,23 @@ server.registerTool(
   'app_trigger_github_sync',
   {
     title: 'Trigger GitHub Project Sync',
-    description: 'Sync all tasks to the bound GitHub Project v2.',
+    description:
+      'Sync all tasks to the bound GitHub Project v2. When ifStaleMs is provided, only kick off a non-blocking background sync if the last sync is older than that many milliseconds.',
     inputSchema: {
       workspaceRoot: z.string().optional(),
+      ifStaleMs: z.number().int().min(0).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ workspaceRoot }) => {
+  async ({ workspaceRoot, ifStaleMs }) => {
     const runtime = await resolveRuntime(workspaceRoot);
+    if (ifStaleMs !== undefined) {
+      const started = runtime.github.maybeAutoSync(ifStaleMs);
+      return jsonResult(
+        started ? 'GitHub sync started.' : 'GitHub sync not needed (fresh or already running).',
+        { started, syncing: runtime.github.isSyncing() }
+      );
+    }
     const result = await runtime.github.syncAllTasks();
     return jsonResult(`Synced ${result.synced} task(s).`, result);
   }

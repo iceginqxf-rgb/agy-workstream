@@ -28,6 +28,8 @@ interface AgentSessionTabProps {
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
+  onOpenSettings?: () => void;
+  onInstallCli?: (provider: WorkerRunMeta['provider']) => void;
 }
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
@@ -393,6 +395,46 @@ function ErrorStrip({
   );
 }
 
+function CliMissingCallout({
+  worker,
+  cliInfo,
+  onOpenSettings,
+  onInstallCli,
+}: {
+  worker: WorkerRunMeta;
+  cliInfo?: { label: string; provider: WorkerRunMeta['provider']; installCommand?: string | null };
+  onOpenSettings?: () => void;
+  onInstallCli?: (provider: WorkerRunMeta['provider']) => void;
+}) {
+  const label = cliInfo?.label || worker.provider;
+  const installable = Boolean(cliInfo?.installCommand) && worker.provider !== 'antigravity';
+  return (
+    <div className="ws-cli-missing-card">
+      <div className="ws-cli-missing-title">{label} is not installed</div>
+      <div className="ws-cli-missing-body">
+        This agent ran on {label}, which may have been uninstalled or moved. Install it again or
+        switch to another CLI in Settings to continue this session.
+      </div>
+      <div className="ws-cli-missing-actions">
+        {installable && onInstallCli && (
+          <button
+            type="button"
+            className="ws-btn ws-btn-sm primary"
+            onClick={() => onInstallCli(worker.provider)}
+          >
+            Install {label}
+          </button>
+        )}
+        {onOpenSettings && (
+          <button type="button" className="ws-btn ws-btn-sm" onClick={onOpenSettings}>
+            Open Settings
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function RoundBubbles({
   round,
   isLast,
@@ -486,6 +528,8 @@ export function AgentSessionTab({
   onOpenFile,
   onOpenExternal,
   onJumpToTask,
+  onOpenSettings,
+  onInstallCli,
 }: AgentSessionTabProps) {
   const initialWorker = snapshot.workers.find((w) => w.workerId === workerId) || null;
   const [worker, setWorker] = useState<WorkerRunMeta | null>(initialWorker);
@@ -496,6 +540,7 @@ export function AgentSessionTab({
   const [sending, setSending] = useState(false);
   const [model, setModel] = useState(initialWorker?.model || '');
   const [effort, setEffort] = useState<ReasoningEffort>(initialWorker?.reasoningEffort || 'high');
+  const [sendError, setSendError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -532,6 +577,7 @@ export function AgentSessionTab({
     const text = draft.trim();
     if (!text || !worker || sending) return;
     setSending(true);
+    setSendError(null);
     setDraft('');
     try {
       await onSendMessage(worker.workerId, text, model || undefined, effort);
@@ -539,6 +585,13 @@ export function AgentSessionTab({
       setTimeout(() => {
         scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
       }, 150);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const friendly = /cli_not_found|not available|ENOENT|not installed/i.test(raw)
+        ? `${cliInfo?.label || worker.provider} is not installed on this machine. Install it or switch CLI in Settings.`
+        : 'Failed to send message. Please try again.';
+      setSendError(friendly);
+      setDraft(text);
     } finally {
       setSending(false);
     }
@@ -600,6 +653,17 @@ export function AgentSessionTab({
             )}
         </div>
       </div>
+
+      {worker.failureReason === 'cli_not_found' && (
+        <div style={{ padding: '10px 14px 0' }}>
+          <CliMissingCallout
+            worker={worker}
+            cliInfo={cliInfo}
+            onOpenSettings={onOpenSettings}
+            onInstallCli={onInstallCli}
+          />
+        </div>
+      )}
 
       <div className="ws-session-scroll" ref={scrollRef}>
         {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
@@ -707,6 +771,11 @@ export function AgentSessionTab({
         )}
       </div>
 
+      {sendError && (
+        <div className="ws-send-error" role="alert">
+          {sendError}
+        </div>
+      )}
       <div className="ws-composer">
         <div className="ws-composer-box">
           <textarea

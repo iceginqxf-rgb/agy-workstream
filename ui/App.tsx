@@ -508,11 +508,13 @@ export function App() {
     }
   };
 
-  const handleTriggerGitHubSync = async () => {
+  const handleTriggerGitHubSync = async (opts?: { silent?: boolean; ifStaleMs?: number }) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_trigger_github_sync', arguments: wsArg() });
-    flashNotice('GitHub Project sync completed.');
+    const args: { workspaceRoot?: string; ifStaleMs?: number } = { ...wsArg() };
+    if (opts?.ifStaleMs !== undefined) args.ifStaleMs = opts.ifStaleMs;
+    await app.callServerTool({ name: 'app_trigger_github_sync', arguments: args });
+    if (!opts?.silent) flashNotice('GitHub Project sync completed.');
     await refreshSnapshot();
   };
 
@@ -590,12 +592,12 @@ export function App() {
     connectClearTimerRef.current = clearTimer;
   }, [flashNotice]);
 
-  const handleRefreshClis = async () => {
+  const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
     if (!app) return;
     await app.callServerTool({ name: 'app_detect_clis', arguments: {} });
     await refreshSnapshot();
-    flashNotice('Re-scanned local CLIs.');
+    if (!opts?.silent) flashNotice('Re-scanned local CLIs.');
   };
 
   const handleInstallCli = async (provider: WorkerProvider) => {
@@ -710,6 +712,8 @@ export function App() {
             onOpenFile={handleOpenFile}
             onOpenExternal={handleOpenExternal}
             onJumpToTask={() => openBuiltinTab('tasks', 'Tasks')}
+            onOpenSettings={() => openBuiltinTab('settings', 'Settings')}
+            onInstallCli={handleInstallCli}
           />
         ) : activeTab.id === 'tasks' ? (
           <TasksTab
@@ -718,7 +722,7 @@ export function App() {
             onOpenExternal={handleOpenExternal}
             onOpenAgentSession={openAgentSession}
             onUpdateTaskStatus={handleUpdateTaskStatus}
-            onSyncTasks={handleTriggerGitHubSync}
+            githubSyncing={Boolean(snapshot.state.githubProject.syncing)}
           />
         ) : activeTab.id === 'agents' ? (
           <AgentsTab
@@ -727,6 +731,7 @@ export function App() {
             onInterrupt={handleInterrupt}
             onNotifyOrchestrator={notifyOrchestratorForWorker}
             onArchiveWorker={handleArchiveWorker}
+            onOpenSettings={() => openBuiltinTab('settings', 'Settings')}
           />
         ) : activeTab.id === 'prs' ? (
           <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} onMergePr={handleMergePr} />

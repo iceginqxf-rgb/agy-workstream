@@ -8,6 +8,7 @@ interface AgentsTabProps {
   onInterrupt: (workerId: string) => void;
   onNotifyOrchestrator: (worker: WorkerRunMeta) => void;
   onArchiveWorker: (workerId: string, archived: boolean) => void;
+  onOpenSettings?: () => void;
 }
 
 function relativeTime(iso: string): string {
@@ -28,6 +29,7 @@ export function AgentsTab({
   onInterrupt,
   onNotifyOrchestrator,
   onArchiveWorker,
+  onOpenSettings,
 }: AgentsTabProps) {
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
@@ -135,7 +137,11 @@ export function AgentsTab({
                           ? ('failed' as const)
                           : null;
                     const isRunning = w.status === 'running';
-                    const showSubtitle = group.tone === 'active' && Boolean(w.latestActivity);
+                    const cliMissing = w.failureReason === 'cli_not_found';
+                    const cliLabel =
+                      snapshot.detectedClis.find((c) => c.provider === w.provider)?.label || w.provider;
+                    const showSubtitle =
+                      cliMissing || (group.tone === 'active' && Boolean(w.latestActivity));
 
                     return (
                       <div
@@ -164,7 +170,11 @@ export function AgentsTab({
                             )}
                           </div>
                           {showSubtitle && (
-                            <div className="ws-agent-sub">{w.latestActivity}</div>
+                            <div className={`ws-agent-sub${cliMissing ? ' ws-agent-sub-warn' : ''}`}>
+                              {cliMissing
+                                ? `${cliLabel} not found — install or switch CLI in Settings`
+                                : w.latestActivity}
+                            </div>
                           )}
                         </div>
 
@@ -224,6 +234,18 @@ export function AgentsTab({
                                     <span className="ws-popover-title">Report to Orchestrator</span>
                                   </button>
                                 )}
+                              {w.failureReason === 'cli_not_found' && onOpenSettings && (
+                                <button
+                                  className="ws-popover-item"
+                                  style={{ padding: '6px 8px' }}
+                                  onClick={() => {
+                                    setMenuId(null);
+                                    onOpenSettings();
+                                  }}
+                                >
+                                  <span className="ws-popover-title">Open Settings</span>
+                                </button>
+                              )}
                               <button
                                 className="ws-popover-item"
                                 style={{ padding: '6px 8px' }}

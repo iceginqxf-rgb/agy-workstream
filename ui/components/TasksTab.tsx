@@ -19,7 +19,7 @@ interface TasksTabProps {
   onOpenExternal: (url: string) => void;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
   onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
-  onSyncTasks?: () => void;
+  githubSyncing?: boolean;
 }
 
 const GROUPS: Array<{
@@ -69,7 +69,7 @@ export function TasksTab({
   onOpenExternal,
   onOpenAgentSession,
   onUpdateTaskStatus,
-  onSyncTasks,
+  githubSyncing,
 }: TasksTabProps) {
   const [view, setView] = useState<'list' | 'board'>('list');
   const [query, setQuery] = useState('');
@@ -81,7 +81,6 @@ export function TasksTab({
   const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
-  const [syncing, setSyncing] = useState(false);
 
   const waitingSet = useMemo(() => new Set(snapshot.waitingTaskIds), [snapshot.waitingTaskIds]);
   const taskById = useMemo(() => {
@@ -319,22 +318,14 @@ export function TasksTab({
           </button>
         </div>
 
-        {onSyncTasks && (
-          <button
-            className="ws-icon-btn"
-            onClick={async () => {
-              setSyncing(true);
-              try {
-                await onSyncTasks();
-              } finally {
-                setSyncing(false);
-              }
-            }}
-            title="Sync with GitHub Project"
-            disabled={syncing}
+        {githubSyncing && (
+          <span
+            className="ws-sync-indicator"
+            title="Syncing with GitHub Project..."
+            aria-label="Syncing with GitHub Project"
           >
-            <IconRefresh spin={syncing} />
-          </button>
+            <IconRefresh spin />
+          </span>
         )}
       </div>
 
@@ -349,12 +340,12 @@ export function TasksTab({
             return (
               <div key={group.key} style={{ marginBottom: 4 }}>
                 <button
-                  className="ws-rail-group"
+                  className="ws-task-group"
                   onClick={() => setCollapsedGroups((p) => ({ ...p, [group.key]: !p[group.key] }))}
                 >
                   <IconStatus status={group.statusIcon} waiting={group.waiting} size={13} />
                   <span>{group.label}</span>
-                  <span className="ws-rail-group-count">{items.length}</span>
+                  <span className="ws-task-group-count">{items.length}</span>
                   <span style={{ marginLeft: 'auto', opacity: 0.55 }}>
                     <IconChevronDown collapsed={collapsed} />
                   </span>
@@ -448,7 +439,7 @@ export function TasksTab({
                 <div className="ws-board-col-head">
                   <IconStatus status={col.status} size={14} />
                   <span>{col.label}</span>
-                  <span className="ws-rail-group-count">{items.length}</span>
+                  <span className="ws-task-group-count">{items.length}</span>
                 </div>
 
                 <div className="ws-board-col-list">

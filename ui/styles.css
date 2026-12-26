@@ -356,8 +356,8 @@ html, body, #root {
 .ws-filter-btn:hover { color: var(--text-primary); }
 .ws-filter-btn.active { background: var(--accent-bg); color: var(--accent); }
 
-/* === Rail Group Bar === */
-.ws-rail-group {
+/* === Task Group Bar === */
+.ws-task-group {
   margin: 6px 8px 2px;
   height: 30px;
   padding: 0 9px;
@@ -375,7 +375,7 @@ html, body, #root {
   cursor: pointer;
   text-align: left;
 }
-.ws-rail-group-count {
+.ws-task-group-count {
   font-size: 11.5px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
@@ -410,7 +410,7 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* === Rail Task Rows & Entity Tree === */
+/* === Task Rows & Entity Tree === */
 .ws-task-row {
   display: flex;
   align-items: center;
@@ -536,7 +536,7 @@ html, body, #root {
 }
 .ws-entity-more svg { opacity: 0.6; }
 
-/* === Rail Kanban Board === */
+/* === Kanban Board === */
 .ws-board {
   display: flex;
   gap: 10px;
@@ -2057,6 +2057,90 @@ html, body, #root {
   flex-shrink: 0;
 }
 .ws-cli-copy:hover { color: var(--danger); text-decoration: underline; }
+
+/* === Inline callouts (missing CLI, sync warnings) === */
+.ws-inline-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--bg-group);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.ws-inline-callout-warn {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.ws-inline-callout-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-inline-callout-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* === Missing CLI card (Agent Session) === */
+.ws-cli-missing-card {
+  border: none;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
+  padding: 11px 13px;
+}
+.ws-cli-missing-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ws-cli-missing-body {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.ws-cli-missing-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+/* === Send error banner === */
+.ws-send-error {
+  margin: 0 14px 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* === Subtle non-interactive GitHub sync indicator === */
+.ws-sync-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+/* === Agent row warning subtitle === */
+.ws-agent-sub-warn {
+  color: var(--warning);
+}
 
 /* === Wave Dock (floating bottom milestone bar) === */
 .ws-wave-dock-wrap {
