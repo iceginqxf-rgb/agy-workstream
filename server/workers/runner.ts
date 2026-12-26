@@ -6,8 +6,10 @@ import readline from 'node:readline';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema } from '../schemas.js';
 import type { WorkstreamStore } from '../storage.js';
 import type {
+  DelegationMode,
   HandoffRecord,
   ReasoningEffort,
+  WorkerFailureReason,
   WorkerProvider,
   WorkerRole,
   WorkerRunMeta,
@@ -58,6 +60,123 @@ export function selectWorkersForListing(
       w.status === 'waiting' ||
       !w.orchestratorNotified
   );
+}
+
+const AUTO_RETRY_LIMITS: Record<DelegationMode, number> = { default: 0, balanced: 1, extreme: 2 };
+
+const AUTO_RETRY_REASONS: readonly WorkerFailureReason[] = [
+  'worker_exited_without_handoff',
+  'invalid_handoff',
+  'process_error',
+];
+
+export function getAutoRetryLimit(mode: DelegationMode | undefined): number {
+  return AUTO_RETRY_LIMITS[mode ?? 'default'] ?? 0;
+}
+
+export function shouldAutoRetryWorker(
+  meta: WorkerRunMeta,
+  failureReason: WorkerFailureReason | null,
+  mode: DelegationMode | undefined
+): boolean {
+  return (
+    failureReason !== null &&
+    AUTO_RETRY_REASONS.includes(failureReason) &&
+    meta.role !== 'review' &&
+    meta.provider !== 'antigravity' &&
+    !meta.directUserTurn &&
+    (meta.autoRetryCount ?? 0) < getAutoRetryLimit(mode)
+  );
+}
+
+function buildAutoRetryPrompt(input: {
+  failureReason: WorkerFailureReason;
+  exitCode: number | null;
+  attempt: number;
+  limit: number;
+  handoffOutputPath: string;
+  previousHandoffPath: string | null;
+  originalBrief: string | null;
+}): string {
+  const lines = [
+    `Automatic retry ${input.attempt}/${input.limit}: your previous turn ended without a successful handoff (${input.failureReason}, exit code ${input.exitCode ?? 'unknown'}).`,
+    'Check the current state of your worktree, fix whatever failed, finish the remaining work of the original task, and rerun its checks.',
+  ];
+  if (input.previousHandoffPath) {
+    lines.push(`Your previous handoff output was moved to ${input.previousHandoffPath}; read it for what went wrong.`);
+  }
+  lines.push(
+    `Then write a valid Handoff JSON object to ${input.handoffOutputPath} (if you cannot write there, return the raw JSON as your final response). Required shape:`,
+    '{"successState":"success|partial|failure","returnToOrchestrator":true,"handoff":{"whatWasImplemented":"<at least 50 characters>","whatWasLeftUndone":"","verification":{"commandsRun":[{"command":"...","exitCode":0,"observation":"..."}]},"discoveredIssues":[],"salientSummary":"<1-4 sentences>"}}',
+    'Report the outcome honestly and keep the language of the original task brief.'
+  );
+  if (input.originalBrief) {
+    lines.push('', 'The previous session cannot be resumed, so the original task brief follows.', '', input.originalBrief);
+  }
+  return lines.join('\n');
+}
+
+export function buildValidatorPrompt(input: {
+  taskId: string;
+  taskTitle: string;
+  branchName?: string | null;
+  prUrl?: string | null;
+  planContent?: string | null;
+  workerSummary?: string | null;
+}): string {
+  const target = [
+    input.branchName ? `- Branch: ${input.branchName} (diff: \`git diff HEAD...${input.branchName}\`)` : null,
+    input.prUrl ? `- Pull request: ${input.prUrl} (diff: \`gh pr diff ${input.prUrl}\`)` : null,
+  ].filter(Boolean);
+  const prompt = [
+    `Independently review the implementation of ${input.taskId}: ${input.taskTitle}`,
+    '',
+    '## Review target',
+    ...(target.length > 0
+      ? target
+      : ['- No branch or PR was recorded. Locate the changes yourself; if you cannot find them, REJECT.']),
+    '',
+    '## Rules',
+    '- Read-only review: do not edit files, commit, push, merge, comment on the PR, switch branches, or run `gh auth switch`.',
+    '- Judge the actual diff, not the implementer summary.',
+    '- Check: the diff itself; whether it meets the contract in plan.md; regression risk for existing callers; test evidence (the claimed tests exist, cover the change, and pass).',
+    '',
+    '## Output',
+    '- The first line of your final response and of the Handoff `salientSummary` must be exactly `VERDICT: PASS` or `VERDICT: REJECT`.',
+    '- Follow it with at most 3 concise bullet points.',
+    "- Handoff `successState`: 'success' for PASS; 'partial' for REJECT ('failure' only if the review itself could not be carried out).",
+    '- Write human-readable text in the language of the task title and plan.md; keep the VERDICT line unchanged.',
+    '',
+    '## Implementer summary',
+    input.workerSummary?.trim().slice(0, 4000) || '(none recorded)',
+  ].join('\n');
+  return mergePromptWithPlan(prompt, input.planContent);
+}
+
+const VERDICT_LINE = /^[ \t>#*_`-]*VERDICT[ \t*_`]*[:：][ \t*_`]*(PASS|REJECT)\b[*_`]*(.*)$/im;
+
+export function parseValidatorVerdict(
+  text: string | null | undefined,
+  successState?: 'success' | 'partial' | 'failure'
+): { verdict: 'PASS' | 'REJECT'; summary: string } {
+  const source = text?.trim() ?? '';
+  const match = VERDICT_LINE.exec(source);
+  // Without an explicit marker only a successful handoff counts as a pass.
+  const verdict = match
+    ? (match[1].toUpperCase() as 'PASS' | 'REJECT')
+    : successState === 'success'
+      ? 'PASS'
+      : 'REJECT';
+  const body = match
+    ? [match[2].replace(/^[\s:：,，.。;；|—–-]+/, ''), ...source.slice(match.index + match[0].length).split('\n')]
+    : source.split('\n');
+  const summary = body
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join('\n')
+    .slice(0, 800);
+  return { verdict, summary };
 }
 
 function nowIso(): string {
@@ -336,6 +455,7 @@ export class WorkerRunner {
           model?: string;
           reasoningEffort?: ReasoningEffort;
           directUserTurn?: boolean;
+          autoRetry?: boolean;
           onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
         }
   ): Promise<WorkerRunMeta> {
@@ -344,10 +464,12 @@ export class WorkerRunner {
     const overrideEffort =
       typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
     const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
+    const autoRetry = typeof opts === 'object' ? Boolean(opts?.autoRetry) : false;
 
     let meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
-    const wasRunning = this.processes.has(workerId) || meta.status === 'running';
+    // An auto-retried worker stays 'running' on disk although its turn has ended.
+    const wasRunning = !autoRetry && (this.processes.has(workerId) || meta.status === 'running');
 
     if (meta.provider === 'antigravity') {
       if (overrideModel) meta.model = overrideModel;
@@ -432,11 +554,13 @@ export class WorkerRunner {
     meta.orchestratorNotified = false;
     meta.archived = false;
     meta.finishedAt = null;
-    meta.latestActivity = wasRunning
-      ? 'Steering agent with updated direction...'
-      : meta.sessionId
-        ? `Resuming session ${meta.sessionId}...`
-        : 'Restarting worker with follow-up instructions...';
+    if (!autoRetry) {
+      meta.latestActivity = wasRunning
+        ? 'Steering agent with updated direction...'
+        : meta.sessionId
+          ? `Resuming session ${meta.sessionId}...`
+          : 'Restarting worker with follow-up instructions...';
+    }
     this.store.saveWorkerMeta(meta);
     await onStatusChange?.(meta);
 
@@ -572,6 +696,19 @@ export class WorkerRunner {
       }
 
       const handoff = this.tryCollectHandoff(meta, handoffOutputPath, lastMessagePath, candidateHandoffText);
+      const retryReason: WorkerFailureReason | null = handoff
+        ? handoff.successState === 'failure'
+          ? 'process_error'
+          : null
+        : code === 0
+          ? 'worker_exited_without_handoff'
+          : 'process_error';
+      const mode = this.store.getProfiles().delegationMode;
+      if (retryReason && shouldAutoRetryWorker(meta, retryReason, mode)) {
+        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), lastMessagePath, handoffOutputPath, onStatusChange);
+        return;
+      }
+
       if (handoff) {
         const savedPath = this.store.saveHandoff(handoff);
         meta.handoffPath = savedPath;
@@ -603,6 +740,79 @@ export class WorkerRunner {
         void onStatusChange?.(meta);
       }
     });
+  }
+
+  private autoRetryWorker(
+    meta: WorkerRunMeta,
+    failureReason: WorkerFailureReason,
+    limit: number,
+    lastMessagePath: string,
+    handoffOutputPath: string,
+    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+  ): void {
+    const attempt = (meta.autoRetryCount ?? 0) + 1;
+    const runDir = this.store.workerRunDir(meta.workerId);
+    const archive = (from: string, name: string): string | null => {
+      if (!fs.existsSync(from)) return null;
+      const to = path.join(runDir, name);
+      fs.renameSync(from, to);
+      return to;
+    };
+    // Left in place, the failed attempt's output would be collected again as the retry's result.
+    const previousHandoffPath = archive(handoffOutputPath, `handoff-attempt-${attempt}.json`);
+    archive(lastMessagePath, `last-message-attempt-${attempt}.txt`);
+
+    meta.autoRetryCount = attempt;
+    meta.status = 'running';
+    meta.failureReason = null;
+    meta.handoffPath = null;
+    meta.finishedAt = null;
+    meta.latestActivity = `Auto-retrying (${attempt}/${limit})...`;
+    this.store.appendWorkerEvent(meta.workerId, { type: 'auto_retry', attempt, limit, reason: failureReason });
+    this.store.saveWorkerMeta(meta);
+
+    const retryPrompt = buildAutoRetryPrompt({
+      failureReason,
+      exitCode: meta.exitCode ?? null,
+      attempt,
+      limit,
+      handoffOutputPath,
+      previousHandoffPath,
+      // Without a session id the CLI starts fresh and would not know the task.
+      originalBrief: meta.sessionId ? null : this.readOriginalBrief(meta.workerId),
+    });
+
+    void this.resumeWorker(meta.workerId, retryPrompt, { autoRetry: true, onStatusChange }).catch(
+      (err: unknown) => {
+        const current = this.store.readWorkerMeta(meta.workerId) ?? meta;
+        const message = err instanceof Error ? err.message : String(err);
+        if (previousHandoffPath && !fs.existsSync(handoffOutputPath)) {
+          fs.renameSync(previousHandoffPath, handoffOutputPath);
+          current.handoffPath = handoffOutputPath;
+        }
+        current.status = 'failed';
+        current.failureReason = current.failureReason ?? failureReason;
+        current.latestActivity = `Auto-retry failed: ${message}`.slice(0, 180);
+        current.finishedAt = nowIso();
+        this.store.saveWorkerMeta(current);
+        this.store.appendWorkerEvent(meta.workerId, { type: 'error', message: current.latestActivity });
+        void onStatusChange?.(current);
+      }
+    );
+  }
+
+  private readOriginalBrief(workerId: string): string | null {
+    try {
+      const file = path.join(this.store.workerRunDir(workerId), 'events.jsonl');
+      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        if (!line.includes('"orchestrator_brief"')) continue;
+        const event = JSON.parse(line) as { type?: string; text?: unknown };
+        if (event.type === 'orchestrator_brief' && typeof event.text === 'string') return event.text;
+      }
+    } catch {
+      // The retry prompt still carries the handoff instructions.
+    }
+    return null;
   }
 
   private tryCollectHandoff(

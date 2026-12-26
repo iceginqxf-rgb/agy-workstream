@@ -1,0 +1,482 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { WorkstreamStore } from '../server/storage.js';
+import type { DelegationMode, WorkerFailureReason, WorkerRunMeta } from '../server/types.js';
+import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
+import {
+  createDefaultMergePipelineDeps,
+  runMergeAndVerifyPipeline,
+  type CommandResult,
+  type MergePipelineDeps,
+} from '../server/workers/merge-pipeline.js';
+import {
+  buildValidatorPrompt,
+  getAutoRetryLimit,
+  parseValidatorVerdict,
+  shouldAutoRetryWorker,
+  WorkerRunner,
+} from '../server/workers/runner.js';
+import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types.js';
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(cond: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (cond()) return;
+    await sleep(25);
+  }
+  throw new Error('waitFor timed out');
+}
+
+const tmpDirs: string[] = [];
+function tmpDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function workerMeta(patch: Partial<WorkerRunMeta> = {}): WorkerRunMeta {
+  return {
+    workerId: 'wrk_test',
+    taskId: 'TASK-1',
+    title: 't',
+    role: 'implementation',
+    provider: 'codex',
+    model: 'm',
+    reasoningEffort: 'low',
+    status: 'running',
+    orchestratorNotified: false,
+    createdAt: '',
+    updatedAt: '',
+    ...patch,
+  };
+}
+
+describe('auto-retry policy', () => {
+  it('maps delegation mode to a retry limit', () => {
+    assert.equal(getAutoRetryLimit(undefined), 0);
+    assert.equal(getAutoRetryLimit('default'), 0);
+    assert.equal(getAutoRetryLimit('balanced'), 1);
+    assert.equal(getAutoRetryLimit('extreme'), 2);
+  });
+
+  it('retries only mechanical failures of eligible workers, up to the limit', () => {
+    const mechanical: WorkerFailureReason[] = ['worker_exited_without_handoff', 'invalid_handoff', 'process_error'];
+    for (const reason of mechanical) {
+      assert.equal(shouldAutoRetryWorker(workerMeta(), reason, 'balanced'), true, reason);
+      assert.equal(shouldAutoRetryWorker(workerMeta(), reason, 'extreme'), true, reason);
+      assert.equal(shouldAutoRetryWorker(workerMeta(), reason, 'default'), false, reason);
+      assert.equal(shouldAutoRetryWorker(workerMeta(), reason, undefined), false, reason);
+    }
+    for (const reason of ['cli_not_found', 'interrupted', null] as const) {
+      assert.equal(shouldAutoRetryWorker(workerMeta(), reason, 'extreme'), false, String(reason));
+    }
+    for (const patch of [{ role: 'review' }, { provider: 'antigravity' }, { directUserTurn: true }] as const) {
+      assert.equal(shouldAutoRetryWorker(workerMeta(patch), 'process_error', 'extreme'), false, JSON.stringify(patch));
+    }
+    for (const role of ['default', 'research', 'verification'] as const) {
+      assert.equal(shouldAutoRetryWorker(workerMeta({ role }), 'process_error', 'balanced'), true, role);
+    }
+    assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 1 }), 'process_error', 'balanced'), false);
+    assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 1 }), 'process_error', 'extreme'), true);
+    assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 2 }), 'process_error', 'extreme'), false);
+  });
+});
+
+describe('WorkerRunner auto-retry', () => {
+  // Each launched child consumes one step.
+  type Step = 'silent' | 'crash' | 'success' | 'failure';
+  const CHILD = `
+const fs = require('fs');
+const step = process.env.STEP;
+if (process.env.SESSION) process.stdout.write(JSON.stringify({ sessionId: process.env.SESSION }) + '\\n');
+if (step === 'success' || step === 'failure') {
+  fs.writeFileSync(process.env.OUT, JSON.stringify({ successState: step, returnToOrchestrator: true, handoff: {
+    whatWasImplemented: 'x'.repeat(60), whatWasLeftUndone: '', verification: { commandsRun: [] },
+    discoveredIssues: [], salientSummary: 'attempt ended with ' + step } }));
+}
+process.exitCode = step === 'crash' ? 3 : 0;
+`;
+
+  let steps: Step[] = [];
+  let sessionId = 'sess-1';
+  let launches: Array<{ kind: 'start' | 'resume'; prompt: string }> = [];
+  let available = true;
+  const pi: WorkerCliAdapter = WORKER_ADAPTERS.pi;
+  const saved = { detect: pi.detect, start: pi.buildStartCommand, resume: pi.buildResumeCommand };
+
+  const spec = (params: WorkerStartParams) => ({
+    command: process.execPath,
+    cwd: params.worktreePath,
+    env: { STEP: steps.shift() ?? 'silent', SESSION: sessionId, OUT: params.handoffOutputPath },
+    args: ['-e', CHILD],
+  });
+
+  before(() => {
+    pi.detect = () => ({
+      provider: 'pi',
+      label: 'Pi CLI (test stub)',
+      binary: 'pi',
+      available,
+      path: process.execPath,
+      version: 'test',
+      suggestedModels: [],
+      supportsResume: true,
+      supportsOutputSchema: false,
+    });
+    pi.buildStartCommand = (params) => {
+      launches.push({ kind: 'start', prompt: params.prompt });
+      return spec(params);
+    };
+    pi.buildResumeCommand = (params, _sessionId, message) => {
+      launches.push({ kind: 'resume', prompt: message });
+      return spec(params);
+    };
+  });
+
+  after(() => {
+    pi.detect = saved.detect;
+    pi.buildStartCommand = saved.start;
+    pi.buildResumeCommand = saved.resume;
+  });
+
+  async function runWorker(mode: DelegationMode, plan: Step[], opts: { session?: string; onFirstExit?: () => void } = {}) {
+    steps = [...plan];
+    sessionId = opts.session ?? 'sess-1';
+    launches = [];
+    available = true;
+    const root = tmpDir('ws-retry-');
+    const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: path.join(root, 'plugin-data') });
+    store.updateProfiles({ delegationMode: mode });
+    const task = store.createTask({ title: 'retry target' });
+    const runner = new WorkerRunner(store);
+    const statuses: string[] = [];
+    const spawned = await runner.spawnWorker({
+      taskId: task.id,
+      title: 'retry',
+      prompt: 'ORIGINAL TASK BRIEF',
+      provider: 'pi',
+      model: 'test-model',
+      reasoningEffort: 'low',
+      onStatusChange: (m) => {
+        statuses.push(m.status);
+      },
+    });
+    opts.onFirstExit?.();
+    const read = () => store.readWorkerMeta(spawned.workerId)!;
+    await waitFor(() => read().status !== 'running');
+    return { store, task, read, statuses, workerId: spawned.workerId };
+  }
+
+  it('balanced: resumes the same session once and never reports failed in between', async () => {
+    const run = await runWorker('balanced', ['silent', 'success']);
+    assert.equal(run.read().status, 'completed');
+    assert.equal(run.read().autoRetryCount, 1);
+    assert.deepEqual(launches.map((l) => l.kind), ['start', 'resume']);
+    assert.match(launches[1].prompt, /Automatic retry 1\/1.*worker_exited_without_handoff/);
+    assert.ok(!run.statuses.includes('failed'), run.statuses.join(','));
+    const events = run.store.readWorkerLogs(run.workerId, 500).map((l) => JSON.parse(l));
+    const retry = events.find((e) => e.type === 'auto_retry');
+    assert.deepEqual(
+      [retry.attempt, retry.limit, retry.reason],
+      [1, 1, 'worker_exited_without_handoff']
+    );
+    assert.ok(events.some((e) => e.type === 'orchestrator_rework'));
+    assert.ok(!events.some((e) => e.type === 'orchestrator_steer'));
+  });
+
+  it('extreme: retries failure handoffs twice, then fails with the last handoff', async () => {
+    const run = await runWorker('extreme', ['failure', 'failure', 'failure']);
+    assert.equal(run.read().status, 'failed');
+    assert.equal(run.read().autoRetryCount, 2);
+    assert.equal(launches.length, 3);
+    assert.equal(run.store.readHandoff(run.workerId)?.successState, 'failure');
+    assert.equal(run.store.readTask(run.task.id)?.status, 'in_review');
+    for (const attempt of [1, 2]) {
+      assert.ok(fs.existsSync(path.join(run.store.workerRunDir(run.workerId), `handoff-attempt-${attempt}.json`)));
+    }
+  });
+
+  it('does not reuse a failed attempt handoff as the retry result', async () => {
+    const run = await runWorker('balanced', ['failure', 'silent']);
+    assert.equal(run.read().status, 'failed');
+    assert.equal(run.read().failureReason, 'worker_exited_without_handoff');
+    assert.equal(run.store.readHandoff(run.workerId), null);
+  });
+
+  it('default: does not retry', async () => {
+    const run = await runWorker('default', ['crash']);
+    assert.equal(run.read().status, 'failed');
+    assert.equal(run.read().failureReason, 'process_error');
+    assert.equal(launches.length, 1);
+  });
+
+  it('restarts with the original brief when there is no session to resume', async () => {
+    const run = await runWorker('balanced', ['crash', 'success'], { session: '' });
+    assert.equal(run.read().status, 'completed');
+    assert.deepEqual(launches.map((l) => l.kind), ['start', 'start']);
+    assert.match(launches[1].prompt, /ORIGINAL TASK BRIEF/);
+  });
+
+  it('marks the worker failed and keeps the handoff when the retry cannot start', async () => {
+    const run = await runWorker('balanced', ['failure'], {
+      onFirstExit: () => {
+        available = false;
+      },
+    });
+    assert.equal(run.read().status, 'failed');
+    assert.equal(run.read().failureReason, 'cli_not_found');
+    assert.equal(run.store.readHandoff(run.workerId)?.successState, 'failure');
+    assert.equal(run.statuses.at(-1), 'failed');
+  });
+});
+
+describe('validator prompt and verdict', () => {
+  it('includes the review contract, diff targets, summary, and plan', () => {
+    const prompt = buildValidatorPrompt({
+      taskId: 'TASK-7',
+      taskTitle: '实现功能',
+      branchName: 'ws/wrk_abc',
+      prUrl: 'https://github.com/o/r/pull/7',
+      planContent: '验收标准：全部通过',
+      workerSummary: '实现完成',
+    });
+    for (const part of [
+      'TASK-7',
+      '实现功能',
+      'git diff HEAD...ws/wrk_abc',
+      'https://github.com/o/r/pull/7',
+      '验收标准：全部通过',
+      '实现完成',
+      'Read-only',
+      'regression risk',
+      'test evidence',
+      'VERDICT: PASS',
+      'VERDICT: REJECT',
+      "'partial'",
+    ]) {
+      assert.ok(prompt.includes(part), part);
+    }
+    assert.match(buildValidatorPrompt({ taskId: 'TASK-7', taskTitle: 't' }), /No branch or PR was recorded/);
+  });
+
+  it('parses explicit verdicts with up to three summary lines', () => {
+    assert.deepEqual(parseValidatorVerdict('VERDICT: PASS\n- a\n- b\n- c\n- d', 'failure'), {
+      verdict: 'PASS',
+      summary: '- a\n- b\n- c',
+    });
+    assert.deepEqual(parseValidatorVerdict('**VERDICT:** REJECT — missing tests', 'success'), {
+      verdict: 'REJECT',
+      summary: 'missing tests',
+    });
+    assert.equal(parseValidatorVerdict('Notes\n\nverdict：pass').verdict, 'PASS');
+  });
+
+  it('falls back to successState, failing closed', () => {
+    assert.equal(parseValidatorVerdict('looks good', 'success').verdict, 'PASS');
+    assert.equal(parseValidatorVerdict('looks good', 'partial').verdict, 'REJECT');
+    assert.equal(parseValidatorVerdict('looks good', 'failure').verdict, 'REJECT');
+    assert.deepEqual(parseValidatorVerdict(null), { verdict: 'REJECT', summary: '' });
+  });
+});
+
+describe('runMergeAndVerifyPipeline', () => {
+  const ok = (stdout = 'done'): CommandResult => ({ exitCode: 0, stdout, stderr: '' });
+
+  function stubDeps(
+    opts: {
+      files?: string[];
+      command?: (line: string, seen: number) => CommandResult | undefined;
+      failMerge?: number;
+      tasks?: Record<number, string>;
+    } = {}
+  ) {
+    const calls: string[] = [];
+    const seen = new Map<string, number>();
+    const files = new Set(opts.files ?? ['package.json', 'pnpm-lock.yaml']);
+    const deps: MergePipelineDeps = {
+      workspaceRoot: '/repo',
+      answerQuestionSet: (id) => {
+        calls.push(`answer ${id}`);
+      },
+      mergePullRequest: async ({ prNumber, method, deleteBranch }) => {
+        calls.push(`merge ${prNumber} ${method} ${deleteBranch}`);
+        if (opts.failMerge === prNumber) throw new Error('not mergeable');
+        return { taskId: opts.tasks?.[prNumber] ?? `TASK-${prNumber}` };
+      },
+      cleanupWorktreesForTask: (taskId) => {
+        calls.push(`cleanup ${taskId}`);
+      },
+      runCommand: async (command, args, { cwd, timeoutMs }) => {
+        const line = [command, ...args].join(' ');
+        assert.equal(cwd, '/repo');
+        assert.equal(timeoutMs, 180_000);
+        calls.push(line);
+        const n = (seen.get(line) ?? 0) + 1;
+        seen.set(line, n);
+        return opts.command?.(line, n) ?? ok(line.startsWith('git rev-parse') ? 'abc1234\n' : 'done');
+      },
+      readFile: () => JSON.stringify({ scripts: { test: 't', build: 'b', typecheck: 'c', lint: 'l' } }),
+      fileExists: (p) => files.has(path.basename(p)),
+      postThreadUpdate: ({ text }) => {
+        calls.push(`thread ${text}`);
+      },
+      updateLedger: ({ current }) => {
+        calls.push(`ledger ${current}`);
+      },
+    };
+    return { deps, calls };
+  }
+
+  it('records answers, merges in order, verifies, and reports', async () => {
+    const { deps, calls } = stubDeps();
+    const result = await runMergeAndVerifyPipeline(deps, {
+      prNumbers: [12, 11],
+      questionSetId: 'q_1',
+      answers: [{ header: 'h', question: 'q', answer: 'merge' }],
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.mergedPrs, [12, 11]);
+    assert.deepEqual(result.cleanedTaskIds, ['TASK-12', 'TASK-11']);
+    assert.equal(result.headCommit, 'abc1234');
+    assert.equal(result.needsPluginReload, false);
+    assert.deepEqual(
+      result.verifyResults.map((r) => r.command),
+      ['pnpm run typecheck', 'pnpm run build', 'pnpm run test']
+    );
+    assert.deepEqual(calls.slice(0, 11), [
+      'answer q_1',
+      'merge 12 squash true',
+      'cleanup TASK-12',
+      'merge 11 squash true',
+      'cleanup TASK-11',
+      'git checkout main',
+      'git pull --ff-only origin main',
+      'git rev-parse --short HEAD',
+      'pnpm run typecheck',
+      'pnpm run build',
+      'pnpm run test',
+    ]);
+    assert.match(calls[11], /^thread Merged PR #12, #11; main is at abc1234\.[\s\S]*`TASK-12` `TASK-11`/);
+    assert.match(calls[12], /^ledger Merged PR/);
+  });
+
+  it('flags a plugin reload only when both manifest files exist, and uses npm without a pnpm lock', async () => {
+    const both = stubDeps({ files: ['package.json', 'plugin.json', 'mcp_config.json'] });
+    const result = await runMergeAndVerifyPipeline(both.deps, { prNumbers: [1], method: 'rebase', deleteBranch: false });
+    assert.equal(result.needsPluginReload, true);
+    assert.equal(result.verifyResults[0].command, 'npm run typecheck');
+    assert.equal(both.calls[0], 'merge 1 rebase false');
+
+    const one = stubDeps({ files: ['plugin.json'] });
+    const partial = await runMergeAndVerifyPipeline(one.deps, { prNumbers: [1] });
+    assert.equal(partial.needsPluginReload, false);
+    assert.deepEqual(partial.verifyResults, []);
+  });
+
+  it('stops at the first failing verify step', async () => {
+    const { deps, calls } = stubDeps({
+      command: (line) =>
+        line === 'pnpm run build' ? { exitCode: 2, stdout: 'TS1005: oops', stderr: '' } : undefined,
+    });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    assert.equal(result.ok, false);
+    assert.match(result.error!, /pnpm run build failed with exit code 2/);
+    assert.match(result.verifyResults[1].summary, /TS1005/);
+    assert.ok(!calls.includes('pnpm run test'));
+    assert.ok(!calls.some((c) => c.startsWith('thread') || c.startsWith('ledger')));
+  });
+
+  it('returns early when a merge fails, keeping earlier merges', async () => {
+    const { deps, calls } = stubDeps({ failMerge: 2 });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1, 2, 3] });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.mergedPrs, [1]);
+    assert.deepEqual(result.cleanedTaskIds, ['TASK-1']);
+    assert.match(result.error!, /PR #2: not mergeable/);
+    assert.ok(!calls.some((c) => c.startsWith('git') || c.startsWith('merge 3')));
+  });
+
+  it('retries a transient pull error once, but not a divergence', async () => {
+    const tls: CommandResult = { exitCode: 1, stdout: '', stderr: 'fatal: unable to access: TLS connect error' };
+    const flaky = stubDeps({ command: (line, n) => (line.startsWith('git pull') && n === 1 ? tls : undefined) });
+    assert.equal((await runMergeAndVerifyPipeline(flaky.deps, { prNumbers: [1], verify: false })).ok, true);
+    assert.equal(flaky.calls.filter((c) => c.startsWith('git pull')).length, 2);
+
+    const down = stubDeps({ command: (line) => (line.startsWith('git pull') ? tls : undefined) });
+    assert.equal((await runMergeAndVerifyPipeline(down.deps, { prNumbers: [1] })).ok, false);
+    assert.equal(down.calls.filter((c) => c.startsWith('git pull')).length, 2);
+
+    const diverged = stubDeps({
+      command: (line) =>
+        line.startsWith('git pull')
+          ? { exitCode: 128, stdout: '', stderr: 'fatal: Not possible to fast-forward' }
+          : undefined,
+    });
+    assert.equal((await runMergeAndVerifyPipeline(diverged.deps, { prNumbers: [1] })).ok, false);
+    assert.equal(diverged.calls.filter((c) => c.startsWith('git pull')).length, 1);
+  });
+
+  it('default deps: fast-forwards a real clone, runs its scripts, and kills timed-out process trees', async () => {
+    const base = tmpDir('ws-merge-');
+    const origin = path.join(base, 'origin.git');
+    const work = path.join(base, 'work');
+    const upstream = path.join(base, 'upstream');
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const commit = (cwd: string, message: string) => {
+      git(cwd, 'add', '-A');
+      // The throwaway fixture repo must not depend on the machine's git identity or signing setup.
+      git(cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', message);
+    };
+    execFileSync('git', ['init', '--bare', '-b', 'main', origin], { stdio: 'ignore' });
+    execFileSync('git', ['clone', origin, upstream], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(upstream, '.gitignore'), '.workstream/\nplugin-data/\n');
+    fs.writeFileSync(
+      path.join(upstream, 'package.json'),
+      JSON.stringify({ scripts: { test: 'node -e "console.log(\'suite ok\')"' } })
+    );
+    commit(upstream, 'init');
+    git(upstream, 'push', 'origin', 'HEAD:main');
+    execFileSync('git', ['clone', origin, work], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(upstream, 'merged.txt'), 'merged on the remote\n');
+    commit(upstream, 'merged PR');
+    git(upstream, 'push', 'origin', 'HEAD:main');
+
+    const store = new WorkstreamStore({ workspaceRoot: work, pluginDataDir: path.join(base, 'plugin-data') });
+    const task = store.createTask({ title: '合并目标' });
+    const deps = createDefaultMergePipelineDeps({
+      store,
+      runner: new WorkerRunner(store),
+      github: { mergePullRequest: async () => ({ taskId: task.id }) } as never,
+    });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [5] });
+    assert.equal(result.error, null);
+    assert.equal(result.ok, true);
+    assert.ok(fs.existsSync(path.join(work, 'merged.txt')));
+    assert.equal(result.headCommit, git(upstream, 'rev-parse', '--short', 'HEAD').trim());
+    assert.deepEqual(result.verifyResults, [{ command: 'npm run test', exitCode: 0, summary: 'suite ok' }]);
+    assert.match(store.getLedger().current, /已合并 PR #5/);
+    assert.equal(store.listThreadPosts().at(-1)?.taskIds[0], task.id);
+
+    const started = Date.now();
+    const hung = await deps.runCommand(
+      process.execPath,
+      [
+        '-e',
+        "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'inherit' })",
+      ],
+      { cwd: work, timeoutMs: 500 }
+    );
+    assert.equal(hung.exitCode, 124);
+    assert.ok(Date.now() - started < 5000);
+  });
+});
