@@ -1,9 +1,12 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import {
   AgentBrandIcon,
+  IconAgents,
+  IconChevron,
   IconChevronDown,
+  IconCheck,
   IconFile,
   IconFilter,
   IconIssue,
@@ -13,6 +16,18 @@ import {
   IconSearch,
   IconStatus,
 } from './Icons';
+import {
+  UNASSIGNED_AGENT_ID,
+  STATUS_FILTER_ORDER,
+  computeAgentCounts,
+  computeStatusCounts,
+  countActiveFilters,
+  filterAndSortTasks,
+  getTaskAgentIds,
+  listFilterableAgents,
+  type TaskSortDirection,
+  type TaskSortField,
+} from '../utils/task-filter';
 
 interface TasksTabProps {
   snapshot: WorkstreamSnapshot;
@@ -22,6 +37,8 @@ interface TasksTabProps {
   onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
   githubSyncing?: boolean;
 }
+
+type FilterView = 'root' | 'agent' | 'ordering';
 
 function getGroups(t: (key: MessageKey) => string): Array<{
   key: string;
@@ -49,16 +66,6 @@ function getBoardCols(t: (key: MessageKey) => string): Array<{ status: TaskStatu
   ];
 }
 
-function getAllStatuses(t: (key: MessageKey) => string): Array<{ status: TaskStatus; label: string }> {
-  return [
-    { status: 'todo', label: t('tasks.status.todo') },
-    { status: 'in_progress', label: t('tasks.status.in_progress') },
-    { status: 'in_review', label: t('tasks.status.in_review') },
-    { status: 'done', label: t('tasks.status.done') },
-    { status: 'canceled', label: t('tasks.status.canceled') },
-  ];
-}
-
 function formatShortDate(iso: string, rawLocale: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -74,6 +81,14 @@ function extractPrNumber(url: string): string {
   return m ? `#${m[1]}` : 'PR';
 }
 
+function Checkbox({ checked }: { checked: boolean }) {
+  return (
+    <span className={`ws-filter-check ${checked ? 'checked' : ''}`}>
+      {checked && <IconCheck />}
+    </span>
+  );
+}
+
 export function TasksTab({
   snapshot,
   onOpenFile,
@@ -85,14 +100,22 @@ export function TasksTab({
   const { t, rawLocale } = useI18n();
   const [view, setView] = useState<'list' | 'board'>('list');
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
   const [showFilter, setShowFilter] = useState(false);
+  const [filterView, setFilterView] = useState<FilterView>('root');
+  const [filterSearch, setFilterSearch] = useState('');
+  const [agentSearch, setAgentSearch] = useState('');
+  const [selectedStatuses, setSelectedStatuses] = useState<TaskStatus[]>([]);
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
+  const [sortField, setSortField] = useState<TaskSortField>('updatedAt');
+  const [sortDirection, setSortDirection] = useState<TaskSortDirection>('desc');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAllEntities, setShowAllEntities] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
+
+  const filterWrapRef = useRef<HTMLDivElement | null>(null);
 
   const waitingSet = useMemo(() => new Set(snapshot.waitingTaskIds), [snapshot.waitingTaskIds]);
   const taskById = useMemo(() => {
@@ -111,18 +134,382 @@ export function TasksTab({
     return map;
   }, [snapshot.workers]);
 
-  const filteredTasks = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return snapshot.tasks.filter((t) => {
-      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        t.id.toLowerCase().includes(q) ||
-        t.title.toLowerCase().includes(q) ||
-        (t.notes || '').toLowerCase().includes(q)
-      );
+  const filterState = useMemo(
+    () => ({
+      statuses: selectedStatuses,
+      agentIds: selectedAgentIds,
+      sortField,
+      sortDirection,
+      query,
+    }),
+    [selectedStatuses, selectedAgentIds, sortField, sortDirection, query]
+  );
+
+  const filteredTasks = useMemo(
+    () => filterAndSortTasks(snapshot.tasks, workersByTask, filterState),
+    [snapshot.tasks, workersByTask, filterState]
+  );
+
+  const activeFilterCount = useMemo(
+    () => countActiveFilters({ statuses: selectedStatuses, agentIds: selectedAgentIds }),
+    [selectedStatuses, selectedAgentIds]
+  );
+
+  const statusCounts = useMemo(
+    () =>
+      computeStatusCounts(snapshot.tasks, workersByTask, {
+        agentIds: selectedAgentIds,
+        query: filterSearch || query,
+      }),
+    [snapshot.tasks, workersByTask, selectedAgentIds, filterSearch, query]
+  );
+
+  const agentCounts = useMemo(
+    () =>
+      computeAgentCounts(snapshot.tasks, workersByTask, {
+        statuses: selectedStatuses,
+        query: agentSearch || query,
+      }),
+    [snapshot.tasks, workersByTask, selectedStatuses, agentSearch, query]
+  );
+
+  const filterableAgents = useMemo(
+    () => listFilterableAgents(snapshot.workers, agentCounts.byWorkerId, selectedAgentIds),
+    [snapshot.workers, agentCounts.byWorkerId, selectedAgentIds]
+  );
+
+  const orderingSummary = useMemo(() => {
+    const fieldLabel =
+      sortField === 'createdAt' ? t('tasks.order.created') : t('tasks.order.updated');
+    const dirLabel =
+      sortDirection === 'desc' ? t('tasks.order.newest') : t('tasks.order.oldest');
+    const arrow = sortDirection === 'desc' ? '↓' : '↑';
+    return `${fieldLabel} ${arrow}`;
+  }, [sortField, sortDirection, t]);
+
+  const closeFilter = () => {
+    setShowFilter(false);
+    setFilterView('root');
+    setFilterSearch('');
+    setAgentSearch('');
+  };
+
+  // Outside-click + Escape handling while the popover is open.
+  useEffect(() => {
+    if (!showFilter) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (filterWrapRef.current && !filterWrapRef.current.contains(e.target as Node)) {
+        closeFilter();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (filterView !== 'root') {
+        setFilterView('root');
+      } else {
+        closeFilter();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showFilter, filterView]);
+
+  const toggleStatus = (st: TaskStatus) => {
+    setSelectedStatuses((prev) =>
+      prev.includes(st) ? prev.filter((s) => s !== st) : [...prev, st]
+    );
+  };
+
+  const toggleAgent = (id: string) => {
+    setSelectedAgentIds((prev) =>
+      prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]
+    );
+  };
+
+  const clearFilters = () => {
+    setSelectedStatuses([]);
+    setSelectedAgentIds([]);
+  };
+
+  const fs = filterSearch.trim().toLowerCase();
+  const statusRowsVisible = STATUS_FILTER_ORDER.filter((st) => {
+    if (!fs) return true;
+    const label = t(`tasks.status.${st}` as MessageKey).toLowerCase();
+    return label.includes(fs) || st.replace('_', ' ').includes(fs);
+  });
+  const orderingVisible =
+    !fs ||
+    t('tasks.filter.ordering').toLowerCase().includes(fs) ||
+    t('tasks.order.created').toLowerCase().includes(fs) ||
+    t('tasks.order.updated').toLowerCase().includes(fs) ||
+    t('tasks.order.newest').toLowerCase().includes(fs) ||
+    t('tasks.order.oldest').toLowerCase().includes(fs);
+
+  // Inline agent matches shown while typing in the root search box.
+  const inlineAgentMatches = useMemo(() => {
+    if (!fs) return [] as WorkerRunMeta[];
+    return filterableAgents
+      .filter((w) => {
+        const title = (w.title || '').toLowerCase();
+        const tid = (w.taskId || '').toLowerCase();
+        const provider = (w.provider || '').toLowerCase();
+        return title.includes(fs) || tid.includes(fs) || provider.includes(fs);
+      })
+      .slice(0, 6);
+  }, [fs, filterableAgents]);
+
+  const agentQuery = agentSearch.trim().toLowerCase();
+  const visibleAgents = useMemo(() => {
+    if (!agentQuery) return filterableAgents;
+    return filterableAgents.filter((w) => {
+      const title = (w.title || '').toLowerCase();
+      const tid = (w.taskId || '').toLowerCase();
+      const provider = (w.provider || '').toLowerCase();
+      return title.includes(agentQuery) || tid.includes(agentQuery) || provider.includes(agentQuery);
     });
-  }, [snapshot.tasks, query, statusFilter]);
+  }, [filterableAgents, agentQuery]);
+
+  const showUnassignedRow =
+    !agentQuery ||
+    t('tasks.filter.unassigned').toLowerCase().includes(agentQuery) ||
+    'unassigned'.includes(agentQuery);
+
+  const renderFilterPopover = () => {
+    if (!showFilter) return null;
+    return (
+      <div
+        ref={filterWrapRef}
+        className="ws-filter-popover"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {filterView === 'root' && (
+          <>
+            <div className="ws-filter-search">
+              <IconSearch />
+              <input
+                autoFocus
+                value={filterSearch}
+                onChange={(e) => setFilterSearch(e.target.value)}
+                placeholder={t('tasks.filterByPlaceholder')}
+              />
+            </div>
+
+            {statusRowsVisible.length > 0 && (
+              <>
+                <div className="ws-filter-section-label">{t('tasks.filterSection.status')}</div>
+                {statusRowsVisible.map((st) => {
+                  const checked = selectedStatuses.includes(st);
+                  return (
+                    <button
+                      key={st}
+                      className={`ws-filter-row ${checked ? 'selected' : ''}`}
+                      onClick={() => toggleStatus(st)}
+                    >
+                      <Checkbox checked={checked} />
+                      <span className="ws-filter-icon">
+                        <IconStatus status={st} size={14} />
+                      </span>
+                      <span className="ws-filter-label">{t(`tasks.status.${st}` as MessageKey)}</span>
+                      <span className="ws-filter-count-num">{statusCounts[st]}</span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+
+            {inlineAgentMatches.length > 0 && (
+              <>
+                <div className="ws-filter-divider" />
+                <div className="ws-filter-section-label">{t('tasks.filterSection.agent')}</div>
+                {inlineAgentMatches.map((w) => {
+                  const checked = selectedAgentIds.includes(w.workerId);
+                  const count = agentCounts.byWorkerId[w.workerId] || 0;
+                  return (
+                    <button
+                      key={w.workerId}
+                      className={`ws-filter-row ${checked ? 'selected' : ''}`}
+                      onClick={() => toggleAgent(w.workerId)}
+                    >
+                      <Checkbox checked={checked} />
+                      <span className="ws-filter-icon">
+                        <AgentBrandIcon provider={w.provider} size={13} />
+                      </span>
+                      <span className="ws-filter-label" title={w.title}>
+                        {w.title}
+                      </span>
+                      <span className="ws-filter-count-num">{count}</span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+
+            <div className="ws-filter-divider" />
+            <button
+              className="ws-filter-subhead"
+              onClick={() => setFilterView('agent')}
+            >
+              <span className="ws-filter-icon">
+                <IconAgents />
+              </span>
+              <span className="ws-filter-label">{t('tasks.filterSection.agent')}</span>
+              {selectedAgentIds.length > 0 && (
+                <span className="ws-filter-badge">{selectedAgentIds.length}</span>
+              )}
+              <IconChevron open={false} />
+            </button>
+
+            {orderingVisible && (
+              <>
+                <div className="ws-filter-divider" />
+                <div className="ws-filter-section-label">{t('tasks.filterSection.show')}</div>
+                <button
+                  className="ws-filter-subhead"
+                  onClick={() => setFilterView('ordering')}
+                >
+                  <span className="ws-filter-label">{t('tasks.filter.ordering')}</span>
+                  <span className="ws-filter-value">{orderingSummary}</span>
+                  <IconChevron open={false} />
+                </button>
+              </>
+            )}
+
+            {activeFilterCount > 0 && (
+              <>
+                <div className="ws-filter-divider" />
+                <button className="ws-filter-clear" onClick={clearFilters}>
+                  {t('tasks.filter.clear')}
+                </button>
+              </>
+            )}
+          </>
+        )}
+
+        {filterView === 'agent' && (
+          <>
+            <button className="ws-filter-subhead" onClick={() => setFilterView('root')}>
+              <span
+                className="ws-filter-icon"
+                style={{ transform: 'rotate(180deg)', display: 'inline-flex' }}
+              >
+                <IconChevron open={false} />
+              </span>
+              <span className="ws-filter-label">{t('tasks.filterSection.agent')}</span>
+            </button>
+            <div className="ws-filter-search">
+              <IconSearch />
+              <input
+                autoFocus
+                value={agentSearch}
+                onChange={(e) => setAgentSearch(e.target.value)}
+                placeholder={t('tasks.filterAgentsPlaceholder')}
+              />
+            </div>
+            <div className="ws-filter-agent-list">
+              {showUnassignedRow && (
+                <>
+                  <button
+                    className={`ws-filter-row ${selectedAgentIds.includes(UNASSIGNED_AGENT_ID) ? 'selected' : ''}`}
+                    onClick={() => toggleAgent(UNASSIGNED_AGENT_ID)}
+                  >
+                    <Checkbox checked={selectedAgentIds.includes(UNASSIGNED_AGENT_ID)} />
+                    <span className="ws-filter-label">{t('tasks.filter.unassigned')}</span>
+                    <span className="ws-filter-count-num">{agentCounts.unassigned}</span>
+                  </button>
+                  <div className="ws-filter-divider" />
+                </>
+              )}
+              {visibleAgents.map((w) => {
+                const checked = selectedAgentIds.includes(w.workerId);
+                const count = agentCounts.byWorkerId[w.workerId] || 0;
+                return (
+                  <button
+                    key={w.workerId}
+                    className={`ws-filter-row ${checked ? 'selected' : ''}`}
+                    onClick={() => toggleAgent(w.workerId)}
+                  >
+                    <Checkbox checked={checked} />
+                    <span className="ws-filter-icon">
+                      <AgentBrandIcon provider={w.provider} size={13} />
+                    </span>
+                    <span className="ws-filter-label ws-filter-agent-title" title={w.title}>
+                      {w.title}
+                    </span>
+                    <span className="ws-filter-count-num">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {filterView === 'ordering' && (
+          <>
+            <button className="ws-filter-subhead" onClick={() => setFilterView('root')}>
+              <span
+                className="ws-filter-icon"
+                style={{ transform: 'rotate(180deg)', display: 'inline-flex' }}
+              >
+                <IconChevron open={false} />
+              </span>
+              <span className="ws-filter-label">{t('tasks.filter.ordering')}</span>
+            </button>
+            <button
+              className={`ws-filter-row ${sortField === 'createdAt' ? 'selected' : ''}`}
+              onClick={() => setSortField('createdAt')}
+            >
+              <span className="ws-filter-label">{t('tasks.order.created')}</span>
+              {sortField === 'createdAt' && (
+                <span className="ws-filter-icon">
+                  <IconCheck />
+                </span>
+              )}
+            </button>
+            <button
+              className={`ws-filter-row ${sortField === 'updatedAt' ? 'selected' : ''}`}
+              onClick={() => setSortField('updatedAt')}
+            >
+              <span className="ws-filter-label">{t('tasks.order.updated')}</span>
+              {sortField === 'updatedAt' && (
+                <span className="ws-filter-icon">
+                  <IconCheck />
+                </span>
+              )}
+            </button>
+            <div className="ws-filter-divider" />
+            <button
+              className={`ws-filter-row ${sortDirection === 'desc' ? 'selected' : ''}`}
+              onClick={() => setSortDirection('desc')}
+            >
+              <span className="ws-filter-label">{t('tasks.order.newest')}</span>
+              <span className="ws-filter-value">↓</span>
+              {sortDirection === 'desc' && (
+                <span className="ws-filter-icon">
+                  <IconCheck />
+                </span>
+              )}
+            </button>
+            <button
+              className={`ws-filter-row ${sortDirection === 'asc' ? 'selected' : ''}`}
+              onClick={() => setSortDirection('asc')}
+            >
+              <span className="ws-filter-label">{t('tasks.order.oldest')}</span>
+              <span className="ws-filter-value">↑</span>
+              {sortDirection === 'asc' && (
+                <span className="ws-filter-icon">
+                  <IconCheck />
+                </span>
+              )}
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
 
   const renderStatusPopover = (task: TaskRecord) => (
     <div
@@ -130,19 +517,21 @@ export function TasksTab({
       style={{ left: 0, right: 'auto', top: 22, width: 154 }}
       onClick={(e) => e.stopPropagation()}
     >
-      {getAllStatuses(t).map((opt) => (
+      {(['todo', 'in_progress', 'in_review', 'done', 'canceled'] as TaskStatus[]).map((opt) => (
         <button
-          key={opt.status}
+          key={opt}
           className="ws-popover-item"
           style={{ padding: '5px 7px' }}
           onClick={() => {
-            onUpdateTaskStatus(task.id, opt.status);
+            onUpdateTaskStatus(task.id, opt);
             setPickerTaskId(null);
           }}
         >
-          <IconStatus status={opt.status} size={13} />
-          <span className="ws-popover-title" style={{ flex: 1 }}>{opt.label}</span>
-          {task.status === opt.status && <span className="ws-popover-open">✓</span>}
+          <IconStatus status={opt} size={13} />
+          <span className="ws-popover-title" style={{ flex: 1 }}>
+            {t(`tasks.status.${opt}` as MessageKey)}
+          </span>
+          {task.status === opt && <span className="ws-popover-open">✓</span>}
         </button>
       ))}
     </div>
@@ -269,6 +658,8 @@ export function TasksTab({
     );
   };
 
+  const dateField: 'createdAt' | 'updatedAt' = sortField === 'createdAt' ? 'createdAt' : 'updatedAt';
+
   return (
     <div
       style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
@@ -277,39 +668,20 @@ export function TasksTab({
       <div className="ws-toolbar">
         <div style={{ position: 'relative' }}>
           <button
-            className={`ws-filter-btn ${statusFilter !== 'all' ? 'active' : ''}`}
+            className={`ws-filter-btn ${activeFilterCount > 0 ? 'active' : ''}`}
             onClick={(e) => {
               e.stopPropagation();
               setShowFilter((s) => !s);
+              setFilterView('root');
             }}
           >
             <IconFilter />
             {t('tasks.filter')}
+            {activeFilterCount > 0 && (
+              <span className="ws-filter-btn-badge">{activeFilterCount}</span>
+            )}
           </button>
-          {showFilter && (
-            <div
-              className="ws-popover"
-              style={{ left: 0, right: 'auto', width: 158 }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {['all', 'todo', 'in_progress', 'in_review', 'done', 'canceled'].map((st) => (
-                <button
-                  key={st}
-                  className="ws-popover-item"
-                  style={{ padding: '5px 8px' }}
-                  onClick={() => {
-                    setStatusFilter(st);
-                    setShowFilter(false);
-                  }}
-                >
-                  <span className="ws-popover-title" style={{ flex: 1 }}>
-                    {st === 'all' ? t('tasks.allStatuses') : getAllStatuses(t).find(s => s.status === st)?.label || st.replace('_', ' ')}
-                  </span>
-                  {statusFilter === st && <span className="ws-popover-open">✓</span>}
-                </button>
-              ))}
-            </div>
-          )}
+          {renderFilterPopover()}
         </div>
 
         <div className="ws-search-box">
@@ -341,8 +713,17 @@ export function TasksTab({
         )}
       </div>
 
-      {filteredTasks.length === 0 ? (
+      {snapshot.tasks.length === 0 ? (
         <div className="ws-empty">{t('tasks.empty')}</div>
+      ) : filteredTasks.length === 0 ? (
+        <div className="ws-empty-filtered">
+          <span>{t('tasks.emptyFiltered')}</span>
+          {activeFilterCount > 0 && (
+            <button className="ws-filter-clear" onClick={clearFilters}>
+              {t('tasks.filter.clear')}
+            </button>
+          )}
+        </div>
       ) : view === 'list' ? (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
           {getGroups(t).map((group) => {
@@ -412,7 +793,9 @@ export function TasksTab({
                           {task.githubIssue && (
                             <span className="ws-row-date">#{task.githubIssue.number}</span>
                           )}
-                          <span className="ws-row-date">{formatShortDate(task.updatedAt, rawLocale)}</span>
+                          <span className="ws-row-date">
+                            {formatShortDate(task[dateField] || task.updatedAt, rawLocale)}
+                          </span>
                         </div>
                         {isOpen && renderEntityTree(task)}
                       </div>
