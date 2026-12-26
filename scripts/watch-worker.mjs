@@ -16,6 +16,8 @@
  *      (all_completed, fail_fast, tail_grace, first_completed)
  *   1  meta.json not found (unknown workerId / wrong --workspace)
  *   2  hard timeout (wave) or timed out while worker still running (single)
+ *   3  orphan_dead: meta.json still says running but the worker pid is gone
+ *      on 2 consecutive polls (meta.json is never modified)
  */
 
 import fs from 'node:fs';
@@ -28,6 +30,34 @@ const TERMINAL_STATUSES = new Set(['completed', 'failed', 'interrupted']);
 // few seconds almost certainly means a bad workerId or workspace.
 const META_GRACE_MS = 10_000;
 const WAVE_MODES = new Set(['barrier', 'first']);
+const ORPHAN_STRIKES = 2;
+
+/** true/false when the pid can be probed, null when it is unknown. */
+function isPidAlive(pid) {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function nextDeadStrikes(meta, strikes) {
+  return meta.status === 'running' && isPidAlive(meta.pid) === false ? strikes + 1 : 0;
+}
+
+/**
+ * After enough strikes, re-read meta.json: the server may have recorded the
+ * terminal status just after the process exited. Returns the in-memory orphan
+ * view, or null when the worker is not an orphan.
+ */
+function confirmOrphan(metaPath, strikes) {
+  if (strikes < ORPHAN_STRIKES) return null;
+  const fresh = readJsonSafe(metaPath);
+  if (!fresh || fresh.status !== 'running' || isPidAlive(fresh.pid) !== false) return null;
+  return { ...fresh, status: 'orphan_dead', failureReason: 'process_exited_unexpectedly' };
+}
 
 function parseArgs(argv) {
   const args = {
@@ -137,6 +167,7 @@ function watchSingle(args, workerId) {
   const deadline = startedAt + timeoutMs;
   const metaDeadline = startedAt + Math.min(META_GRACE_MS, timeoutMs);
   let meta = null;
+  let deadStrikes = 0;
 
   const poll = () => {
     const now = Date.now();
@@ -156,6 +187,12 @@ function watchSingle(args, workerId) {
       meta = readJsonSafe(metaPath) || meta;
       if (TERMINAL_STATUSES.has(meta.status)) {
         emitSummary(meta, workerId, 0, handoffsDir);
+        return;
+      }
+      deadStrikes = nextDeadStrikes(meta, deadStrikes);
+      const orphan = confirmOrphan(metaPath, deadStrikes);
+      if (orphan) {
+        emitSummary(orphan, workerId, 3, handoffsDir);
         return;
       }
       if (now >= deadline) {
@@ -180,7 +217,7 @@ function emitWave(workerIds, metas, reason, exitCode, handoffsDir) {
   const counts = { total: workerIds.length, completed: 0, failed: 0, interrupted: 0, running: 0 };
   for (const meta of metas) {
     if (meta && meta.status === 'completed') counts.completed += 1;
-    else if (meta && meta.status === 'failed') counts.failed += 1;
+    else if (meta && (meta.status === 'failed' || meta.status === 'orphan_dead')) counts.failed += 1;
     else if (meta && meta.status === 'interrupted') counts.interrupted += 1;
     else counts.running += 1;
   }
@@ -232,6 +269,7 @@ function watchWave(args, workerIds) {
     metaPath: path.join(runsDir, workerId, 'meta.json'),
     meta: null,
     missing: false,
+    deadStrikes: 0,
   }));
 
   const startedAt = Date.now();
@@ -281,6 +319,17 @@ function watchWave(args, workerIds) {
 
     if (failFast && anyFailed) {
       emitWave(workerIds, metas, 'fail_fast', 0, handoffsDir);
+      return;
+    }
+
+    const orphans = states.map((s) => {
+      if (!s.meta) return null;
+      s.deadStrikes = nextDeadStrikes(s.meta, s.deadStrikes);
+      return confirmOrphan(s.metaPath, s.deadStrikes);
+    });
+    if (orphans.some(Boolean)) {
+      const view = metas.map((m, i) => orphans[i] || m);
+      emitWave(workerIds, view, 'orphan_dead', 3, handoffsDir);
       return;
     }
 
