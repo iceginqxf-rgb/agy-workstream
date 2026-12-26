@@ -29,6 +29,7 @@ import {
   readActiveWorkspaceContext,
   readGlobalProfiles,
   recordConversationWorkspace,
+  writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
 import type { WorkstreamSnapshot } from './types.js';
@@ -401,6 +402,15 @@ server.registerTool(
         active: true,
         ...(orchestratorConversationId ? { orchestratorConversationId } : {}),
       });
+      try {
+        writeActiveWorkspaceContext(pluginDataDir(), {
+          workspaceRoot: resolved,
+          conversationId:
+            orchestratorConversationId ?? runtime.store.getState().orchestratorConversationId ?? null,
+        });
+      } catch {
+        // Non-fatal
+      }
       if (orchestratorConversationId) {
         try {
           recordConversationWorkspace(pluginDataDir(), orchestratorConversationId, resolved);
