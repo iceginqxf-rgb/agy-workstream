@@ -601,6 +601,9 @@ server.registerTool(
     ) {
       ackTerminalWorkersForTask(store, taskId);
     }
+    if (patch.status === 'done' || patch.status === 'canceled') {
+      store.archiveTerminalWorkersForTask(taskId);
+    }
     if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
       try {
         task = await runtime.github.syncTask(task);
@@ -1305,6 +1308,9 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     let task = store.updateTask(taskId, { status });
+    if (status === 'done' || status === 'canceled') {
+      store.archiveTerminalWorkersForTask(taskId);
+    }
     if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
       try {
         task = await runtime.github.syncTask(task);

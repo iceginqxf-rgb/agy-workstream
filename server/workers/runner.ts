@@ -284,6 +284,7 @@ export class WorkerRunner {
           ? 'Steering agent with updated direction...'
           : 'Use send_message to continue the native Antigravity subagent conversation.';
       meta.status = 'running';
+      meta.archived = false;
       this.store.saveWorkerMeta(meta);
       await onStatusChange?.(meta);
       return meta;
@@ -344,6 +345,7 @@ export class WorkerRunner {
     meta.status = 'running';
     meta.failureReason = null;
     meta.orchestratorNotified = false;
+    meta.archived = false;
     meta.finishedAt = null;
     meta.latestActivity = wasRunning
       ? 'Steering agent with updated direction...'

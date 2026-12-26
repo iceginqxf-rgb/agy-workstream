@@ -1212,6 +1212,7 @@ export class GitHubProjectSync {
       taskId = linked.id;
       try {
         const updated = this.store.updateTask(linked.id, { status: 'done' });
+        this.store.archiveTerminalWorkersForTask(linked.id);
         // Sync the GitHub Project v2 status to Done (and close the issue below).
         await this.syncTask(updated).catch(() => undefined);
       } catch {
