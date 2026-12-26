@@ -5,7 +5,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
-import { I18nProvider, resolveLocale, translate } from './i18n';
+import { I18nProvider, resolveEffectiveLocale, translate, type UiLanguagePreference } from './i18n';
 import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
@@ -88,9 +88,10 @@ export function App() {
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [rawLocale, setRawLocale] = useState<string>(
+  const [hostRawLocale, setHostRawLocale] = useState<string>(
     typeof navigator !== 'undefined' ? (navigator.language || 'en') : 'en'
   );
+  const [uiLanguageOverride, setUiLanguageOverride] = useState<UiLanguagePreference | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -100,7 +101,12 @@ export function App() {
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
-  const locale = resolveLocale(rawLocale);
+  const savedUiLanguage: UiLanguagePreference = snapshot.profiles.uiLanguage ?? 'auto';
+  const effectivePreference: UiLanguagePreference = uiLanguageOverride ?? savedUiLanguage;
+  const { locale, rawLocale: effectiveRawLocale } = resolveEffectiveLocale(
+    effectivePreference,
+    hostRawLocale
+  );
   const t = useCallback(
     (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
       translate(locale, key, vars),
@@ -145,6 +151,14 @@ export function App() {
         setHydrated(true);
         return;
       }
+      // Clear the optimistic language override once the server confirms the
+      // same value, avoiding a revert flash on the next 3s poll.
+      setUiLanguageOverride((prev) => {
+        if (prev !== null && (snap.profiles?.uiLanguage ?? 'auto') === prev) {
+          return null;
+        }
+        return prev;
+      });
       markHydrated();
       setSnapshot(snap);
     },
@@ -222,7 +236,7 @@ export function App() {
     mcpApp.onhostcontextchanged = (ctx) => {
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-      if (ctx.locale) setRawLocale(ctx.locale);
+      if (ctx.locale) setHostRawLocale(ctx.locale);
     };
 
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -232,7 +246,7 @@ export function App() {
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-        if (ctx?.locale) setRawLocale(ctx.locale);
+        if (ctx?.locale) setHostRawLocale(ctx.locale);
         // Delay the first refresh so the open_workstream tool result
         // (delivered via ontoolresult) can bind the workspace first; a
         // premature app_get_snapshot could otherwise clobber it.
@@ -517,6 +531,27 @@ export function App() {
     await refreshSnapshot();
   };
 
+  const handleChangeLanguage = async (next: UiLanguagePreference) => {
+    if (next === effectivePreference) return;
+    const app = appRef.current;
+    // Optimistic switch: zero-delay UI language change before the server round-trip.
+    setUiLanguageOverride(next);
+    const nextLocale = resolveEffectiveLocale(next, hostRawLocale).locale;
+    const savedMsg = translate(nextLocale, 'app.settingsSaved');
+    try {
+      if (!app) throw new Error('MCP app not connected');
+      await app.callServerTool({
+        name: 'app_update_worker_profile',
+        arguments: { uiLanguage: next, ...wsArg() },
+      });
+      flashNotice(savedMsg);
+      await refreshSnapshot();
+    } catch {
+      setUiLanguageOverride(null);
+      flashNotice(translate(locale, 'app.settingsSaved'));
+    }
+  };
+
   const handleSaveProfile = async (patch: {
     defaultProfile?: WorkerProfileSelection;
     autoNotifyOrchestrator?: boolean;
@@ -669,7 +704,7 @@ export function App() {
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
   return (
-    <I18nProvider rawLocale={rawLocale}>
+    <I18nProvider rawLocale={effectiveRawLocale}>
     <div className="ws-shell">
       <TabBar
         tabs={tabs}
@@ -793,6 +828,9 @@ export function App() {
           <div className="ws-pane-pad">
             <SettingsTab
               snapshot={snapshot}
+              hostLocale={hostRawLocale}
+              uiLanguage={effectivePreference}
+              onChangeLanguage={handleChangeLanguage}
               onSaveProfile={handleSaveProfile}
               onTriggerGitHubSync={handleTriggerGitHubSync}
               onRefreshClis={handleRefreshClis}

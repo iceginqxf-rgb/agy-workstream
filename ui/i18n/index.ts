@@ -27,6 +27,22 @@ export const SUPPORTED_LOCALES = [
 
 export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
 
+export type UiLanguagePreference = 'auto' | SupportedLocale;
+
+/** Native display name for each supported locale (used in the language picker). */
+export const LOCALE_NATIVE_LABELS: Record<SupportedLocale, string> = {
+  en: 'English',
+  'zh-CN': '简体中文',
+  'zh-TW': '繁體中文',
+  ja: '日本語',
+  ko: '한국어',
+  de: 'Deutsch',
+  fr: 'Français',
+  es: 'Español',
+  'pt-BR': 'Português (Brasil)',
+  ru: 'Русский',
+};
+
 export const DICTIONARIES: Record<SupportedLocale, Messages> = {
   en,
   'zh-CN': zhCN,
@@ -77,6 +93,24 @@ export function resolveLocale(raw?: string | null): SupportedLocale {
   if (primary === 'ru') return 'ru';
 
   return 'en';
+}
+
+/**
+ * Resolve the effective UI locale from the user's language preference and the
+ * raw host locale. When a concrete language is selected it wins outright
+ * (also driving date/time formats via rawLocale); 'auto'/unset follows the
+ * host/system locale with an 'en' fallback.
+ */
+export function resolveEffectiveLocale(
+  preference: UiLanguagePreference | null | undefined,
+  hostRawLocale: string
+): { locale: SupportedLocale; rawLocale: string } {
+  if (preference && preference !== 'auto') {
+    const resolved = resolveLocale(preference);
+    return { locale: resolved, rawLocale: resolved };
+  }
+  const fallbackRaw = hostRawLocale && hostRawLocale.trim() ? hostRawLocale : 'en';
+  return { locale: resolveLocale(fallbackRaw), rawLocale: fallbackRaw };
 }
 
 const VAR_RE = /\{\{(\w+)\}\}/g;

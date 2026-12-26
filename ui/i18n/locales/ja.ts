@@ -182,6 +182,10 @@ export const ja: Messages = {
 
   // SettingsTab
   'settings.project': 'プロジェクト',
+  'settings.appearance': '外観',
+  'settings.language': '言語',
+  'settings.languageAuto': '自動（{{locale}}）',
+  'settings.languageHint': 'デフォルトではホスト/システムの言語に従います。言語を選択すると、すべてのプロジェクトで即座に適用されます。',
   'settings.defaultWorker': 'デフォルトワーカー',
   'settings.localClis': 'ローカル CLI',
   'settings.githubProject': 'GitHub Project',

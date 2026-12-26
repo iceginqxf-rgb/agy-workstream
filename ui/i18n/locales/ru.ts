@@ -172,6 +172,10 @@ export const ru: Messages = {
   'files.open': 'Открыть',
 
   'settings.project': 'Проект',
+  'settings.appearance': 'Внешний вид',
+  'settings.language': 'Язык',
+  'settings.languageAuto': 'Авто ({{locale}})',
+  'settings.languageHint': 'По умолчанию следует языку хоста/системы. Выберите язык, чтобы применить его во всех проектах.',
   'settings.defaultWorker': 'Worker по умолчанию',
   'settings.localClis': 'Локальные CLI',
   'settings.githubProject': 'GitHub Project',
