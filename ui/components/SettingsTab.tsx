@@ -26,7 +26,6 @@ interface SettingsTabProps {
   onInstallCli: (provider: WorkerProvider) => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
-  onSwitchProject?: (workspaceRoot: string) => void;
   saving?: boolean;
 }
 
@@ -46,7 +45,6 @@ export function SettingsTab({
   onInstallCli,
   onListGitHubProjects,
   onBindGitHubProject,
-  onSwitchProject,
   saving,
 }: SettingsTabProps) {
   const [provider, setProvider] = useState<WorkerProvider>(snapshot.profiles.defaultProfile.provider);
@@ -159,7 +157,6 @@ export function SettingsTab({
     projectStatus === 'active' ? 'ok' : projectStatus === 'uninitialized' ? 'warn' : '';
   const statusLabel =
     projectStatus === 'active' ? 'active' : projectStatus === 'uninitialized' ? 'uninitialized' : 'none';
-  const knownProjects = snapshot.knownProjects || [];
 
   return (
     <div>
@@ -175,27 +172,8 @@ export function SettingsTab({
             <span className={`ws-badge ${statusBadge}`}>{statusLabel}</span>
           </div>
           <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
-            {workspaceRoot || 'No workspace selected'}
+            {workspaceRoot || 'Waiting for project context'}
           </div>
-          {knownProjects.length > 0 && onSwitchProject && (
-            <div className="ws-field" style={{ marginTop: 10 }}>
-              <label className="ws-label">Switch project</label>
-              <SelectMenu
-                searchable
-                value={workspaceRoot}
-                options={knownProjects.map((p) => ({
-                  value: p.workspaceRoot,
-                  label: p.title,
-                  sublabel: p.workspaceRoot,
-                  badge: `${p.taskCount} task${p.taskCount === 1 ? '' : 's'}`,
-                }))}
-                menuWidth={300}
-                onChange={(val) => {
-                  if (val && val !== workspaceRoot) onSwitchProject(val);
-                }}
-              />
-            </div>
-          )}
         </div>
       </div>
 

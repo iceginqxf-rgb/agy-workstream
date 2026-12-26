@@ -252,15 +252,6 @@ export interface KnownProjectSummary {
   runningWorkerCount: number;
 }
 
-export interface DiscoveredProjectItem {
-  workspaceRoot: string;
-  title: string;
-  initialized: boolean;
-  taskCount: number;
-  runningWorkerCount: number;
-  lastModifiedAt: string;
-}
-
 export type CliInstallState = 'idle' | 'installing' | 'installed' | 'error';
 
 export interface DetectedCliInfo {

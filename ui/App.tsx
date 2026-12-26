@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -11,13 +11,11 @@ import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
-import { ProjectBar } from './components/ProjectBar';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
 import { TasksTab } from './components/TasksTab';
 import type {
   BuiltinTabKey,
-  DiscoveredProjectItem,
   DynamicTab,
   HandoffRecord,
   MergeMethodUi,
@@ -84,14 +82,14 @@ const DEFAULT_TABS: DynamicTab[] = [
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
-  const [discoveredProjects, setDiscoveredProjects] = useState<DiscoveredProjectItem[]>([]);
-  const [projectFilter, setProjectFilter] = useState('');
+  const [connecting, setConnecting] = useState(false);
 
   const wsArg = useCallback((): { workspaceRoot?: string } => {
     return boundWorkspaceRef.current ? { workspaceRoot: boundWorkspaceRef.current } : {};
@@ -198,8 +196,21 @@ export function App() {
 
     return () => {
       if (timer) clearInterval(timer);
+      if (connectClearTimerRef.current) clearTimeout(connectClearTimerRef.current);
     };
   }, [refreshSnapshot, applySnapshot]);
+
+  // Once the owning project's workspaceRoot arrives (via /workstream ->
+  // open_workstream -> snapshot), clear the connecting spinner.
+  useEffect(() => {
+    if (connecting && snapshot.state.workspaceRoot) {
+      setConnecting(false);
+      if (connectClearTimerRef.current) {
+        clearTimeout(connectClearTimerRef.current);
+        connectClearTimerRef.current = null;
+      }
+    }
+  }, [connecting, snapshot.state.workspaceRoot]);
 
   const openBuiltinTab = (key: BuiltinTabKey, title: string) => {
     setTabs((prev) =>
@@ -528,43 +539,29 @@ export function App() {
     }
   };
 
-  const handleSwitchProject = async (workspaceRoot: string) => {
+  const handleConnectCurrentProject = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
-    try {
-      const res = await app.callServerTool({
-        name: 'app_switch_project',
-        arguments: { workspaceRoot },
-      });
-      if (res.structuredContent && typeof res.structuredContent === 'object') {
-        const snap = res.structuredContent as unknown as WorkstreamSnapshot;
-        boundWorkspaceRef.current = snap.state?.workspaceRoot || workspaceRoot;
-        resetProjectScopedUi();
-        setSnapshot(snap);
-      }
-      flashNotice('Switched project.');
-    } catch {
-      flashNotice('Failed to switch project.');
+    if (!app.getHostCapabilities()?.message) {
+      flashNotice('Send /workstream in chat to connect this project.');
+      return;
     }
-  };
-
-  const discoverProjects = useCallback(async (): Promise<{ projects: DiscoveredProjectItem[] }> => {
-    const app = appRef.current;
-    if (!app) return { projects: [] };
+    setConnecting(true);
     try {
-      const res = await app.callServerTool({
-        name: 'app_discover_projects',
-        arguments: {},
+      await app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: '/workstream' }],
       });
-      if (res.structuredContent && typeof res.structuredContent === 'object') {
-        const data = res.structuredContent as { projects?: DiscoveredProjectItem[] };
-        return { projects: data.projects || [] };
-      }
     } catch {
-      // Ignore discovery errors
+      setConnecting(false);
+      flashNotice('Send /workstream in chat to connect this project.');
+      return;
     }
-    return { projects: [] };
-  }, []);
+    // Clear `connecting` once the owning project's workspaceRoot arrives, or
+    // after a fallback timeout so the button does not stay disabled forever.
+    const clearTimer = setTimeout(() => setConnecting(false), 6000);
+    connectClearTimerRef.current = clearTimer;
+  }, [flashNotice]);
 
   const handleRefreshClis = async () => {
     const app = appRef.current;
@@ -604,35 +601,12 @@ export function App() {
   );
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
-  const knownProjects = snapshot.knownProjects || [];
   const showProjectGate =
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
-  // Load discovered projects once when the no-project gate becomes visible.
-  useEffect(() => {
-    if (!snapshot.state.workspaceRoot) {
-      void discoverProjects().then((res) => setDiscoveredProjects(res.projects));
-    }
-  }, [snapshot.state.workspaceRoot, discoverProjects]);
-
-  const filteredDiscovered = useMemo(() => {
-    const q = projectFilter.trim().toLowerCase();
-    if (!q) return discoveredProjects;
-    return discoveredProjects.filter(
-      (p) =>
-        p.title.toLowerCase().includes(q) ||
-        p.workspaceRoot.toLowerCase().includes(q)
-    );
-  }, [discoveredProjects, projectFilter]);
-
   return (
     <div className="ws-shell">
-      <ProjectBar
-        snapshot={snapshot}
-        onDiscoverProjects={discoverProjects}
-        onSwitchProject={(root) => void handleSwitchProject(root)}
-      />
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -651,74 +625,34 @@ export function App() {
         {showProjectGate ? (
           <div className="ws-pane-pad">
             {!snapshot.state.workspaceRoot ? (
-              <div className="ws-card" style={{ padding: 14 }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>No Active Project</div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-                  Open a folder in Antigravity or pick a project below.
+              <div className="ws-card">
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                  Connect to this project
                 </div>
-                <div className="ws-search-box" style={{ marginBottom: 10 }}>
-                  <input
-                    type="text"
-                    placeholder="Filter projects or paste path..."
-                    value={projectFilter}
-                    onChange={(e) => setProjectFilter(e.target.value)}
-                  />
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    marginBottom: 12,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  Send a message or run /workstream in chat to bind this panel to the current project.
                 </div>
-                {filteredDiscovered.length === 0 ? (
-                  <div className="ws-empty" style={{ padding: '8px 0' }}>
-                    No projects found. Open a workspace folder to get started.
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    {filteredDiscovered.filter((p) => p.initialized).length > 0 && (
-                      <div>
-                        <div className="ws-project-group-label" style={{ marginBottom: 4 }}>Workstream</div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          {filteredDiscovered.filter((p) => p.initialized).map((p) => (
-                            <button
-                              key={p.workspaceRoot}
-                              type="button"
-                              className="ws-select-item"
-                              style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                              onClick={() => void handleSwitchProject(p.workspaceRoot)}
-                            >
-                              <span className="ws-select-item-text">
-                                <span className="ws-select-item-label">{p.title}</span>
-                                <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
-                              </span>
-                              <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {filteredDiscovered.filter((p) => !p.initialized).length > 0 && (
-                      <div>
-                        <div className="ws-project-group-label" style={{ marginBottom: 4 }}>Local Repos</div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          {filteredDiscovered.filter((p) => !p.initialized).map((p) => (
-                            <button
-                              key={p.workspaceRoot}
-                              type="button"
-                              className="ws-select-item"
-                              style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                              onClick={() => void handleSwitchProject(p.workspaceRoot)}
-                            >
-                              <span className="ws-select-item-text">
-                                <span className="ws-select-item-label">{p.title}</span>
-                                <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
+                <button
+                  type="button"
+                  className="ws-btn primary"
+                  disabled={connecting}
+                  onClick={() => void handleConnectCurrentProject()}
+                >
+                  {connecting ? 'Connecting...' : 'Connect Current Project'}
+                </button>
               </div>
             ) : (
-              <div className="ws-card" style={{ padding: 14 }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>Initialize Workstream</div>
+              <div className="ws-card">
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                  Initialize Workstream
+                </div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
                   {snapshot.state.title}
                 </div>
@@ -732,30 +666,6 @@ export function App() {
                 >
                   Initialize Workstream
                 </button>
-                {knownProjects.length > 0 && (
-                  <div style={{ marginTop: 12 }}>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>
-                      Or switch to a known project
-                    </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      {knownProjects.slice(0, 4).map((p) => (
-                        <button
-                          key={p.workspaceRoot}
-                          type="button"
-                          className="ws-select-item"
-                          style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
-                          onClick={() => void handleSwitchProject(p.workspaceRoot)}
-                        >
-                          <span className="ws-select-item-text">
-                            <span className="ws-select-item-label">{p.title}</span>
-                            <span className="ws-select-item-sub ws-mono">{p.workspaceRoot}</span>
-                          </span>
-                          <span className="ws-badge">{p.taskCount} task{p.taskCount === 1 ? '' : 's'}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -811,7 +721,6 @@ export function App() {
               onInstallCli={handleInstallCli}
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
-              onSwitchProject={(root) => void handleSwitchProject(root)}
               saving={saving}
             />
           </div>
