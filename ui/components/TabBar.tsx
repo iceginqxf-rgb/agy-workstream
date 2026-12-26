@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { BuiltinTabKey, DynamicTab, WorkerProvider } from '../types';
+import { useI18n } from '../i18n';
 import {
   AgentBrandIcon,
   IconAgents,
@@ -26,16 +27,16 @@ interface TabBarProps {
 
 const MENU_ITEMS: Array<{
   key: BuiltinTabKey;
-  title: string;
-  description: string;
+  titleKey: string;
+  descKey: string;
   icon: React.ReactNode;
 }> = [
-  { key: 'tasks', title: 'Tasks', description: 'What the workstream is working on', icon: <IconTasks /> },
-  { key: 'agents', title: 'Agents', description: 'Agents the orchestrator delegated', icon: <IconAgents /> },
-  { key: 'prs', title: 'PRs', description: 'Every PR opened by the repository', icon: <IconPr /> },
-  { key: 'files', title: 'Files', description: 'Workstream files, plans, and outputs', icon: <IconFile /> },
-  { key: 'inbox', title: 'Inbox', description: 'Decisions and reviews waiting on you', icon: <IconInbox /> },
-  { key: 'settings', title: 'Settings', description: 'Worker CLI, model, effort, and GitHub Project sync', icon: <IconSettings /> },
+  { key: 'tasks', titleKey: 'tab.tasks', descKey: 'tabbar.tasksDesc', icon: <IconTasks /> },
+  { key: 'agents', titleKey: 'tab.agents', descKey: 'tabbar.agentsDesc', icon: <IconAgents /> },
+  { key: 'prs', titleKey: 'tab.prs', descKey: 'tabbar.prsDesc', icon: <IconPr /> },
+  { key: 'files', titleKey: 'tab.files', descKey: 'tabbar.filesDesc', icon: <IconFile /> },
+  { key: 'inbox', titleKey: 'tab.inbox', descKey: 'tabbar.inboxDesc', icon: <IconInbox /> },
+  { key: 'settings', titleKey: 'tab.settings', descKey: 'tabbar.settingsDesc', icon: <IconSettings /> },
 ];
 
 export function TabBar({
@@ -49,6 +50,7 @@ export function TabBar({
   onOpenBuiltin,
   onCloseTab,
 }: TabBarProps) {
+  const { t } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -64,6 +66,14 @@ export function TabBar({
   }, [menuOpen]);
 
   const openIds = new Set(tabs.map((t) => t.id));
+
+  const tabTitle = (tab: DynamicTab): string => {
+    if (tab.kind === 'builtin') {
+      const key = `tab.${tab.id}` as const;
+      return t(key);
+    }
+    return tab.title;
+  };
 
   const renderIcon = (tab: DynamicTab) => {
     if (tab.kind === 'agent_session') {
@@ -104,10 +114,10 @@ export function TabBar({
               onClick={() => onSelect(tab.id)}
               role="tab"
               aria-selected={isActive}
-              title={tab.title}
+              title={tabTitle(tab)}
             >
               <span className="ws-dtab-icon">{renderIcon(tab)}</span>
-              <span className="ws-dtab-label">{tab.title}</span>
+              <span className="ws-dtab-label">{tabTitle(tab)}</span>
               {badge && <span className={`ws-badge ${badge.tone}`}>{badge.count}</span>}
               {canClose && (
                 <button
@@ -116,7 +126,7 @@ export function TabBar({
                     e.stopPropagation();
                     onCloseTab(tab.id);
                   }}
-                  title="Close tab"
+                  title={t('tabbar.closeTab')}
                 >
                   <IconClose />
                 </button>
@@ -130,7 +140,7 @@ export function TabBar({
         <button
           className={`ws-icon-btn ${menuOpen ? 'active' : ''}`}
           onClick={() => setMenuOpen((o) => !o)}
-          title="Open view"
+          title={t('tabbar.openView')}
         >
           <IconPlus />
         </button>
@@ -139,26 +149,28 @@ export function TabBar({
           <div className="ws-popover">
             {MENU_ITEMS.map((item) => {
               const isOpen = openIds.has(item.key);
+              const itemTitle = t(item.titleKey as Parameters<typeof t>[0]);
+              const itemDesc = t(item.descKey as Parameters<typeof t>[0]);
               return (
                 <button
                   key={item.key}
                   className="ws-popover-item"
                   onClick={() => {
-                    onOpenBuiltin(item.key, item.title);
+                    onOpenBuiltin(item.key, itemTitle);
                     setMenuOpen(false);
                   }}
                 >
                   <span className="ws-popover-icon">{item.icon}</span>
                   <span className="ws-popover-text">
                     <span className="ws-popover-title">
-                      {item.title}
+                      {itemTitle}
                       {item.key === 'inbox' && inboxCount > 0 && (
                         <span className="ws-badge warn" style={{ marginLeft: 5 }}>{inboxCount}</span>
                       )}
                     </span>
-                    <span className="ws-popover-desc">{item.description}</span>
+                    <span className="ws-popover-desc">{itemDesc}</span>
                   </span>
-                  {isOpen && <span className="ws-popover-open">OPEN</span>}
+                  {isOpen && <span className="ws-popover-open">{t('tabbar.open')}</span>}
                 </button>
               );
             })}

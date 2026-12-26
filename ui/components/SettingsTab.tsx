@@ -5,6 +5,7 @@ import type {
   WorkerProvider,
   WorkstreamSnapshot,
 } from '../types';
+import { useI18n, formatTimeShort, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconRefresh } from './Icons';
 
@@ -31,12 +32,6 @@ interface SettingsTabProps {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
-function formatLocalTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
 export function SettingsTab({
   snapshot,
   onSaveProfile,
@@ -47,6 +42,7 @@ export function SettingsTab({
   onBindGitHubProject,
   saving,
 }: SettingsTabProps) {
+  const { t, rawLocale } = useI18n();
   const [provider, setProvider] = useState<WorkerProvider>(snapshot.profiles.defaultProfile.provider);
   const [model, setModel] = useState<string>(snapshot.profiles.defaultProfile.model);
   const [effort, setEffort] = useState<ReasoningEffort>(
@@ -118,9 +114,13 @@ export function SettingsTab({
         value: cli.provider,
         label: cli.label,
         icon: <AgentBrandIcon provider={cli.provider} size={15} />,
-        badge: cli.available ? (cli.provider === 'antigravity' ? 'built-in' : 'ready') : 'missing',
+        badge: cli.available
+          ? cli.provider === 'antigravity'
+            ? t('settings.badge.builtin')
+            : t('settings.badge.ready')
+          : t('settings.badge.missing'),
       })),
-    [snapshot.detectedClis]
+    [snapshot.detectedClis, t]
   );
 
   const modelOptions = useMemo(() => {
@@ -164,35 +164,35 @@ export function SettingsTab({
   const projectStatus = !workspaceRoot ? 'none' : initialized ? 'active' : 'uninitialized';
   const statusBadge =
     projectStatus === 'active' ? 'ok' : projectStatus === 'uninitialized' ? 'warn' : '';
-  const statusLabel =
-    projectStatus === 'active' ? 'active' : projectStatus === 'uninitialized' ? 'uninitialized' : 'none';
+  const statusLabelKey: MessageKey =
+    projectStatus === 'active' ? 'settings.status.active' : projectStatus === 'uninitialized' ? 'settings.status.uninitialized' : 'settings.status.none';
 
   return (
     <div>
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Project</span>
+          <span>{t('settings.project')}</span>
         </div>
         <div className="ws-card">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div style={{ fontWeight: 600, fontSize: 12.5 }}>
               {snapshot.state.title || 'Workstream'}
             </div>
-            <span className={`ws-badge ${statusBadge}`}>{statusLabel}</span>
+            <span className={`ws-badge ${statusBadge}`}>{t(statusLabelKey)}</span>
           </div>
           <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
-            {workspaceRoot || 'Waiting for project context'}
+            {workspaceRoot || t('settings.waitingContext')}
           </div>
         </div>
       </div>
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Default Worker</span>
+          <span>{t('settings.defaultWorker')}</span>
         </div>
         <div className="ws-card">
           <div className="ws-field">
-            <label className="ws-label">CLI</label>
+            <label className="ws-label">{t('settings.cli')}</label>
             <SelectMenu
               value={provider}
               options={cliOptions}
@@ -203,7 +203,7 @@ export function SettingsTab({
           {missingCli && (
             <div className="ws-inline-callout">
               <span className="ws-inline-callout-text">
-                {missingCli.label} is not installed on this machine.
+                {t('settings.cliMissing', { cli: missingCli.label })}
               </span>
               <span className="ws-inline-callout-actions">
                 {missingCli.installCommand && (
@@ -212,7 +212,7 @@ export function SettingsTab({
                     className="ws-btn ws-btn-sm"
                     onClick={() => onInstallCli(missingCli.provider)}
                   >
-                    Install {missingCli.label}
+                    {t('settings.installNamed', { cli: missingCli.label })}
                   </button>
                 )}
                 {fallbackCli && (
@@ -221,7 +221,7 @@ export function SettingsTab({
                     className="ws-btn ws-btn-sm"
                     onClick={() => handleProviderChange(fallbackCli.provider)}
                   >
-                    Switch to {fallbackCli.label}
+                    {t('settings.switchTo', { cli: fallbackCli.label })}
                   </button>
                 )}
               </span>
@@ -230,7 +230,7 @@ export function SettingsTab({
 
           <div className="ws-grid-2">
             <div className="ws-field">
-              <label className="ws-label">Model</label>
+              <label className="ws-label">{t('settings.model')}</label>
               <SelectMenu
                 searchable
                 value={model}
@@ -241,7 +241,7 @@ export function SettingsTab({
             </div>
 
             <div className="ws-field">
-              <label className="ws-label">Effort</label>
+              <label className="ws-label">{t('settings.effort')}</label>
               <SelectMenu
                 align="right"
                 value={effort}
@@ -265,7 +265,7 @@ export function SettingsTab({
                 })
               }
             >
-              {saving ? 'Saving...' : 'Save'}
+              {saving ? t('settings.saving') : t('settings.save')}
             </button>
           </div>
         </div>
@@ -273,7 +273,7 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Local CLIs</span>
+          <span>{t('settings.localClis')}</span>
         </div>
         <div className="ws-card" style={{ padding: '4px 10px' }}>
           {snapshot.detectedClis.map((cli, idx) => {
@@ -319,9 +319,9 @@ export function SettingsTab({
                           onClick={() => {
                             void navigator.clipboard?.writeText(cli.installCommand || '').catch(() => {});
                           }}
-                          title="Copy install command"
+                          title={t('settings.copyCmdTitle')}
                         >
-                          Copy cmd
+                          {t('settings.copyCmd')}
                         </button>
                       )}
                     </span>
@@ -330,12 +330,12 @@ export function SettingsTab({
                 <div className="ws-cli-actions">
                   {cli.available ? (
                     <span className="ws-badge ok">
-                      {cli.provider === 'antigravity' ? 'built-in' : 'ready'}
+                      {cli.provider === 'antigravity' ? t('settings.badge.builtin') : t('settings.badge.ready')}
                     </span>
                   ) : installing ? (
                     <button type="button" className="ws-cli-install-btn" disabled>
                       <IconRefresh spin />
-                      <span>Installing...</span>
+                      <span>{t('settings.installing')}</span>
                     </button>
                   ) : hasInstallCommand ? (
                     <button
@@ -344,10 +344,10 @@ export function SettingsTab({
                       onClick={() => onInstallCli(cli.provider)}
                       title={cli.docsUrl || cli.installCommand || undefined}
                     >
-                      {errored ? 'Retry' : 'Install'}
+                      {errored ? t('settings.retry') : t('settings.install')}
                     </button>
                   ) : (
-                    <span className="ws-badge">missing</span>
+                    <span className="ws-badge">{t('settings.badge.missing')}</span>
                   )}
                 </div>
               </div>
@@ -358,7 +358,7 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>GitHub Project</span>
+          <span>{t('settings.githubProject')}</span>
         </div>
         <div className="ws-card">
           {snapshot.state.githubProject.enabled ? (
@@ -367,7 +367,7 @@ export function SettingsTab({
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>
                   {snapshot.state.githubProject.projectTitle || `Project #${snapshot.state.githubProject.projectNumber}`}
                 </div>
-                <span className="ws-badge ok">Connected</span>
+                <span className="ws-badge ok">{t('settings.connected')}</span>
               </div>
               <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4 }}>
                 {snapshot.state.githubProject.owner}/{snapshot.state.githubProject.repo} #{snapshot.state.githubProject.projectNumber}
@@ -394,7 +394,7 @@ export function SettingsTab({
                         }
                       }}
                     >
-                      {syncRetrying ? 'Retrying...' : 'Retry'}
+                      {syncRetrying ? t('settings.retrying') : t('settings.retry')}
                     </button>
                   </span>
                 </div>
@@ -412,30 +412,30 @@ export function SettingsTab({
                 {snapshot.state.githubProject.syncing ? (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <IconRefresh spin />
-                    Syncing...
+                    {t('settings.syncing')}
                   </span>
                 ) : snapshot.state.githubProject.lastSyncedAt ? (
                   <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    Auto-sync · Synced {formatLocalTime(snapshot.state.githubProject.lastSyncedAt)}
+                    {t('settings.autoSync')} · {t('settings.synced', { time: formatTimeShort(snapshot.state.githubProject.lastSyncedAt, rawLocale) })}
                   </span>
                 ) : (
-                  <span>Auto-sync enabled</span>
+                  <span>{t('settings.autoSyncEnabled')}</span>
                 )}
               </div>
             </>
           ) : projects.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               {projectsLoading ? (
-                'Loading projects...'
+                t('settings.loadingProjects')
               ) : (
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span>No GitHub Projects v2 found for this repository.</span>
+                  <span>{t('settings.noProjects')}</span>
                   <button
                     type="button"
                     className="ws-btn ws-btn-sm"
                     onClick={() => void loadProjects()}
                   >
-                    Check again
+                    {t('settings.checkAgain')}
                   </button>
                 </span>
               )}
@@ -443,7 +443,7 @@ export function SettingsTab({
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="ws-field">
-                <label className="ws-label">Project</label>
+                <label className="ws-label">{t('settings.project')}</label>
                 <SelectMenu
                   searchable
                   value={selectedProject}
@@ -451,7 +451,7 @@ export function SettingsTab({
                     value: String(p.number),
                     label: p.title,
                     sublabel: `#${p.number}`,
-                    badge: p.closed ? 'closed' : undefined,
+                    badge: p.closed ? t('settings.badge.closed') : undefined,
                   }))}
                   menuWidth={280}
                   onChange={(val) => setSelectedProject(val)}
@@ -470,7 +470,7 @@ export function SettingsTab({
                     }
                   }}
                 >
-                  {binding ? 'Binding...' : 'Bind Project'}
+                  {binding ? t('settings.binding') : t('settings.bindProject')}
                 </button>
               </div>
             </div>

@@ -9,6 +9,7 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconUser } from './Icons';
 import { MarkdownView } from './MarkdownView';
@@ -38,16 +39,16 @@ interface AgentSessionTabProps {
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 const PRODUCED_FILES_COLLAPSE_AT = 4;
 
-function workerRoleIdentity(role?: WorkerRunMeta['role']): string {
+function workerRoleIdentity(role: WorkerRunMeta['role'] | undefined, t: (key: MessageKey) => string): string {
   switch (role) {
     case 'review':
-      return 'Reviewer';
+      return t('session.role.reviewer');
     case 'research':
-      return 'Researcher';
+      return t('session.role.researcher');
     case 'verification':
-      return 'Verifier';
+      return t('session.role.verifier');
     default:
-      return 'Worker';
+      return t('session.role.worker');
   }
 }
 
@@ -119,6 +120,7 @@ function PromptRow({
 }: {
   round: TranscriptRound;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const text = round.prompt.text;
   const isUser = round.prompt.kind === 'user';
@@ -132,16 +134,16 @@ function PromptRow({
 
   if (isUser) {
     icon = <IconUser />;
-    label = isSteer ? 'You · Steered' : 'You';
+    label = isSteer ? t('session.youSteered') : t('session.you');
     summary = firstNonEmptyLine(text);
   } else {
     icon = <AgentBrandIcon provider="antigravity" size={14} />;
     if (isSteer) {
-      label = 'Updated direction from Orchestrator';
+      label = t('session.steeredDirection');
     } else if (round.index === 1) {
-      label = 'Received from Orchestrator';
+      label = t('session.fromOrchestrator');
     } else {
-      label = 'Follow-up from Orchestrator';
+      label = t('session.followupFromOrchestrator');
     }
     summary = null;
   }
@@ -170,28 +172,29 @@ function PromptRow({
 
 /* ---------- Work row + left-bordered timeline ---------- */
 
-function actionLine(a: TranscriptAction): string {
+function actionLine(a: TranscriptAction, t: (key: MessageKey) => string): string {
   const verb =
     a.kind === 'create'
-      ? 'Created'
+      ? t('session.created')
       : a.kind === 'edit'
-        ? 'Edited'
+        ? t('session.edited')
         : a.kind === 'command'
-          ? 'Ran'
+          ? t('session.ran')
           : a.kind === 'read'
-            ? 'Read'
+            ? t('session.read')
             : a.kind === 'search'
-              ? 'Searched'
+              ? t('session.searched')
               : a.label;
   return a.detail ? `${verb} ${a.detail}` : `${verb} ${a.label}`;
 }
 
 function TimelineStepView({ step }: { step: TranscriptTimelineStep }) {
+  const { t } = useI18n();
   if (step.kind === 'note') {
     return (
       <div className="ws-tl-item ws-tl-note">
         {step.durationSec != null && (
-          <div className="ws-tl-meta">Thought for {step.durationSec}s</div>
+          <div className="ws-tl-meta">{t('session.thoughtFor', { seconds: step.durationSec })}</div>
         )}
         <div className="ws-tl-note-text">{step.text}</div>
       </div>
@@ -205,7 +208,7 @@ function TimelineStepView({ step }: { step: TranscriptTimelineStep }) {
   const a = step.action;
   return (
     <div className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
-      <span className="ws-tl-action-verb">{actionLine(a)}</span>
+      <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
     </div>
   );
 }
@@ -215,6 +218,7 @@ function ExploreStepView({
 }: {
   step: Extract<TranscriptTimelineStep, { kind: 'explore' }>;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <div className="ws-tl-item ws-tl-explore">
@@ -234,7 +238,7 @@ function ExploreStepView({
               key={a.id}
               className={`ws-tl-action${a.isError ? ' error' : ''}`}
             >
-              <span className="ws-tl-action-verb">{actionLine(a)}</span>
+              <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
             </div>
           ))}
         </div>
@@ -254,6 +258,7 @@ function WorkRow({
   isRunning: boolean;
   provider: WorkerRunMeta['provider'];
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const { execution } = round;
   const running = isLast && isRunning;
@@ -264,7 +269,7 @@ function WorkRow({
 
   const summary =
     running && execution.actions.length === 0
-      ? 'Working...'
+      ? t('session.working')
       : execution.summary;
 
   const timeline = execution.timeline;
@@ -293,7 +298,7 @@ function WorkRow({
           ))}
           {execution.actions.map((a) => (
             <div key={a.id} className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
-              <span className="ws-tl-action-verb">{actionLine(a)}</span>
+              <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
             </div>
           ))}
         </div>
@@ -304,13 +309,14 @@ function WorkRow({
 
 /* ---------- Editorial receipt (default expanded) ---------- */
 
-function receiptStatusPill(handoff: HandoffRecord): { label: string; cls: string } {
+function receiptStatusPill(handoff: HandoffRecord, t: (key: MessageKey, vars?: Record<string, string | number>) => string): { label: string; cls: string } {
   const checks = handoff.handoff.verification.commandsRun.length;
   const state = handoff.successState;
   const cls = state === 'success' ? 'ok' : state === 'partial' ? 'warn' : 'danger';
-  const label =
-    state === 'success' ? 'Success' : state === 'partial' ? 'Partial' : 'Failed';
-  return { label: `${label} · ${checks} check${checks === 1 ? '' : 's'}`, cls };
+  const labelKey = state === 'success' ? 'session.receiptSuccess' : state === 'partial' ? 'session.receiptPartial' : 'session.receiptFailed';
+  const label = t(labelKey);
+  const checksKey = checks === 1 ? 'session.receiptChecks_one' : 'session.receiptChecks';
+  return { label: t(checksKey, { label, count: checks }), cls };
 }
 
 function ReceiptBlock({
@@ -334,6 +340,7 @@ function ReceiptBlock({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
+  const { t } = useI18n();
   const humanProse = round.receipt.finalText
     ? stripRawHandoffJson(cleanAssistantText(round.receipt.finalText))
     : '';
@@ -377,7 +384,7 @@ function ReceiptBlock({
       activeHandoff.handoff.discoveredIssues.length > 0);
   const commandCount =
     activeHandoff?.handoff.verification.commandsRun.length ?? 0;
-  const pill = activeHandoff ? receiptStatusPill(activeHandoff) : null;
+  const pill = activeHandoff ? receiptStatusPill(activeHandoff, t) : null;
   const leftUndone =
     activeHandoff && humanProse.length === 0
       ? activeHandoff.handoff.whatWasLeftUndone?.trim() || ''
@@ -392,7 +399,7 @@ function ReceiptBlock({
       <span className="ws-receipt-brand">
         <AgentBrandIcon provider={provider} size={14} />
       </span>
-      <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
+      <span className="ws-receipt-role">{workerRoleIdentity(role, t)}</span>
       {pill && (
         <button
           type="button"
@@ -461,7 +468,7 @@ function ReceiptBlock({
       )}
       {leftUndone && (
         <div className="ws-receipt-undone">
-          <span className="ws-receipt-undone-label">Left undone</span>
+          <span className="ws-receipt-undone-label">{t('session.leftUndone')}</span>
           <span className="ws-receipt-undone-text">{leftUndone}</span>
         </div>
       )}
@@ -509,6 +516,7 @@ function ReceiptFallbackBlock({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
+  const { t } = useI18n();
   const cleaned = stripRawHandoffJson(text);
   if (!cleaned) return null;
   return (
@@ -517,7 +525,7 @@ function ReceiptFallbackBlock({
         <span className="ws-receipt-brand">
           <AgentBrandIcon provider={provider} size={14} />
         </span>
-        <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
+        <span className="ws-receipt-role">{workerRoleIdentity(role, t)}</span>
       </div>
       <MarkdownView
         text={cleaned}
@@ -530,18 +538,19 @@ function ReceiptFallbackBlock({
 
 function ErrorRow({
   text,
-  kindLabel,
+  kindKey,
 }: {
   text: string;
-  kindLabel: 'Failed' | 'Interrupted' | 'Error';
+  kindKey: 'session.status.failed' | 'session.status.interrupted' | 'session.status.error';
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const summary = firstNonEmptyLine(text);
   const expandable = text.length > 0;
   return (
     <DisclosureRow
       icon={<IconAlert />}
-      label={kindLabel}
+      label={t(kindKey)}
       summary={summary}
       expandable={expandable}
       expanded={open}
@@ -563,14 +572,14 @@ function CliMissingCallout({
   onOpenSettings?: () => void;
   onInstallCli?: (provider: WorkerRunMeta['provider']) => void;
 }) {
+  const { t } = useI18n();
   const label = cliInfo?.label || worker.provider;
   const installable = Boolean(cliInfo?.installCommand) && worker.provider !== 'antigravity';
   return (
     <div className="ws-cli-missing-card">
-      <div className="ws-cli-missing-title">{label} is not installed</div>
+      <div className="ws-cli-missing-title">{t('session.cliMissingTitle', { cli: label })}</div>
       <div className="ws-cli-missing-body">
-        This agent ran on {label}, which may have been uninstalled or moved. Install it again or
-        switch to another CLI in Settings to continue this session.
+        {t('session.cliMissingBody', { cli: label })}
       </div>
       <div className="ws-cli-missing-actions">
         {installable && onInstallCli && (
@@ -579,12 +588,12 @@ function CliMissingCallout({
             className="ws-btn ws-btn-sm primary"
             onClick={() => onInstallCli(worker.provider)}
           >
-            Install {label}
+            {t('session.installCli', { cli: label })}
           </button>
         )}
         {onOpenSettings && (
           <button type="button" className="ws-btn ws-btn-sm" onClick={onOpenSettings}>
-            Open Settings
+            {t('session.openSettings')}
           </button>
         )}
       </div>
@@ -599,6 +608,7 @@ function ProducedFiles({
   files: NonNullable<TranscriptRound['receipt']['producedFiles']>;
   onOpenFile: (absPath: string) => void;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const visible = expanded ? files : files.slice(0, PRODUCED_FILES_COLLAPSE_AT);
   const hiddenCount = files.length - PRODUCED_FILES_COLLAPSE_AT;
@@ -621,12 +631,12 @@ function ProducedFiles({
                 {file.name}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                {file.kind === 'created' ? 'Created' : 'Edited'} · {file.relativePath}
+                {file.kind === 'created' ? t('session.producedCreated') : t('session.producedEdited')} · {file.relativePath}
               </div>
             </div>
           </div>
           <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(file.absPath)}>
-            Open
+            {t('session.producedOpen')}
           </button>
         </div>
       ))}
@@ -636,7 +646,7 @@ function ProducedFiles({
           className="ws-files-toggle"
           onClick={() => setExpanded((s) => !s)}
         >
-          {expanded ? 'Show less' : `Show ${hiddenCount} more`}
+          {expanded ? t('session.showLess') : t('session.showMore', { count: hiddenCount })}
         </button>
       )}
     </div>
@@ -693,7 +703,7 @@ function RoundBubbles({
       ) : failed && isLast ? (
         <ErrorRow
           text={worker.failureReason || `Worker ${worker.status}`}
-          kindLabel={worker.status === 'interrupted' ? 'Interrupted' : 'Failed'}
+          kindKey={worker.status === 'interrupted' ? 'session.status.interrupted' : 'session.status.failed'}
         />
       ) : null}
       {/* Produced files render inside ReceiptBlock when a receipt exists so
@@ -718,6 +728,7 @@ export function AgentSessionTab({
   onOpenSettings,
   onInstallCli,
 }: AgentSessionTabProps) {
+  const { t } = useI18n();
   const initialWorker = snapshot.workers.find((w) => w.workerId === workerId) || null;
   const [worker, setWorker] = useState<WorkerRunMeta | null>(initialWorker);
   const [handoff, setHandoff] = useState<HandoffRecord | null>(snapshot.handoffs[workerId] || null);
@@ -775,8 +786,8 @@ export function AgentSessionTab({
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const friendly = /cli_not_found|not available|ENOENT|not installed/i.test(raw)
-        ? `${cliInfo?.label || worker.provider} is not installed on this machine. Install it or switch CLI in Settings.`
-        : 'Failed to send message. Please try again.';
+        ? t('session.sendError.cli', { cli: cliInfo?.label || worker.provider })
+        : t('session.sendError.generic');
       setSendError(friendly);
       setDraft(text);
     } finally {
@@ -785,11 +796,11 @@ export function AgentSessionTab({
   };
 
   if (loading && !transcript) {
-    return <div className="ws-empty">Loading session...</div>;
+    return <div className="ws-empty">{t('session.loading')}</div>;
   }
 
   if (!worker) {
-    return <div className="ws-empty">Worker {workerId} not found.</div>;
+    return <div className="ws-empty">{t('session.notFound', { id: workerId })}</div>;
   }
 
   const durationLabel = transcript?.metrics.durationMs
@@ -819,14 +830,14 @@ export function AgentSessionTab({
             <button className="ws-chip" onClick={onJumpToTask}>{worker.taskId}</button>
             {durationLabel && <span className="ws-session-meta-sep">· {durationLabel}</span>}
             {transcript?.metrics.numTurns && (
-              <span className="ws-session-meta-sep">· {transcript.metrics.numTurns} turns</span>
+              <span className="ws-session-meta-sep">· {t('session.turns', { count: transcript.metrics.numTurns })}</span>
             )}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
           {worker.status === 'running' && (
             <button className="ws-btn ws-btn-sm danger" onClick={() => onInterrupt(worker.workerId)}>
-              Stop
+              {t('session.stop')}
             </button>
           )}
           {(worker.status === 'completed' || worker.status === 'failed') &&
@@ -835,7 +846,7 @@ export function AgentSessionTab({
                 className="ws-btn ws-btn-sm primary"
                 onClick={() => onNotifyOrchestrator(worker)}
               >
-                Report
+                {t('session.report')}
               </button>
             )}
         </div>
@@ -854,7 +865,7 @@ export function AgentSessionTab({
 
       <div className="ws-session-scroll" ref={scrollRef}>
         {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
-          <div className="ws-empty">No session events recorded yet.</div>
+          <div className="ws-empty">{t('session.noEvents')}</div>
         )}
 
         {hasRounds ? (
@@ -865,7 +876,7 @@ export function AgentSessionTab({
                 {rounds.length >= 2 && (
                   <div className="ws-round-divider">
                     <span className="ws-round-divider-line" />
-                    <span className="ws-round-divider-label">Round {round.index}</span>
+                    <span className="ws-round-divider-label">{t('session.round', { index: round.index })}</span>
                     <span className="ws-round-divider-line" />
                   </div>
                 )}
@@ -946,7 +957,7 @@ export function AgentSessionTab({
               );
             }
             return (
-              <ErrorRow key={idx} text={entry.text} kindLabel="Error" />
+              <ErrorRow key={idx} text={entry.text} kindKey="session.status.error" />
             );
           })
         )}
@@ -977,8 +988,8 @@ export function AgentSessionTab({
             }}
             placeholder={
               worker.status === 'running'
-                ? 'Steer this agent...'
-                : 'Message this agent...'
+                ? t('session.steerPlaceholder')
+                : t('session.messagePlaceholder')
             }
           />
           <div className="ws-composer-foot">
@@ -1012,8 +1023,8 @@ export function AgentSessionTab({
               onClick={() => void handleSend()}
               title={
                 worker.status === 'running'
-                  ? 'Steer running agent (interrupts current turn and resumes with new direction)'
-                  : 'Send follow-up message (resumes same CLI session)'
+                  ? t('session.sendSteer')
+                  : t('session.sendMessage')
               }
             >
               <IconSend />

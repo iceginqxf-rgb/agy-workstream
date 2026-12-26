@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 import { IconCheck, IconChevronDown, IconSearch } from './Icons';
 
 export interface SelectMenuOption {
@@ -34,6 +35,7 @@ export function SelectMenu({
   menuWidth,
   maxWidth,
 }: SelectMenuProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -112,13 +114,13 @@ export function SelectMenu({
                 ref={searchRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search..."
+                placeholder={t('select.search')}
               />
             </div>
           )}
           <div className="ws-select-list">
             {filtered.length === 0 ? (
-              <div className="ws-select-empty">No matches</div>
+              <div className="ws-select-empty">{t('select.noMatches')}</div>
             ) : (
               filtered.map((opt) => {
                 const isSelected = opt.value === value;
