@@ -27,6 +27,8 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - `spawn_worker` starts the external CLI (`codex` / `droid` / `pi` / `claude`) in a backend-managed isolated git worktree and returns immediately.
    - If the provider is `antigravity`, `spawn_worker` returns a prepared brief — dispatch it immediately with `invoke_subagent` (using `ws-worker` role/instructions).
    - Never ask the user to configure worktree paths, shared folder directories, or handoff schema files; users choose only CLI / model / thinking effort in the sidebar Settings panel.
+4. **Language mirroring (mandatory).**
+   - The whole chain — `create_task` titles/descriptions, `plan.md`, `spawn_worker` titles/prompts, Inbox approval cards, `post_update`/`update_ledger`, GitHub Issue/PR titles/descriptions, Worker prompts, and every human-readable Handoff field — defaults to the language the user is currently using in the main session; code identifiers, file paths, branch names, and shell commands remain as-is.
 4. **Watch every external worker via an AGY native background task (mandatory).**
    - For a single worker, immediately after `spawn_worker` (and after every `send_worker_message` that resumes an external CLI worker `codex` / `droid` / `pi` / `claude`), launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
 

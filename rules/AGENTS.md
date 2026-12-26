@@ -7,3 +7,4 @@
 - Keep GitHub Projects v2 sync safe: never run `gh auth switch`; rely on the Workstream MCP server's per-command scoped `GH_TOKEN` sync.
 - Never ask the user to configure worktree paths, shared directories, or handoff schema paths; those are backend-managed.
 - Keep main-chat replies concise when the Workstream sidebar is active, and write structured updates to `post_update` and progress to `update_ledger`.
+- **Language mirroring**: default to the language the user is currently using in the main session for `create_task` titles/descriptions, `plan.md`, `spawn_worker` titles/prompts, Inbox approval cards, `post_update`/`update_ledger`, and GitHub Issue/PR titles/descriptions; code identifiers, file paths, branch names, and shell commands remain as-is.
