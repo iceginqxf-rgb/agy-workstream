@@ -7,7 +7,11 @@
  * active-context.json so the MCP server can resolve which project a
  * conversation is bound to.
  *
- * Always outputs {} and exits 0 (fail-open, fast).
+ * On the first PreInvocation of a turn in an active orchestrator conversation,
+ * it also injects the guidance for the selected delegation mode, once per mode
+ * change.
+ *
+ * Otherwise outputs {}. Always exits 0 (fail-open, fast).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -48,7 +52,55 @@ function readJsonSafe(filePath, fallback) {
   }
 }
 
+const MODE_MESSAGES = {
+  balanced: [
+    'Workstream Orchestration Mode: balanced. Delegate cross-module code research/root-cause investigation to a research worker.',
+    'Keep plan.md focused on goals, constraints, and acceptance criteria (avoid duplicating full specs in spawn_worker prompt).',
+    'Route large/multi-file PRs through an independent review worker before presenting for approval.',
+  ].join('\n'),
+  extreme: [
+    'Workstream Orchestration Mode: extreme. Delegate ALL source-code reading/investigation to a research worker instead of reading large files in the Orchestrator.',
+    'Keep plan.md to a minimal 5-8 line validation contract (spawn_worker auto-inlines plan.md).',
+    'Route every PR through an independent review worker and review only its PASS/REJECT summary.',
+  ].join('\n'),
+};
+
+function isActiveOrchestrator(dataDir, conversationId, workspacePaths) {
+  const candidates = workspacePaths.map((ws) => path.join(ws, '.workstream', 'state.json'));
+  const registry = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null);
+  if (typeof registry?.[conversationId] === 'string') {
+    candidates.push(path.join(registry[conversationId], 'state.json'));
+  }
+  return candidates.some((file) => {
+    const state = readJsonSafe(file, null);
+    return state?.active === true && state.orchestratorConversationId === conversationId;
+  });
+}
+
+function delegationModeResult(dataDir, conversationId, workspacePaths) {
+  if (!isActiveOrchestrator(dataDir, conversationId, workspacePaths)) return {};
+
+  const mode = readJsonSafe(path.join(dataDir, 'profiles.json'), null)?.delegationMode;
+  const message = mode === 'balanced' || mode === 'extreme' ? MODE_MESSAGES[mode] : null;
+  const statePath = path.join(dataDir, 'mode-inject-state.json');
+  const stored = readJsonSafe(statePath, {});
+  const injected = stored && typeof stored === 'object' ? stored : {};
+
+  if (!message) {
+    if (conversationId in injected) {
+      delete injected[conversationId];
+      writeJsonAtomic(statePath, injected);
+    }
+    return {};
+  }
+  if (injected[conversationId] === mode) return {};
+  injected[conversationId] = mode;
+  writeJsonAtomic(statePath, injected);
+  return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
+}
+
 async function main() {
+  let result = {};
   try {
     const raw = await readStdin();
     const payload = raw.trim() ? JSON.parse(raw) : {};
@@ -80,10 +132,19 @@ async function main() {
       conversationId,
       updatedAt: new Date().toISOString(),
     });
+
+    // protojson may omit zero values, so a missing invocationNum means 0.
+    if (
+      payload?.hookEventName === 'PreInvocation' &&
+      (payload.invocationNum ?? 0) === 0 &&
+      conversationId
+    ) {
+      result = delegationModeResult(dataDir, conversationId, workspacePaths);
+    }
   } catch {
     // Fail-open: never block the host.
   }
-  process.stdout.write('{}');
+  process.stdout.write(JSON.stringify(result));
 }
 
 main();

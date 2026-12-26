@@ -169,6 +169,8 @@ export const UiLanguagePreferenceSchema = z.enum([
   'ru',
 ]);
 
+export const DelegationModeSchema = z.enum(['default', 'balanced', 'extreme']);
+
 export const WorkerProfileSelectionSchema = z.object({
   provider: WorkerProviderSchema,
   model: z.string().min(1),

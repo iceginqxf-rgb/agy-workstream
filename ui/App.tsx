@@ -18,6 +18,7 @@ import { TabBar } from './components/TabBar';
 import { TasksTab } from './components/TasksTab';
 import type {
   BuiltinTabKey,
+  DelegationMode,
   DynamicTab,
   HandoffRecord,
   MergeMethodUi,
@@ -27,6 +28,7 @@ import type {
   TaskStatus,
   WorkerProfileSelection,
   WorkerProvider,
+  WorkerRole,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
@@ -92,6 +94,7 @@ export function App() {
     typeof navigator !== 'undefined' ? (navigator.language || 'en') : 'en'
   );
   const [uiLanguageOverride, setUiLanguageOverride] = useState<UiLanguagePreference | null>(null);
+  const [delegationModeOverride, setDelegationModeOverride] = useState<DelegationMode | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -107,6 +110,8 @@ export function App() {
     effectivePreference,
     hostRawLocale
   );
+  const effectiveDelegationMode: DelegationMode =
+    delegationModeOverride ?? snapshot.profiles.delegationMode ?? 'default';
   const t = useCallback(
     (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
       translate(locale, key, vars),
@@ -151,6 +156,9 @@ export function App() {
         setHydrated(true);
         return;
       }
+      setDelegationModeOverride((prev) =>
+        prev !== null && (snap.profiles?.delegationMode ?? 'default') === prev ? null : prev
+      );
       // Clear the optimistic language override once the server confirms the
       // same value, avoiding a revert flash on the next 3s poll.
       setUiLanguageOverride((prev) => {
@@ -552,8 +560,27 @@ export function App() {
     }
   };
 
+  const handleChangeDelegationMode = async (mode: DelegationMode) => {
+    if (mode === effectiveDelegationMode) return;
+    const app = appRef.current;
+    setDelegationModeOverride(mode);
+    try {
+      if (!app) throw new Error('MCP app not connected');
+      const res = await app.callServerTool({
+        name: 'app_update_worker_profile',
+        arguments: { delegationMode: mode, ...wsArg() },
+      });
+      if (res.isError) throw new Error('Delegation mode not saved');
+      flashNotice(t('app.settingsSaved'));
+      await refreshSnapshot();
+    } catch {
+      setDelegationModeOverride(null);
+    }
+  };
+
   const handleSaveProfile = async (patch: {
     defaultProfile?: WorkerProfileSelection;
+    roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
     autoNotifyOrchestrator?: boolean;
   }) => {
     const app = appRef.current;
@@ -831,6 +858,8 @@ export function App() {
               hostLocale={hostRawLocale}
               uiLanguage={effectivePreference}
               onChangeLanguage={handleChangeLanguage}
+              delegationMode={effectiveDelegationMode}
+              onChangeDelegationMode={handleChangeDelegationMode}
               onSaveProfile={handleSaveProfile}
               onTriggerGitHubSync={handleTriggerGitHubSync}
               onRefreshClis={handleRefreshClis}

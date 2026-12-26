@@ -136,11 +136,15 @@ export type UiLanguagePreference =
   | 'pt-BR'
   | 'ru';
 
+export type DelegationMode = 'default' | 'balanced' | 'extreme';
+
 export interface WorkerProfilesConfig {
   defaultProfile: WorkerProfileSelection;
   roleOverrides: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection>>;
   autoNotifyOrchestrator: boolean;
   uiLanguage?: UiLanguagePreference;
+  /** Absent means 'default'. */
+  delegationMode?: DelegationMode;
   updatedAt: string;
 }
 

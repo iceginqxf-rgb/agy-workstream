@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { GitHubProjectSync } from './github/github-sync.js';
 import {
   AskQuestionItemSchema,
+  DelegationModeSchema,
   FieldValueSchema,
   HandoffSubmissionSchema,
   ReasoningEffortSchema,
@@ -1064,6 +1065,7 @@ server.registerTool(
         .optional(),
       autoNotifyOrchestrator: z.boolean().optional(),
       uiLanguage: UiLanguagePreferenceSchema.optional(),
+      delegationMode: DelegationModeSchema.optional(),
       workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
@@ -1079,6 +1081,7 @@ server.registerTool(
         roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
         autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
         uiLanguage: profilePatch.uiLanguage,
+        delegationMode: profilePatch.delegationMode,
       });
     } else {
       // No bound project (e.g. Settings opened before connecting): persist
@@ -1088,6 +1091,7 @@ server.registerTool(
         roleOverrides: profilePatch.roleOverrides as Parameters<typeof updateGlobalProfiles>[1]['roleOverrides'],
         autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
         uiLanguage: profilePatch.uiLanguage,
+        delegationMode: profilePatch.delegationMode,
       });
     }
     return jsonResult('Worker profile updated.', { profiles });

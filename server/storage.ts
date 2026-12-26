@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AttentionItem,
   AskQuestionItem,
+  DelegationMode,
   GitHubProjectConfig,
   HandoffRecord,
   KnownProjectSummary,
@@ -421,6 +422,7 @@ export function updateGlobalProfiles(
     >;
     autoNotifyOrchestrator?: boolean;
     uiLanguage?: UiLanguagePreference;
+    delegationMode?: DelegationMode;
   }
 ): WorkerProfilesConfig {
   const current = readGlobalProfiles(pluginDataDir);
@@ -440,6 +442,8 @@ export function updateGlobalProfiles(
         ? patch.autoNotifyOrchestrator
         : current.autoNotifyOrchestrator,
     uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
+    delegationMode:
+      patch.delegationMode !== undefined ? patch.delegationMode : current.delegationMode,
     updatedAt: nowIso(),
   };
   writeJsonAtomic(globalProfilesPath(pluginDataDir), next);
@@ -977,14 +981,19 @@ export class WorkstreamStore {
             : projectValid
               ? projectProfiles
               : globalProfiles!;
-        // uiLanguage is machine-global (set from unbound Settings too): when
-        // the global file records it, it always wins so a language change made
-        // in project A immediately applies to project B even if B's
-        // worker-profiles.json is stale.
-        if (globalValid && globalProfiles.uiLanguage !== undefined) {
-          return { ...base, uiLanguage: globalProfiles.uiLanguage };
+        // uiLanguage and delegationMode are machine-global (set from unbound
+        // Settings too): when the global file records one, it always wins so a
+        // change made in project A immediately applies to project B even if
+        // B's worker-profiles.json is stale.
+        if (!globalValid) return base;
+        const merged: WorkerProfilesConfig = { ...base };
+        if (globalProfiles.uiLanguage !== undefined) {
+          merged.uiLanguage = globalProfiles.uiLanguage;
         }
-        return base;
+        if (globalProfiles.delegationMode !== undefined) {
+          merged.delegationMode = globalProfiles.delegationMode;
+        }
+        return merged;
       }
     }
     if (hasProjectFile) {
@@ -1022,6 +1031,7 @@ export class WorkstreamStore {
     roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
     autoNotifyOrchestrator?: boolean;
     uiLanguage?: UiLanguagePreference;
+    delegationMode?: DelegationMode;
   }): WorkerProfilesConfig {
     const current = this.getProfiles();
     const roleOverrides = { ...current.roleOverrides };
@@ -1040,6 +1050,8 @@ export class WorkstreamStore {
           ? patch.autoNotifyOrchestrator
           : current.autoNotifyOrchestrator,
       uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
+      delegationMode:
+        patch.delegationMode !== undefined ? patch.delegationMode : current.delegationMode,
       updatedAt: nowIso(),
     };
     // Worker CLI profiles are machine-global: always persist to profiles.json,
