@@ -89,6 +89,24 @@ export function shouldAutoRetryWorker(
   );
 }
 
+/**
+ * A failure submitted while the process is still alive must not turn terminal yet:
+ * watchers would wake the orchestrator before the on-close auto-retry starts.
+ */
+export function shouldDeferFailureInSubmitHandoff(
+  meta: WorkerRunMeta | null,
+  successState: 'success' | 'partial' | 'failure',
+  isProcessRunning: boolean,
+  delegationMode: DelegationMode | undefined
+): boolean {
+  return (
+    meta !== null &&
+    successState === 'failure' &&
+    isProcessRunning &&
+    shouldAutoRetryWorker(meta, 'process_error', delegationMode)
+  );
+}
+
 function buildAutoRetryPrompt(input: {
   failureReason: WorkerFailureReason;
   exitCode: number | null;
@@ -259,6 +277,10 @@ export class WorkerRunner {
   private readonly steeringWorkers = new Set<string>();
 
   constructor(private readonly store: WorkstreamStore) {}
+
+  isWorkerProcessRunning(workerId: string): boolean {
+    return this.processes.has(workerId);
+  }
 
   private prepareWorktree(workerId: string): { worktreePath: string; branchName: string | null } {
     const root = this.store.workspaceRoot;

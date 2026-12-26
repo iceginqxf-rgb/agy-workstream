@@ -9,6 +9,7 @@ import type { DelegationMode, WorkerFailureReason, WorkerRunMeta } from '../serv
 import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import {
   createDefaultMergePipelineDeps,
+  detectLockfileInstallCommand,
   runMergeAndVerifyPipeline,
   type CommandResult,
   type MergePipelineDeps,
@@ -18,6 +19,7 @@ import {
   getAutoRetryLimit,
   parseValidatorVerdict,
   shouldAutoRetryWorker,
+  shouldDeferFailureInSubmitHandoff,
   WorkerRunner,
 } from '../server/workers/runner.js';
 import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types.js';
@@ -88,6 +90,30 @@ describe('auto-retry policy', () => {
     assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 1 }), 'process_error', 'balanced'), false);
     assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 1 }), 'process_error', 'extreme'), true);
     assert.equal(shouldAutoRetryWorker(workerMeta({ autoRetryCount: 2 }), 'process_error', 'extreme'), false);
+  });
+});
+
+describe('shouldDeferFailureInSubmitHandoff', () => {
+  const defer = shouldDeferFailureInSubmitHandoff;
+
+  it('defers a running failure while the mode still has a retry left', () => {
+    assert.equal(defer(workerMeta({ autoRetryCount: 0 }), 'failure', true, 'balanced'), true);
+    assert.equal(defer(workerMeta({ autoRetryCount: 0 }), 'failure', true, 'extreme'), true);
+    assert.equal(defer(workerMeta({ autoRetryCount: 1 }), 'failure', true, 'extreme'), true);
+  });
+
+  it('records the result immediately otherwise', () => {
+    assert.equal(defer(workerMeta(), 'failure', true, 'default'), false);
+    assert.equal(defer(workerMeta(), 'failure', true, undefined), false);
+    assert.equal(defer(workerMeta({ autoRetryCount: 1 }), 'failure', true, 'balanced'), false);
+    assert.equal(defer(workerMeta({ autoRetryCount: 2 }), 'failure', true, 'extreme'), false);
+    assert.equal(defer(workerMeta(), 'failure', false, 'extreme'), false);
+    assert.equal(defer(workerMeta(), 'success', true, 'extreme'), false);
+    assert.equal(defer(workerMeta(), 'partial', true, 'extreme'), false);
+    for (const patch of [{ role: 'review' }, { provider: 'antigravity' }, { directUserTurn: true }] as const) {
+      assert.equal(defer(workerMeta(patch), 'failure', true, 'extreme'), false, JSON.stringify(patch));
+    }
+    assert.equal(defer(null, 'failure', true, 'extreme'), false);
   });
 });
 
@@ -352,21 +378,103 @@ describe('runMergeAndVerifyPipeline', () => {
       result.verifyResults.map((r) => r.command),
       ['pnpm run typecheck', 'pnpm run build', 'pnpm run test']
     );
-    assert.deepEqual(calls.slice(0, 11), [
+    assert.deepEqual(calls.slice(0, 12), [
       'answer q_1',
       'merge 12 squash true',
       'cleanup TASK-12',
       'merge 11 squash true',
       'cleanup TASK-11',
       'git checkout main',
+      'git rev-parse HEAD',
       'git pull --ff-only origin main',
       'git rev-parse --short HEAD',
       'pnpm run typecheck',
       'pnpm run build',
       'pnpm run test',
     ]);
-    assert.match(calls[11], /^thread Merged PR #12, #11; main is at abc1234\.[\s\S]*`TASK-12` `TASK-11`/);
-    assert.match(calls[12], /^ledger Merged PR/);
+    assert.match(calls[12], /^thread Merged PR #12, #11; main is at abc1234\.[\s\S]*`TASK-12` `TASK-11`/);
+    assert.match(calls[13], /^ledger Merged PR/);
+  });
+
+  it('picks a frozen install only for a changed lockfile that exists', () => {
+    const pnpm = { command: 'pnpm', args: ['install', '--frozen-lockfile'] };
+    const npm = { command: 'npm', args: ['ci'] };
+    const both = { hasPnpmLock: true, hasPackageLock: true };
+    assert.deepEqual(detectLockfileInstallCommand(['package-lock.json', ' pnpm-lock.yaml\r', ''], both), pnpm);
+    assert.deepEqual(detectLockfileInstallCommand(['package-lock.json'], both), npm);
+    assert.deepEqual(
+      detectLockfileInstallCommand(['pnpm-lock.yaml', 'package-lock.json'], {
+        hasPnpmLock: false,
+        hasPackageLock: true,
+      }),
+      npm
+    );
+    assert.equal(detectLockfileInstallCommand(['package.json', 'docs/pnpm-lock.yaml'], both), null);
+    assert.equal(
+      detectLockfileInstallCommand(['pnpm-lock.yaml', 'package-lock.json'], {
+        hasPnpmLock: false,
+        hasPackageLock: false,
+      }),
+      null
+    );
+  });
+
+  // A pull that moves HEAD, so the pipeline diffs the old commit against the new one.
+  const pulled = (changed: string, install?: CommandResult) => (line: string) => {
+    if (line === 'git rev-parse HEAD') return ok('0ld0000000000000\n');
+    if (line.startsWith('git diff')) return ok(changed);
+    if (line === 'pnpm install --frozen-lockfile' || line === 'npm ci') return install;
+    return undefined;
+  };
+
+  it('installs with pnpm before verifying when the pull changed pnpm-lock.yaml', async () => {
+    const { deps, calls } = stubDeps({ command: pulled('src/a.ts\npnpm-lock.yaml\n') });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    assert.equal(result.ok, true);
+    assert.equal(result.verifyResults[0].command, 'pnpm install --frozen-lockfile');
+    const diff = calls.indexOf('git diff --name-only 0ld0000000000000 HEAD');
+    assert.deepEqual(calls.slice(diff + 1, diff + 3), ['pnpm install --frozen-lockfile', 'pnpm run typecheck']);
+  });
+
+  it('installs with npm ci when only package-lock.json applies', async () => {
+    const { deps } = stubDeps({
+      files: ['package.json', 'package-lock.json'],
+      command: pulled('package-lock.json\n'),
+    });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    assert.equal(result.ok, true);
+    assert.deepEqual(
+      result.verifyResults.slice(0, 2).map((r) => r.command),
+      ['npm ci', 'npm run typecheck']
+    );
+  });
+
+  it('skips the install when no lockfile changed or git cannot tell', async () => {
+    const diffFails: CommandResult = { exitCode: 128, stdout: 'pnpm-lock.yaml', stderr: 'bad revision' };
+    const commands = [
+      pulled('src/a.ts\n'),
+      (line: string) => (line.startsWith('git diff') ? diffFails : pulled('')(line)),
+      (line: string) => (line === 'git rev-parse HEAD' ? diffFails : undefined),
+    ];
+    for (const command of commands) {
+      const { deps, calls } = stubDeps({ command });
+      const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+      assert.equal(result.ok, true);
+      assert.ok(!calls.some((c) => c.startsWith('pnpm install') || c === 'npm ci'), calls.join('\n'));
+      assert.equal(result.verifyResults.length, 3);
+    }
+  });
+
+  it('stops before verifying and reporting when the install fails', async () => {
+    const { deps, calls } = stubDeps({
+      command: pulled('pnpm-lock.yaml\n', { exitCode: 1, stdout: 'ERR_PNPM_OUTDATED_LOCKFILE', stderr: '' }),
+    });
+    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    assert.equal(result.ok, false);
+    assert.match(result.error!, /pnpm install --frozen-lockfile failed with exit code 1/);
+    assert.match(result.verifyResults[0].summary, /ERR_PNPM_OUTDATED_LOCKFILE/);
+    assert.equal(result.verifyResults.length, 1);
+    assert.ok(!calls.some((c) => c.startsWith('pnpm run') || c.startsWith('thread') || c.startsWith('ledger')));
   });
 
   it('flags a plugin reload only when both manifest files exist, and uses npm without a pnpm lock', async () => {

@@ -42,7 +42,12 @@ import {
   startCliInstall,
 } from './workers/adapters.js';
 import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './workers/merge-pipeline.js';
-import { buildValidatorPrompt, selectWorkersForListing, WorkerRunner } from './workers/runner.js';
+import {
+  buildValidatorPrompt,
+  selectWorkersForListing,
+  shouldDeferFailureInSubmitHandoff,
+  WorkerRunner,
+} from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -846,23 +851,33 @@ server.registerTool(
     };
     const file = store.saveHandoff(handoffRecord);
     const meta = store.readWorkerMeta(args.workerId);
+    const deferFailure = shouldDeferFailureInSubmitHandoff(
+      meta,
+      args.successState,
+      runtime.runner.isWorkerProcessRunning(args.workerId),
+      store.getProfiles().delegationMode
+    );
     if (meta) {
       meta.handoffPath = file;
-      meta.status = args.successState === 'failure' ? 'failed' : 'completed';
-      meta.failureReason = null;
       meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
-      meta.finishedAt = new Date().toISOString();
+      if (!deferFailure) {
+        meta.status = args.successState === 'failure' ? 'failed' : 'completed';
+        meta.failureReason = null;
+        meta.finishedAt = new Date().toISOString();
+      }
       store.saveWorkerMeta(meta);
     }
-    if (args.returnToOrchestrator || args.successState !== 'success') {
+    if (!deferFailure && (args.returnToOrchestrator || args.successState !== 'success')) {
       if (store.readTask(args.taskId)) {
         store.updateTask(args.taskId, { status: 'in_review' });
       }
     }
-    return jsonResult(`Handoff recorded for ${args.workerId} (${args.successState}).`, {
-      handoff: handoffRecord,
-      path: file,
-    });
+    return jsonResult(
+      deferFailure
+        ? `Handoff recorded for ${args.workerId} (failure); worker stays running for automatic retry on exit.`
+        : `Handoff recorded for ${args.workerId} (${args.successState}).`,
+      { handoff: handoffRecord, path: file, deferredForAutoRetry: deferFailure }
+    );
   }
 );
 

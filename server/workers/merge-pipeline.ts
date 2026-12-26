@@ -67,6 +67,20 @@ function summarize(result: CommandResult): string {
   return lines.slice(-20).join('\n').slice(-1500) || `exit code ${result.exitCode}`;
 }
 
+export function detectLockfileInstallCommand(
+  changedFiles: string[],
+  opts: { hasPnpmLock: boolean; hasPackageLock: boolean }
+): { command: string; args: string[] } | null {
+  const changed = new Set(changedFiles.map((file) => file.trim()).filter(Boolean));
+  if (changed.has('pnpm-lock.yaml') && opts.hasPnpmLock) {
+    return { command: 'pnpm', args: ['install', '--frozen-lockfile'] };
+  }
+  if (changed.has('package-lock.json') && opts.hasPackageLock) {
+    return { command: 'npm', args: ['ci'] };
+  }
+  return null;
+}
+
 export async function runMergeAndVerifyPipeline(
   deps: MergePipelineDeps,
   input: {
@@ -126,6 +140,11 @@ export async function runMergeAndVerifyPipeline(
 
   const checkout = await run('git', ['checkout', 'main']);
   if (checkout.exitCode !== 0) return fail(`git checkout main failed: ${summarize(checkout)}`);
+  let preHead = '';
+  if (input.verify !== false) {
+    const preHeadRes = await run('git', ['rev-parse', 'HEAD']);
+    if (preHeadRes.exitCode === 0) preHead = preHeadRes.stdout.trim();
+  }
   const pullArgs = ['pull', '--ff-only', 'origin', 'main'];
   let pull = await run('git', pullArgs);
   if (pull.exitCode !== 0 && TRANSIENT_GIT_ERROR.test(`${pull.stderr}\n${pull.stdout}`)) {
@@ -141,6 +160,22 @@ export async function runMergeAndVerifyPipeline(
       scripts = JSON.parse(deps.readFile(inRoot('package.json')) ?? '').scripts ?? {};
     } catch (err) {
       return fail(`Could not read package.json: ${errorMessage(err)}`);
+    }
+    if (preHead && (!result.headCommit || !preHead.startsWith(result.headCommit))) {
+      const diffRes = await run('git', ['diff', '--name-only', preHead, 'HEAD']);
+      const installCmd =
+        diffRes.exitCode === 0
+          ? detectLockfileInstallCommand(diffRes.stdout.split(/\r?\n/), {
+              hasPnpmLock: deps.fileExists(inRoot('pnpm-lock.yaml')),
+              hasPackageLock: deps.fileExists(inRoot('package-lock.json')),
+            })
+          : null;
+      if (installCmd) {
+        const command = `${installCmd.command} ${installCmd.args.join(' ')}`;
+        const step = await run(installCmd.command, installCmd.args);
+        result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
+        if (step.exitCode !== 0) return fail(`${command} failed with exit code ${step.exitCode}.`);
+      }
     }
     const packageManager = deps.fileExists(inRoot('pnpm-lock.yaml')) ? 'pnpm' : 'npm';
     for (const script of VERIFY_SCRIPTS) {
