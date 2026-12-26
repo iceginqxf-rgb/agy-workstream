@@ -282,7 +282,6 @@ export function TasksTab({
     if (!showFilter) return null;
     return (
       <div
-        ref={filterWrapRef}
         className="ws-filter-popover"
         onClick={(e) => e.stopPropagation()}
       >
@@ -391,7 +390,10 @@ export function TasksTab({
 
         {filterView === 'agent' && (
           <>
-            <button className="ws-filter-subhead" onClick={() => setFilterView('root')}>
+            <button
+              className="ws-filter-subhead ws-filter-subhead-back"
+              onClick={() => setFilterView('root')}
+            >
               <span
                 className="ws-filter-icon"
                 style={{ transform: 'rotate(180deg)', display: 'inline-flex' }}
@@ -449,7 +451,10 @@ export function TasksTab({
 
         {filterView === 'ordering' && (
           <>
-            <button className="ws-filter-subhead" onClick={() => setFilterView('root')}>
+            <button
+              className="ws-filter-subhead ws-filter-subhead-back"
+              onClick={() => setFilterView('root')}
+            >
               <span
                 className="ws-filter-icon"
                 style={{ transform: 'rotate(180deg)', display: 'inline-flex' }}
@@ -666,13 +671,18 @@ export function TasksTab({
       onClick={() => setPickerTaskId(null)}
     >
       <div className="ws-toolbar">
-        <div style={{ position: 'relative' }}>
+        <div ref={filterWrapRef} style={{ position: 'relative' }}>
           <button
             className={`ws-filter-btn ${activeFilterCount > 0 ? 'active' : ''}`}
+            aria-expanded={showFilter}
             onClick={(e) => {
               e.stopPropagation();
-              setShowFilter((s) => !s);
-              setFilterView('root');
+              if (showFilter) {
+                closeFilter();
+              } else {
+                setFilterView('root');
+                setShowFilter(true);
+              }
             }}
           >
             <IconFilter />
