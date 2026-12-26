@@ -82,7 +82,9 @@ const DEFAULT_TABS: DynamicTab[] = [
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  const hydratedRef = useRef(false);
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -90,6 +92,12 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
   const [connecting, setConnecting] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+
+  const markHydrated = useCallback(() => {
+    hydratedRef.current = true;
+    setHydrated(true);
+  }, []);
 
   const wsArg = useCallback((): { workspaceRoot?: string } => {
     return boundWorkspaceRef.current ? { workspaceRoot: boundWorkspaceRef.current } : {};
@@ -111,9 +119,19 @@ export function App() {
       if (nextRoot) {
         boundWorkspaceRef.current = nextRoot;
       }
+      // A bound project's snapshot arriving with no root means this response
+      // belongs to a different/unbound project (e.g. an empty
+      // app_get_snapshot racing the real open_workstream result). Keep the
+      // bound project view instead of flashing the connect gate.
+      if (!nextRoot && prevRoot) {
+        hydratedRef.current = true;
+        setHydrated(true);
+        return;
+      }
+      markHydrated();
       setSnapshot(snap);
     },
-    [resetProjectScopedUi]
+    [resetProjectScopedUi, markHydrated]
   );
 
   const flashNotice = useCallback((msg: string) => {
@@ -159,8 +177,10 @@ export function App() {
       }
     } catch {
       // Ignore transient poll errors
+    } finally {
+      markHydrated();
     }
-  }, [applySnapshot, wsArg]);
+  }, [applySnapshot, wsArg, markHydrated]);
 
   useEffect(() => {
     const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
@@ -187,18 +207,26 @@ export function App() {
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-        void refreshSnapshot();
+        // Delay the first refresh so the open_workstream tool result
+        // (delivered via ontoolresult) can bind the workspace first; a
+        // premature app_get_snapshot could otherwise clobber it.
+        connectInitTimerRef.current = setTimeout(() => {
+          connectInitTimerRef.current = null;
+          if (!hydratedRef.current) void refreshSnapshot();
+        }, 150);
         timer = setInterval(() => void refreshSnapshot(), 3000);
       })
       .catch(() => {
-        // Standalone preview mode
+        // Standalone preview mode — never stall on the loading state.
+        markHydrated();
       });
 
     return () => {
       if (timer) clearInterval(timer);
       if (connectClearTimerRef.current) clearTimeout(connectClearTimerRef.current);
+      if (connectInitTimerRef.current) clearTimeout(connectInitTimerRef.current);
     };
-  }, [refreshSnapshot, applySnapshot]);
+  }, [refreshSnapshot, applySnapshot, markHydrated]);
 
   // Once the owning project's workspaceRoot arrives (via /workstream ->
   // open_workstream -> snapshot), clear the connecting spinner.
@@ -530,8 +558,7 @@ export function App() {
       });
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
-        boundWorkspaceRef.current = snap.state?.workspaceRoot || workspaceRoot;
-        setSnapshot(snap);
+        applySnapshot(snap);
       }
       flashNotice('Workstream initialized.');
     } catch {
@@ -602,6 +629,7 @@ export function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const showProjectGate =
+    hydrated &&
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
@@ -622,7 +650,9 @@ export function App() {
       {notice && <div className="ws-notice">{notice}</div>}
 
       <main className="ws-content">
-        {showProjectGate ? (
+        {!hydrated && activeTab.kind !== 'agent_session' ? (
+          <div className="ws-empty">Loading Workstream...</div>
+        ) : showProjectGate ? (
           <div className="ws-pane-pad">
             {!snapshot.state.workspaceRoot ? (
               <div className="ws-card">

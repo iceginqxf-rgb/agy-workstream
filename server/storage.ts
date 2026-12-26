@@ -288,7 +288,7 @@ export function isPluginInstallDir(dir: string, pluginRootCandidates: string[]):
   return false;
 }
 
-const ACTIVE_CONTEXT_MAX_AGE_MS = 15_000;
+const ACTIVE_CONTEXT_MAX_AGE_MS = 60_000;
 
 /**
  * Returns true when the active workspace context was written recently enough
