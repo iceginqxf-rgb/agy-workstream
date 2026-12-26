@@ -1,11 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type {
   AttentionItem,
   AskQuestionItem,
-  DiscoveredProjectItem,
   HandoffRecord,
   KnownProjectSummary,
   LedgerRecord,
@@ -307,126 +305,6 @@ export function isActiveContextFresh(
   const now = nowMs ?? Date.now();
   const maxAge = maxAgeMs ?? ACTIVE_CONTEXT_MAX_AGE_MS;
   return now - ts <= maxAge;
-}
-
-// === Local Project Discovery ===
-
-const DISCOVERY_SKIP_DIRS = new Set(['node_modules', '.git', '.workstream']);
-const DISCOVERY_MAX_RESULTS = 50;
-
-function dirMtimeMs(dir: string): number {
-  try {
-    return fs.statSync(dir).mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-
-function realPathOrResolve(p: string): string {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
-function isGitRepoOrWorkstream(dir: string): { git: boolean; workstream: boolean } {
-  const git = fs.existsSync(path.join(dir, '.git'));
-  const workstream = fs.existsSync(path.join(dir, '.workstream', 'state.json'));
-  return { git, workstream };
-}
-
-/**
- * Discover local projects by scanning known projects and sibling directories
- * of common dev roots. Returns initialized Workstream projects first, then
- * uninitialized local git repos.
- */
-export function discoverLocalProjects(
-  pluginDataDir: string,
-  extraSearchRoots?: string[]
-): DiscoveredProjectItem[] {
-  const known = listKnownProjects(pluginDataDir);
-  const seen = new Set<string>();
-  const items: DiscoveredProjectItem[] = [];
-
-  // 1. All known (initialized) projects.
-  for (const k of known) {
-    const key = realPathOrResolve(k.workspaceRoot);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    items.push({
-      workspaceRoot: k.workspaceRoot,
-      title: k.title,
-      initialized: true,
-      taskCount: k.taskCount,
-      runningWorkerCount: k.runningWorkerCount,
-      lastModifiedAt: k.lastOpenedAt || '',
-    });
-  }
-
-  // 2. Scan parent dirs of known projects + standard dev roots + extras.
-  const searchRoots = new Set<string>();
-  const addRoot = (p: string | undefined | null) => {
-    if (!p || typeof p !== 'string') return;
-    const resolved = path.resolve(p);
-    try {
-      if (fs.statSync(resolved).isDirectory()) searchRoots.add(resolved);
-    } catch {
-      // Skip non-existent roots
-    }
-  };
-
-  for (const k of known) addRoot(path.dirname(k.workspaceRoot));
-  const home = os.homedir();
-  for (const name of ['dev', 'Developer', 'Projects', 'workspace', 'code']) {
-    addRoot(path.join(home, name));
-  }
-  for (const extra of extraSearchRoots || []) addRoot(extra);
-
-  const discovered: Array<{ dir: string; mtime: number }> = [];
-
-  for (const root of searchRoots) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith('.') || DISCOVERY_SKIP_DIRS.has(entry.name)) continue;
-      const dir = path.join(root, entry.name);
-      const { git, workstream } = isGitRepoOrWorkstream(dir);
-      if (!git && !workstream) continue;
-      const key = realPathOrResolve(dir);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      discovered.push({ dir, mtime: dirMtimeMs(dir) });
-    }
-  }
-
-  // Sort uninitialized by mtime desc, cap at 50 total.
-  discovered.sort((a, b) => b.mtime - a.mtime);
-  for (const d of discovered) {
-    if (items.length >= DISCOVERY_MAX_RESULTS) break;
-    const { workstream } = isGitRepoOrWorkstream(d.dir);
-    items.push({
-      workspaceRoot: d.dir,
-      title: path.basename(d.dir) || 'Project',
-      initialized: workstream,
-      taskCount: workstream ? countTaskDirs(d.dir) : 0,
-      runningWorkerCount: workstream ? countRunningWorkers(d.dir) : 0,
-      lastModifiedAt: new Date(d.mtime).toISOString(),
-    });
-  }
-
-  // Final sort: initialized first by lastModifiedAt desc, then uninitialized by mtime desc.
-  items.sort((a, b) => {
-    if (a.initialized !== b.initialized) return a.initialized ? -1 : 1;
-    return (b.lastModifiedAt || '').localeCompare(a.lastModifiedAt || '');
-  });
-
-  return items.slice(0, DISCOVERY_MAX_RESULTS);
 }
 
 export function recordConversationWorkspace(

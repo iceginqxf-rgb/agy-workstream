@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
-  discoverLocalProjects,
   isActiveContextFresh,
   isPluginInstallDir,
   listKnownProjects,
@@ -263,62 +262,6 @@ describe('Workspace Resolution Helpers', () => {
 
     // Custom maxAge
     assert.equal(isActiveContextFresh({ workspaceRoot: '/tmp', updatedAt: stale }, now, 30_000), true);
-  });
-});
-
-describe('discoverLocalProjects', () => {
-  it('discovers sibling .git repos, marks .workstream initialized, skips hidden/node_modules, sorts initialized first', () => {
-    const tmp = makeTempDir('ws-discover-');
-    const parent = path.join(tmp, 'dev');
-    const dataDir = path.join(tmp, 'plugin-data');
-    fs.mkdirSync(parent, { recursive: true });
-
-    // Initialized workstream project
-    const initProj = path.join(parent, 'initialized-proj');
-    fs.mkdirSync(path.join(initProj, '.workstream'), { recursive: true });
-    fs.writeFileSync(path.join(initProj, '.workstream', 'state.json'), '{}', 'utf8');
-
-    // Plain git repo (uninitialized)
-    const gitProj = path.join(parent, 'git-repo');
-    fs.mkdirSync(path.join(gitProj, '.git'), { recursive: true });
-
-    // Hidden dir (should be skipped)
-    const hiddenProj = path.join(parent, '.hidden-repo');
-    fs.mkdirSync(path.join(hiddenProj, '.git'), { recursive: true });
-
-    // node_modules (should be skipped)
-    const nmProj = path.join(parent, 'node_modules', 'some-pkg');
-    fs.mkdirSync(path.join(nmProj, '.git'), { recursive: true });
-
-    // Non-repo dir (should be skipped)
-    const plainDir = path.join(parent, 'plain-dir');
-    fs.mkdirSync(plainDir, { recursive: true });
-
-    try {
-      const projects = discoverLocalProjects(dataDir, [parent]);
-      const roots = projects.map((p) => p.workspaceRoot);
-
-      assert.ok(roots.includes(initProj), 'should include initialized project');
-      assert.ok(roots.includes(gitProj), 'should include git repo');
-      assert.ok(!roots.includes(hiddenProj), 'should skip hidden dir');
-      assert.ok(!roots.includes(nmProj), 'should skip node_modules');
-      assert.ok(!roots.includes(plainDir), 'should skip non-repo dir');
-
-      const initItem = projects.find((p) => p.workspaceRoot === initProj)!;
-      assert.equal(initItem.initialized, true);
-      assert.equal(initItem.taskCount, 0);
-
-      const gitItem = projects.find((p) => p.workspaceRoot === gitProj)!;
-      assert.equal(gitItem.initialized, false);
-      assert.equal(gitItem.taskCount, 0);
-
-      // Initialized projects should come before uninitialized
-      const initIdx = projects.findIndex((p) => p.workspaceRoot === initProj);
-      const gitIdx = projects.findIndex((p) => p.workspaceRoot === gitProj);
-      assert.ok(initIdx < gitIdx, 'initialized projects should sort first');
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
   });
 });
 

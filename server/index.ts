@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -24,7 +23,6 @@ import {
 import {
   defaultLedger,
   defaultRailConfig,
-  discoverLocalProjects,
   isActiveContextFresh,
   isPluginInstallDir,
   listKnownProjects,
@@ -1311,53 +1309,6 @@ server.registerTool(
     runtime.store.saveState({ active: true });
     const snap = buildSnapshot(runtime);
     return jsonResult(`Workstream initialized at ${resolved}.`, snap);
-  }
-);
-
-server.registerTool(
-  'app_switch_project',
-  {
-    title: 'Switch Workstream Project',
-    description:
-      'Switch the sidebar to a different known or arbitrary workspace. Returns an uninitialized snapshot without creating .workstream/ when the target is not initialized.',
-    inputSchema: {
-      workspaceRoot: z.string().min(1),
-    },
-    _meta: APP_ONLY_META,
-  },
-  async ({ workspaceRoot }) => {
-    let resolved = workspaceRoot;
-    if (resolved.startsWith('~')) {
-      resolved = path.join(os.homedir(), resolved.slice(1));
-    }
-    resolved = path.resolve(resolved);
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      throw new Error(`Workspace path does not exist or is not a directory: ${resolved}`);
-    }
-    const stateFile = path.join(resolved, '.workstream', 'state.json');
-    if (!fs.existsSync(stateFile)) {
-      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-      const snap = buildSnapshot(runtime);
-      return jsonResult(`Workspace "${snap.state.title}" is not initialized yet.`, snap);
-    }
-    const runtime = getOrCreateRuntime(resolved);
-    const snap = buildSnapshot(runtime);
-    return jsonResult(`Switched to "${snap.state.title}".`, snap);
-  }
-);
-
-server.registerTool(
-  'app_discover_projects',
-  {
-    title: 'Discover Local Projects',
-    description:
-      'Scan known Workstream projects and sibling directories of common dev roots for local git repositories and .workstream projects.',
-    inputSchema: {},
-    _meta: APP_ONLY_META,
-  },
-  async () => {
-    const projects = discoverLocalProjects(pluginDataDir());
-    return jsonResult(`Found ${projects.length} project(s).`, { projects });
   }
 );
 
