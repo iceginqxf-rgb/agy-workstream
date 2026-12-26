@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  DelegationMode,
+  DetectedCliInfo,
   ReasoningEffort,
   UiLanguagePreference,
   WorkerProfileSelection,
   WorkerProvider,
+  WorkerRole,
   WorkstreamSnapshot,
 } from '../types';
 import {
@@ -15,7 +18,7 @@ import {
   type MessageKey,
 } from '../i18n';
 import { SelectMenu } from './Controls';
-import { AgentBrandIcon, IconRefresh } from './Icons';
+import { AgentBrandIcon, IconChevronDown, IconRefresh } from './Icons';
 
 interface GitHubProjectOption {
   number: number;
@@ -29,8 +32,11 @@ interface SettingsTabProps {
   hostLocale: string;
   uiLanguage: UiLanguagePreference;
   onChangeLanguage: (next: UiLanguagePreference) => void;
+  delegationMode: DelegationMode;
+  onChangeDelegationMode: (mode: DelegationMode) => void;
   onSaveProfile: (patch: {
     defaultProfile?: WorkerProfileSelection;
+    roleOverrides?: Partial<Record<OverridableRole, WorkerProfileSelection | null>>;
     autoNotifyOrchestrator?: boolean;
   }) => void;
   onTriggerGitHubSync: (opts?: { silent?: boolean; ifStaleMs?: number }) => void;
@@ -42,12 +48,152 @@ interface SettingsTabProps {
 }
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+const EFFORT_OPTIONS = EFFORTS.map((lvl) => ({ value: lvl, label: lvl }));
+
+type OverridableRole = Exclude<WorkerRole, 'default'>;
+type RoleDrafts = Partial<Record<OverridableRole, WorkerProfileSelection>>;
+
+const ROLES: Array<{ role: OverridableRole; labelKey: MessageKey }> = [
+  { role: 'research', labelKey: 'settings.roles.research' },
+  { role: 'implementation', labelKey: 'settings.roles.implementation' },
+  { role: 'review', labelKey: 'settings.roles.review' },
+  { role: 'verification', labelKey: 'settings.roles.verification' },
+];
+
+const MODES: Array<{ mode: DelegationMode; labelKey: MessageKey; pointKeys: MessageKey[] }> = [
+  {
+    mode: 'default',
+    labelKey: 'settings.mode.default',
+    pointKeys: ['settings.mode.default.desc1', 'settings.mode.default.desc2', 'settings.mode.default.desc3'],
+  },
+  {
+    mode: 'balanced',
+    labelKey: 'settings.mode.balanced',
+    pointKeys: ['settings.mode.balanced.desc1', 'settings.mode.balanced.desc2', 'settings.mode.balanced.desc3'],
+  },
+  {
+    mode: 'extreme',
+    labelKey: 'settings.mode.extreme',
+    pointKeys: ['settings.mode.extreme.desc1', 'settings.mode.extreme.desc2', 'settings.mode.extreme.desc3'],
+  },
+];
+
+function firstModel(cli: DetectedCliInfo | undefined): string | undefined {
+  return cli?.modelOptions?.[0]?.id ?? cli?.suggestedModels[0];
+}
+
+function buildModelOptions(cli: DetectedCliInfo | undefined, model: string) {
+  const raw =
+    cli?.modelOptions && cli.modelOptions.length > 0
+      ? cli.modelOptions
+      : (cli?.suggestedModels || []).map((id) => ({ id, label: id }));
+  const mapped = raw.map((m) => ({
+    value: m.id,
+    label: m.label,
+    sublabel: m.label !== m.id ? m.id : undefined,
+  }));
+  if (model && !mapped.some((m) => m.value === model)) {
+    return [{ value: model, label: model }, ...mapped];
+  }
+  return mapped;
+}
+
+function ModeSelector({
+  value,
+  onChange,
+}: {
+  value: DelegationMode;
+  onChange: (mode: DelegationMode) => void;
+}) {
+  const { t } = useI18n();
+  const [pinned, setPinned] = useState<DelegationMode | null>(null);
+  const [preview, setPreview] = useState<DelegationMode | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const openMode = preview ?? pinned;
+  const openInfo = MODES.find((m) => m.mode === openMode);
+
+  const close = () => {
+    setPinned(null);
+    setPreview(null);
+  };
+
+  useEffect(() => {
+    if (!openMode) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMode]);
+
+  return (
+    <div className="ws-mode-wrap" ref={wrapRef}>
+      <div className="ws-mode-seg" role="group" aria-label={t('settings.mode.title')}>
+        {MODES.map(({ mode, labelKey }) => (
+          <div key={mode} className={`ws-mode-option${value === mode ? ' active' : ''}`}>
+            <button
+              type="button"
+              className="ws-mode-select"
+              aria-pressed={value === mode}
+              title={t(labelKey)}
+              onClick={() => {
+                close();
+                onChange(mode);
+              }}
+            >
+              {t(labelKey)}
+            </button>
+            <button
+              type="button"
+              className="ws-mode-help-btn"
+              aria-label={t('settings.mode.helpAria', { mode: t(labelKey) })}
+              aria-expanded={openMode === mode}
+              aria-describedby={openMode === mode ? 'ws-mode-popover' : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPreview(null);
+                setPinned(pinned === mode ? null : mode);
+              }}
+              onMouseEnter={() => setPreview(mode)}
+              onMouseLeave={() => setPreview(null)}
+              onFocus={(e) => {
+                if (e.currentTarget.matches(':focus-visible')) setPreview(mode);
+              }}
+              onBlur={() => setPreview(null)}
+            >
+              ?
+            </button>
+          </div>
+        ))}
+      </div>
+      {openInfo && (
+        <div className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
+          <div className="ws-mode-popover-title">{t(openInfo.labelKey)}</div>
+          <ul className="ws-mode-popover-list">
+            {openInfo.pointKeys.map((key) => (
+              <li key={key}>{t(key)}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SettingsTab({
   snapshot,
   hostLocale,
   uiLanguage,
   onChangeLanguage,
+  delegationMode,
+  onChangeDelegationMode,
   onSaveProfile,
   onTriggerGitHubSync,
   onRefreshClis,
@@ -63,6 +209,18 @@ export function SettingsTab({
     snapshot.profiles.defaultProfile.reasoningEffort
   );
   const cliScanRef = useRef(false);
+  const savedRoles = JSON.stringify(snapshot.profiles.roleOverrides ?? {});
+  const [roleDrafts, setRoleDrafts] = useState<RoleDrafts>(() => JSON.parse(savedRoles));
+  const [rolesOpen, setRolesOpen] = useState(false);
+  const configuredRoleCount = ROLES.filter(
+    ({ role }) => snapshot.profiles.roleOverrides?.[role]
+  ).length;
+
+  // Keyed on the serialized value so the 3s snapshot poll does not discard
+  // unsaved edits.
+  useEffect(() => {
+    setRoleDrafts(JSON.parse(savedRoles));
+  }, [savedRoles]);
 
   // Keep the worker form in sync when the server auto-selects a different
   // available profile (e.g. saved CLI missing -> pickBestAvailableProfile).
@@ -137,30 +295,54 @@ export function SettingsTab({
     [snapshot.detectedClis, t]
   );
 
-  const modelOptions = useMemo(() => {
-    const raw =
-      selectedCli?.modelOptions && selectedCli.modelOptions.length > 0
-        ? selectedCli.modelOptions
-        : (selectedCli?.suggestedModels || []).map((id) => ({ id, label: id }));
-    const mapped = raw.map((m) => ({
-      value: m.id,
-      label: m.label,
-      sublabel: m.label !== m.id ? m.id : undefined,
-    }));
-    if (model && !mapped.some((m) => m.value === model)) {
-      return [{ value: model, label: model }, ...mapped];
-    }
-    return mapped;
-  }, [selectedCli, model]);
+  const modelOptions = useMemo(
+    () => buildModelOptions(selectedCli, model),
+    [selectedCli, model]
+  );
 
   const handleProviderChange = (next: WorkerProvider) => {
     setProvider(next);
-    const info = snapshot.detectedClis.find((c) => c.provider === next);
-    if (info?.modelOptions && info.modelOptions.length > 0) {
-      setModel(info.modelOptions[0].id);
-    } else if (info && info.suggestedModels.length > 0) {
-      setModel(info.suggestedModels[0]);
+    const nextModel = firstModel(snapshot.detectedClis.find((c) => c.provider === next));
+    if (nextModel) setModel(nextModel);
+  };
+
+  const setRoleDraft = (role: OverridableRole, selection: WorkerProfileSelection | null) => {
+    setRoleDrafts((prev) => {
+      const next = { ...prev };
+      if (selection) next[role] = selection;
+      else delete next[role];
+      return next;
+    });
+  };
+
+  const handleRoleProviderChange = (role: OverridableRole, next: string) => {
+    if (next === 'inherit') {
+      setRoleDraft(role, null);
+      return;
     }
+    if (roleDrafts[role]?.provider === next) return;
+    const info = snapshot.detectedClis.find((c) => c.provider === next);
+    setRoleDraft(role, {
+      provider: next as WorkerProvider,
+      model: firstModel(info) ?? 'inherit',
+      reasoningEffort: roleDrafts[role]?.reasoningEffort ?? effort,
+    });
+  };
+
+  const handleSave = () => {
+    const roleOverrides: Partial<Record<OverridableRole, WorkerProfileSelection | null>> = {};
+    for (const { role } of ROLES) {
+      const draft = roleDrafts[role];
+      roleOverrides[role] = draft ? { ...draft, model: draft.model.trim() || 'inherit' } : null;
+    }
+    onSaveProfile({
+      defaultProfile: {
+        provider,
+        model: model.trim() || 'inherit',
+        reasoningEffort: effort,
+      },
+      roleOverrides,
+    });
   };
 
   // Fallback target when the selected CLI is missing: the best ready CLI in
@@ -241,6 +423,13 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
+          <span>{t('settings.mode.title')}</span>
+        </div>
+        <ModeSelector value={delegationMode} onChange={onChangeDelegationMode} />
+      </div>
+
+      <div className="ws-section">
+        <div className="ws-section-title">
           <span>{t('settings.defaultWorker')}</span>
         </div>
         <div className="ws-card">
@@ -298,25 +487,88 @@ export function SettingsTab({
               <SelectMenu
                 align="right"
                 value={effort}
-                options={EFFORTS.map((lvl) => ({ value: lvl, label: lvl }))}
+                options={EFFORT_OPTIONS}
                 onChange={(val) => setEffort(val as ReasoningEffort)}
               />
             </div>
           </div>
 
+          <button
+            type="button"
+            className="ws-roles-toggle"
+            aria-expanded={rolesOpen}
+            onClick={() => setRolesOpen((prev) => !prev)}
+          >
+            <span className="ws-roles-toggle-label">{t('settings.roles.title')}</span>
+            {configuredRoleCount > 0 && (
+              <span className="ws-badge">
+                {t('settings.roles.configured', { count: configuredRoleCount })}
+              </span>
+            )}
+            <span className="ws-roles-chevron">
+              <IconChevronDown />
+            </span>
+          </button>
+
+          {rolesOpen && (
+            <div className="ws-roles-body">
+              {ROLES.map(({ role, labelKey }) => {
+                const draft = roleDrafts[role];
+                return (
+                  <div key={role} className="ws-role-card">
+                    <div className="ws-role-head">
+                      <span className="ws-role-name">{t(labelKey)}</span>
+                      <SelectMenu
+                        compact
+                        align="right"
+                        menuWidth={200}
+                        value={draft?.provider ?? 'inherit'}
+                        options={[
+                          { value: 'inherit', label: t('settings.roles.inherit') },
+                          ...cliOptions,
+                        ]}
+                        onChange={(val) => handleRoleProviderChange(role, val)}
+                      />
+                    </div>
+                    {draft && (
+                      <div className="ws-role-detail">
+                        <SelectMenu
+                          compact
+                          searchable
+                          menuWidth={250}
+                          value={draft.model}
+                          options={buildModelOptions(
+                            snapshot.detectedClis.find((c) => c.provider === draft.provider),
+                            draft.model
+                          )}
+                          onChange={(val) => setRoleDraft(role, { ...draft, model: val })}
+                        />
+                        <SelectMenu
+                          compact
+                          align="right"
+                          menuWidth={120}
+                          value={draft.reasoningEffort}
+                          options={EFFORT_OPTIONS}
+                          onChange={(val) =>
+                            setRoleDraft(role, {
+                              ...draft,
+                              reasoningEffort: val as ReasoningEffort,
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
             <button
               className="ws-btn primary"
               disabled={saving}
-              onClick={() =>
-                onSaveProfile({
-                  defaultProfile: {
-                    provider,
-                    model: model.trim() || 'inherit',
-                    reasoningEffort: effort,
-                  },
-                })
-              }
+              onClick={handleSave}
             >
               {saving ? t('settings.saving') : t('settings.save')}
             </button>

@@ -63,3 +63,18 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - Keep your main chat reply concise (1–4 sentences) with links to tasks/reports; do not duplicate full sidebar feeds.
 7. **Ledger maintenance:**
    - Update `update_ledger` (`progressEstimate` 0–100, `current`, and milestone `historyEntry` when meaningful decisions/deliverables occur).
+
+## Orchestration Modes (`delegationMode`)
+
+The user picks a mode in sidebar Settings. For `balanced` and `extreme`, the `PreInvocation` hook injects a short reminder when the mode first applies or changes. `default` injects nothing, so after switching back, disregard any earlier mode reminder still in the conversation.
+
+| Mode | Research | Plan | Review |
+| --- | --- | --- | --- |
+| `default` | Orchestrator reads code directly | Detailed `plan.md` | Orchestrator checks the handoff |
+| `balanced` | Cross-module research and root-cause work goes to a `research` worker | Goals, constraints, acceptance criteria | Large or multi-file PRs go to an independent `review` worker |
+| `extreme` | All source reading goes to a `research` worker | 5–8 line validation contract | Every PR goes to a `review` worker; read only its PASS/REJECT summary |
+
+In every mode:
+- `spawn_worker` inlines the task's `plan.md` into the worker brief, so do not repeat the spec in `prompt`.
+- `list_workers` returns a compact result by default.
+- Prefer `finalize_task_review` to close out a reviewed deliverable in one call.
