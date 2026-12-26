@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type {
   HandoffRecord,
   ReasoningEffort,
@@ -326,6 +327,7 @@ function ReceiptBlock({
   role,
   handoff,
   scrollContainerRef,
+  dockHostRef,
   onOpenFile,
   onOpenExternal,
   onJumpToTask,
@@ -336,6 +338,7 @@ function ReceiptBlock({
   role?: WorkerRunMeta['role'];
   handoff: HandoffRecord | null;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  dockHostRef?: React.RefObject<HTMLDivElement | null>;
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
@@ -346,26 +349,59 @@ function ReceiptBlock({
     : '';
   const activeHandoff = isLast ? handoff : null;
   const [verifyOpen, setVerifyOpen] = useState(false);
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const [isStuck, setIsStuck] = useState(false);
+  const inlineHeadRef = useRef<HTMLDivElement | null>(null);
+  const [isDocked, setIsDocked] = useState(false);
+  const [scrollbarWidth, setScrollbarWidth] = useState(0);
 
-  // Pin the receipt header once its sentinel scrolls past the top of the
-  // session scrollport; unpins as soon as the sentinel re-enters view.
+  // Dock the last receipt header flush against the session title card while
+  // its inline position scrolls above the scrollport top. The inline head
+  // stays rendered at all times so document flow height never changes and no
+  // layout jitter or scroll jump occurs on dock/undock transitions.
   useEffect(() => {
-    if (!isLast) return;
-    const sentinel = sentinelRef.current;
-    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[entries.length - 1];
-        if (!entry) return;
-        const rootTop = entry.rootBounds?.top ?? 0;
-        setIsStuck(!entry.isIntersecting && entry.boundingClientRect.top <= rootTop);
-      },
-      { root: scrollContainerRef?.current ?? null, threshold: 0 },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
+    if (!isLast) {
+      setIsDocked(false);
+      setScrollbarWidth(0);
+      return;
+    }
+    const scrollEl = scrollContainerRef?.current;
+    const inlineHeadEl = inlineHeadRef.current;
+    if (!scrollEl || !inlineHeadEl) return;
+
+    let rafId = 0;
+    let pending = false;
+
+    const measure = () => {
+      pending = false;
+      const shouldDock =
+        inlineHeadEl.getBoundingClientRect().top < scrollEl.getBoundingClientRect().top;
+      setIsDocked((prev) => (prev === shouldDock ? prev : shouldDock));
+      const sbWidth = Math.max(0, scrollEl.offsetWidth - scrollEl.clientWidth);
+      setScrollbarWidth((prev) => (prev === sbWidth ? prev : sbWidth));
+    };
+
+    const schedule = () => {
+      if (pending) return;
+      pending = true;
+      rafId = requestAnimationFrame(measure);
+    };
+
+    scrollEl.addEventListener('scroll', schedule, { passive: true });
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(schedule);
+      observer.observe(scrollEl);
+      observer.observe(inlineHeadEl);
+    }
+
+    // Synchronous initial measurement so the dock state is correct on mount.
+    measure();
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      scrollEl.removeEventListener('scroll', schedule);
+      observer?.disconnect();
+    };
   }, [isLast, scrollContainerRef]);
 
   // Prefer human prose; when the receipt was pure machine JSON (historical
@@ -478,18 +514,36 @@ function ReceiptBlock({
     </>
   );
 
-  // The final round keeps its header + expanded verification panel pinned to
-  // the top of the session scrollport while scrolling through prose and file
-  // cards; earlier rounds stay in normal static flow.
+  // The final round keeps its header + expanded verification panel docked
+  // flush against the session title card while scrolling through prose and
+  // file cards; earlier rounds stay in normal static flow. The inline head
+  // is always rendered so the document flow height stays constant and the
+  // dock toggle never causes layout jitter or scroll jumps.
   if (isLast) {
+    const dockedNode =
+      isDocked && dockHostRef?.current
+        ? createPortal(
+            <div
+              className="ws-receipt-docked"
+              style={
+                scrollbarWidth > 0 ? { right: `${scrollbarWidth}px` } : undefined
+              }
+            >
+              {head}
+              {verifyBody}
+            </div>,
+            dockHostRef.current
+          )
+        : null;
+
     return (
       <div className="ws-receipt">
-        <div ref={sentinelRef} className="ws-sticky-sentinel" aria-hidden="true" />
-        <div className={`ws-receipt-sticky${isStuck ? ' stuck' : ''}`}>
+        <div ref={inlineHeadRef} className="ws-receipt-inline-head">
           {head}
-          {verifyBody}
         </div>
+        {!isDocked && verifyBody}
         {body}
+        {dockedNode}
       </div>
     );
   }
@@ -660,6 +714,7 @@ function RoundBubbles({
   worker,
   handoff,
   scrollContainerRef,
+  dockHostRef,
   onOpenFile,
   onOpenExternal,
   onJumpToTask,
@@ -670,6 +725,7 @@ function RoundBubbles({
   worker: WorkerRunMeta;
   handoff: HandoffRecord | null;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  dockHostRef?: React.RefObject<HTMLDivElement | null>;
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
@@ -696,6 +752,7 @@ function RoundBubbles({
           role={worker.role}
           handoff={handoff}
           scrollContainerRef={scrollContainerRef}
+          dockHostRef={dockHostRef}
           onOpenFile={onOpenFile}
           onOpenExternal={onOpenExternal}
           onJumpToTask={onJumpToTask}
@@ -740,6 +797,7 @@ export function AgentSessionTab({
   const [effort, setEffort] = useState<ReasoningEffort>(initialWorker?.reasoningEffort || 'high');
   const [sendError, setSendError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const dockHostRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
     const res = await loadTranscript(workerId);
@@ -863,40 +921,43 @@ export function AgentSessionTab({
         </div>
       )}
 
-      <div className="ws-session-scroll" ref={scrollRef}>
-        {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
-          <div className="ws-empty">{t('session.noEvents')}</div>
-        )}
+      <div className="ws-session-body">
+        <div ref={dockHostRef} className="ws-receipt-dock-host" />
+        <div className="ws-session-scroll" ref={scrollRef}>
+          {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
+            <div className="ws-empty">{t('session.noEvents')}</div>
+          )}
 
-        {hasRounds ? (
-          rounds.map((round, idx) => {
-            const isLast = idx === rounds.length - 1;
-            return (
-              <div key={round.index} className="ws-round">
-                {rounds.length >= 2 && (
-                  <div className="ws-round-divider">
-                    <span className="ws-round-divider-line" />
-                    <span className="ws-round-divider-label">{t('session.round', { index: round.index })}</span>
-                    <span className="ws-round-divider-line" />
-                  </div>
-                )}
-                <RoundBubbles
-                  round={round}
-                  isLast={isLast}
-                  isRunning={isRunning}
-                  worker={worker}
-                  handoff={handoff}
-                  scrollContainerRef={scrollRef}
-                  onOpenFile={onOpenFile}
-                  onOpenExternal={onOpenExternal}
-                  onJumpToTask={onJumpToTask}
-                />
-              </div>
-            );
-          })
-        ) : (
-          // Fallback: render legacy entries if no rounds were built
-          transcript?.entries.map((entry, idx) => {
+          {hasRounds ? (
+            rounds.map((round, idx) => {
+              const isLast = idx === rounds.length - 1;
+              return (
+                <div key={round.index} className="ws-round">
+                  {rounds.length >= 2 && (
+                    <div className="ws-round-divider">
+                      <span className="ws-round-divider-line" />
+                      <span className="ws-round-divider-label">{t('session.round', { index: round.index })}</span>
+                      <span className="ws-round-divider-line" />
+                    </div>
+                  )}
+                  <RoundBubbles
+                    round={round}
+                    isLast={isLast}
+                    isRunning={isRunning}
+                    worker={worker}
+                    handoff={handoff}
+                    scrollContainerRef={scrollRef}
+                    dockHostRef={dockHostRef}
+                    onOpenFile={onOpenFile}
+                    onOpenExternal={onOpenExternal}
+                    onJumpToTask={onJumpToTask}
+                  />
+                </div>
+              );
+            })
+          ) : (
+            // Fallback: render legacy entries if no rounds were built
+            transcript?.entries.map((entry, idx) => {
             if (entry.type === 'orchestrator_brief') {
               return (
                 <PromptRow
@@ -968,6 +1029,7 @@ export function AgentSessionTab({
             <ProducedFiles files={transcript.producedFiles} onOpenFile={onOpenFile} />
           </div>
         )}
+        </div>
       </div>
 
       {sendError && (
