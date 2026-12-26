@@ -203,7 +203,26 @@ export function buildWorkerBrief(params: {
   prompt: string;
   sharedDir: string;
   handoffOutputPath: string;
+  /**
+   * When true (codex --output-schema), the final response itself must be the
+   * raw Handoff JSON object. When false/omitted, the worker writes the JSON
+   * to `handoffOutputPath` and returns a concise human-readable Markdown
+   * summary instead of pasting the raw envelope.
+   */
+  finalResponseAsJson?: boolean;
 }): string {
+  const finalRule = params.finalResponseAsJson
+    ? `4. Return the exact JSON object described above as your final response (it must match --output-schema).`
+    : [
+        `4. Write that exact JSON object directly to: ${params.handoffOutputPath} (for machine/Orchestrator parsing).`,
+        '   For your final response, output a concise, human-readable Markdown delivery summary using bullet points:',
+        '   - 1-sentence outcome',
+        '   - key changes / commit / PR link',
+        '   - verification results',
+        '   - any caveats or deliverables',
+        '   Do NOT paste the raw Handoff JSON object in your final response.',
+      ].join('\n');
+
   return [
     `# Workstream Task Assignment (${params.taskId})`,
     `Worker ID: ${params.workerId}`,
@@ -227,7 +246,7 @@ export function buildWorkerBrief(params: {
     '       "salientSummary": "<1-4 concise sentences>"',
     '     }',
     '   }',
-    `4. Write that exact JSON object directly to: ${params.handoffOutputPath} AND return it as your final response.`,
+    finalRule,
   ].join('\n');
 }
 
@@ -242,7 +261,7 @@ const codexAdapter: WorkerCliAdapter = {
   detect() { return makeDetect(this); },
   buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
     const cmd = resolveBinary('codex') || 'codex';
-    const brief = buildWorkerBrief(params);
+    const brief = buildWorkerBrief({ ...params, finalResponseAsJson: true });
     return {
       command: cmd,
       cwd: params.worktreePath,

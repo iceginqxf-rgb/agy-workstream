@@ -19,8 +19,9 @@ import {
 } from '../server/github/github-sync.js';
 import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
-import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
+import { WORKER_ADAPTERS, buildWorkerBrief } from '../server/workers/adapters.js';
 import { parseWorkerTranscript } from '../server/workers/transcript.js';
+import { stripRawHandoffJson } from '../ui/utils/handoff-display.js';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1799,5 +1800,127 @@ describe('GitHub Project state migration', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('stripRawHandoffJson', () => {
+  const handoffJson = {
+    successState: 'success',
+    returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'Implemented the thing with enough detail to pass validation.',
+      whatWasLeftUndone: '',
+      verification: { commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'ok' }] },
+      discoveredIssues: [],
+      salientSummary: 'Done.',
+    },
+  };
+
+  it('returns empty string for a bare pretty-printed Handoff JSON object', () => {
+    const text = JSON.stringify(handoffJson, null, 2);
+    assert.equal(stripRawHandoffJson(text), '');
+  });
+
+  it('returns empty string for a single-line bare Handoff JSON object', () => {
+    const text = JSON.stringify(handoffJson);
+    assert.equal(stripRawHandoffJson(text), '');
+  });
+
+  it('returns empty string for a fenced ```json Handoff block', () => {
+    const text = '```json\n' + JSON.stringify(handoffJson, null, 2) + '\n```';
+    assert.equal(stripRawHandoffJson(text), '');
+  });
+
+  it('returns empty string for a fenced ``` (no lang) Handoff block', () => {
+    const text = '```\n' + JSON.stringify(handoffJson) + '\n```';
+    assert.equal(stripRawHandoffJson(text), '');
+  });
+
+  it('preserves human Markdown and strips a trailing raw Handoff JSON', () => {
+    const human =
+      'All done — implemented the feature and verified it.\n\n' +
+      '- Added `stripRawHandoffJson` helper\n' +
+      '- Updated receipts to prefer human prose\n';
+    const text = human + '\n' + JSON.stringify(handoffJson, null, 2);
+    const out = stripRawHandoffJson(text);
+    assert.ok(out.includes('All done'));
+    assert.ok(out.includes('stripRawHandoffJson'));
+    assert.ok(!out.includes('"successState"'));
+    assert.ok(!out.includes('"handoff"'));
+  });
+
+  it('preserves human Markdown and strips a trailing fenced Handoff JSON', () => {
+    const human = 'Summary paragraph.\n\n- bullet one\n- bullet two\n';
+    const text = human + '\n```json\n' + JSON.stringify(handoffJson) + '\n```\n';
+    const out = stripRawHandoffJson(text);
+    assert.ok(out.includes('Summary paragraph'));
+    assert.ok(out.includes('bullet one'));
+    assert.ok(!out.includes('successState'));
+  });
+
+  it('leaves ordinary JSON code blocks untouched', () => {
+    const text =
+      'Here is config:\n\n```json\n{ "name": "demo", "version": 1 }\n```\n\nDone.';
+    const out = stripRawHandoffJson(text);
+    assert.equal(out, text.trim());
+  });
+
+  it('leaves inline JSON mentions in prose untouched', () => {
+    const text = 'The payload {"successState":"success","handoff":{"x":1}} was logged.';
+    const out = stripRawHandoffJson(text);
+    assert.equal(out, text);
+  });
+
+  it('strips "Handoff written to ..." boilerplate lines', () => {
+    const text =
+      'Work complete.\nHandoff written to `/tmp/handoffs/wrk_1.json`.\nMore prose.';
+    const out = stripRawHandoffJson(text);
+    assert.ok(!out.includes('Handoff written to'));
+    assert.ok(out.includes('Work complete'));
+    assert.ok(out.includes('More prose'));
+  });
+
+  it('collapses 3+ newlines to 2 and trims', () => {
+    const text = 'a\n\n\n\nb';
+    assert.equal(stripRawHandoffJson(text), 'a\n\nb');
+  });
+
+  it('handles Handoff JSON with escaped quotes inside strings', () => {
+    const tricky = {
+      ...handoffJson,
+      handoff: {
+        ...handoffJson.handoff,
+        whatWasImplemented: 'Used \\"quotes\\" and \\n newlines inside.',
+      },
+    };
+    const text = JSON.stringify(tricky, null, 2);
+    assert.equal(stripRawHandoffJson(text), '');
+  });
+});
+
+describe('buildWorkerBrief finalResponseAsJson', () => {
+  const base = {
+    workerId: 'wrk_t',
+    taskId: 'TASK-1',
+    prompt: 'Do the thing.',
+    sharedDir: '/tmp/shared',
+    handoffOutputPath: '/tmp/handoffs/wrk_t.json',
+    handoffSchemaPath: '/tmp/schema.json',
+    lastMessagePath: '/tmp/last.txt',
+  };
+
+  it('default instructs writing JSON to handoffOutputPath and returning Markdown', () => {
+    const brief = buildWorkerBrief(base);
+    assert.ok(brief.includes('/tmp/handoffs/wrk_t.json'));
+    assert.ok(/human-readable Markdown/i.test(brief));
+    assert.ok(/Do NOT paste the raw Handoff JSON/i.test(brief));
+    assert.ok(!/--output-schema/.test(brief));
+  });
+
+  it('finalResponseAsJson: true instructs returning JSON matching --output-schema', () => {
+    const brief = buildWorkerBrief({ ...base, finalResponseAsJson: true });
+    assert.ok(/--output-schema/.test(brief));
+    assert.ok(/final response/i.test(brief));
+    assert.ok(/JSON object/i.test(brief));
   });
 });
