@@ -695,8 +695,9 @@ server.registerTool(
 server.registerTool(
   'send_worker_message',
   {
-    title: 'Resume or Message Worker',
-    description: 'Resume a finished/failed/interrupted worker session with follow-up instructions.',
+    title: 'Resume or Steer Worker',
+    description:
+      'Send a message to a worker. If the worker is currently running, this steers it mid-run: the active turn is gracefully interrupted and the same CLI session resumes with the updated direction. If the worker is finished, failed, or interrupted, this resumes its session with follow-up instructions.',
     inputSchema: {
       workerId: z.string().min(1),
       message: z.string().min(1),
@@ -1199,8 +1200,9 @@ server.registerTool(
 server.registerTool(
   'app_send_worker_message',
   {
-    title: 'Send Follow-up to Worker',
-    description: 'Resume a worker CLI session directly from the sidebar Agent Session tab.',
+    title: 'Send Follow-up or Steer Worker',
+    description:
+      'Send a message to a worker from the sidebar Agent Session tab. If the worker is running, it is steered mid-run (the active turn is interrupted and the same CLI session resumes with the new direction); otherwise its session is resumed with the follow-up.',
     inputSchema: {
       workerId: z.string().min(1),
       message: z.string().min(1),
