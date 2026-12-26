@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
 
@@ -23,17 +23,27 @@ function relativeTime(iso: string): string {
   return `${Math.floor(day / 7)}w`;
 }
 
-type IdleWindow = 'all' | '24h' | '7d';
+type IdleWindow = 'all' | '1h' | '4h' | '8h' | '1d' | '2d' | '7d';
+
+const HOUR_MS = 3_600_000;
 
 const IDLE_WINDOW_CUTOFFS: Record<Exclude<IdleWindow, 'all'>, number> = {
-  '24h': 86_400_000,
-  '7d': 7 * 86_400_000,
+  '1h': HOUR_MS,
+  '4h': 4 * HOUR_MS,
+  '8h': 8 * HOUR_MS,
+  '1d': 24 * HOUR_MS,
+  '2d': 48 * HOUR_MS,
+  '7d': 7 * 24 * HOUR_MS,
 };
 
 const IDLE_WINDOW_LABELS: Record<IdleWindow, string> = {
   all: 'All',
-  '24h': '24h',
-  '7d': '7d',
+  '1h': '1 hour',
+  '4h': '4 hours',
+  '8h': '8 hours',
+  '1d': '1 day',
+  '2d': '2 days',
+  '7d': '7 days',
 };
 
 export function AgentsTab({
@@ -49,6 +59,15 @@ export function AgentsTab({
   const [menuId, setMenuId] = useState<string | null>(null);
   const [idleWindow, setIdleWindow] = useState<IdleWindow>('all');
   const [idleMenuOpen, setIdleMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!idleMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIdleMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [idleMenuOpen]);
 
   const taskStatusMap = useMemo(
     () => new Map(snapshot.tasks.map((t) => [t.id, t.status])),
@@ -138,18 +157,24 @@ export function AgentsTab({
           });
     const archived = list.filter((w) => isEffectivelyArchived(w));
 
-    return [
+    const groups = [
       { key: 'waiting', label: 'Waiting on you', items: waiting, tone: 'active' as const },
       { key: 'running', label: 'Running', items: running, tone: 'active' as const },
       { key: 'idle', label: 'Idle', items: idle, tone: 'quiet' as const },
       { key: 'archived', label: 'Archived', items: archived, tone: 'quiet' as const },
-    ].filter((g) => g.items.length > 0);
+    ].filter(
+      (g) => g.items.length > 0 || (g.key === 'idle' && idleAll.length > 0)
+    );
+    return groups;
   }, [snapshot.workers, snapshot.tasks, query, waitingTaskSet, taskStatusMap, idleWindow]);
 
   return (
     <div
       style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
-      onClick={() => setMenuId(null)}
+      onClick={() => {
+        setMenuId(null);
+        setIdleMenuOpen(false);
+      }}
     >
       <div className="ws-toolbar">
         <div className="ws-search-box">
@@ -230,9 +255,8 @@ export function AgentsTab({
                           {(Object.keys(IDLE_WINDOW_LABELS) as IdleWindow[]).map((opt) => (
                             <button
                               key={opt}
-                              className="ws-popover-item"
+                              className="ws-popover-item ws-idle-filter-item"
                               role="menuitem"
-                              style={{ padding: '5px 8px' }}
                               onClick={() => {
                                 setIdleWindow(opt);
                                 setIdleMenuOpen(false);
@@ -240,8 +264,23 @@ export function AgentsTab({
                             >
                               <span className="ws-popover-title">
                                 {IDLE_WINDOW_LABELS[opt]}
-                                {opt === idleWindow ? ' ✓' : ''}
                               </span>
+                              {opt === idleWindow && (
+                                <svg
+                                  width={12}
+                                  height={12}
+                                  viewBox="0 0 16 16"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth={1.6}
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                  style={{ flexShrink: 0 }}
+                                >
+                                  <path d="M3.2 8.4l3 3L12.8 4.8" />
+                                </svg>
+                              )}
                             </button>
                           ))}
                         </div>
@@ -249,6 +288,10 @@ export function AgentsTab({
                     </div>
                   )}
                 </div>
+
+                {!isCollapsed && group.items.length === 0 && group.key === 'idle' && (
+                  <div className="ws-idle-empty">No idle agents in this time range</div>
+                )}
 
                 {!isCollapsed &&
                   group.items.map((w) => {
