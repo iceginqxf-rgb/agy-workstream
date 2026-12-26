@@ -332,6 +332,18 @@ export type TranscriptEntry =
       ts?: string;
     };
 
+export type TranscriptTimelineStep =
+  | { kind: 'note'; text: string; ts?: string; durationSec?: number }
+  | {
+      kind: 'explore';
+      summary: string;
+      reads: number;
+      searches: number;
+      actions: TranscriptAction[];
+      ts?: string;
+    }
+  | { kind: 'action'; action: TranscriptAction; ts?: string };
+
 export interface ProducedFileRef {
   name: string;
   relativePath: string;
@@ -346,6 +358,7 @@ export interface TranscriptRound {
     kind: 'orchestrator' | 'user';
     text: string;
     ts?: string;
+    isSteer?: boolean;
   };
   execution: {
     summary: string;
@@ -358,6 +371,7 @@ export interface TranscriptRound {
     actions: TranscriptAction[];
     intermediateNotes: string[];
     durationMs?: number;
+    timeline?: TranscriptTimelineStep[];
   };
   receipt: {
     finalText: string | null;

@@ -1113,6 +1113,216 @@ describe('Worker transcript parser', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('builds a chronological timeline that interleaves notes, explore groups, and actions', () => {
+    const tmp = makeTempDir('ws-tr-timeline-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T09:00:00Z',
+          type: 'orchestrator_brief',
+          text: 'Build the feature',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T09:00:01Z',
+          raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Let me inspect the repo first.',
+          }),
+        }),
+        // Two consecutive reads + one search -> single explore step
+        JSON.stringify({
+          ts: '2026-12-25T09:00:05Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'r1',
+            toolName: 'read',
+            parameters: { file_path: path.join(tmp, 'a.ts') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T09:00:06Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'r2',
+            toolName: 'read_file',
+            parameters: { file_path: path.join(tmp, 'b.ts') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T09:00:07Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 's1',
+            toolName: 'grep',
+            parameters: { pattern: 'foo' },
+          }),
+        }),
+        // An edit breaks the explore run
+        JSON.stringify({
+          ts: '2026-12-25T09:00:20Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'e1',
+            toolName: 'edit',
+            parameters: { file_path: path.join(tmp, 'a.ts') },
+          }),
+        }),
+        // Another read after the edit -> separate explore step
+        JSON.stringify({
+          ts: '2026-12-25T09:00:25Z',
+          raw: JSON.stringify({
+            type: 'tool_call',
+            id: 'r3',
+            toolName: 'read',
+            parameters: { file_path: path.join(tmp, 'c.ts') },
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T09:00:30Z',
+          raw: JSON.stringify({
+            type: 'message',
+            role: 'assistant',
+            text: 'Almost there.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T09:00:35Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Done — feature shipped.',
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_tl', eventsFile, tmp, tmp);
+      assert.equal(tr.rounds.length, 1);
+      const timeline = tr.rounds[0].execution.timeline;
+      assert.ok(timeline, 'timeline should be present');
+      assert.equal(timeline!.length, 5);
+
+      // note (intermediate assistant message)
+      assert.equal(timeline![0].kind, 'note');
+      if (timeline![0].kind === 'note') {
+        assert.equal(timeline![0].text, 'Let me inspect the repo first.');
+        // 4s delta from prompt? No prior step ts — first note has no durationSec
+        assert.equal(timeline![0].durationSec, undefined);
+      }
+
+      // explore: 2 reads + 1 search coalesced
+      assert.equal(timeline![1].kind, 'explore');
+      if (timeline![1].kind === 'explore') {
+        assert.equal(timeline![1].reads, 2);
+        assert.equal(timeline![1].searches, 1);
+        assert.equal(timeline![1].actions.length, 3);
+        assert.equal(timeline![1].summary, 'Explored 2 files, 1 search');
+      }
+
+      // action: edit
+      assert.equal(timeline![2].kind, 'action');
+      if (timeline![2].kind === 'action') {
+        assert.equal(timeline![2].action.kind, 'edit');
+        assert.equal(timeline![2].action.id, 'e1');
+      }
+
+      // explore: single read (non-consecutive stays separate)
+      assert.equal(timeline![3].kind, 'explore');
+      if (timeline![3].kind === 'explore') {
+        assert.equal(timeline![3].reads, 1);
+        assert.equal(timeline![3].searches, 0);
+        assert.equal(timeline![3].actions.length, 1);
+        assert.equal(timeline![3].summary, 'Explored 1 file');
+      }
+
+      // note: second intermediate assistant message, durationSec computed
+      // from previous step ts (09:00:25 -> 09:00:30 = 5s)
+      assert.equal(timeline![4].kind, 'note');
+      if (timeline![4].kind === 'note') {
+        assert.equal(timeline![4].text, 'Almost there.');
+        assert.equal(timeline![4].durationSec, 5);
+      }
+
+      // The final receipt message must NOT appear as a note step
+      const noteTexts = timeline!.filter((s) => s.kind === 'note').map((s) =>
+        s.kind === 'note' ? s.text : ''
+      );
+      assert.ok(!noteTexts.includes('Done — feature shipped.'));
+
+      // Legacy fields still populated
+      assert.equal(tr.rounds[0].receipt.finalText, 'Done — feature shipped.');
+      assert.deepEqual(tr.rounds[0].execution.intermediateNotes, [
+        'Let me inspect the repo first.',
+        'Almost there.',
+      ]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('marks orchestrator_steer and user_steer rounds with prompt.isSteer', () => {
+    const tmp = makeTempDir('ws-tr-steer-');
+    try {
+      const eventsFile = path.join(tmp, 'events.jsonl');
+      const lines = [
+        JSON.stringify({
+          ts: '2026-12-25T10:00:00Z',
+          type: 'orchestrator_brief',
+          text: 'Initial task',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T10:00:01Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Round 1 receipt.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T10:00:10Z',
+          type: 'orchestrator_steer',
+          text: 'Orchestrator changed direction',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T10:00:11Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'Steered round receipt.',
+          }),
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T10:00:20Z',
+          type: 'user_steer',
+          text: 'User steered mid-run',
+        }),
+        JSON.stringify({
+          ts: '2026-12-25T10:00:21Z',
+          raw: JSON.stringify({
+            type: 'completion',
+            finalText: 'User steer receipt.',
+          }),
+        }),
+      ];
+      fs.writeFileSync(eventsFile, lines.join('\n') + '\n', 'utf8');
+
+      const tr = parseWorkerTranscript('wrk_steer', eventsFile, tmp, tmp);
+      assert.equal(tr.rounds.length, 3);
+
+      assert.equal(tr.rounds[0].prompt.kind, 'orchestrator');
+      assert.equal(tr.rounds[0].prompt.isSteer, undefined);
+
+      assert.equal(tr.rounds[1].prompt.kind, 'orchestrator');
+      assert.equal(tr.rounds[1].prompt.isSteer, true);
+      assert.equal(tr.rounds[1].prompt.text, 'Orchestrator changed direction');
+
+      assert.equal(tr.rounds[2].prompt.kind, 'user');
+      assert.equal(tr.rounds[2].prompt.isSteer, true);
+      assert.equal(tr.rounds[2].prompt.text, 'User steered mid-run');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('watch-worker script', () => {

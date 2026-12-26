@@ -6,6 +6,7 @@ import type {
   TranscriptActionKind,
   TranscriptEntry,
   TranscriptRound,
+  TranscriptTimelineStep,
   WorkerTranscript,
 } from '../types.js';
 
@@ -135,12 +136,20 @@ function recoverTruncatedUserMessage(raw: string): string | null {
   return out.trim() ? out : null;
 }
 
+interface TimelineEvent {
+  ts?: string;
+  action?: TranscriptAction;
+  // Index into RoundBuilder.assistantMessages; set only for note events.
+  noteIndex?: number;
+}
+
 interface RoundBuilder {
   index: number;
-  prompt: { kind: 'orchestrator' | 'user'; text: string; ts?: string };
+  prompt: { kind: 'orchestrator' | 'user'; text: string; ts?: string; isSteer?: boolean };
   actions: TranscriptAction[];
   intermediateNotes: string[];
   assistantMessages: string[]; // all assistant texts in order; last one is receipt.finalText
+  timelineEvents: TimelineEvent[];
   lastAssistantText: string;
   producedFilePaths: Set<string>; // absPath keys for dedupe
   durationMs?: number;
@@ -150,17 +159,116 @@ function createRound(
   index: number,
   kind: 'orchestrator' | 'user',
   text: string,
-  ts?: string
+  ts?: string,
+  isSteer?: boolean
 ): RoundBuilder {
   return {
     index,
-    prompt: { kind, text, ts },
+    prompt: { kind, text, ts, isSteer },
     actions: [],
     intermediateNotes: [],
     assistantMessages: [],
+    timelineEvents: [],
     lastAssistantText: '',
     producedFilePaths: new Set(),
   };
+}
+
+// Every assistant message is recorded both in assistantMessages (for the legacy
+// finalText/intermediateNotes split) and as a chronological note event in
+// timelineEvents. noteIndex lets finalizeRound drop the receipt note — the last
+// assistant message — without disturbing true event order.
+function recordAssistantMessage(rb: RoundBuilder, text: string, ts?: string) {
+  rb.assistantMessages.push(text);
+  rb.lastAssistantText = text;
+  rb.timelineEvents.push({ ts, noteIndex: rb.assistantMessages.length - 1 });
+}
+
+function recordTimelineAction(rb: RoundBuilder, action: TranscriptAction) {
+  rb.timelineEvents.push({ ts: action.ts, action });
+}
+
+function summarizeExploreStep(reads: number, searches: number): string {
+  const parts: string[] = [];
+  if (reads > 0) parts.push(`${reads} file${reads === 1 ? '' : 's'}`);
+  if (searches > 0) parts.push(`${searches} search${searches === 1 ? '' : 'es'}`);
+  if (parts.length === 0) return 'Explored';
+  if (parts.length === 1) return `Explored ${parts[0]}`;
+  return `Explored ${parts[0]}, ${parts[1]}`;
+}
+
+function buildTimeline(rb: RoundBuilder): TranscriptTimelineStep[] | undefined {
+  const receiptIndex = rb.assistantMessages.length > 0 ? rb.assistantMessages.length - 1 : -1;
+  const steps: TranscriptTimelineStep[] = [];
+  let exploreBuffer: TimelineEvent[] = [];
+  let lastTs: string | undefined;
+
+  const noteSeconds = (ts: string | undefined): number | undefined => {
+    if (!ts || !lastTs) return undefined;
+    const t0 = Date.parse(lastTs);
+    const t1 = Date.parse(ts);
+    if (Number.isNaN(t0) || Number.isNaN(t1)) return undefined;
+    const delta = Math.round((t1 - t0) / 1000);
+    return delta >= 1 && delta <= 120 ? delta : undefined;
+  };
+
+  const flushExplore = () => {
+    if (exploreBuffer.length === 0) return;
+    let reads = 0;
+    let searches = 0;
+    const actions: TranscriptAction[] = [];
+    for (const ev of exploreBuffer) {
+      const a = ev.action;
+      if (!a) continue;
+      actions.push(a);
+      if (a.kind === 'read') reads += 1;
+      else if (a.kind === 'search') searches += 1;
+      if (a.ts) lastTs = a.ts;
+    }
+    if (actions.length === 0) {
+      exploreBuffer = [];
+      return;
+    }
+    steps.push({
+      kind: 'explore',
+      summary: summarizeExploreStep(reads, searches),
+      reads,
+      searches,
+      actions,
+      ts: exploreBuffer[0]?.ts,
+    });
+    exploreBuffer = [];
+  };
+
+  for (const ev of rb.timelineEvents) {
+    const isExploreAction =
+      ev.action != null && (ev.action.kind === 'read' || ev.action.kind === 'search');
+    if (isExploreAction) {
+      exploreBuffer.push(ev);
+      continue;
+    }
+    flushExplore();
+
+    if (ev.noteIndex !== undefined) {
+      // Skip the receipt assistant message — it renders as editorial prose.
+      if (ev.noteIndex === receiptIndex) continue;
+      const text = rb.assistantMessages[ev.noteIndex];
+      if (!text) continue;
+      const durationSec = noteSeconds(ev.ts);
+      steps.push({ kind: 'note', text, ts: ev.ts, durationSec });
+      if (ev.ts) lastTs = ev.ts;
+      continue;
+    }
+
+    if (ev.action) {
+      steps.push({ kind: 'action', action: ev.action, ts: ev.ts ?? ev.action.ts });
+      const ts = ev.ts ?? ev.action.ts;
+      if (ts) lastTs = ts;
+    }
+  }
+  flushExplore();
+
+  return steps.length > 0 ? steps : undefined;
 }
 
 function finalizeRound(
@@ -211,6 +319,8 @@ function finalizeRound(
     if (ref) producedFiles.push(ref);
   }
 
+  const timeline = buildTimeline(rb);
+
   return {
     index: rb.index,
     prompt: rb.prompt,
@@ -220,6 +330,7 @@ function finalizeRound(
       actions: rb.actions,
       intermediateNotes,
       durationMs: rb.durationMs,
+      timeline,
     },
     receipt: {
       finalText,
@@ -266,12 +377,17 @@ export function parseWorkerTranscript(
     pendingActions = [];
   };
 
-  const startNewRound = (kind: 'orchestrator' | 'user', text: string, ts?: string) => {
+  const startNewRound = (
+    kind: 'orchestrator' | 'user',
+    text: string,
+    ts?: string,
+    isSteer?: boolean
+  ) => {
     if (roundState.current) {
       rounds.push(finalizeRound(roundState.current, fileMap));
     }
     roundIndex += 1;
-    roundState.current = createRound(roundIndex, kind, text, ts);
+    roundState.current = createRound(roundIndex, kind, text, ts, isSteer);
     lastPrompt = text;
   };
 
@@ -337,6 +453,14 @@ export function parseWorkerTranscript(
       continue;
     }
 
+    if (outer.type === 'user_steer' && typeof outer.text === 'string') {
+      flushActions();
+      lastAssistantText = '';
+      entries.push({ type: 'user_followup', text: outer.text, ts: outerTs });
+      startNewRound('user', outer.text, outerTs, true);
+      continue;
+    }
+
     if (
       (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_rework') &&
       typeof outer.text === 'string'
@@ -346,6 +470,15 @@ export function parseWorkerTranscript(
       seenBrief = true;
       entries.push({ type: 'orchestrator_brief', text: outer.text, ts: outerTs });
       startNewRound('orchestrator', outer.text, outerTs);
+      continue;
+    }
+
+    if (outer.type === 'orchestrator_steer' && typeof outer.text === 'string') {
+      flushActions();
+      lastAssistantText = '';
+      seenBrief = true;
+      entries.push({ type: 'orchestrator_brief', text: outer.text, ts: outerTs });
+      startNewRound('orchestrator', outer.text, outerTs, true);
       continue;
     }
 
@@ -418,8 +551,7 @@ export function parseWorkerTranscript(
         lastAssistantText = text;
         entries.push({ type: 'assistant_message', text, ts: evTs });
         if (roundState.current) {
-          roundState.current.assistantMessages.push(text);
-          roundState.current.lastAssistantText = text;
+          recordAssistantMessage(roundState.current, text, evTs);
         }
       }
       continue;
@@ -443,6 +575,9 @@ export function parseWorkerTranscript(
       const action: TranscriptAction = { id, kind, toolName, label, detail, ts: evTs };
       pendingActions.push(action);
       actionById.set(id, action);
+      if (roundState.current) {
+        recordTimelineAction(roundState.current, action);
+      }
 
       if (kind === 'create' || kind === 'edit') {
         const fp = extractFilePathFromParams(params);
@@ -482,8 +617,7 @@ export function parseWorkerTranscript(
         lastAssistantText = finalText;
         entries.push({ type: 'assistant_message', text: finalText, ts: evTs });
         if (roundState.current) {
-          roundState.current.assistantMessages.push(finalText);
-          roundState.current.lastAssistantText = finalText;
+          recordAssistantMessage(roundState.current, finalText, evTs);
         }
       }
       continue;
@@ -494,7 +628,7 @@ export function parseWorkerTranscript(
       ensureRound(evTs);
       const item = ev.item as Record<string, unknown>;
       if (typeof item.command === 'string') {
-        pendingActions.push({
+        const commandAction: TranscriptAction = {
           id: typeof item.id === 'string' ? item.id : `cx_${i}`,
           kind: 'command',
           toolName: 'Execute',
@@ -505,15 +639,18 @@ export function parseWorkerTranscript(
               ? item.aggregated_output.slice(0, 600)
               : undefined,
           ts: evTs,
-        });
+        };
+        pendingActions.push(commandAction);
+        if (roundState.current) {
+          recordTimelineAction(roundState.current, commandAction);
+        }
       } else if (typeof item.text === 'string' && item.text.trim()) {
         flushActions();
         const text = item.text.trim();
         lastAssistantText = text;
         entries.push({ type: 'assistant_message', text, ts: evTs });
         if (roundState.current) {
-          roundState.current.assistantMessages.push(text);
-          roundState.current.lastAssistantText = text;
+          recordAssistantMessage(roundState.current, text, evTs);
         }
       }
       continue;
@@ -531,8 +668,7 @@ export function parseWorkerTranscript(
         ts: evTs,
       });
       if (roundState.current && ev.is_error !== true) {
-        roundState.current.assistantMessages.push(text);
-        roundState.current.lastAssistantText = text;
+        recordAssistantMessage(roundState.current, text, evTs);
       }
       continue;
     }

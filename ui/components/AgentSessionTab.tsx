@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   HandoffRecord,
   ReasoningEffort,
+  TranscriptAction,
   TranscriptRound,
+  TranscriptTimelineStep,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
@@ -33,8 +35,7 @@ interface AgentSessionTabProps {
 }
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
-
-type SessionBubbleKind = 'brief' | 'rework' | 'followup' | 'work' | 'receipt' | 'error';
+const PRODUCED_FILES_COLLAPSE_AT = 4;
 
 function workerRoleIdentity(role?: WorkerRunMeta['role']): string {
   switch (role) {
@@ -73,95 +74,183 @@ function extractPromptSummary(text: string): string {
   return firstNonEmptyLine(text);
 }
 
-interface BubbleStripSpec {
-  kind: SessionBubbleKind;
-  icon: React.ReactNode;
-  actor: string;
-  event: React.ReactNode;
-  summary: React.ReactNode;
-  summaryTitle?: string;
-  expandable: boolean;
-  failed?: boolean;
-}
+/* ---------- Frameless disclosure row (prompt + work headers) ---------- */
 
-function SessionBubbleStrip({
-  spec,
-  expandedContent,
+function DisclosureRow({
+  icon,
+  label,
+  summary,
+  expandable,
+  expanded,
+  onToggle,
+  children,
 }: {
-  spec: BubbleStripSpec;
-  expandedContent: React.ReactNode;
+  icon: React.ReactNode;
+  label: React.ReactNode;
+  summary?: React.ReactNode;
+  expandable: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+  children?: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
-  const expandable = spec.expandable && expandedContent != null;
-
+  const hasBody = expandable && children != null;
   return (
-    <div className={`ws-bubble-strip ws-bubble-strip-${spec.kind}${spec.failed ? ' failed' : ''}`}>
+    <div className="ws-session-row">
       <button
-        className="ws-bubble-strip-head"
-        onClick={() => expandable && setOpen((s) => !s)}
-        disabled={!expandable}
-        aria-expanded={expandable ? open : undefined}
+        type="button"
+        className="ws-session-row-head"
+        onClick={() => hasBody && onToggle()}
+        disabled={!hasBody}
+        aria-expanded={hasBody ? expanded : undefined}
       >
-        <span className="ws-bubble-strip-icon" aria-hidden="true">
-          {spec.icon}
+        <span className="ws-session-row-icon" aria-hidden="true">
+          {icon}
         </span>
-        <span className="ws-bubble-strip-actor">{spec.actor}</span>
-        <span className="ws-bubble-strip-event">{spec.event}</span>
-        <span
-          className="ws-bubble-strip-summary"
-          title={typeof spec.summary === 'string' ? spec.summary : spec.summaryTitle}
-        >
-          {typeof spec.summary === 'string' ? (
-            <span className="ws-bubble-strip-pill-summary">{spec.summary}</span>
-          ) : (
-            spec.summary
-          )}
-        </span>
-        <span className={`ws-bubble-strip-chevron${expandable ? '' : ' static'}`}>
-          <IconChevron open={open && expandable} />
+        <span className="ws-session-row-label">{label}</span>
+        {summary != null && summary !== '' && (
+          <span className="ws-session-row-summary" title={typeof summary === 'string' ? summary : undefined}>
+            {summary}
+          </span>
+        )}
+        <span className={`ws-session-row-chevron${hasBody ? '' : ' static'}`}>
+          <IconChevron open={expanded && hasBody} />
         </span>
       </button>
-      {expandable && open && <div className="ws-bubble-strip-body">{expandedContent}</div>}
+      {hasBody && expanded && <div className="ws-session-row-body">{children}</div>}
     </div>
   );
 }
 
-function PromptStrip({
-  kind,
-  text,
+/* ---------- Prompt row ---------- */
+
+function PromptRow({
+  round,
 }: {
-  kind: 'brief' | 'rework' | 'followup';
-  text: string;
+  round: TranscriptRound;
 }) {
-  const summary = kind === 'brief' ? extractPromptSummary(text) : firstNonEmptyLine(text);
-  const spec: BubbleStripSpec =
-    kind === 'followup'
-      ? {
-          kind,
-          icon: <IconUser />,
-          actor: 'You',
-          event: 'Follow-up',
-          summary,
-          expandable: text.length > 0,
-        }
-      : {
-          kind,
-          icon: <AgentBrandIcon provider="antigravity" size={14} />,
-          actor: 'Orchestrator',
-          event: kind === 'brief' ? 'Task Brief' : 'Rework',
-          summary,
-          expandable: text.length > 0,
-        };
+  const [open, setOpen] = useState(false);
+  const text = round.prompt.text;
+  const isUser = round.prompt.kind === 'user';
+  const isSteer = round.prompt.isSteer === true;
+
+  let label: React.ReactNode;
+  let icon: React.ReactNode;
+  let summary: string;
+
+  if (isUser) {
+    icon = <IconUser />;
+    label = isSteer ? 'You · Steered' : 'You';
+    summary = firstNonEmptyLine(text);
+  } else {
+    icon = <AgentBrandIcon provider="antigravity" size={14} />;
+    if (isSteer) {
+      label = 'Updated direction from Orchestrator';
+    } else if (round.index === 1) {
+      label = 'Received from Orchestrator';
+    } else {
+      label = 'Follow-up from Orchestrator';
+    }
+    summary = extractPromptSummary(text);
+  }
+
+  const lineCount = text.split('\n').filter((ln) => ln.trim().length > 0).length;
+  const shortMessage = text.length <= 160 && lineCount <= 2;
+  // Short user messages render their text inline as the summary; orchestrator
+  // prompts always collapse behind the disclosure card.
+  const inlineText = isUser && shortMessage ? text.trim() : null;
+
+  const expandable = text.length > 0 && !(isUser && shortMessage);
 
   return (
-    <SessionBubbleStrip
-      spec={spec}
-      expandedContent={<div className="ws-bubble-strip-text">{text}</div>}
-    />
+    <DisclosureRow
+      icon={icon}
+      label={label}
+      summary={inlineText ?? summary}
+      expandable={expandable}
+      expanded={open}
+      onToggle={() => setOpen((s) => !s)}
+    >
+      <div className="ws-session-card ws-session-card-scroll">{text}</div>
+    </DisclosureRow>
   );
 }
 
-function WorkStrip({
+/* ---------- Work row + left-bordered timeline ---------- */
+
+function actionLine(a: TranscriptAction): string {
+  const verb =
+    a.kind === 'create'
+      ? 'Created'
+      : a.kind === 'edit'
+        ? 'Edited'
+        : a.kind === 'command'
+          ? 'Ran'
+          : a.kind === 'read'
+            ? 'Read'
+            : a.kind === 'search'
+              ? 'Searched'
+              : a.label;
+  return a.detail ? `${verb} ${a.detail}` : `${verb} ${a.label}`;
+}
+
+function TimelineStepView({ step }: { step: TranscriptTimelineStep }) {
+  if (step.kind === 'note') {
+    return (
+      <div className="ws-tl-item ws-tl-note">
+        {step.durationSec != null && (
+          <div className="ws-tl-meta">Thought for {step.durationSec}s</div>
+        )}
+        <div className="ws-tl-note-text">{step.text}</div>
+      </div>
+    );
+  }
+
+  if (step.kind === 'explore') {
+    return <ExploreStepView step={step} />;
+  }
+
+  const a = step.action;
+  return (
+    <div className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
+      <span className="ws-tl-action-verb">{actionLine(a)}</span>
+    </div>
+  );
+}
+
+function ExploreStepView({
+  step,
+}: {
+  step: Extract<TranscriptTimelineStep, { kind: 'explore' }>;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="ws-tl-item ws-tl-explore">
+      <button
+        type="button"
+        className="ws-tl-explore-head"
+        onClick={() => setOpen((s) => !s)}
+        aria-expanded={open}
+      >
+        <span>{step.summary}</span>
+        <IconChevron open={open} />
+      </button>
+      {open && (
+        <div className="ws-tl-explore-list">
+          {step.actions.map((a) => (
+            <div
+              key={a.id}
+              className={`ws-tl-action${a.isError ? ' error' : ''}`}
+            >
+              <span className="ws-tl-action-verb">{actionLine(a)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkRow({
   round,
   isLast,
   isRunning,
@@ -174,54 +263,55 @@ function WorkStrip({
   provider: WorkerRunMeta['provider'];
   role?: WorkerRunMeta['role'];
 }) {
+  const [open, setOpen] = useState(false);
   const { execution } = round;
   const running = isLast && isRunning;
-  const hasDetails = execution.actions.length > 0 || execution.intermediateNotes.length > 0;
+  const hasDetails =
+    execution.timeline != null && execution.timeline.length > 0
+      ? true
+      : execution.actions.length > 0 || execution.intermediateNotes.length > 0;
 
-  const spec: BubbleStripSpec = {
-    kind: 'work',
-    icon: <AgentBrandIcon provider={provider} running={running} size={14} />,
-    actor: workerRoleIdentity(role),
-    event: running ? 'Working' : 'Work',
-    summary: execution.summary,
-    expandable: hasDetails,
-  };
+  const summary =
+    running && execution.actions.length === 0
+      ? 'Working...'
+      : execution.summary;
+
+  const timeline = execution.timeline;
 
   return (
-    <SessionBubbleStrip
-      spec={spec}
-      expandedContent={
-        hasDetails ? (
-          <div className="ws-bubble-strip-details">
-            {execution.intermediateNotes.length > 0 && (
-              <div className="ws-bubble-strip-notes">
-                {execution.intermediateNotes.map((note, i) => (
-                  <div key={i} className="ws-bubble-strip-note">
-                    {note}
-                  </div>
-                ))}
-              </div>
-            )}
-            {execution.actions.length > 0 && (
-              <div className="ws-bubble-strip-actions">
-                {execution.actions.map((a) => (
-                  <div
-                    key={a.id}
-                    className="ws-action-item"
-                    style={a.isError ? { color: 'var(--danger)' } : undefined}
-                  >
-                    <strong>{a.label}</strong>
-                    {a.detail ? ` — ${a.detail}` : ''}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        ) : null
-      }
-    />
+    <DisclosureRow
+      icon={<AgentBrandIcon provider={provider} running={running} size={14} />}
+      label={workerRoleIdentity(role)}
+      summary={summary}
+      expandable={hasDetails}
+      expanded={open}
+      onToggle={() => setOpen((s) => !s)}
+    >
+      {timeline && timeline.length > 0 ? (
+        <div className="ws-timeline">
+          {timeline.map((step, i) => (
+            <TimelineStepView key={i} step={step} />
+          ))}
+        </div>
+      ) : (
+        <div className="ws-timeline">
+          {execution.intermediateNotes.map((note, i) => (
+            <div key={`n-${i}`} className="ws-tl-item ws-tl-note">
+              <div className="ws-tl-note-text">{note}</div>
+            </div>
+          ))}
+          {execution.actions.map((a) => (
+            <div key={a.id} className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
+              <span className="ws-tl-action-verb">{actionLine(a)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </DisclosureRow>
   );
 }
+
+/* ---------- Editorial receipt (default expanded) ---------- */
 
 function receiptStatusPill(handoff: HandoffRecord): { label: string; cls: string } {
   const checks = handoff.handoff.verification.commandsRun.length;
@@ -232,7 +322,7 @@ function receiptStatusPill(handoff: HandoffRecord): { label: string; cls: string
   return { label: `${label} · ${checks} check${checks === 1 ? '' : 's'}`, cls };
 }
 
-function ReceiptStrip({
+function ReceiptBlock({
   round,
   isLast,
   provider,
@@ -251,51 +341,71 @@ function ReceiptStrip({
 }) {
   const finalText = round.receipt.finalText ? cleanAssistantText(round.receipt.finalText) : '';
   const activeHandoff = isLast ? handoff : null;
+  const [verifyOpen, setVerifyOpen] = useState(false);
+
+  const prose =
+    finalText.length > 0
+      ? finalText
+      : activeHandoff
+        ? activeHandoff.handoff.salientSummary
+        : '';
+
+  const hasVerification =
+    activeHandoff != null &&
+    (activeHandoff.handoff.verification.commandsRun.length > 0 ||
+      activeHandoff.handoff.discoveredIssues.length > 0);
   const pill = activeHandoff ? receiptStatusPill(activeHandoff) : null;
 
-  const summaryBody = activeHandoff
-    ? activeHandoff.handoff.salientSummary
-    : finalText
-      ? firstNonEmptyLine(finalText)
-      : '';
-
-  const hasContent = finalText.length > 0 || activeHandoff != null;
-  if (!hasContent && summaryBody.length === 0) return null;
-
-  const summary = pill ? (
-    <>
-      <span className={`ws-badge ${pill.cls} ws-bubble-strip-pill`}>{pill.label}</span>
-      <span className="ws-bubble-strip-pill-summary">{summaryBody}</span>
-    </>
-  ) : (
-    summaryBody
-  );
-
-  const spec: BubbleStripSpec = {
-    kind: 'receipt',
-    icon: <AgentBrandIcon provider={provider} size={14} />,
-    actor: workerRoleIdentity(role),
-    event: 'Receipt',
-    summary,
-    summaryTitle: summaryBody,
-    expandable: finalText.length > 0 || activeHandoff != null,
-  };
+  if (prose.length === 0 && !activeHandoff) return null;
 
   return (
-    <SessionBubbleStrip
-      spec={spec}
-      expandedContent={
-        <div className="ws-bubble-strip-receipt">
-          {finalText && (
-            <MarkdownView
-              text={finalText}
-              onTaskClick={onJumpToTask}
-              onLinkClick={onOpenExternal}
-            />
-          )}
-          {activeHandoff && (
-            <div className="ws-receipt-verification">
-              <div className="ws-receipt-verification-title">Verification</div>
+    <div className="ws-receipt">
+      <div className="ws-receipt-head">
+        <span className="ws-receipt-brand">
+          <AgentBrandIcon provider={provider} size={14} />
+        </span>
+        <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
+        {pill && (
+          <button
+            type="button"
+            className={`ws-badge ${pill.cls} ws-receipt-pill`}
+            onClick={() => hasVerification && setVerifyOpen((s) => !s)}
+            aria-expanded={hasVerification ? verifyOpen : undefined}
+          >
+            {pill.label}
+          </button>
+        )}
+      </div>
+      {prose.length > 0 && (
+        <MarkdownView
+          text={prose}
+          onTaskClick={onJumpToTask}
+          onLinkClick={onOpenExternal}
+        />
+      )}
+      {activeHandoff && hasVerification && (
+        <div className="ws-receipt-verify">
+          <button
+            type="button"
+            className="ws-receipt-verify-toggle"
+            onClick={() => setVerifyOpen((s) => !s)}
+            aria-expanded={verifyOpen}
+          >
+            <span>
+              Verification ·{' '}
+              {activeHandoff.handoff.verification.commandsRun.length +
+                activeHandoff.handoff.discoveredIssues.length}{' '}
+              check
+              {activeHandoff.handoff.verification.commandsRun.length +
+                activeHandoff.handoff.discoveredIssues.length ===
+              1
+                ? ''
+                : 's'}
+            </span>
+            <IconChevron open={verifyOpen} />
+          </button>
+          {verifyOpen && (
+            <div className="ws-receipt-verify-body">
               {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
                 <div key={i} className="ws-receipt-command">
                   <code className="ws-receipt-command-text">{c.command}</code>
@@ -311,10 +421,11 @@ function ReceiptStrip({
               ))}
               {activeHandoff.handoff.discoveredIssues.length > 0 && (
                 <div className="ws-receipt-issues">
-                  <div className="ws-receipt-verification-title">Discovered issues</div>
                   {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
                     <div key={i} className="ws-receipt-issue">
-                      <span className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}>
+                      <span
+                        className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
+                      >
                         {issue.severity}
                       </span>
                       <span>{issue.description}</span>
@@ -328,12 +439,12 @@ function ReceiptStrip({
             </div>
           )}
         </div>
-      }
-    />
+      )}
+    </div>
   );
 }
 
-function ReceiptFallbackStrip({
+function ReceiptFallbackBlock({
   text,
   provider,
   role,
@@ -346,52 +457,44 @@ function ReceiptFallbackStrip({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
-  const spec: BubbleStripSpec = {
-    kind: 'receipt',
-    icon: <AgentBrandIcon provider={provider} size={14} />,
-    actor: workerRoleIdentity(role),
-    event: 'Receipt',
-    summary: firstNonEmptyLine(text),
-    expandable: text.length > 0,
-  };
-
   return (
-    <SessionBubbleStrip
-      spec={spec}
-      expandedContent={
-        <MarkdownView
-          text={text}
-          onTaskClick={onJumpToTask}
-          onLinkClick={onOpenExternal}
-        />
-      }
-    />
+    <div className="ws-receipt">
+      <div className="ws-receipt-head">
+        <span className="ws-receipt-brand">
+          <AgentBrandIcon provider={provider} size={14} />
+        </span>
+        <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
+      </div>
+      <MarkdownView
+        text={text}
+        onTaskClick={onJumpToTask}
+        onLinkClick={onOpenExternal}
+      />
+    </div>
   );
 }
 
-function ErrorStrip({
+function ErrorRow({
   text,
   kindLabel,
 }: {
   text: string;
   kindLabel: 'Failed' | 'Interrupted' | 'Error';
 }) {
+  const [open, setOpen] = useState(false);
   const summary = firstNonEmptyLine(text);
-  const spec: BubbleStripSpec = {
-    kind: 'error',
-    icon: <IconAlert />,
-    actor: 'System',
-    event: kindLabel,
-    summary,
-    expandable: text.length > 0,
-    failed: true,
-  };
-
+  const expandable = text.length > 0;
   return (
-    <SessionBubbleStrip
-      spec={spec}
-      expandedContent={<div className="ws-bubble-strip-text ws-bubble-strip-error-text">{text}</div>}
-    />
+    <DisclosureRow
+      icon={<IconAlert />}
+      label={kindLabel}
+      summary={summary}
+      expandable={expandable}
+      expanded={open}
+      onToggle={() => setOpen((s) => !s)}
+    >
+      <div className="ws-session-card ws-session-card-error">{text}</div>
+    </DisclosureRow>
   );
 }
 
@@ -435,6 +538,57 @@ function CliMissingCallout({
   );
 }
 
+function ProducedFiles({
+  files,
+  onOpenFile,
+}: {
+  files: NonNullable<TranscriptRound['receipt']['producedFiles']>;
+  onOpenFile: (absPath: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const visible = expanded ? files : files.slice(0, PRODUCED_FILES_COLLAPSE_AT);
+  const hiddenCount = files.length - PRODUCED_FILES_COLLAPSE_AT;
+  return (
+    <div className="ws-round-files">
+      {visible.map((file) => (
+        <div key={file.absPath} className="ws-file-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+            <span className="ws-file-badge">{file.ext.slice(0, 3)}</span>
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontWeight: 500,
+                  fontSize: 12,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {file.name}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                {file.kind === 'created' ? 'Created' : 'Edited'} · {file.relativePath}
+              </div>
+            </div>
+          </div>
+          <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(file.absPath)}>
+            Open
+          </button>
+        </div>
+      ))}
+      {files.length > PRODUCED_FILES_COLLAPSE_AT && (
+        <button
+          type="button"
+          className="ws-files-toggle"
+          onClick={() => setExpanded((s) => !s)}
+        >
+          {expanded ? 'Show less' : `Show ${hiddenCount} more`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function RoundBubbles({
   round,
   isLast,
@@ -454,13 +608,6 @@ function RoundBubbles({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
-  const promptKind: 'brief' | 'rework' | 'followup' =
-    round.prompt.kind === 'user'
-      ? 'followup'
-      : round.index === 1
-        ? 'brief'
-        : 'rework';
-
   const failed = worker.status === 'failed' || worker.status === 'interrupted';
   const hasReceiptContent =
     (round.receipt.finalText != null && cleanAssistantText(round.receipt.finalText).length > 0) ||
@@ -468,8 +615,8 @@ function RoundBubbles({
 
   return (
     <>
-      <PromptStrip kind={promptKind} text={round.prompt.text} />
-      <WorkStrip
+      <PromptRow round={round} />
+      <WorkRow
         round={round}
         isLast={isLast}
         isRunning={isRunning}
@@ -477,7 +624,7 @@ function RoundBubbles({
         role={worker.role}
       />
       {hasReceiptContent ? (
-        <ReceiptStrip
+        <ReceiptBlock
           round={round}
           isLast={isLast}
           provider={worker.provider}
@@ -487,32 +634,13 @@ function RoundBubbles({
           onJumpToTask={onJumpToTask}
         />
       ) : failed && isLast ? (
-        <ErrorStrip
+        <ErrorRow
           text={worker.failureReason || `Worker ${worker.status}`}
           kindLabel={worker.status === 'interrupted' ? 'Interrupted' : 'Failed'}
         />
       ) : null}
       {round.receipt.producedFiles.length > 0 && (
-        <div className="ws-round-files">
-          {round.receipt.producedFiles.map((file) => (
-            <div key={file.absPath} className="ws-file-card">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                <span className="ws-file-badge">{file.ext.slice(0, 3)}</span>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 500, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {file.name}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                    {file.kind === 'created' ? 'Created' : 'Edited'} · {file.relativePath}
-                  </div>
-                </div>
-              </div>
-              <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(file.absPath)}>
-                Open
-              </button>
-            </div>
-          ))}
-        </div>
+        <ProducedFiles files={round.receipt.producedFiles} onOpenFile={onOpenFile} />
       )}
     </>
   );
@@ -699,14 +827,34 @@ export function AgentSessionTab({
           // Fallback: render legacy entries if no rounds were built
           transcript?.entries.map((entry, idx) => {
             if (entry.type === 'orchestrator_brief') {
-              return <PromptStrip key={idx} kind="brief" text={entry.text} />;
+              return (
+                <PromptRow
+                  key={idx}
+                  round={{
+                    index: idx + 1,
+                    prompt: { kind: 'orchestrator', text: entry.text, ts: entry.ts },
+                    execution: { summary: '', counts: { created: 0, edited: 0, commands: 0, other: 0 }, actions: [], intermediateNotes: [] },
+                    receipt: { finalText: null, producedFiles: [] },
+                  }}
+                />
+              );
             }
             if (entry.type === 'user_followup') {
-              return <PromptStrip key={idx} kind="followup" text={entry.text} />;
+              return (
+                <PromptRow
+                  key={idx}
+                  round={{
+                    index: idx + 1,
+                    prompt: { kind: 'user', text: entry.text, ts: entry.ts },
+                    execution: { summary: '', counts: { created: 0, edited: 0, commands: 0, other: 0 }, actions: [], intermediateNotes: [] },
+                    receipt: { finalText: null, producedFiles: [] },
+                  }}
+                />
+              );
             }
             if (entry.type === 'action_group') {
               return (
-                <WorkStrip
+                <WorkRow
                   key={idx}
                   round={{
                     index: idx + 1,
@@ -730,7 +878,7 @@ export function AgentSessionTab({
               const cleaned = cleanAssistantText(entry.text);
               if (!cleaned) return null;
               return (
-                <ReceiptFallbackStrip
+                <ReceiptFallbackBlock
                   key={idx}
                   text={cleaned}
                   provider={worker.provider}
@@ -741,7 +889,7 @@ export function AgentSessionTab({
               );
             }
             return (
-              <ErrorStrip key={idx} text={entry.text} kindLabel="Error" />
+              <ErrorRow key={idx} text={entry.text} kindLabel="Error" />
             );
           })
         )}
@@ -749,24 +897,7 @@ export function AgentSessionTab({
         {/* Legacy fallback for producedFiles not attached to any round */}
         {transcript && transcript.producedFiles.length > 0 && rounds.length === 0 && (
           <div style={{ marginTop: 12 }}>
-            {transcript.producedFiles.map((file) => (
-              <div key={file.absPath} className="ws-file-card">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                  <span className="ws-file-badge">{file.ext.slice(0, 3)}</span>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 500, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {file.name}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                      {file.kind === 'created' ? 'Created' : 'Edited'} · {file.relativePath}
-                    </div>
-                  </div>
-                </div>
-                <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(file.absPath)}>
-                  Open
-                </button>
-              </div>
-            ))}
+            <ProducedFiles files={transcript.producedFiles} onOpenFile={onOpenFile} />
           </div>
         )}
       </div>
@@ -789,10 +920,9 @@ export function AgentSessionTab({
             }}
             placeholder={
               worker.status === 'running'
-                ? 'Worker is running... stop it to send follow-up'
+                ? 'Steer this agent...'
                 : 'Message this agent...'
             }
-            disabled={worker.status === 'running'}
           />
           <div className="ws-composer-foot">
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
@@ -821,9 +951,13 @@ export function AgentSessionTab({
             </div>
             <button
               className="ws-send-btn"
-              disabled={!draft.trim() || sending || worker.status === 'running'}
+              disabled={!draft.trim() || sending}
               onClick={() => void handleSend()}
-              title="Send follow-up message (resumes same CLI session)"
+              title={
+                worker.status === 'running'
+                  ? 'Steer running agent (interrupts current turn and resumes with new direction)'
+                  : 'Send follow-up message (resumes same CLI session)'
+              }
             >
               <IconSend />
             </button>
