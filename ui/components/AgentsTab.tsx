@@ -23,11 +23,13 @@ function relativeTime(iso: string): string {
   return `${Math.floor(day / 7)}w`;
 }
 
-type IdleWindow = 'all' | '1h' | '4h' | '8h' | '1d' | '2d' | '7d';
+export type TimeWindow = 'all' | '1h' | '4h' | '8h' | '1d' | '2d' | '7d';
+
+type FilterGroup = 'idle' | 'archived';
 
 const HOUR_MS = 3_600_000;
 
-const IDLE_WINDOW_CUTOFFS: Record<Exclude<IdleWindow, 'all'>, number> = {
+const TIME_WINDOW_CUTOFFS: Record<Exclude<TimeWindow, 'all'>, number> = {
   '1h': HOUR_MS,
   '4h': 4 * HOUR_MS,
   '8h': 8 * HOUR_MS,
@@ -36,7 +38,7 @@ const IDLE_WINDOW_CUTOFFS: Record<Exclude<IdleWindow, 'all'>, number> = {
   '7d': 7 * 24 * HOUR_MS,
 };
 
-const IDLE_WINDOW_LABELS: Record<IdleWindow, string> = {
+const TIME_WINDOW_LABELS: Record<TimeWindow, string> = {
   all: 'All',
   '1h': '1 hour',
   '4h': '4 hours',
@@ -45,6 +47,176 @@ const IDLE_WINDOW_LABELS: Record<IdleWindow, string> = {
   '2d': '2 days',
   '7d': '7 days',
 };
+
+const TIME_WINDOW_OPTIONS: TimeWindow[] = [
+  'all',
+  '1h',
+  '4h',
+  '8h',
+  '1d',
+  '2d',
+  '7d',
+];
+
+// Shared cutoff check for idle/archived time-window filters: a worker matches
+// when its last activity (updatedAt, falling back to createdAt) is within the
+// window. Unparseable timestamps never match a bounded window.
+export function matchesTimeWindow(w: WorkerRunMeta, window: TimeWindow): boolean {
+  if (window === 'all') return true;
+  const ts = new Date(w.updatedAt || w.createdAt).getTime();
+  return Number.isFinite(ts) && Date.now() - ts <= TIME_WINDOW_CUTOFFS[window];
+}
+
+// Pure bucketing shared by the component and tests: splits the filtered worker
+// list into waiting/running/idle/archived groups, applying the per-group
+// time-window cutoffs. Groups keep their slot whenever the pre-filter pool is
+// non-empty so the header (and its filter) stays reachable when a window
+// narrows items to zero.
+export function computeAgentGroups(
+  workers: WorkerRunMeta[],
+  taskStatusMap: Map<string, string>,
+  waitingTaskSet: Set<string>,
+  idleWindow: TimeWindow,
+  archivedWindow: TimeWindow
+) {
+  const isWaitingRaw = (w: WorkerRunMeta) =>
+    w.status === 'waiting' ||
+    waitingTaskSet.has(w.taskId) ||
+    ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified);
+
+  const isEffectivelyArchived = (w: WorkerRunMeta): boolean => {
+    if (w.archived === true) return true;
+    if (w.archived === false) return false;
+    const taskStatus = taskStatusMap.get(w.taskId);
+    return (
+      w.status !== 'running' &&
+      w.status !== 'pending' &&
+      !isWaitingRaw(w) &&
+      (taskStatus === 'done' || taskStatus === 'canceled')
+    );
+  };
+
+  const waiting = workers.filter((w) => !isEffectivelyArchived(w) && isWaitingRaw(w));
+  const running = workers.filter(
+    (w) =>
+      !isEffectivelyArchived(w) &&
+      !isWaitingRaw(w) &&
+      (w.status === 'running' || w.status === 'pending')
+  );
+  const idleAll = workers.filter(
+    (w) =>
+      !isEffectivelyArchived(w) &&
+      !isWaitingRaw(w) &&
+      w.status !== 'running' &&
+      w.status !== 'pending'
+  );
+  const idle = idleAll.filter((w) => matchesTimeWindow(w, idleWindow));
+  const archivedAll = workers.filter((w) => isEffectivelyArchived(w));
+  const archived = archivedAll.filter((w) => matchesTimeWindow(w, archivedWindow));
+
+  const groups = [
+    { key: 'waiting', label: 'Waiting on you', items: waiting, tone: 'active' as const },
+    { key: 'running', label: 'Running', items: running, tone: 'active' as const },
+    { key: 'idle', label: 'Idle', items: idle, tone: 'quiet' as const },
+    { key: 'archived', label: 'Archived', items: archived, tone: 'quiet' as const },
+  ].filter(
+    (g) =>
+      g.items.length > 0 ||
+      (g.key === 'idle' && idleAll.length > 0) ||
+      (g.key === 'archived' && archivedAll.length > 0)
+  );
+  return { groups, idleAllCount: idleAll.length, archivedAllCount: archivedAll.length };
+}
+
+interface TimeWindowFilterProps {
+  value: TimeWindow;
+  open: boolean;
+  onToggle: () => void;
+  onSelect: (next: TimeWindow) => void;
+}
+
+// Reusable Factory-style time-window filter for the Idle and Archived group
+// headers. Clicks inside stop propagating so they never collapse the group or
+// trigger the root outside-click closer.
+export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindowFilterProps) {
+  return (
+    <div className="ws-idle-filter">
+      <button
+        type="button"
+        className="ws-idle-filter-btn"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle();
+        }}
+        aria-haspopup="menu"
+        aria-expanded={open}
+      >
+        <svg
+          width={11}
+          height={11}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.45}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="8" cy="8" r="5.6" />
+          <path d="M8 4.6V8l2.4 1.6" />
+        </svg>
+        {TIME_WINDOW_LABELS[value]}
+        <svg
+          width={9}
+          height={9}
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3 4.5l3 3 3-3" />
+        </svg>
+      </button>
+      {open && (
+        <div
+          className="ws-popover ws-idle-filter-menu"
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {TIME_WINDOW_OPTIONS.map((opt) => (
+            <button
+              key={opt}
+              className="ws-popover-item ws-idle-filter-item"
+              role="menuitem"
+              onClick={() => onSelect(opt)}
+            >
+              <span className="ws-popover-title">{TIME_WINDOW_LABELS[opt]}</span>
+              {opt === value && (
+                <svg
+                  width={12}
+                  height={12}
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={1.6}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  style={{ flexShrink: 0 }}
+                >
+                  <path d="M3.2 8.4l3 3L12.8 4.8" />
+                </svg>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function AgentsTab({
   snapshot,
@@ -57,17 +229,18 @@ export function AgentsTab({
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
   const [menuId, setMenuId] = useState<string | null>(null);
-  const [idleWindow, setIdleWindow] = useState<IdleWindow>('all');
-  const [idleMenuOpen, setIdleMenuOpen] = useState(false);
+  const [idleWindow, setIdleWindow] = useState<TimeWindow>('all');
+  const [archivedWindow, setArchivedWindow] = useState<TimeWindow>('all');
+  const [openFilterGroup, setOpenFilterGroup] = useState<FilterGroup | null>(null);
 
   useEffect(() => {
-    if (!idleMenuOpen) return;
+    if (!openFilterGroup) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIdleMenuOpen(false);
+      if (e.key === 'Escape') setOpenFilterGroup(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [idleMenuOpen]);
+  }, [openFilterGroup]);
 
   const taskStatusMap = useMemo(
     () => new Map(snapshot.tasks.map((t) => [t.id, t.status])),
@@ -97,17 +270,37 @@ export function AgentsTab({
     return s;
   }, [snapshot.pendingQuestions]);
 
-  // Waiting condition used for legacy "folding": does not require an explicit
-  // !archived flag so legacy workers (archived === undefined) can be folded
-  // into the Archived group when their task is terminal.
+  const groupsMemo = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = snapshot.workers.filter((w) => {
+      if (!q) return true;
+      return (
+        w.title.toLowerCase().includes(q) ||
+        w.taskId.toLowerCase().includes(q) ||
+        w.provider.toLowerCase().includes(q) ||
+        w.model.toLowerCase().includes(q)
+      );
+    });
+    return computeAgentGroups(list, taskStatusMap, waitingTaskSet, idleWindow, archivedWindow);
+  }, [
+    snapshot.workers,
+    query,
+    waitingTaskSet,
+    taskStatusMap,
+    idleWindow,
+    archivedWindow,
+  ]);
+
+  const { groups, idleAllCount, archivedAllCount } = groupsMemo;
+
+  // Local predicate for the per-row Archive/Unarchive menu. Mirrors the
+  // bucketing rule in computeAgentGroups: explicit archived flags win,
+  // undefined falls back to terminal task status + non-running worker.
   const isWaitingRaw = (w: WorkerRunMeta) =>
     w.status === 'waiting' ||
     waitingTaskSet.has(w.taskId) ||
     ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified);
 
-  // Legacy workers (archived === undefined) are treated as archived when they
-  // are terminal-ish (not running/pending), not waiting, and their task is
-  // done or canceled. Explicit true/false always win.
   const isEffectivelyArchived = (w: WorkerRunMeta): boolean => {
     if (w.archived === true) return true;
     if (w.archived === false) return false;
@@ -120,60 +313,28 @@ export function AgentsTab({
     );
   };
 
-  const groups = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = snapshot.workers.filter((w) => {
-      if (!q) return true;
-      return (
-        w.title.toLowerCase().includes(q) ||
-        w.taskId.toLowerCase().includes(q) ||
-        w.provider.toLowerCase().includes(q) ||
-        w.model.toLowerCase().includes(q)
-      );
-    });
+  const handleFilterToggle = (groupKey: FilterGroup) =>
+    setOpenFilterGroup((cur) => (cur === groupKey ? null : groupKey));
 
-    const waiting = list.filter((w) => !isEffectivelyArchived(w) && isWaitingRaw(w));
-    const running = list.filter(
-      (w) =>
-        !isEffectivelyArchived(w) &&
-        !isWaitingRaw(w) &&
-        (w.status === 'running' || w.status === 'pending')
-    );
-    const idleAll = list.filter(
-      (w) =>
-        !isEffectivelyArchived(w) &&
-        !isWaitingRaw(w) &&
-        w.status !== 'running' &&
-        w.status !== 'pending'
-    );
-    const cutoff =
-      idleWindow === 'all' ? null : IDLE_WINDOW_CUTOFFS[idleWindow];
-    const idle =
-      cutoff === null
-        ? idleAll
-        : idleAll.filter((w) => {
-            const ts = new Date(w.updatedAt || w.createdAt).getTime();
-            return Number.isFinite(ts) && Date.now() - ts <= cutoff;
-          });
-    const archived = list.filter((w) => isEffectivelyArchived(w));
+  const handleFilterSelect = (groupKey: FilterGroup, next: TimeWindow) => {
+    if (groupKey === 'idle') setIdleWindow(next);
+    else setArchivedWindow(next);
+    // Uncollapse so freshly filtered results are immediately visible.
+    setCollapsed((p) => ({ ...p, [groupKey]: false }));
+    setOpenFilterGroup(null);
+  };
 
-    const groups = [
-      { key: 'waiting', label: 'Waiting on you', items: waiting, tone: 'active' as const },
-      { key: 'running', label: 'Running', items: running, tone: 'active' as const },
-      { key: 'idle', label: 'Idle', items: idle, tone: 'quiet' as const },
-      { key: 'archived', label: 'Archived', items: archived, tone: 'quiet' as const },
-    ].filter(
-      (g) => g.items.length > 0 || (g.key === 'idle' && idleAll.length > 0)
-    );
-    return groups;
-  }, [snapshot.workers, snapshot.tasks, query, waitingTaskSet, taskStatusMap, idleWindow]);
+  const EMPTY_BY_GROUP: Record<FilterGroup, string> = {
+    idle: 'No idle agents in this time range',
+    archived: 'No archived agents in this time range',
+  };
 
   return (
     <div
       style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
       onClick={() => {
         setMenuId(null);
-        setIdleMenuOpen(false);
+        setOpenFilterGroup(null);
       }}
     >
       <div className="ws-toolbar">
@@ -205,93 +366,23 @@ export function AgentsTab({
                     <span className="ws-hairline-count">{group.items.length}</span>
                     <span className="ws-hairline-rule" />
                   </button>
-                  {group.key === 'idle' && (
-                    <div className="ws-idle-filter">
-                      <button
-                        type="button"
-                        className="ws-idle-filter-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setIdleMenuOpen((o) => !o);
-                        }}
-                        aria-haspopup="menu"
-                        aria-expanded={idleMenuOpen}
-                      >
-                        <svg
-                          width={11}
-                          height={11}
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth={1.45}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <circle cx="8" cy="8" r="5.6" />
-                          <path d="M8 4.6V8l2.4 1.6" />
-                        </svg>
-                        {IDLE_WINDOW_LABELS[idleWindow]}
-                        <svg
-                          width={9}
-                          height={9}
-                          viewBox="0 0 12 12"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth={1.5}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M3 4.5l3 3 3-3" />
-                        </svg>
-                      </button>
-                      {idleMenuOpen && (
-                        <div
-                          className="ws-popover ws-idle-filter-menu"
-                          role="menu"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {(Object.keys(IDLE_WINDOW_LABELS) as IdleWindow[]).map((opt) => (
-                            <button
-                              key={opt}
-                              className="ws-popover-item ws-idle-filter-item"
-                              role="menuitem"
-                              onClick={() => {
-                                setIdleWindow(opt);
-                                setIdleMenuOpen(false);
-                              }}
-                            >
-                              <span className="ws-popover-title">
-                                {IDLE_WINDOW_LABELS[opt]}
-                              </span>
-                              {opt === idleWindow && (
-                                <svg
-                                  width={12}
-                                  height={12}
-                                  viewBox="0 0 16 16"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth={1.6}
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  aria-hidden="true"
-                                  style={{ flexShrink: 0 }}
-                                >
-                                  <path d="M3.2 8.4l3 3L12.8 4.8" />
-                                </svg>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                  {(group.key === 'idle' || group.key === 'archived') && (
+                    <TimeWindowFilter
+                      value={group.key === 'idle' ? idleWindow : archivedWindow}
+                      open={openFilterGroup === group.key}
+                      onToggle={() => handleFilterToggle(group.key as FilterGroup)}
+                      onSelect={(next) => handleFilterSelect(group.key as FilterGroup, next)}
+                    />
                   )}
                 </div>
 
-                {!isCollapsed && group.items.length === 0 && group.key === 'idle' && (
-                  <div className="ws-idle-empty">No idle agents in this time range</div>
-                )}
+                {!isCollapsed &&
+                  group.items.length === 0 &&
+                  (group.key === 'idle' || group.key === 'archived') &&
+                  ((group.key === 'idle' && idleAllCount > 0) ||
+                    (group.key === 'archived' && archivedAllCount > 0)) && (
+                    <div className="ws-idle-empty">{EMPTY_BY_GROUP[group.key as FilterGroup]}</div>
+                  )}
 
                 {!isCollapsed &&
                   group.items.map((w) => {
