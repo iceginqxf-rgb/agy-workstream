@@ -21,8 +21,8 @@ interface SettingsTabProps {
     defaultProfile?: WorkerProfileSelection;
     autoNotifyOrchestrator?: boolean;
   }) => void;
-  onTriggerGitHubSync: () => void;
-  onRefreshClis: () => void;
+  onTriggerGitHubSync: (opts?: { silent?: boolean; ifStaleMs?: number }) => void;
+  onRefreshClis: (opts?: { silent?: boolean }) => void;
   onInstallCli: (provider: WorkerProvider) => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
@@ -52,7 +52,6 @@ export function SettingsTab({
   const [effort, setEffort] = useState<ReasoningEffort>(
     snapshot.profiles.defaultProfile.reasoningEffort
   );
-  const [scanning, setScanning] = useState(false);
   const cliScanRef = useRef(false);
 
   // Keep the worker form in sync when the server auto-selects a different
@@ -69,11 +68,16 @@ export function SettingsTab({
   ]);
 
   // Silently refresh CLI detection once when the Settings tab mounts so
-  // versions / install states are fresh without a manual click.
+  // versions / install states are fresh without a manual click. Also kick a
+  // throttled background GitHub sync when a project is already bound.
+  const ghEnabledRef = useRef(snapshot.state.githubProject.enabled);
   useEffect(() => {
     if (cliScanRef.current) return;
     cliScanRef.current = true;
-    onRefreshClis();
+    onRefreshClis({ silent: true });
+    if (ghEnabledRef.current) {
+      onTriggerGitHubSync({ silent: true, ifStaleMs: 60_000 });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [projects, setProjects] = useState<GitHubProjectOption[]>([]);
@@ -81,6 +85,7 @@ export function SettingsTab({
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [binding, setBinding] = useState(false);
   const [selectedProject, setSelectedProject] = useState<string>('');
+  const [syncRetrying, setSyncRetrying] = useState(false);
 
   const loadProjects = useCallback(async () => {
     setProjectsLoading(true);
@@ -144,11 +149,15 @@ export function SettingsTab({
     }
   };
 
-  const handleScan = () => {
-    setScanning(true);
-    onRefreshClis();
-    setTimeout(() => setScanning(false), 600);
-  };
+  // Fallback target when the selected CLI is missing: the best ready CLI in
+  // priority order (droid > codex > claude > pi > antigravity), mirroring the
+  // server-side pickBestAvailableProfile ordering.
+  const CLI_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
+  const missingCli = selectedCli && !selectedCli.available ? selectedCli : null;
+  const fallbackCli = missingCli
+    ? CLI_PRIORITY.map((p) => snapshot.detectedClis.find((c) => c.provider === p && c.available))
+        .find((c): c is NonNullable<typeof c> => Boolean(c)) ?? null
+    : null;
 
   const workspaceRoot = snapshot.state.workspaceRoot || '';
   const initialized = snapshot.state.initialized !== false && Boolean(workspaceRoot);
@@ -180,14 +189,6 @@ export function SettingsTab({
       <div className="ws-section">
         <div className="ws-section-title">
           <span>Default Worker</span>
-          <button
-            className="ws-icon-btn"
-            style={{ width: 22, height: 22 }}
-            onClick={handleScan}
-            title="Re-scan CLIs"
-          >
-            <IconRefresh spin={scanning} />
-          </button>
         </div>
         <div className="ws-card">
           <div className="ws-field">
@@ -198,6 +199,34 @@ export function SettingsTab({
               onChange={(val) => handleProviderChange(val as WorkerProvider)}
             />
           </div>
+
+          {missingCli && (
+            <div className="ws-inline-callout">
+              <span className="ws-inline-callout-text">
+                {missingCli.label} is not installed on this machine.
+              </span>
+              <span className="ws-inline-callout-actions">
+                {missingCli.installCommand && (
+                  <button
+                    type="button"
+                    className="ws-btn ws-btn-sm"
+                    onClick={() => onInstallCli(missingCli.provider)}
+                  >
+                    Install {missingCli.label}
+                  </button>
+                )}
+                {fallbackCli && (
+                  <button
+                    type="button"
+                    className="ws-btn ws-btn-sm"
+                    onClick={() => handleProviderChange(fallbackCli.provider)}
+                  >
+                    Switch to {fallbackCli.label}
+                  </button>
+                )}
+              </span>
+            </div>
+          )}
 
           <div className="ws-grid-2">
             <div className="ws-field">
@@ -245,14 +274,6 @@ export function SettingsTab({
       <div className="ws-section">
         <div className="ws-section-title">
           <span>Local CLIs</span>
-          <button
-            className="ws-icon-btn"
-            style={{ width: 22, height: 22 }}
-            onClick={handleScan}
-            title="Re-scan CLIs"
-          >
-            <IconRefresh spin={scanning} />
-          </button>
         </div>
         <div className="ws-card" style={{ padding: '4px 10px' }}>
           {snapshot.detectedClis.map((cli, idx) => {
@@ -338,15 +359,6 @@ export function SettingsTab({
       <div className="ws-section">
         <div className="ws-section-title">
           <span>GitHub Project</span>
-          <button
-            className="ws-icon-btn"
-            style={{ width: 22, height: 22 }}
-            onClick={() => void loadProjects()}
-            title="Refresh projects"
-            disabled={projectsLoading}
-          >
-            <IconRefresh spin={projectsLoading} />
-          </button>
         </div>
         <div className="ws-card">
           {snapshot.state.githubProject.enabled ? (
@@ -361,24 +373,72 @@ export function SettingsTab({
                 {snapshot.state.githubProject.owner}/{snapshot.state.githubProject.repo} #{snapshot.state.githubProject.projectNumber}
               </div>
               {snapshot.state.githubProject.lastError && (
-                <div className="ws-notice" style={{ margin: '8px 0 0', background: 'var(--danger-bg)', color: 'var(--danger)' }}>
-                  {snapshot.state.githubProject.lastError}
+                <div
+                  className="ws-inline-callout ws-inline-callout-warn"
+                  title={snapshot.state.githubProject.lastErrorDetail || snapshot.state.githubProject.lastError}
+                >
+                  <span className="ws-inline-callout-text">
+                    {snapshot.state.githubProject.lastError}
+                  </span>
+                  <span className="ws-inline-callout-actions">
+                    <button
+                      type="button"
+                      className="ws-btn ws-btn-sm"
+                      disabled={syncRetrying}
+                      onClick={async () => {
+                        setSyncRetrying(true);
+                        try {
+                          await onTriggerGitHubSync();
+                        } finally {
+                          setSyncRetrying(false);
+                        }
+                      }}
+                    >
+                      {syncRetrying ? 'Retrying...' : 'Retry'}
+                    </button>
+                  </span>
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontVariantNumeric: 'tabular-nums' }}>
-                  {snapshot.state.githubProject.lastSyncedAt
-                    ? `Synced ${formatLocalTime(snapshot.state.githubProject.lastSyncedAt)}`
-                    : 'Not synced'}
-                </span>
-                <button className="ws-btn primary" onClick={onTriggerGitHubSync}>
-                  Sync Now
-                </button>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginTop: 10,
+                  fontSize: 11,
+                  color: 'var(--text-tertiary)',
+                }}
+              >
+                {snapshot.state.githubProject.syncing ? (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <IconRefresh spin />
+                    Syncing...
+                  </span>
+                ) : snapshot.state.githubProject.lastSyncedAt ? (
+                  <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    Auto-sync · Synced {formatLocalTime(snapshot.state.githubProject.lastSyncedAt)}
+                  </span>
+                ) : (
+                  <span>Auto-sync enabled</span>
+                )}
               </div>
             </>
           ) : projects.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {projectsLoading ? 'Loading projects...' : 'No GitHub Projects v2 found for this repository.'}
+              {projectsLoading ? (
+                'Loading projects...'
+              ) : (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>No GitHub Projects v2 found for this repository.</span>
+                  <button
+                    type="button"
+                    className="ws-btn ws-btn-sm"
+                    onClick={() => void loadProjects()}
+                  >
+                    Check again
+                  </button>
+                </span>
+              )}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

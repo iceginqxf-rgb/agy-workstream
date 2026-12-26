@@ -56,7 +56,8 @@ const CLI_INSTALL_SPECS: Partial<
 };
 
 // Per-provider install state so repeated UI polls keep "Installing..." visible.
-const installStates = new Map<WorkerProvider, { state: 'installing' | 'installed' | 'error'; message?: string | null }>();
+// Exported for tests that verify live install-state overlay on cached scans.
+export const installStates = new Map<WorkerProvider, { state: 'installing' | 'installed' | 'error'; message?: string | null }>();
 const activeInstallChildren = new Map<WorkerProvider, ChildProcess>();
 
 // 60s TTL version cache keyed by absolute binary path.
@@ -577,10 +578,33 @@ export const WORKER_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
   antigravity: antigravityAdapter,
 };
 
+// Process-level cache of the last full CLI scan. The UI polls snapshots every
+// few seconds; without this, every poll would rescan the filesystem and spawn
+// `--version` subprocesses for each discovered binary.
+let cachedClis: DetectedCliInfo[] | null = null;
+
+function overlayInstallStates(clis: DetectedCliInfo[]): DetectedCliInfo[] {
+  // Re-apply live install state so progress updates surface immediately even
+  // when the scan itself is served from cache.
+  return clis.map((cli) => {
+    const state = installStates.get(cli.provider);
+    if (!state) return cli;
+    return { ...cli, installState: state.state, installMessage: state.message ?? null };
+  });
+}
+
 export function detectAllClis(opts?: { refreshCache?: boolean }): DetectedCliInfo[] {
-  const refresh = opts?.refreshCache === true;
-  if (refresh) invalidateVersionCache();
-  return Object.values(WORKER_ADAPTERS).map((a) => a.detect());
+  if (opts?.refreshCache === true || cachedClis === null) {
+    if (opts?.refreshCache === true) invalidateVersionCache();
+    cachedClis = Object.values(WORKER_ADAPTERS).map((a) => a.detect());
+    return overlayInstallStates(cachedClis);
+  }
+  return overlayInstallStates(cachedClis);
+}
+
+export function invalidateCliCache(): void {
+  cachedClis = null;
+  invalidateVersionCache();
 }
 
 // === One-click CLI Install (Orca/T3-style) ===
@@ -689,6 +713,7 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
   child.on('error', (err) => {
     clearTimeout(timeout);
     activeInstallChildren.delete(provider);
+    invalidateCliCache();
     const message = truncateMessage(`Installer failed to start: ${err.message}`);
     installStates.set(provider, { state: 'error', message });
   });
@@ -696,6 +721,7 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
   child.on('close', (code, signal) => {
     clearTimeout(timeout);
     activeInstallChildren.delete(provider);
+    invalidateCliCache();
     if (code === 0) {
       invalidateVersionCache();
       const refreshed = detectAllClis({ refreshCache: true }).find((c) => c.provider === provider);

@@ -12,7 +12,7 @@ import type {
   WorkerRole,
   WorkerRunMeta,
 } from '../types.js';
-import { buildWorkerBrief, detectAllClis, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
+import { buildWorkerBrief, detectAllClis, invalidateCliCache, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
 
 export interface SpawnWorkerOptions {
   taskId: string;
@@ -207,6 +207,7 @@ export class WorkerRunner {
 
     const detected = adapter.detect();
     if (!detected.available) {
+      invalidateCliCache();
       meta.status = 'failed';
       meta.failureReason = 'cli_not_found';
       meta.latestActivity = `CLI "${adapter.binary}" not found on this machine. Switch CLI in Settings or install it.`;
@@ -283,7 +284,12 @@ export class WorkerRunner {
     const adapter = WORKER_ADAPTERS[meta.provider];
     const detected = adapter.detect();
     if (!detected.available) {
-      throw new Error(`CLI "${adapter.binary}" is not available on this machine.`);
+      invalidateCliCache();
+      meta.failureReason = 'cli_not_found';
+      meta.latestActivity = `CLI "${adapter.binary}" is not installed on this machine. Install it or switch CLI in Settings.`;
+      this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
+      throw new Error(meta.latestActivity);
     }
 
     const paths = this.getStartPaths(workerId);

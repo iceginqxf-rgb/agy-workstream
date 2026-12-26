@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   detectAllClis,
+  installStates,
+  invalidateCliCache,
   parseCliVersionOutput,
   pickBestAvailableProfile,
   startCliInstall,
@@ -45,6 +47,53 @@ describe('detectAllClis', () => {
     assert.equal(byProvider.get('antigravity')?.installCommand, null);
     assert.equal(byProvider.get('antigravity')?.docsUrl, null);
     assert.equal(byProvider.get('antigravity')?.available, true);
+  });
+
+  it('returns cached scan results across repeated calls', () => {
+    const first = detectAllClis();
+    const second = detectAllClis();
+    assert.equal(first.length, second.length);
+    // Cached scan metadata is stable: same providers, same availability,
+    // same resolved paths — no rescan of the filesystem or --version calls.
+    for (let i = 0; i < first.length; i++) {
+      assert.equal(first[i].provider, second[i].provider);
+      assert.equal(first[i].available, second[i].available);
+      assert.equal(first[i].path, second[i].path);
+      assert.equal(first[i].version, second[i].version);
+    }
+  });
+
+  it('invalidateCliCache() forces a fresh scan', () => {
+    const before = detectAllClis();
+    invalidateCliCache();
+    const after = detectAllClis();
+    assert.equal(after.length, before.length);
+    // Fresh objects from a new scan (not the same array instance).
+    assert.notEqual(after, before);
+  });
+
+  it('detectAllClis({ refreshCache: true }) forces a fresh scan', () => {
+    const before = detectAllClis();
+    const after = detectAllClis({ refreshCache: true });
+    assert.equal(after.length, before.length);
+    assert.notEqual(after, before);
+  });
+
+  it('overlays live install state onto cached scan results', () => {
+    try {
+      // Prime the cache, then mark droid as installing.
+      detectAllClis();
+      installStates.set('droid', { state: 'installing', message: null });
+      const cached = detectAllClis();
+      const droid = cached.find((c) => c.provider === 'droid');
+      assert.equal(droid?.installState, 'installing');
+      // A second cached call still reflects the live install state.
+      const again = detectAllClis();
+      assert.equal(again.find((c) => c.provider === 'droid')?.installState, 'installing');
+    } finally {
+      installStates.delete('droid');
+      invalidateCliCache();
+    }
   });
 });
 
