@@ -2860,10 +2860,11 @@ html, body, #root {
   color: var(--text-primary);
 }
 .ws-mode-breakdown {
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.45;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 .ws-mode-summary {
   font-weight: 500;
@@ -2903,7 +2904,9 @@ html, body, #root {
   white-space: nowrap;
 }
 .ws-modal {
-  width: min(300px, calc(100vw - 24px));
+  width: min(420px, calc(100vw - 24px));
+  /* Overrides the narrower `dialog:modal` max-width from the browser stylesheet. */
+  max-width: min(420px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);
   overflow-y: auto;
   padding: 0;
