@@ -319,6 +319,8 @@ function ReceiptBlock({
   provider,
   role,
   handoff,
+  scrollContainerRef,
+  onOpenFile,
   onOpenExternal,
   onJumpToTask,
 }: {
@@ -327,6 +329,8 @@ function ReceiptBlock({
   provider: WorkerRunMeta['provider'];
   role?: WorkerRunMeta['role'];
   handoff: HandoffRecord | null;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
@@ -335,6 +339,27 @@ function ReceiptBlock({
     : '';
   const activeHandoff = isLast ? handoff : null;
   const [verifyOpen, setVerifyOpen] = useState(false);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [isStuck, setIsStuck] = useState(false);
+
+  // Pin the receipt header once its sentinel scrolls past the top of the
+  // session scrollport; unpins as soon as the sentinel re-enters view.
+  useEffect(() => {
+    if (!isLast) return;
+    const sentinel = sentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const rootTop = entry.rootBounds?.top ?? 0;
+        setIsStuck(!entry.isIntersecting && entry.boundingClientRect.top <= rootTop);
+      },
+      { root: scrollContainerRef?.current ?? null, threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [isLast, scrollContainerRef]);
 
   // Prefer human prose; when the receipt was pure machine JSON (historical
   // workers, codex --output-schema), synthesize a clean editorial receipt
@@ -358,31 +383,75 @@ function ReceiptBlock({
       ? activeHandoff.handoff.whatWasLeftUndone?.trim() || ''
       : '';
 
-  if (prose.length === 0 && !activeHandoff) return null;
+  if (prose.length === 0 && !activeHandoff && round.receipt.producedFiles.length === 0) {
+    return null;
+  }
 
-  return (
-    <div className="ws-receipt">
-      <div className="ws-receipt-head">
-        <span className="ws-receipt-brand">
-          <AgentBrandIcon provider={provider} size={14} />
-        </span>
-        <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
-        {pill && (
-          <button
-            type="button"
-            className={`ws-badge ${pill.cls} ws-receipt-pill`}
-            onClick={() => hasVerification && setVerifyOpen((s) => !s)}
-            aria-expanded={hasVerification ? verifyOpen : undefined}
-          >
-            {pill.label}
-            {hasVerification && (
-              <span className="ws-receipt-pill-chevron">
-                <IconChevron open={verifyOpen} />
+  const head = (
+    <div className="ws-receipt-head">
+      <span className="ws-receipt-brand">
+        <AgentBrandIcon provider={provider} size={14} />
+      </span>
+      <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
+      {pill && (
+        <button
+          type="button"
+          className={`ws-badge ${pill.cls} ws-receipt-pill`}
+          onClick={() => hasVerification && setVerifyOpen((s) => !s)}
+          aria-expanded={hasVerification ? verifyOpen : undefined}
+        >
+          {pill.label}
+          {hasVerification && (
+            <span className="ws-receipt-pill-chevron">
+              <IconChevron open={verifyOpen} />
+            </span>
+          )}
+        </button>
+      )}
+    </div>
+  );
+
+  const verifyBody = activeHandoff && hasVerification && verifyOpen ? (
+    <div className="ws-receipt-verify-body">
+      {commandCount > 0 && (
+        <div className="ws-receipt-commands">
+          {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
+            <div key={i} className="ws-receipt-command">
+              <code className="ws-receipt-command-text">{c.command}</code>
+              <span
+                className={`ws-receipt-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}
+              >
+                exit {c.exitCode}
               </span>
-            )}
-          </button>
-        )}
-      </div>
+              {c.observation && (
+                <div className="ws-receipt-observation">{c.observation}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {activeHandoff.handoff.discoveredIssues.length > 0 && (
+        <div className="ws-receipt-issues">
+          {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
+            <div key={i} className="ws-receipt-issue">
+              <span
+                className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
+              >
+                {issue.severity}
+              </span>
+              <span>{issue.description}</span>
+              {issue.suggestedFix && (
+                <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const body = (
+    <>
       {prose.length > 0 && (
         <MarkdownView
           text={prose}
@@ -396,44 +465,33 @@ function ReceiptBlock({
           <span className="ws-receipt-undone-text">{leftUndone}</span>
         </div>
       )}
-      {activeHandoff && hasVerification && verifyOpen && (
-        <div className="ws-receipt-verify-body">
-          {commandCount > 0 && (
-            <div className="ws-receipt-commands">
-              {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
-                <div key={i} className="ws-receipt-command">
-                  <code className="ws-receipt-command-text">{c.command}</code>
-                  <span
-                    className={`ws-receipt-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}
-                  >
-                    exit {c.exitCode}
-                  </span>
-                  {c.observation && (
-                    <div className="ws-receipt-observation">{c.observation}</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-          {activeHandoff.handoff.discoveredIssues.length > 0 && (
-            <div className="ws-receipt-issues">
-              {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
-                <div key={i} className="ws-receipt-issue">
-                  <span
-                    className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
-                  >
-                    {issue.severity}
-                  </span>
-                  <span>{issue.description}</span>
-                  {issue.suggestedFix && (
-                    <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+      {round.receipt.producedFiles.length > 0 && (
+        <ProducedFiles files={round.receipt.producedFiles} onOpenFile={onOpenFile} />
       )}
+    </>
+  );
+
+  // The final round keeps its header + expanded verification panel pinned to
+  // the top of the session scrollport while scrolling through prose and file
+  // cards; earlier rounds stay in normal static flow.
+  if (isLast) {
+    return (
+      <div className="ws-receipt">
+        <div ref={sentinelRef} className="ws-sticky-sentinel" aria-hidden="true" />
+        <div className={`ws-receipt-sticky${isStuck ? ' stuck' : ''}`}>
+          {head}
+          {verifyBody}
+        </div>
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <div className="ws-receipt">
+      {head}
+      {body}
+      {verifyBody}
     </div>
   );
 }
@@ -591,6 +649,7 @@ function RoundBubbles({
   isRunning,
   worker,
   handoff,
+  scrollContainerRef,
   onOpenFile,
   onOpenExternal,
   onJumpToTask,
@@ -600,6 +659,7 @@ function RoundBubbles({
   isRunning: boolean;
   worker: WorkerRunMeta;
   handoff: HandoffRecord | null;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
@@ -625,6 +685,8 @@ function RoundBubbles({
           provider={worker.provider}
           role={worker.role}
           handoff={handoff}
+          scrollContainerRef={scrollContainerRef}
+          onOpenFile={onOpenFile}
           onOpenExternal={onOpenExternal}
           onJumpToTask={onJumpToTask}
         />
@@ -634,7 +696,9 @@ function RoundBubbles({
           kindLabel={worker.status === 'interrupted' ? 'Interrupted' : 'Failed'}
         />
       ) : null}
-      {round.receipt.producedFiles.length > 0 && (
+      {/* Produced files render inside ReceiptBlock when a receipt exists so
+          the pinned header covers them; without a receipt they stay standalone. */}
+      {!(hasReceiptContent) && round.receipt.producedFiles.length > 0 && (
         <ProducedFiles files={round.receipt.producedFiles} onOpenFile={onOpenFile} />
       )}
     </>
@@ -811,6 +875,7 @@ export function AgentSessionTab({
                   isRunning={isRunning}
                   worker={worker}
                   handoff={handoff}
+                  scrollContainerRef={scrollRef}
                   onOpenFile={onOpenFile}
                   onOpenExternal={onOpenExternal}
                   onJumpToTask={onJumpToTask}
