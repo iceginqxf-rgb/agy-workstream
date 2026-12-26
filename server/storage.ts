@@ -4,11 +4,11 @@ import path from 'node:path';
 import type {
   AttentionItem,
   AskQuestionItem,
+  GitHubProjectConfig,
   HandoffRecord,
   KnownProjectSummary,
   LedgerRecord,
   PendingQuestionSet,
-  RailProjectConfig,
   SharedFileEntry,
   TaskLink,
   TaskPriority,
@@ -67,13 +67,44 @@ export function defaultWorkerProfiles(): WorkerProfilesConfig {
   };
 }
 
-export function defaultRailConfig(): RailProjectConfig {
+export function defaultGitHubProjectConfig(): GitHubProjectConfig {
   return {
     enabled: false,
     autoSyncOnTaskUpdate: true,
     lastSyncedAt: null,
     lastError: null,
+    lastErrorCode: null,
+    lastErrorDetail: null,
+    syncing: false,
   };
+}
+
+/** Legacy `state.rail` shape written before the GitHub Project decoupling. */
+interface LegacyRailState {
+  rail?: Partial<GitHubProjectConfig>;
+}
+
+/**
+ * Normalize a raw parsed state.json into a WorkstreamState, migrating the
+ * legacy `rail` binding to `githubProject` when present. Strips the legacy
+ * `rail` key so it is never written back.
+ */
+function normalizeState(raw: unknown): WorkstreamState {
+  const base = (raw && typeof raw === 'object' ? raw : {}) as Partial<WorkstreamState> & LegacyRailState;
+  const legacyRail = base.rail && typeof base.rail === 'object' ? base.rail : undefined;
+  const { rail: _rail, ...rest } = base as Record<string, unknown>;
+  const githubProject: GitHubProjectConfig = {
+    ...defaultGitHubProjectConfig(),
+    ...(base.githubProject && typeof base.githubProject === 'object'
+      ? (base.githubProject as Partial<GitHubProjectConfig>)
+      : {}),
+    // Legacy `rail` only fills in when `githubProject` does not already exist.
+    ...(!base.githubProject && legacyRail ? legacyRail : {}),
+  };
+  return {
+    ...rest,
+    githubProject,
+  } as WorkstreamState;
 }
 
 export function defaultLedger(): LedgerRecord {
@@ -492,14 +523,14 @@ export class WorkstreamStore {
 
   getState(): WorkstreamState {
     const existing = readJsonSafe<WorkstreamState | null>(this.statePath, null);
-    if (existing) return existing;
+    if (existing) return normalizeState(existing);
     return {
       active: false,
       title: path.basename(this.workspaceRoot) || 'Workstream',
       workspaceRoot: this.workspaceRoot,
       workstreamDir: this.workstreamDir,
       orchestratorConversationId: null,
-      rail: defaultRailConfig(),
+      githubProject: defaultGitHubProjectConfig(),
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
@@ -510,7 +541,9 @@ export class WorkstreamStore {
     const next: WorkstreamState = {
       ...current,
       ...partial,
-      rail: partial.rail ? { ...current.rail, ...partial.rail } : current.rail,
+      githubProject: partial.githubProject
+        ? { ...current.githubProject, ...partial.githubProject }
+        : current.githubProject,
       workspaceRoot: this.workspaceRoot,
       workstreamDir: this.workstreamDir,
       updatedAt: nowIso(),

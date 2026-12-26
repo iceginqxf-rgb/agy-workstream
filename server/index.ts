@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { RailGitHubSync } from './rail/github-sync.js';
+import { GitHubProjectSync } from './github/github-sync.js';
 import {
   AskQuestionItemSchema,
   FieldValueSchema,
@@ -21,8 +21,8 @@ import {
   WorkerRoleSchema,
 } from './schemas.js';
 import {
+  defaultGitHubProjectConfig,
   defaultLedger,
-  defaultRailConfig,
   isActiveContextFresh,
   isPluginInstallDir,
   listKnownProjects,
@@ -73,7 +73,7 @@ function pluginDataDir(): string {
 interface WorkstreamRuntime {
   store: WorkstreamStore;
   runner: WorkerRunner;
-  rail: RailGitHubSync;
+  github: GitHubProjectSync;
 }
 
 const runtimes = new Map<string, WorkstreamRuntime>();
@@ -82,7 +82,7 @@ function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
     store,
     runner: new WorkerRunner(store),
-    rail: new RailGitHubSync(store),
+    github: new GitHubProjectSync(store),
   };
 }
 
@@ -258,7 +258,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
       title: 'Workstream',
       workspaceRoot: '',
       workstreamDir: '',
-      rail: defaultRailConfig(),
+      githubProject: defaultGitHubProjectConfig(),
       createdAt: now,
       updatedAt: now,
     },
@@ -283,6 +283,10 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
 function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const { store } = runtime;
   const state = store.getState();
+  const ghProject = {
+    ...state.githubProject,
+    syncing: runtime.github.isSyncing(),
+  };
   const { tasks } = store.listTasks();
   const workers = store.listWorkers();
   const handoffs = store.listHandoffs();
@@ -294,7 +298,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const detectedClis = detectAllClis();
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
   return {
-    state: { ...state, initialized: store.isInitialized() },
+    state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
     tasks,
     waitingTaskIds,
     ledger: store.getLedger(),
@@ -360,7 +364,7 @@ server.registerResource(
   APP_URI,
   {
     title: 'Workstream Control Plane',
-    description: 'Right-sidebar control plane for Workstream tasks, workers, inbox, threads, and Rail sync.',
+    description: 'Right-sidebar control plane for Workstream tasks, workers, inbox, threads, and GitHub Project sync.',
     mimeType: 'text/html;profile=mcp-app',
     _meta: { ui: { prefersBorder: false } },
   },
@@ -418,6 +422,10 @@ server.registerTool(
           // Non-fatal
         }
       }
+      const ghProject = runtime.store.getState().githubProject;
+      if (ghProject.enabled) {
+        runtime.github.maybeAutoSync();
+      }
       const snap = buildSnapshot(runtime);
       return jsonResult(
         `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).`,
@@ -451,6 +459,10 @@ server.registerTool(
       } catch {
         // Non-fatal
       }
+    }
+    const ghProject = runtime.store.getState().githubProject;
+    if (ghProject.enabled) {
+      runtime.github.maybeAutoSync();
     }
     const snap = buildSnapshot(runtime);
     return jsonResult(
@@ -491,11 +503,11 @@ server.registerTool(
       fields: args.fields,
       links: args.links,
     });
-    if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
+    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
       try {
-        task = await runtime.rail.syncTask(task);
+        task = await runtime.github.syncTask(task);
       } catch {
-        // Sync failure recorded in state.rail.lastError
+        // Sync failure recorded in state.githubProject.lastError
       }
     }
     return jsonResult(`Created ${task.id}: ${task.title} (${task.status})`, {
@@ -573,11 +585,11 @@ server.registerTool(
     ) {
       ackTerminalWorkersForTask(store, taskId);
     }
-    if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
+    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
       try {
-        task = await runtime.rail.syncTask(task);
+        task = await runtime.github.syncTask(task);
       } catch {
-        // Sync failure recorded in state.rail.lastError
+        // Sync failure recorded in state.githubProject.lastError
       }
     }
     return jsonResult(`Updated ${task.id}: ${task.status}`, { task });
@@ -602,18 +614,6 @@ server.registerTool(
 );
 
 // === Worker Orchestration Tools ===
-function makeOnWorkerUpdate(rail: RailGitHubSync) {
-  return async (meta: ReturnType<WorkstreamStore['listWorkers']>[number]) => {
-    const badgeStatus =
-      meta.status === 'running' ? 'running' : meta.status === 'completed' ? 'review' : 'idle';
-    await rail.postAgentBadge(meta.taskId, {
-      provider: meta.provider,
-      session: meta.workerId,
-      status: badgeStatus,
-      summary: meta.latestActivity || undefined,
-    });
-  };
-}
 
 server.registerTool(
   'spawn_worker',
@@ -643,7 +643,6 @@ server.registerTool(
       provider: args.provider,
       model: args.model,
       reasoningEffort: args.reasoningEffort,
-      onStatusChange: makeOnWorkerUpdate(runtime.rail),
     });
     const text =
       meta.provider === 'antigravity'
@@ -690,7 +689,7 @@ server.registerTool(
   },
   async ({ workerId, message, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const meta = await runtime.runner.resumeWorker(workerId, message, makeOnWorkerUpdate(runtime.rail));
+    const meta = await runtime.runner.resumeWorker(workerId, message);
     return jsonResult(`Resumed ${workerId} (${meta.status}).`, { worker: meta });
   }
 );
@@ -759,7 +758,6 @@ server.registerTool(
       meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
       meta.finishedAt = new Date().toISOString();
       store.saveWorkerMeta(meta);
-      await makeOnWorkerUpdate(runtime.rail)(meta);
     }
     if (args.returnToOrchestrator || args.successState !== 'success') {
       if (store.readTask(args.taskId)) {
@@ -877,12 +875,12 @@ server.registerTool(
   }
 );
 
-// === Rail GitHub Projects v2 Sync Tools ===
+// === GitHub Projects v2 Sync Tools ===
 server.registerTool(
-  'rail_bind_project',
+  'github_bind_project',
   {
-    title: 'Bind Rail GitHub Project v2',
-    description: 'Bind this workstream to a GitHub Projects v2 board compatible with Rail Desktop.',
+    title: 'Bind GitHub Project v2',
+    description: 'Bind this workstream to a GitHub Projects v2 board for standalone Kanban sync.',
     inputSchema: {
       owner: z.string().optional(),
       repo: z.string().optional(),
@@ -893,18 +891,18 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const rail = await runtime.rail.bindProject(input);
+    const ghProject = await runtime.github.bindProject(input);
     return jsonResult(
-      `Bound Rail GitHub Project #${rail.projectNumber} (${rail.projectTitle}) on ${rail.owner}/${rail.repo}.`,
-      { rail }
+      `Bound GitHub Project #${ghProject.projectNumber} (${ghProject.projectTitle}) on ${ghProject.owner}/${ghProject.repo}.`,
+      { githubProject: ghProject }
     );
   }
 );
 
 server.registerTool(
-  'rail_sync_tasks',
+  'github_sync_tasks',
   {
-    title: 'Sync Tasks to Rail GitHub Project',
+    title: 'Sync Tasks to GitHub Project',
     description: 'Push all local Workstream tasks, statuses, and Fishbone sub-issue relations to the bound GitHub Project v2.',
     inputSchema: {
       workspaceRoot: z.string().optional(),
@@ -912,7 +910,7 @@ server.registerTool(
   },
   async ({ workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const res = await runtime.rail.syncAllTasks();
+    const res = await runtime.github.syncAllTasks();
     return jsonResult(`Synced ${res.synced} task(s) (${res.errors.length} error(s)).`, res);
   }
 );
@@ -1013,10 +1011,10 @@ server.registerTool(
 );
 
 server.registerTool(
-  'app_trigger_rail_sync',
+  'app_trigger_github_sync',
   {
-    title: 'Trigger Rail Project Sync',
-    description: 'Sync all tasks to the bound Rail GitHub Project v2.',
+    title: 'Trigger GitHub Project Sync',
+    description: 'Sync all tasks to the bound GitHub Project v2.',
     inputSchema: {
       workspaceRoot: z.string().optional(),
     },
@@ -1024,7 +1022,7 @@ server.registerTool(
   },
   async ({ workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const result = await runtime.rail.syncAllTasks();
+    const result = await runtime.github.syncAllTasks();
     return jsonResult(`Synced ${result.synced} task(s).`, result);
   }
 );
@@ -1041,7 +1039,7 @@ server.registerTool(
   },
   async ({ workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const result = await runtime.rail.listRepoProjects();
+    const result = await runtime.github.listRepoProjects();
     return jsonResult(
       `Found ${result.projects.length} project(s).`,
       result
@@ -1064,11 +1062,11 @@ server.registerTool(
   },
   async ({ projectNumber, owner, repo, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const rail = await runtime.rail.bindProject({ projectNumber, owner, repo });
-    const sync = await runtime.rail.syncAllTasks();
+    const ghProject = await runtime.github.bindProject({ projectNumber, owner, repo });
+    const sync = await runtime.github.syncAllTasks();
     return jsonResult(
-      `Bound GitHub Project #${rail.projectNumber} (${rail.projectTitle}) and synced ${sync.synced} task(s).`,
-      { rail, sync }
+      `Bound GitHub Project #${ghProject.projectNumber} (${ghProject.projectTitle}) and synced ${sync.synced} task(s).`,
+      { githubProject: ghProject, sync }
     );
   }
 );
@@ -1193,7 +1191,6 @@ server.registerTool(
       model,
       reasoningEffort,
       directUserTurn: true,
-      onStatusChange: makeOnWorkerUpdate(runtime.rail),
     });
     return jsonResult(`Resumed ${workerId}.`, { worker });
   }
@@ -1231,7 +1228,7 @@ server.registerTool(
   },
   async ({ forceRefresh, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const result = await runtime.rail.listPullRequests(Boolean(forceRefresh));
+    const result = await runtime.github.listPullRequests(Boolean(forceRefresh));
     return jsonResult(`Loaded ${result.prs.length} PR(s).`, result);
   }
 );
@@ -1252,7 +1249,7 @@ server.registerTool(
   },
   async ({ prNumber, method, deleteBranch, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    const result = await runtime.rail.mergePullRequest({
+    const result = await runtime.github.mergePullRequest({
       prNumber,
       method: method ?? 'squash',
       deleteBranch: deleteBranch ?? true,
@@ -1269,7 +1266,7 @@ server.registerTool(
   'app_update_task_status',
   {
     title: 'Update Task Status (UI)',
-    description: 'Update a task status from the sidebar Tasks Board/List view and sync to Rail if enabled.',
+    description: 'Update a task status from the sidebar Tasks Board/List view and sync to GitHub Project if enabled.',
     inputSchema: {
       taskId: TaskIdSchema,
       status: TaskStatusSchema,
@@ -1281,11 +1278,11 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     let task = store.updateTask(taskId, { status });
-    if (store.getState().rail.enabled && store.getState().rail.autoSyncOnTaskUpdate) {
+    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
       try {
-        task = await runtime.rail.syncTask(task);
+        task = await runtime.github.syncTask(task);
       } catch {
-        // Non-fatal; recorded in state.rail.lastError
+        // Non-fatal; recorded in state.githubProject.lastError
       }
     }
     return jsonResult(`Updated ${task.id} -> ${task.status}`, { task });

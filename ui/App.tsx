@@ -37,7 +37,7 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
       title: 'Workstream',
       workspaceRoot: '',
       workstreamDir: '',
-      rail: { enabled: false, autoSyncOnTaskUpdate: true },
+      githubProject: { enabled: false, autoSyncOnTaskUpdate: true },
     },
     tasks: [],
     waitingTaskIds: [],
@@ -508,10 +508,10 @@ export function App() {
     }
   };
 
-  const handleTriggerRailSync = async () => {
+  const handleTriggerGitHubSync = async () => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({ name: 'app_trigger_rail_sync', arguments: wsArg() });
+    await app.callServerTool({ name: 'app_trigger_github_sync', arguments: wsArg() });
     flashNotice('GitHub Project sync completed.');
     await refreshSnapshot();
   };
@@ -718,7 +718,7 @@ export function App() {
             onOpenExternal={handleOpenExternal}
             onOpenAgentSession={openAgentSession}
             onUpdateTaskStatus={handleUpdateTaskStatus}
-            onSyncTasks={handleTriggerRailSync}
+            onSyncTasks={handleTriggerGitHubSync}
           />
         ) : activeTab.id === 'agents' ? (
           <AgentsTab
@@ -746,7 +746,7 @@ export function App() {
             <SettingsTab
               snapshot={snapshot}
               onSaveProfile={handleSaveProfile}
-              onTriggerRailSync={handleTriggerRailSync}
+              onTriggerGitHubSync={handleTriggerGitHubSync}
               onRefreshClis={handleRefreshClis}
               onInstallCli={handleInstallCli}
               onListGitHubProjects={handleListGitHubProjects}

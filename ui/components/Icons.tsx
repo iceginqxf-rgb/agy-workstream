@@ -218,7 +218,7 @@ export function IconRefresh({ spin }: { spin?: boolean }) {
 }
 
 /**
- * Exact Rail StatusIcon geometry & palette.
+ * Status icon geometry & palette for the Tasks kanban.
  */
 export function IconStatus({
   status,
@@ -302,7 +302,7 @@ export function IconStatus({
 }
 
 /**
- * Exact Rail PriorityBadge geometry & palette.
+ * Priority badge geometry & palette for task rows.
  */
 export function IconPriorityBars({
   priority,
@@ -349,7 +349,7 @@ const BRAND_ICON_SPECS: Record<
 };
 
 /**
- * Authentic coding agent brand logo (ported from local rail repo)
+ * Authentic coding agent brand logo
  * with a smooth specular mirror sheen animation when running.
  */
 export function AgentBrandIcon({

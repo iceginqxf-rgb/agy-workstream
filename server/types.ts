@@ -2,7 +2,7 @@ export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancel
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
 
-export type RailStatusOption =
+export type GitHubProjectStatusOption =
   | 'Backlog'
   | 'Todo'
   | 'In Progress'
@@ -215,7 +215,9 @@ export interface ThreadPost {
   createdAt: string;
 }
 
-export interface RailProjectConfig {
+export type GitHubErrorCode = 'network' | 'auth' | 'not_found' | 'unknown';
+
+export interface GitHubProjectConfig {
   enabled: boolean;
   owner?: string;
   repo?: string;
@@ -223,12 +225,16 @@ export interface RailProjectConfig {
   projectId?: string;
   projectTitle?: string;
   statusFieldId?: string;
-  statusOptions?: Partial<Record<RailStatusOption, string>>;
+  statusOptions?: Partial<Record<GitHubProjectStatusOption, string>>;
   priorityFieldId?: string;
   priorityOptions?: Partial<Record<TaskPriority, string>>;
   autoSyncOnTaskUpdate: boolean;
   lastSyncedAt?: string | null;
   lastError?: string | null;
+  lastErrorCode?: GitHubErrorCode | null;
+  lastErrorDetail?: string | null;
+  /** True while a GitHub Project sync run is in flight. */
+  syncing?: boolean;
 }
 
 export interface WorkstreamState {
@@ -239,7 +245,7 @@ export interface WorkstreamState {
   orchestratorConversationId?: string | null;
   /** true when .workstream/state.json exists on disk; false when inspecting an uninitialized project. */
   initialized?: boolean;
-  rail: RailProjectConfig;
+  githubProject: GitHubProjectConfig;
   createdAt: string;
   updatedAt: string;
 }
