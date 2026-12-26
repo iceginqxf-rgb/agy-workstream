@@ -1162,10 +1162,10 @@ html, body, #root {
 }
 
 .ws-round {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 8px;
 }
 
 .ws-round-divider {
@@ -1208,7 +1208,7 @@ html, body, #root {
   color: var(--text-secondary);
   cursor: pointer;
   text-align: left;
-  min-height: 24px;
+  min-height: 26px;
   border-radius: 5px;
 }
 .ws-session-row-head:not(:disabled):hover {
@@ -1351,31 +1351,42 @@ html, body, #root {
 
 /* === Editorial receipt (default expanded, borderless) === */
 .ws-receipt {
-  padding: 2px 4px 4px;
+  padding: 0 4px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.ws-sticky-sentinel {
-  height: 1px;
-  width: 100%;
-  margin-bottom: -1px;
-  pointer-events: none;
+.ws-receipt-inline-head {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
 }
-.ws-receipt-sticky {
-  position: sticky;
+.ws-receipt-dock-host {
+  position: static;
+}
+.ws-session-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ws-receipt-docked {
+  position: absolute;
   top: 0;
-  z-index: 6;
-  margin: 0 -18px 6px;
-  padding: 6px 18px 6px;
+  left: 0;
+  right: 0;
+  z-index: 10;
+  padding: 7px 18px;
   background: var(--bg-primary);
-  border-bottom: 1px solid transparent;
-  transition: border-color 0.14s ease;
+  border-bottom: 1px solid var(--border-subtle);
 }
-.ws-receipt-sticky.stuck {
-  border-bottom-color: var(--border-subtle);
-}
-.ws-receipt-sticky .ws-receipt-head {
+.ws-receipt-docked .ws-receipt-head {
+  min-height: 24px;
+  padding: 0;
   margin-bottom: 0;
 }
-.ws-receipt-sticky .ws-receipt-verify-body {
+.ws-receipt-docked .ws-receipt-verify-body {
   max-height: 45vh;
   overflow-y: auto;
   margin-top: 8px;
@@ -1384,7 +1395,12 @@ html, body, #root {
   display: flex;
   align-items: center;
   gap: 7px;
-  margin-bottom: 5px;
+  min-height: 26px;
+  padding: 3px 0;
+  margin-bottom: 0;
+}
+.ws-receipt .ws-md > :first-child {
+  margin-top: 0;
 }
 .ws-receipt-brand {
   display: inline-flex;
