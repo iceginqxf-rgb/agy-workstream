@@ -2859,13 +2859,48 @@ html, body, #root {
   font-weight: 600;
   color: var(--text-primary);
 }
-.ws-mode-popover-list {
-  margin: 0;
-  padding-left: 14px;
+.ws-mode-breakdown {
   font-size: 11px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+.ws-mode-summary {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.ws-mode-stages {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.ws-mode-stage {
+  padding: 5px 0;
+  border-top: 1px solid var(--border-primary);
+}
+.ws-mode-stage:last-child {
+  padding-bottom: 0;
+}
+.ws-mode-stage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 6px;
+  margin-bottom: 2px;
+}
+.ws-mode-stage-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ws-mode-role {
+  padding: 0 6px;
+  border: 1px solid var(--border-secondary);
+  border-radius: 999px;
+  background: var(--bg-hover);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 .ws-modal {
   width: min(300px, calc(100vw - 24px));
@@ -2889,16 +2924,6 @@ html, body, #root {
   margin: 0 0 8px;
   font-size: 12.5px;
   font-weight: 600;
-}
-.ws-modal-points {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding-left: 14px;
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-secondary);
 }
 .ws-modal-actions {
   display: flex;

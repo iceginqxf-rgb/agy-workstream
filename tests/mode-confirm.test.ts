@@ -1,10 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { createElement } from 'react';
+import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { getAutoRetryLimit } from '../server/workers/runner.js';
+import { ModeBreakdown } from '../ui/components/ModeBreakdown.js';
 import { ModeConfirmDialog } from '../ui/components/ModeConfirmDialog.js';
-import { I18nProvider, SUPPORTED_LOCALES, translate, type MessageKey } from '../ui/i18n/index.js';
+import {
+  I18nProvider,
+  SUPPORTED_LOCALES,
+  translate,
+  type MessageKey,
+  type SupportedLocale,
+} from '../ui/i18n/index.js';
 import { MODES, resolvePendingMode } from '../ui/utils/delegation-mode.js';
 
 describe('resolvePendingMode', () => {
@@ -34,44 +41,120 @@ describe('MODES', () => {
   });
 });
 
+const render = (locale: SupportedLocale, child: ReactElement) =>
+  renderToStaticMarkup(createElement(I18nProvider, { rawLocale: locale, children: child }));
+
+// Translated string as React escapes it in markup.
+const escaped = (locale: SupportedLocale, key: MessageKey, vars?: Record<string, string | number>) =>
+  renderToStaticMarkup(createElement('i', null, translate(locale, key, vars))).slice(3, -4);
+
+/** The visible text of the summary and of each stage row as `name | role | note`. */
+function readBreakdown(html: string) {
+  return {
+    summary: html.match(/<div class="ws-mode-summary">([^<]*)<\/div>/)?.[1],
+    rows: [...html.matchAll(/<li class="ws-mode-stage">(.*?)<\/li>/g)].map((row) =>
+      row[1]
+        .split(/<[^>]+>/)
+        .filter(Boolean)
+        .join(' | ')
+    ),
+  };
+}
+
+describe('ModeBreakdown', () => {
+  const ZH_CN: Record<string, { summary: string; rows: string[] }> = {
+    default: {
+      summary: '预计节省 ~50–60% Orchestrator Token（Worker 调用最少）',
+      rows: [
+        '调研 | Orchestrator | 直接阅读源码与排查上下文',
+        '计划 | Orchestrator | 编写完整详细的实施计划',
+        '执行 | Worker | 独立编码与提 PR，不自动重试',
+        '审查 | Orchestrator | 亲自核对 Handoff 与代码改动',
+      ],
+    },
+    balanced: {
+      summary: '预计节省 ~65–75% Orchestrator Token（Worker 调用适中）',
+      rows: [
+        '调研 | Orchestrator + Worker | 简单定位由 Orchestrator 查看，跨模块排查交给调研 Worker',
+        '计划 | Orchestrator | 只写目标、约束与验收标准',
+        '执行 | Worker | 独立编码与提 PR，机械失败自动重试 1 次',
+        '审查 | Orchestrator + Worker | 小改动由 Orchestrator 核对，大改动/多文件走独立审查 Worker',
+      ],
+    },
+    extreme: {
+      summary: '预计节省 ~80–90% Orchestrator Token（Worker 调用最多）',
+      rows: [
+        '调研 | Worker | 源码阅读与排查全部外包给调研 Worker',
+        '计划 | Orchestrator | 仅写 5–8 行极简验收契约',
+        '执行 | Worker | 独立编码与提 PR，机械失败自动重试 2 次',
+        '审查 | Worker | 所有 PR 走独立审查 Worker，Orchestrator 只看通过/打回结论',
+      ],
+    },
+  };
+
+  it('shows the agreed Simplified Chinese copy and roles for every mode', () => {
+    for (const { mode } of MODES) {
+      const html = render('zh-CN', createElement(ModeBreakdown, { mode }));
+      assert.deepEqual(readBreakdown(html), ZH_CN[mode]);
+    }
+  });
+
+  it('keeps the same four stages, role names, savings and retry counts in every locale', () => {
+    const savings = { default: '50', balanced: '65', extreme: '80' };
+    for (const locale of SUPPORTED_LOCALES) {
+      for (const { mode } of MODES) {
+        const html = render(locale, createElement(ModeBreakdown, { mode }));
+        const { summary, rows } = readBreakdown(html);
+        const cells = rows.map((row) => row.split(' | '));
+
+        assert.ok(summary?.includes(savings[mode]) && summary.includes('Orchestrator'));
+        assert.deepEqual(
+          cells.map(([name]) => name),
+          (['research', 'plan', 'execute', 'review'] as const).map((stage) =>
+            escaped(locale, `settings.mode.stage.${stage}`)
+          )
+        );
+        assert.deepEqual(
+          cells.map(([, role]) => role),
+          ZH_CN[mode].rows.map((row) => row.split(' | ')[1])
+        );
+        const retries = getAutoRetryLimit(mode);
+        if (retries > 0) assert.ok(cells[2][2].includes(String(retries)), `${locale} ${mode}`);
+        assert.ok(!html.includes('{{'));
+      }
+    }
+  });
+});
+
 describe('ModeConfirmDialog', () => {
   const noop = () => {};
 
-  it('renders an accessible dialog with three trade-offs and two actions in every locale', () => {
+  it('renders an accessible dialog with the shared breakdown and two actions in every locale', () => {
     for (const locale of SUPPORTED_LOCALES) {
       for (const info of MODES) {
-        const html = renderToStaticMarkup(
-          createElement(I18nProvider, {
-            rawLocale: locale,
-            children: createElement(ModeConfirmDialog, {
-              mode: info.mode,
-              onConfirm: noop,
-              onCancel: noop,
-            }),
-          })
+        const html = render(
+          locale,
+          createElement(ModeConfirmDialog, { mode: info.mode, onConfirm: noop, onCancel: noop })
         );
-        // Translated string as React escapes it in markup.
-        const text = (key: MessageKey, vars?: Record<string, string | number>) =>
-          renderToStaticMarkup(createElement('i', null, translate(locale, key, vars))).slice(3, -4);
-        const [research, review, tokens] = info.pointKeys;
+        const breakdown = render(
+          locale,
+          createElement(ModeBreakdown, { mode: info.mode, id: 'ws-mode-confirm-points' })
+        );
 
         assert.match(html, /^<dialog [^>]*role="dialog"/);
         assert.match(html, /^<dialog [^>]*aria-modal="true"/);
         assert.match(html, /^<dialog [^>]*aria-labelledby="ws-mode-confirm-title"/);
+        assert.match(html, /^<dialog [^>]*aria-describedby="ws-mode-confirm-points"/);
         assert.ok(
           html.includes(
-            `id="ws-mode-confirm-title">${text('settings.mode.confirm.title', { mode: translate(locale, info.labelKey) })}</h2>`
+            `id="ws-mode-confirm-title">${escaped(locale, 'settings.mode.confirm.title', { mode: translate(locale, info.labelKey) })}</h2>`
           )
         );
-        assert.equal(html.match(/<li>/g)?.length, 3);
-        assert.ok(html.includes(`<li>${text(tokens)}</li>`));
-        assert.ok(html.includes(`<li>${text(info.workerCostKey, { count: info.autoRetries })}</li>`));
-        assert.ok(html.includes(`<li><div>${text(research)}</div><div>${text(review)}</div></li>`));
-        assert.ok(text(info.workerCostKey, { count: info.autoRetries }).includes(String(info.autoRetries)));
+        assert.ok(html.includes(breakdown));
         assert.equal(html.match(/<button /g)?.length, 2);
         assert.ok(
-          html.indexOf(`>${text('settings.mode.confirm.cancel')}</button>`) <
-            html.indexOf(`>${text('settings.mode.confirm.ok')}</button>`)
+          html.indexOf(`>${escaped(locale, 'settings.mode.confirm.cancel')}</button>`) <
+            html.indexOf(`>${escaped(locale, 'settings.mode.confirm.ok')}</button>`)
         );
         assert.ok(!html.includes('{{'));
       }

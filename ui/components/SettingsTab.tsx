@@ -20,6 +20,7 @@ import {
 import { MODES, resolvePendingMode } from '../utils/delegation-mode';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconChevronDown, IconRefresh } from './Icons';
+import { ModeBreakdown } from './ModeBreakdown';
 import { ModeConfirmDialog } from './ModeConfirmDialog';
 
 interface GitHubProjectOption {
@@ -168,11 +169,7 @@ function ModeSelector({
       {openInfo && (
         <div className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
           <div className="ws-mode-popover-title">{t(openInfo.labelKey)}</div>
-          <ul className="ws-mode-popover-list">
-            {openInfo.pointKeys.map((key) => (
-              <li key={key}>{t(key)}</li>
-            ))}
-          </ul>
+          <ModeBreakdown mode={openInfo.mode} />
         </div>
       )}
       {pending && (

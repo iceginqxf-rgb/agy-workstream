@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useRef } from 'react';
 import { useI18n } from '../i18n';
 import type { DelegationMode } from '../types';
 import { MODES } from '../utils/delegation-mode';
+import { ModeBreakdown } from './ModeBreakdown';
 
 export function ModeConfirmDialog({
   mode,
@@ -27,7 +28,6 @@ export function ModeConfirmDialog({
   }, []);
 
   const info = MODES.find((m) => m.mode === mode)!;
-  const [research, review, tokens] = info.pointKeys;
 
   return (
     <dialog
@@ -54,14 +54,7 @@ export function ModeConfirmDialog({
         <h2 className="ws-modal-title" id="ws-mode-confirm-title">
           {t('settings.mode.confirm.title', { mode: t(info.labelKey) })}
         </h2>
-        <ul className="ws-modal-points" id="ws-mode-confirm-points">
-          <li>{t(tokens)}</li>
-          <li>{t(info.workerCostKey, { count: info.autoRetries })}</li>
-          <li>
-            <div>{t(research)}</div>
-            <div>{t(review)}</div>
-          </li>
-        </ul>
+        <ModeBreakdown mode={mode} id="ws-mode-confirm-points" />
         {/* Cancel comes first so showModal() gives it the initial focus. */}
         <div className="ws-modal-actions">
           <button type="button" className="ws-btn" onClick={onCancel}>
