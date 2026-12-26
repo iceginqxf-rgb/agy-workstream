@@ -182,6 +182,10 @@ export const ptBR: Messages = {
 
   // SettingsTab
   'settings.project': 'Projeto',
+  'settings.appearance': 'Aparência',
+  'settings.language': 'Idioma',
+  'settings.languageAuto': 'Automático ({{locale}})',
+  'settings.languageHint': 'Segue por padrão o idioma do host/sistema. Escolha um idioma para aplicar em todos os projetos.',
   'settings.defaultWorker': 'Worker padrão',
   'settings.localClis': 'CLIs locais',
   'settings.githubProject': 'GitHub Project',

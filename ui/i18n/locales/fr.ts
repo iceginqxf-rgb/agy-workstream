@@ -182,6 +182,10 @@ export const fr: Messages = {
 
   // SettingsTab
   'settings.project': 'Projet',
+  'settings.appearance': 'Apparence',
+  'settings.language': 'Langue',
+  'settings.languageAuto': 'Auto ({{locale}})',
+  'settings.languageHint': 'Suit par défaut la langue de l’hôte/système. Choisissez une langue pour l’appliquer à tous les projets.',
   'settings.defaultWorker': 'Worker par défaut',
   'settings.localClis': 'CLIs locaux',
   'settings.githubProject': 'GitHub Project',

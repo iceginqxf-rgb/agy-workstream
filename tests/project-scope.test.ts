@@ -10,6 +10,7 @@ import {
   listKnownProjects,
   readActiveWorkspaceContext,
   readGlobalProfiles,
+  updateGlobalProfiles,
   WorkstreamStore,
   writeActiveWorkspaceContext,
 } from '../server/storage.js';
@@ -189,6 +190,78 @@ describe('Project-scoped WorkstreamStore', () => {
       fs.rmSync(path.join(projectB, '.workstream', 'worker-profiles.json'), { force: true });
       const fallback = readGlobalProfiles(dataDir);
       assert.deepEqual(fallback, defaultWorkerProfiles());
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates uiLanguage from a project-scoped update to stale project profiles', () => {
+    const tmp = makeTempDir('ws-uilang-');
+    const projectA = path.join(tmp, 'pa');
+    const projectB = path.join(tmp, 'pb');
+    const dataDir = path.join(tmp, 'plugin-data');
+    fs.mkdirSync(projectA, { recursive: true });
+    fs.mkdirSync(projectB, { recursive: true });
+    try {
+      const storeA = new WorkstreamStore({ workspaceRoot: projectA, pluginDataDir: dataDir });
+      const storeB = new WorkstreamStore({ workspaceRoot: projectB, pluginDataDir: dataDir });
+      storeA.initializeProject('A');
+      storeB.initializeProject('B');
+
+      // Simulate an older project B with a stale worker-profiles.json that has
+      // no uiLanguage (and an older updatedAt than the global file will get).
+      const staleB = {
+        ...defaultWorkerProfiles(),
+        defaultProfile: { provider: 'pi', model: 'old-model', reasoningEffort: 'low' },
+        updatedAt: '2020-01-01T00:00:00.000Z',
+      };
+      fs.writeFileSync(
+        path.join(projectB, '.workstream', 'worker-profiles.json'),
+        JSON.stringify(staleB, null, 2) + '\n',
+        'utf8'
+      );
+
+      // Project A sets the UI language.
+      storeA.updateProfiles({ uiLanguage: 'en' });
+
+      // Project B immediately sees the language override even though its own
+      // worker-profiles.json is stale.
+      assert.equal(storeB.getProfiles().uiLanguage, 'en');
+
+      // A later project-A update that does not touch uiLanguage must not lose it.
+      storeA.updateProfiles({
+        defaultProfile: { provider: 'codex', model: 'gpt-5', reasoningEffort: 'high' },
+      });
+      const profilesB2 = storeB.getProfiles();
+      assert.equal(profilesB2.uiLanguage, 'en');
+      assert.equal(profilesB2.defaultProfile.provider, 'codex');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('updateGlobalProfiles persists and reads uiLanguage without a bound project', () => {
+    const tmp = makeTempDir('ws-uilang-global-');
+    const dataDir = path.join(tmp, 'plugin-data');
+    try {
+      const updated = updateGlobalProfiles(dataDir, { uiLanguage: 'zh-CN' });
+      assert.equal(updated.uiLanguage, 'zh-CN');
+      const reread = readGlobalProfiles(dataDir);
+      assert.equal(reread.uiLanguage, 'zh-CN');
+
+      // Updating unrelated fields preserves uiLanguage.
+      const updated2 = updateGlobalProfiles(dataDir, {
+        autoNotifyOrchestrator: false,
+      });
+      assert.equal(updated2.uiLanguage, 'zh-CN');
+      assert.equal(updated2.autoNotifyOrchestrator, false);
+
+      // A store with only the global file picks it up too.
+      const project = path.join(tmp, 'proj');
+      fs.mkdirSync(project, { recursive: true });
+      const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+      store.initializeProject('P');
+      assert.equal(store.getProfiles().uiLanguage, 'zh-CN');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

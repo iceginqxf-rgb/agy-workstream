@@ -16,6 +16,7 @@ import {
   TaskLinkSchema,
   TaskPrioritySchema,
   TaskStatusSchema,
+  UiLanguagePreferenceSchema,
   WorkerProfileSelectionSchema,
   WorkerProviderSchema,
   WorkerRoleSchema,
@@ -29,6 +30,7 @@ import {
   readActiveWorkspaceContext,
   readGlobalProfiles,
   recordConversationWorkspace,
+  updateGlobalProfiles,
   writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
@@ -1014,18 +1016,33 @@ server.registerTool(
         .record(WorkerProfileSelectionSchema.nullable())
         .optional(),
       autoNotifyOrchestrator: z.boolean().optional(),
+      uiLanguage: UiLanguagePreferenceSchema.optional(),
       workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (patch) => {
-    const runtime = await resolveRuntime(patch.workspaceRoot);
     const { workspaceRoot: _ws, ...profilePatch } = patch;
-    const profiles = runtime.store.updateProfiles({
-      defaultProfile: profilePatch.defaultProfile,
-      roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
-      autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
-    });
+    const resolved = await resolveTargetWorkspace(patch.workspaceRoot);
+    let profiles;
+    if (resolved) {
+      const runtime = getOrCreateRuntime(resolved);
+      profiles = runtime.store.updateProfiles({
+        defaultProfile: profilePatch.defaultProfile,
+        roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
+        autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
+        uiLanguage: profilePatch.uiLanguage,
+      });
+    } else {
+      // No bound project (e.g. Settings opened before connecting): persist
+      // machine-global profiles so the language still takes effect.
+      profiles = updateGlobalProfiles(pluginDataDir(), {
+        defaultProfile: profilePatch.defaultProfile,
+        roleOverrides: profilePatch.roleOverrides as Parameters<typeof updateGlobalProfiles>[1]['roleOverrides'],
+        autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
+        uiLanguage: profilePatch.uiLanguage,
+      });
+    }
     return jsonResult('Worker profile updated.', { profiles });
   }
 );

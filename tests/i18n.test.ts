@@ -2,10 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   resolveLocale,
+  resolveEffectiveLocale,
   translate,
   formatTimeShort,
   SUPPORTED_LOCALES,
   DICTIONARIES,
+  LOCALE_NATIVE_LABELS,
   type MessageKey,
   type SupportedLocale,
 } from '../ui/i18n/index';
@@ -154,5 +156,51 @@ describe('formatTimeShort', () => {
 describe('SUPPORTED_LOCALES', () => {
   it('contains exactly 10 locales', () => {
     assert.equal(SUPPORTED_LOCALES.length, 10);
+  });
+});
+
+describe('resolveEffectiveLocale', () => {
+  it("'auto' follows the host locale", () => {
+    const res = resolveEffectiveLocale('auto', 'zh-Hans-CN');
+    assert.equal(res.locale, 'zh-CN');
+    assert.equal(res.rawLocale, 'zh-Hans-CN');
+  });
+
+  it('undefined/null follows the host locale', () => {
+    for (const pref of [undefined, null] as const) {
+      const res = resolveEffectiveLocale(pref, 'en-US');
+      assert.equal(res.locale, 'en');
+      assert.equal(res.rawLocale, 'en-US');
+    }
+  });
+
+  it("explicit 'en' overrides a zh-CN host", () => {
+    const res = resolveEffectiveLocale('en', 'zh-CN');
+    assert.equal(res.locale, 'en');
+    assert.equal(res.rawLocale, 'en');
+  });
+
+  it("explicit 'zh-CN' overrides an en-US host", () => {
+    const res = resolveEffectiveLocale('zh-CN', 'en-US');
+    assert.equal(res.locale, 'zh-CN');
+    assert.equal(res.rawLocale, 'zh-CN');
+  });
+
+  it('empty host locale falls back to en', () => {
+    for (const host of ['', '   ', null as unknown as string, undefined as unknown as string]) {
+      const res = resolveEffectiveLocale('auto', host);
+      assert.equal(res.locale, 'en');
+      assert.equal(res.rawLocale, 'en');
+    }
+  });
+});
+
+describe('LOCALE_NATIVE_LABELS', () => {
+  it('covers every supported locale with a non-empty string', () => {
+    for (const loc of SUPPORTED_LOCALES) {
+      const label = LOCALE_NATIVE_LABELS[loc];
+      assert.equal(typeof label, 'string');
+      assert.ok(label.length > 0, `LOCALE_NATIVE_LABELS[${loc}] is empty`);
+    }
   });
 });

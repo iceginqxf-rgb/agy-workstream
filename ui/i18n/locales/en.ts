@@ -180,6 +180,10 @@ export const en = {
 
   // SettingsTab
   'settings.project': 'Project',
+  'settings.appearance': 'Appearance',
+  'settings.language': 'Language',
+  'settings.languageAuto': 'Auto ({{locale}})',
+  'settings.languageHint': 'Follows host/system locale by default. Pick a language to override across all projects.',
   'settings.defaultWorker': 'Default Worker',
   'settings.localClis': 'Local CLIs',
   'settings.githubProject': 'GitHub Project',

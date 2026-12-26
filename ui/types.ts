@@ -3,6 +3,19 @@ export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type WorkerRole = 'default' | 'implementation' | 'review' | 'research' | 'verification';
 
+export type UiLanguagePreference =
+  | 'auto'
+  | 'en'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'ja'
+  | 'ko'
+  | 'de'
+  | 'fr'
+  | 'es'
+  | 'pt-BR'
+  | 'ru';
+
 export interface WorkerProfileSelection {
   provider: WorkerProvider;
   model: string;
@@ -303,6 +316,7 @@ export interface WorkstreamSnapshot {
     defaultProfile: WorkerProfileSelection;
     roleOverrides: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection>>;
     autoNotifyOrchestrator: boolean;
+    uiLanguage?: UiLanguagePreference;
     updatedAt: string;
   };
   detectedClis: DetectedCliInfo[];

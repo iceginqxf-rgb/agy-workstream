@@ -182,6 +182,10 @@ export const zhTW: Messages = {
 
   // SettingsTab
   'settings.project': '專案',
+  'settings.appearance': '外觀',
+  'settings.language': '介面語言',
+  'settings.languageAuto': '自動（{{locale}}）',
+  'settings.languageHint': '預設跟隨宿主/系統語言；手動選擇後會立即在所有專案生效。',
   'settings.defaultWorker': '預設 Worker',
   'settings.localClis': '本機 CLI',
   'settings.githubProject': 'GitHub Project',

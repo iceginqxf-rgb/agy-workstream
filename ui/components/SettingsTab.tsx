@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ReasoningEffort,
+  UiLanguagePreference,
   WorkerProfileSelection,
   WorkerProvider,
   WorkstreamSnapshot,
 } from '../types';
-import { useI18n, formatTimeShort, type MessageKey } from '../i18n';
+import {
+  LOCALE_NATIVE_LABELS,
+  SUPPORTED_LOCALES,
+  resolveLocale,
+  useI18n,
+  formatTimeShort,
+  type MessageKey,
+} from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconRefresh } from './Icons';
 
@@ -18,6 +26,9 @@ interface GitHubProjectOption {
 
 interface SettingsTabProps {
   snapshot: WorkstreamSnapshot;
+  hostLocale: string;
+  uiLanguage: UiLanguagePreference;
+  onChangeLanguage: (next: UiLanguagePreference) => void;
   onSaveProfile: (patch: {
     defaultProfile?: WorkerProfileSelection;
     autoNotifyOrchestrator?: boolean;
@@ -34,6 +45,9 @@ const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
 export function SettingsTab({
   snapshot,
+  hostLocale,
+  uiLanguage,
+  onChangeLanguage,
   onSaveProfile,
   onTriggerGitHubSync,
   onRefreshClis,
@@ -182,6 +196,45 @@ export function SettingsTab({
           </div>
           <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
             {workspaceRoot || t('settings.waitingContext')}
+          </div>
+        </div>
+      </div>
+
+      <div className="ws-section">
+        <div className="ws-section-title">
+          <span>{t('settings.appearance')}</span>
+        </div>
+        <div className="ws-card">
+          <div className="ws-field">
+            <label className="ws-label">{t('settings.language')}</label>
+            <SelectMenu
+              value={uiLanguage}
+              options={[
+                {
+                  value: 'auto',
+                  label: t('settings.languageAuto', {
+                    locale: LOCALE_NATIVE_LABELS[resolveLocale(hostLocale)],
+                  }),
+                  sublabel: hostLocale,
+                },
+                ...SUPPORTED_LOCALES.map((loc) => ({
+                  value: loc,
+                  label: LOCALE_NATIVE_LABELS[loc],
+                  sublabel: loc,
+                })),
+              ]}
+              onChange={(val) => onChangeLanguage(val as UiLanguagePreference)}
+            />
+          </div>
+          <div
+            style={{
+              fontSize: 11,
+              color: 'var(--text-tertiary)',
+              marginTop: 6,
+              lineHeight: 1.4,
+            }}
+          >
+            {t('settings.languageHint')}
           </div>
         </div>
       </div>

@@ -182,6 +182,10 @@ export const ko: Messages = {
 
   // SettingsTab
   'settings.project': '프로젝트',
+  'settings.appearance': '모양',
+  'settings.language': '언어',
+  'settings.languageAuto': '자동（{{locale}}）',
+  'settings.languageHint': '기본적으로 호스트/시스템 로케일을 따릅니다. 언어를 선택하면 모든 프로젝트에 즉시 적용됩니다.',
   'settings.defaultWorker': '기본 워커',
   'settings.localClis': '로컬 CLI',
   'settings.githubProject': 'GitHub Project',

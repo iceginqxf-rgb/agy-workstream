@@ -15,6 +15,7 @@ import type {
   TaskRecord,
   TaskStatus,
   ThreadPost,
+  UiLanguagePreference,
   WorkerProfileSelection,
   WorkerProfilesConfig,
   WorkerRole,
@@ -373,6 +374,46 @@ export function readGlobalProfiles(pluginDataDir: string): WorkerProfilesConfig 
     return profiles;
   }
   return defaultWorkerProfiles();
+}
+
+/**
+ * Persist a machine-global profile patch to profiles.json without a bound
+ * project. Used by Settings when no workspace is resolved (unbound state),
+ * and by tests. Only the provided fields are merged; omitted fields keep
+ * their current values.
+ */
+export function updateGlobalProfiles(
+  pluginDataDir: string,
+  patch: {
+    defaultProfile?: WorkerProfileSelection;
+    roleOverrides?: Partial<
+      Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>
+    >;
+    autoNotifyOrchestrator?: boolean;
+    uiLanguage?: UiLanguagePreference;
+  }
+): WorkerProfilesConfig {
+  const current = readGlobalProfiles(pluginDataDir);
+  const roleOverrides = { ...current.roleOverrides };
+  if (patch.roleOverrides) {
+    for (const [role, selection] of Object.entries(patch.roleOverrides)) {
+      const key = role as Exclude<WorkerRole, 'default'>;
+      if (selection === null) delete roleOverrides[key];
+      else if (selection) roleOverrides[key] = selection;
+    }
+  }
+  const next: WorkerProfilesConfig = {
+    defaultProfile: patch.defaultProfile || current.defaultProfile,
+    roleOverrides,
+    autoNotifyOrchestrator:
+      patch.autoNotifyOrchestrator !== undefined
+        ? patch.autoNotifyOrchestrator
+        : current.autoNotifyOrchestrator,
+    uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
+    updatedAt: nowIso(),
+  };
+  writeJsonAtomic(globalProfilesPath(pluginDataDir), next);
+  return next;
 }
 
 export interface CreateTaskInput {
@@ -880,10 +921,44 @@ export class WorkstreamStore {
   }
 
   getProfiles(): WorkerProfilesConfig {
-    if (fs.existsSync(this.profilesPath)) {
+    const hasProjectFile = fs.existsSync(this.profilesPath);
+    const hasGlobalFile = fs.existsSync(this.globalProfilesFile);
+    if (hasProjectFile && hasGlobalFile) {
+      const projectProfiles = readJsonSafe<WorkerProfilesConfig | null>(
+        this.profilesPath,
+        null
+      );
+      const globalProfiles = readJsonSafe<WorkerProfilesConfig | null>(
+        this.globalProfilesFile,
+        null
+      );
+      const projectValid =
+        projectProfiles && typeof projectProfiles === 'object' && projectProfiles.defaultProfile;
+      const globalValid =
+        globalProfiles && typeof globalProfiles === 'object' && globalProfiles.defaultProfile;
+      if (projectValid || globalValid) {
+        const base =
+          projectValid && globalValid
+            ? this.isNewerProfiles(globalProfiles, projectProfiles)
+              ? globalProfiles
+              : projectProfiles
+            : projectValid
+              ? projectProfiles
+              : globalProfiles!;
+        // uiLanguage is machine-global (set from unbound Settings too): when
+        // the global file records it, it always wins so a language change made
+        // in project A immediately applies to project B even if B's
+        // worker-profiles.json is stale.
+        if (globalValid && globalProfiles.uiLanguage !== undefined) {
+          return { ...base, uiLanguage: globalProfiles.uiLanguage };
+        }
+        return base;
+      }
+    }
+    if (hasProjectFile) {
       const profiles = readJsonSafe<WorkerProfilesConfig | null>(this.profilesPath, null);
       if (profiles && typeof profiles === 'object' && profiles.defaultProfile) {
-        if (!fs.existsSync(this.globalProfilesFile)) {
+        if (!hasGlobalFile) {
           try {
             writeJsonAtomicIfChanged(this.globalProfilesFile, profiles);
           } catch {
@@ -893,16 +968,28 @@ export class WorkstreamStore {
         return profiles;
       }
     }
-    if (fs.existsSync(this.globalProfilesFile)) {
+    if (hasGlobalFile) {
       return readGlobalProfiles(this.pluginDataDir);
     }
     return defaultWorkerProfiles();
+  }
+
+  private isNewerProfiles(
+    a: WorkerProfilesConfig,
+    b: WorkerProfilesConfig
+  ): boolean {
+    const ta = Date.parse(a.updatedAt);
+    const tb = Date.parse(b.updatedAt);
+    const timeA = Number.isNaN(ta) ? 0 : ta;
+    const timeB = Number.isNaN(tb) ? 0 : tb;
+    return timeA > timeB;
   }
 
   updateProfiles(patch: {
     defaultProfile?: WorkerProfileSelection;
     roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
     autoNotifyOrchestrator?: boolean;
+    uiLanguage?: UiLanguagePreference;
   }): WorkerProfilesConfig {
     const current = this.getProfiles();
     const roleOverrides = { ...current.roleOverrides };
@@ -920,6 +1007,7 @@ export class WorkstreamStore {
         patch.autoNotifyOrchestrator !== undefined
           ? patch.autoNotifyOrchestrator
           : current.autoNotifyOrchestrator,
+      uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
       updatedAt: nowIso(),
     };
     // Worker CLI profiles are machine-global: always persist to profiles.json,

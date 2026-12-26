@@ -123,10 +123,24 @@ export interface WorkerProfileSelection {
   reasoningEffort: ReasoningEffort;
 }
 
+export type UiLanguagePreference =
+  | 'auto'
+  | 'en'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'ja'
+  | 'ko'
+  | 'de'
+  | 'fr'
+  | 'es'
+  | 'pt-BR'
+  | 'ru';
+
 export interface WorkerProfilesConfig {
   defaultProfile: WorkerProfileSelection;
   roleOverrides: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection>>;
   autoNotifyOrchestrator: boolean;
+  uiLanguage?: UiLanguagePreference;
   updatedAt: string;
 }
 

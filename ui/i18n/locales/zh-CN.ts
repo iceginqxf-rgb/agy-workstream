@@ -182,6 +182,10 @@ export const zhCN: Messages = {
 
   // SettingsTab
   'settings.project': '项目',
+  'settings.appearance': '外观',
+  'settings.language': '界面语言',
+  'settings.languageAuto': '自动（{{locale}}）',
+  'settings.languageHint': '默认跟随宿主/系统语言；手动选择后会立即在所有项目生效。',
   'settings.defaultWorker': '默认 Worker',
   'settings.localClis': '本地 CLI',
   'settings.githubProject': 'GitHub Project',

@@ -155,6 +155,20 @@ export const WorkerRoleSchema = z.enum([
   'verification',
 ]);
 
+export const UiLanguagePreferenceSchema = z.enum([
+  'auto',
+  'en',
+  'zh-CN',
+  'zh-TW',
+  'ja',
+  'ko',
+  'de',
+  'fr',
+  'es',
+  'pt-BR',
+  'ru',
+]);
+
 export const WorkerProfileSelectionSchema = z.object({
   provider: WorkerProviderSchema,
   model: z.string().min(1),
