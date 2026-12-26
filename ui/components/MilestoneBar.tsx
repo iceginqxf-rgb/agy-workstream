@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
@@ -40,18 +41,18 @@ function computeActiveWaveWorkers(snapshot: WorkstreamSnapshot): WorkerRunMeta[]
   return Array.from(activeSet.values());
 }
 
-function statusPillLabel(status: WorkerRunMeta['status']): string {
+function statusPillLabel(status: WorkerRunMeta['status'], t: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
   switch (status) {
     case 'running':
-      return 'Running';
+      return t('wave.running');
     case 'completed':
-      return 'Done';
+      return t('wave.done');
     case 'failed':
-      return 'Failed';
+      return t('wave.failed');
     case 'waiting':
-      return 'Waiting';
+      return t('wave.waiting');
     default:
-      return 'Pending';
+      return t('wave.pending');
   }
 }
 
@@ -71,6 +72,7 @@ function statusPillClass(status: WorkerRunMeta['status']): string {
 }
 
 export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -114,10 +116,10 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
 
   let label: string;
   if (total >= 2) {
-    label = `Wave · ${completedCount}/${total} done`;
+    label = t('wave.waveProgress', { done: completedCount, total });
   } else if (total === 1) {
     const only = activeWorkers[0];
-    label = hasFailed ? `Failed · ${only.taskId}` : `Running · ${only.taskId}`;
+    label = hasFailed ? t('wave.failedTask', { taskId: only.taskId }) : t('wave.runningTask', { taskId: only.taskId });
   } else {
     label = '';
   }
@@ -141,7 +143,7 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
               <AgentBrandIcon provider={w.provider} running={w.status === 'running'} size={13} />
               <span className="ws-wave-popover-row-task">{w.taskId}</span>
               <span className="ws-wave-popover-row-title">{w.title}</span>
-              <span className={statusPillClass(w.status)}>{statusPillLabel(w.status)}</span>
+              <span className={statusPillClass(w.status)}>{statusPillLabel(w.status, t)}</span>
             </button>
           ))}
         </div>

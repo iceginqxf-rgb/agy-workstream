@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
+import { useI18n } from '../i18n';
 import { AgentBrandIcon } from './Icons';
 
 interface InboxTabProps {
@@ -55,12 +56,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el?.isContentEditable;
 }
 
-function queueLabel(item: QueueItem): string {
+function queueLabel(item: QueueItem, t: (key: import('../i18n').MessageKey) => string): string {
   if (item.kind === 'attention') {
-    return item.item.note || item.item.target || 'Review requested';
+    return item.item.note || item.item.target || t('inbox.reviewRequested');
   }
   const primary = item.set.questions[0];
-  return primary?.question || primary?.header || 'Decision needed';
+  return primary?.question || primary?.header || t('inbox.decisionNeeded');
 }
 
 function queueTaskId(item: QueueItem): string {
@@ -76,6 +77,7 @@ export function InboxTab({
   bufferedCount = 0,
   onFlushBuffered,
 }: InboxTabProps) {
+  const { t } = useI18n();
   const pending = useMemo(
     () => snapshot.pendingQuestions.filter((q) => q.status === 'pending'),
     [snapshot.pendingQuestions]
@@ -188,14 +190,14 @@ export function InboxTab({
   const batchBar = bufferedCount > 0 && (
     <div className="ws-inbox-batch-bar">
       <span className="ws-inbox-batch-bar-label">
-        {bufferedCount} answered · queued to send together
+        {t('inbox.batchQueued', { count: bufferedCount })}
       </span>
       <button
         type="button"
         className="ws-btn ws-inbox-batch-bar-send"
         onClick={() => onFlushBuffered?.()}
       >
-        Send now
+        {t('inbox.sendNow')}
       </button>
     </div>
   );
@@ -204,7 +206,7 @@ export function InboxTab({
     return (
       <div className="ws-inbox-root">
         {batchBar}
-        <div className="ws-empty">Inbox clear</div>
+        <div className="ws-empty">{t('inbox.empty')}</div>
       </div>
     );
   }
@@ -219,7 +221,7 @@ export function InboxTab({
         <div className="ws-decision-head">
           <div className="ws-decision-head-left">
             <AgentBrandIcon provider="antigravity" size={13} />
-            <span className="ws-decision-author">Orchestrator</span>
+            <span className="ws-decision-author">{t('inbox.orchestrator')}</span>
             <span className="ws-decision-sep">·</span>
             {set.taskId && <span className="ws-decision-task">{set.taskId}</span>}
           </div>
@@ -236,7 +238,7 @@ export function InboxTab({
                 <button
                   type="button"
                   className="ws-decision-queue-nav"
-                  aria-label="Previous"
+                  aria-label={t('inbox.previous')}
                   onClick={() => moveActive(-1)}
                 >
                   ‹
@@ -244,7 +246,7 @@ export function InboxTab({
                 <button
                   type="button"
                   className="ws-decision-queue-nav"
-                  aria-label="Next"
+                  aria-label={t('inbox.next')}
                   onClick={() => moveActive(1)}
                 >
                   ›
@@ -308,7 +310,7 @@ export function InboxTab({
                       <span className="ws-decision-option-body">
                         {opt.label}
                         {opt.recommended && (
-                          <span className="ws-decision-tag">Recommended</span>
+                          <span className="ws-decision-tag">{t('inbox.recommended')}</span>
                         )}
                       </span>
                       <span className="ws-decision-keycap">{opt.shortcut}</span>
@@ -347,7 +349,7 @@ export function InboxTab({
                   )}
                   <input
                     className="ws-decision-input"
-                    placeholder="Write a custom reply..."
+                    placeholder={t('inbox.customPlaceholder')}
                     value={custom[set.id]?.[idx] || ''}
                     onChange={(e) => setCustomText(set.id, idx, e.target.value)}
                     onKeyDown={(e) => {
@@ -367,7 +369,7 @@ export function InboxTab({
         <div className="ws-decision-footer">
           <span className="ws-decision-hint">1–{optionCount} · ↵</span>
           <button className="ws-btn primary ws-decision-confirm" onClick={() => submitSet(set)}>
-            {pending.length > 1 ? 'Next' : 'Confirm'}{' '}
+            {pending.length > 1 ? t('inbox.next') : t('inbox.confirm')}{' '}
             <span className="ws-decision-confirm-hint">↵</span>
           </button>
         </div>
@@ -381,7 +383,7 @@ export function InboxTab({
       <div className="ws-decision-head">
         <div className="ws-decision-head-left">
           <AgentBrandIcon provider="antigravity" size={13} />
-          <span className="ws-decision-author">Review</span>
+          <span className="ws-decision-author">{t('inbox.review')}</span>
           <span className="ws-decision-sep">·</span>
           {item.taskId && <span className="ws-decision-task">{item.taskId}</span>}
         </div>
@@ -394,7 +396,7 @@ export function InboxTab({
               <button
                 type="button"
                 className="ws-decision-queue-nav"
-                aria-label="Previous"
+                aria-label={t('inbox.previous')}
                 onClick={() => moveActive(-1)}
               >
                 ‹
@@ -402,7 +404,7 @@ export function InboxTab({
               <button
                 type="button"
                 className="ws-decision-queue-nav"
-                aria-label="Next"
+                aria-label={t('inbox.next')}
                 onClick={() => moveActive(1)}
               >
                 ›
@@ -426,10 +428,10 @@ export function InboxTab({
         <span className="ws-decision-hint">{item.resolvedPath}</span>
         <div className="ws-decision-footer-actions">
           <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(item.resolvedPath)}>
-            Open
+            {t('inbox.open')}
           </button>
           <button className="ws-btn ws-btn-sm primary" onClick={() => onDismissAttention(item.id)}>
-            Done
+            {t('inbox.done')}
           </button>
         </div>
       </div>
@@ -440,7 +442,7 @@ export function InboxTab({
     <div className="ws-inbox-root">
       {batchBar}
       {queueItems.length >= 2 && (
-        <div className="ws-inbox-queue" role="listbox" aria-label="Inbox queue">
+        <div className="ws-inbox-queue" role="listbox" aria-label={t('inbox.queue')}>
           {queueItems.map((item) => {
             const isActive = item.id === activeItem?.id;
             const taskId = queueTaskId(item);
@@ -458,7 +460,7 @@ export function InboxTab({
                   aria-hidden="true"
                 />
                 {taskId && <span className="ws-inbox-queue-task">{taskId}</span>}
-                <span className="ws-inbox-queue-label">{queueLabel(item)}</span>
+                <span className="ws-inbox-queue-label">{queueLabel(item, t)}</span>
               </button>
             );
           })}

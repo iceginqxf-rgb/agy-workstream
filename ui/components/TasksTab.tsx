@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import {
   AgentBrandIcon,
   IconChevronDown,
@@ -22,40 +23,50 @@ interface TasksTabProps {
   githubSyncing?: boolean;
 }
 
-const GROUPS: Array<{
+function getGroups(t: (key: MessageKey) => string): Array<{
   key: string;
   label: string;
   statusIcon: TaskStatus;
   waiting?: boolean;
   match: (t: TaskRecord, waiting: Set<string>) => boolean;
-}> = [
-  { key: 'waiting', label: 'Waiting', statusIcon: 'in_review', waiting: true, match: (t, w) => w.has(t.id) },
-  { key: 'in_review', label: 'In Review', statusIcon: 'in_review', match: (t, w) => t.status === 'in_review' && !w.has(t.id) },
-  { key: 'in_progress', label: 'In Progress', statusIcon: 'in_progress', match: (t, w) => t.status === 'in_progress' && !w.has(t.id) },
-  { key: 'todo', label: 'Todo', statusIcon: 'todo', match: (t, w) => t.status === 'todo' && !w.has(t.id) },
-  { key: 'done', label: 'Done', statusIcon: 'done', match: (t, w) => t.status === 'done' && !w.has(t.id) },
-  { key: 'canceled', label: 'Canceled', statusIcon: 'canceled', match: (t, w) => t.status === 'canceled' && !w.has(t.id) },
-];
+}> {
+  return [
+    { key: 'waiting', label: t('tasks.group.waiting'), statusIcon: 'in_review', waiting: true, match: (t, w) => w.has(t.id) },
+    { key: 'in_review', label: t('tasks.status.in_review'), statusIcon: 'in_review', match: (t, w) => t.status === 'in_review' && !w.has(t.id) },
+    { key: 'in_progress', label: t('tasks.status.in_progress'), statusIcon: 'in_progress', match: (t, w) => t.status === 'in_progress' && !w.has(t.id) },
+    { key: 'todo', label: t('tasks.status.todo'), statusIcon: 'todo', match: (t, w) => t.status === 'todo' && !w.has(t.id) },
+    { key: 'done', label: t('tasks.status.done'), statusIcon: 'done', match: (t, w) => t.status === 'done' && !w.has(t.id) },
+    { key: 'canceled', label: t('tasks.status.canceled'), statusIcon: 'canceled', match: (t, w) => t.status === 'canceled' && !w.has(t.id) },
+  ];
+}
 
-const BOARD_COLS: Array<{ status: TaskStatus; label: string }> = [
-  { status: 'todo', label: 'Todo' },
-  { status: 'in_progress', label: 'In Progress' },
-  { status: 'in_review', label: 'In Review' },
-  { status: 'done', label: 'Done' },
-];
+function getBoardCols(t: (key: MessageKey) => string): Array<{ status: TaskStatus; label: string }> {
+  return [
+    { status: 'todo', label: t('tasks.status.todo') },
+    { status: 'in_progress', label: t('tasks.status.in_progress') },
+    { status: 'in_review', label: t('tasks.status.in_review') },
+    { status: 'done', label: t('tasks.status.done') },
+  ];
+}
 
-const ALL_STATUSES: Array<{ status: TaskStatus; label: string }> = [
-  { status: 'todo', label: 'Todo' },
-  { status: 'in_progress', label: 'In Progress' },
-  { status: 'in_review', label: 'In Review' },
-  { status: 'done', label: 'Done' },
-  { status: 'canceled', label: 'Canceled' },
-];
+function getAllStatuses(t: (key: MessageKey) => string): Array<{ status: TaskStatus; label: string }> {
+  return [
+    { status: 'todo', label: t('tasks.status.todo') },
+    { status: 'in_progress', label: t('tasks.status.in_progress') },
+    { status: 'in_review', label: t('tasks.status.in_review') },
+    { status: 'done', label: t('tasks.status.done') },
+    { status: 'canceled', label: t('tasks.status.canceled') },
+  ];
+}
 
-function formatShortDate(iso: string): string {
+function formatShortDate(iso: string, rawLocale: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  try {
+    return new Intl.DateTimeFormat(rawLocale, { month: 'short', day: 'numeric' }).format(d);
+  } catch {
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
 }
 
 function extractPrNumber(url: string): string {
@@ -71,6 +82,7 @@ export function TasksTab({
   onUpdateTaskStatus,
   githubSyncing,
 }: TasksTabProps) {
+  const { t, rawLocale } = useI18n();
   const [view, setView] = useState<'list' | 'board'>('list');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -118,7 +130,7 @@ export function TasksTab({
       style={{ left: 0, right: 'auto', top: 22, width: 154 }}
       onClick={(e) => e.stopPropagation()}
     >
-      {ALL_STATUSES.map((opt) => (
+      {getAllStatuses(t).map((opt) => (
         <button
           key={opt.status}
           className="ws-popover-item"
@@ -248,8 +260,8 @@ export function TasksTab({
             <IconChevronDown collapsed={!showAll} />
             <span>
               {showAll
-                ? 'Show less'
-                : `Show ${entityItems.length - MAX_VISIBLE_ENTITIES} more`}
+                ? t('tasks.showLess')
+                : t('tasks.showMore', { count: entityItems.length - MAX_VISIBLE_ENTITIES })}
             </span>
           </button>
         )}
@@ -272,7 +284,7 @@ export function TasksTab({
             }}
           >
             <IconFilter />
-            Filter
+            {t('tasks.filter')}
           </button>
           {showFilter && (
             <div
@@ -291,7 +303,7 @@ export function TasksTab({
                   }}
                 >
                   <span className="ws-popover-title" style={{ flex: 1 }}>
-                    {st === 'all' ? 'All statuses' : st.replace('_', ' ')}
+                    {st === 'all' ? t('tasks.allStatuses') : getAllStatuses(t).find(s => s.status === st)?.label || st.replace('_', ' ')}
                   </span>
                   {statusFilter === st && <span className="ws-popover-open">✓</span>}
                 </button>
@@ -305,24 +317,24 @@ export function TasksTab({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search tasks..."
+            placeholder={t('tasks.searchPlaceholder')}
           />
         </div>
 
         <div className="ws-seg">
           <button className={view === 'list' ? 'active' : ''} onClick={() => setView('list')}>
-            List
+            {t('tasks.list')}
           </button>
           <button className={view === 'board' ? 'active' : ''} onClick={() => setView('board')}>
-            Board
+            {t('tasks.board')}
           </button>
         </div>
 
         {githubSyncing && (
           <span
             className="ws-sync-indicator"
-            title="Syncing with GitHub Project..."
-            aria-label="Syncing with GitHub Project"
+            title={t('tasks.syncing')}
+            aria-label={t('tasks.syncing')}
           >
             <IconRefresh spin />
           </span>
@@ -330,10 +342,10 @@ export function TasksTab({
       </div>
 
       {filteredTasks.length === 0 ? (
-        <div className="ws-empty">No tasks</div>
+        <div className="ws-empty">{t('tasks.empty')}</div>
       ) : view === 'list' ? (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
-          {GROUPS.map((group) => {
+          {getGroups(t).map((group) => {
             const items = filteredTasks.filter((t) => group.match(t, waitingSet));
             if (items.length === 0) return null;
             const collapsed = Boolean(collapsedGroups[group.key]);
@@ -400,7 +412,7 @@ export function TasksTab({
                           {task.githubIssue && (
                             <span className="ws-row-date">#{task.githubIssue.number}</span>
                           )}
-                          <span className="ws-row-date">{formatShortDate(task.updatedAt)}</span>
+                          <span className="ws-row-date">{formatShortDate(task.updatedAt, rawLocale)}</span>
                         </div>
                         {isOpen && renderEntityTree(task)}
                       </div>
@@ -412,7 +424,7 @@ export function TasksTab({
         </div>
       ) : (
         <div className="ws-board">
-          {BOARD_COLS.map((col) => {
+          {getBoardCols(t).map((col) => {
             const items = filteredTasks.filter((t) => t.status === col.status);
             const isDragOver = dragOverCol === col.status;
             return (

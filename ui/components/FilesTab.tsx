@@ -1,5 +1,6 @@
 import React from 'react';
 import type { WorkstreamSnapshot } from '../types';
+import { useI18n } from '../i18n';
 import { IconFile } from './Icons';
 
 interface FilesTabProps {
@@ -8,6 +9,7 @@ interface FilesTabProps {
 }
 
 export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
+  const { t } = useI18n();
   const planFiles = snapshot.tasks.map((t) => ({
     id: t.id,
     label: `${t.id} / plan.md`,
@@ -18,11 +20,11 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
     <div className="ws-pane-pad">
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Task Plans</span>
+          <span>{t('files.taskPlans')}</span>
           <span>{planFiles.length}</span>
         </div>
         {planFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>No plans</div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>{t('files.noPlans')}</div>
         ) : (
           planFiles.map((p) => (
             <div key={p.id} className="ws-file-card">
@@ -33,7 +35,7 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
                 </span>
               </div>
               <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(p.absPath)}>
-                Open
+                {t('files.open')}
               </button>
             </div>
           ))
@@ -42,11 +44,11 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>Shared Folder</span>
+          <span>{t('files.sharedFolder')}</span>
           <span>{snapshot.sharedFiles.length}</span>
         </div>
         {snapshot.sharedFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>Empty</div>
+          <div className="ws-empty" style={{ padding: '14px 0' }}>{t('files.empty')}</div>
         ) : (
           snapshot.sharedFiles.map((f) => (
             <div key={f.relativePath} className="ws-file-card">
@@ -57,7 +59,7 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
                 </span>
               </div>
               <button className="ws-btn ws-btn-sm" onClick={() => onOpenFile(f.absolutePath)}>
-                Open
+                {t('files.open')}
               </button>
             </div>
           ))

@@ -1,0 +1,158 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  resolveLocale,
+  translate,
+  formatTimeShort,
+  SUPPORTED_LOCALES,
+  DICTIONARIES,
+  type MessageKey,
+  type SupportedLocale,
+} from '../ui/i18n/index';
+import { en } from '../ui/i18n/locales/en';
+
+const ALL_LOCALES: SupportedLocale[] = [
+  'en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'de', 'fr', 'es', 'pt-BR', 'ru',
+];
+
+describe('resolveLocale', () => {
+  it('resolves all 10 supported locales', () => {
+    for (const loc of ALL_LOCALES) {
+      assert.equal(resolveLocale(loc), loc);
+    }
+  });
+
+  it('maps zh-hant variants to zh-TW', () => {
+    assert.equal(resolveLocale('zh-hant'), 'zh-TW');
+    assert.equal(resolveLocale('zh-Hant-HK'), 'zh-TW');
+    assert.equal(resolveLocale('zh-HK'), 'zh-TW');
+    assert.equal(resolveLocale('zh-MO'), 'zh-TW');
+    assert.equal(resolveLocale('zh-TW'), 'zh-TW');
+    assert.equal(resolveLocale('zh-tw'), 'zh-TW');
+  });
+
+  it('maps other zh variants to zh-CN', () => {
+    assert.equal(resolveLocale('zh'), 'zh-CN');
+    assert.equal(resolveLocale('zh-Hans-CN'), 'zh-CN');
+    assert.equal(resolveLocale('zh-SG'), 'zh-CN');
+    assert.equal(resolveLocale('zh-CN'), 'zh-CN');
+  });
+
+  it('maps all pt variants to pt-BR', () => {
+    assert.equal(resolveLocale('pt'), 'pt-BR');
+    assert.equal(resolveLocale('pt-PT'), 'pt-BR');
+    assert.equal(resolveLocale('pt-BR'), 'pt-BR');
+  });
+
+  it('maps primary language prefixes', () => {
+    assert.equal(resolveLocale('ja-JP'), 'ja');
+    assert.equal(resolveLocale('ko-KR'), 'ko');
+    assert.equal(resolveLocale('de-CH'), 'de');
+    assert.equal(resolveLocale('fr-CA'), 'fr');
+    assert.equal(resolveLocale('es-419'), 'es');
+    assert.equal(resolveLocale('ru-RU'), 'ru');
+  });
+
+  it('falls back to en for unknown or empty values', () => {
+    assert.equal(resolveLocale(''), 'en');
+    assert.equal(resolveLocale(null), 'en');
+    assert.equal(resolveLocale(undefined), 'en');
+    assert.equal(resolveLocale('xx'), 'en');
+    assert.equal(resolveLocale('it-IT'), 'en');
+    assert.equal(resolveLocale('ar-SA'), 'en');
+  });
+});
+
+describe('dictionaries', () => {
+  it('all 10 dictionaries have identical key sets to en', () => {
+    const enKeys = Object.keys(en).sort();
+    for (const loc of ALL_LOCALES) {
+      const dict = DICTIONARIES[loc];
+      const dictKeys = Object.keys(dict).sort();
+      assert.deepEqual(dictKeys, enKeys, `Key mismatch in ${loc}`);
+    }
+  });
+
+  it('no dictionary has empty strings', () => {
+    for (const loc of ALL_LOCALES) {
+      const dict = DICTIONARIES[loc];
+      for (const [key, val] of Object.entries(dict)) {
+        assert.ok(val.length > 0, `${loc}.${key} is empty`);
+      }
+    }
+  });
+
+  it('all {{placeholders}} in en are preserved in every translation', () => {
+    const placeholderRe = /\{\{(\w+)\}\}/g;
+    for (const [key, enVal] of Object.entries(en)) {
+      const enPlaceholders = new Set(
+        [...enVal.matchAll(placeholderRe)].map((m) => m[1])
+      );
+      if (enPlaceholders.size === 0) continue;
+      for (const loc of ALL_LOCALES) {
+        const val = DICTIONARIES[loc][key as MessageKey];
+        const valPlaceholders = new Set(
+          [...val.matchAll(placeholderRe)].map((m) => m[1])
+        );
+        for (const ph of enPlaceholders) {
+          assert.ok(
+            valPlaceholders.has(ph),
+            `${loc}.${key} missing placeholder {{${ph}}}`
+          );
+        }
+      }
+    }
+  });
+});
+
+describe('translate', () => {
+  it('returns English for en locale', () => {
+    assert.equal(translate('en', 'tab.tasks'), 'Tasks');
+    assert.equal(translate('en', 'tab.settings'), 'Settings');
+  });
+
+  it('returns translated string for other locales', () => {
+    assert.equal(translate('zh-CN', 'tab.tasks'), '任务');
+    assert.equal(translate('zh-TW', 'tab.tasks'), '任務');
+    assert.equal(translate('ja', 'tab.tasks'), 'タスク');
+    assert.equal(translate('ko', 'tab.tasks'), '태스크');
+  });
+
+  it('interpolates variables', () => {
+    assert.equal(
+      translate('en', 'app.decisionsSent', { count: 3 }),
+      'Sent 3 decisions'
+    );
+    assert.equal(
+      translate('zh-CN', 'app.decisionsSent', { count: 3 }),
+      '已发送 3 个决定'
+    );
+    assert.equal(
+      translate('en', 'tasks.showMore', { count: 5 }),
+      'Show 5 more'
+    );
+  });
+
+  it('handles missing variables gracefully', () => {
+    const result = translate('en', 'app.decisionsSent');
+    assert.ok(result.includes('{{count}}') || result.includes('decisions'));
+  });
+});
+
+describe('formatTimeShort', () => {
+  it('formats valid ISO strings', () => {
+    const result = formatTimeShort('2024-01-15T14:30:00Z', 'en-US');
+    assert.ok(result.length > 0);
+  });
+
+  it('returns empty string for invalid input', () => {
+    assert.equal(formatTimeShort('not-a-date', 'en-US'), '');
+    assert.equal(formatTimeShort('', 'en-US'), '');
+  });
+});
+
+describe('SUPPORTED_LOCALES', () => {
+  it('contains exactly 10 locales', () => {
+    assert.equal(SUPPORTED_LOCALES.length, 10);
+  });
+});

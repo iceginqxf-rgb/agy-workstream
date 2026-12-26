@@ -5,6 +5,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { I18nProvider, resolveLocale, translate } from './i18n';
 import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
@@ -87,6 +88,9 @@ export function App() {
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [rawLocale, setRawLocale] = useState<string>(
+    typeof navigator !== 'undefined' ? (navigator.language || 'en') : 'en'
+  );
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -95,6 +99,17 @@ export function App() {
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+
+  const locale = resolveLocale(rawLocale);
+  const t = useCallback(
+    (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+      translate(locale, key, vars),
+    [locale]
+  );
+
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
 
   const markHydrated = useCallback(() => {
     hydratedRef.current = true;
@@ -162,7 +177,7 @@ export function App() {
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, ...wsArg() },
         });
-        flashNotice('Update sent to Orchestrator');
+        flashNotice(t('app.updateSent'));
       } catch {
         // Surface may not support sendMessage
       }
@@ -207,6 +222,7 @@ export function App() {
     mcpApp.onhostcontextchanged = (ctx) => {
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      if (ctx.locale) setRawLocale(ctx.locale);
     };
 
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -216,6 +232,7 @@ export function App() {
         const ctx = mcpApp.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+        if (ctx?.locale) setRawLocale(ctx.locale);
         // Delay the first refresh so the open_workstream tool result
         // (delivered via ontoolresult) can bind the workspace first; a
         // premature app_get_snapshot could otherwise clobber it.
@@ -439,10 +456,10 @@ export function App() {
       }
       setBufferedAnswers([]);
       flashNotice(
-        items.length === 1 ? 'Decision sent' : `Sent ${items.length} decisions`
+        items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length })
       );
     },
-    [flashNotice]
+    [flashNotice, t]
   );
 
   // Auto-flush: if all pending questions are gone (e.g. withdrawn externally)
@@ -473,7 +490,7 @@ export function App() {
       await flushBufferedAnswers(nextBuffer);
     } else {
       setBufferedAnswers(nextBuffer);
-      flashNotice(`Queued · ${nextBuffer.length} ready`);
+      flashNotice(t('app.queuedReady', { count: nextBuffer.length }));
     }
     await refreshSnapshot();
   };
@@ -489,7 +506,7 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     await app.callServerTool({ name: 'app_interrupt_worker', arguments: { workerId, ...wsArg() } });
-    flashNotice('Worker stopped');
+    flashNotice(t('app.workerStopped'));
     await refreshSnapshot();
   };
 
@@ -509,7 +526,7 @@ export function App() {
     setSaving(true);
     try {
       await app.callServerTool({ name: 'app_update_worker_profile', arguments: { ...patch, ...wsArg() } });
-      flashNotice('Settings saved');
+      flashNotice(t('app.settingsSaved'));
       await refreshSnapshot();
     } finally {
       setSaving(false);
@@ -522,7 +539,7 @@ export function App() {
     const args: { workspaceRoot?: string; ifStaleMs?: number } = { ...wsArg() };
     if (opts?.ifStaleMs !== undefined) args.ifStaleMs = opts.ifStaleMs;
     await app.callServerTool({ name: 'app_trigger_github_sync', arguments: args });
-    if (!opts?.silent) flashNotice('GitHub Project sync completed.');
+    if (!opts?.silent) flashNotice(t('app.githubSyncDone'));
     await refreshSnapshot();
   };
 
@@ -554,9 +571,9 @@ export function App() {
       name: 'app_bind_github_project',
       arguments: { projectNumber, ...wsArg() },
     });
-    flashNotice(`Connected Project #${projectNumber}`);
+    flashNotice(t('app.projectConnected', { number: projectNumber }));
     await refreshSnapshot();
-  }, [flashNotice, refreshSnapshot]);
+  }, [flashNotice, refreshSnapshot, t]);
 
   const handleInitWorkstream = async (workspaceRoot: string) => {
     const app = appRef.current;
@@ -570,9 +587,9 @@ export function App() {
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         applySnapshot(snap);
       }
-      flashNotice('Workstream initialized');
+      flashNotice(t('app.initDone'));
     } catch {
-      flashNotice('Failed to initialize Workstream.');
+      flashNotice(t('app.initFailed'));
     }
   };
 
@@ -580,7 +597,7 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     if (!app.getHostCapabilities()?.message) {
-      flashNotice('Send /workstream in chat to connect this project.');
+      flashNotice(t('app.connectHint'));
       return;
     }
     setConnecting(true);
@@ -591,21 +608,21 @@ export function App() {
       });
     } catch {
       setConnecting(false);
-      flashNotice('Send /workstream in chat to connect this project.');
+      flashNotice(t('app.connectHint'));
       return;
     }
     // Clear `connecting` once the owning project's workspaceRoot arrives, or
     // after a fallback timeout so the button does not stay disabled forever.
     const clearTimer = setTimeout(() => setConnecting(false), 6000);
     connectClearTimerRef.current = clearTimer;
-  }, [flashNotice]);
+  }, [flashNotice, t]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
     if (!app) return;
     await app.callServerTool({ name: 'app_detect_clis', arguments: {} });
     await refreshSnapshot();
-    if (!opts?.silent) flashNotice('Re-scanned local CLIs.');
+    if (!opts?.silent) flashNotice(t('app.clisRescanned'));
   };
 
   const handleInstallCli = async (provider: WorkerProvider) => {
@@ -616,9 +633,9 @@ export function App() {
         name: 'app_install_cli',
         arguments: { provider, ...wsArg() },
       });
-      flashNotice(`Installing ${provider}...`);
+      flashNotice(t('app.cliInstalling', { cli: provider }));
     } catch {
-      flashNotice(`Could not start ${provider} install`);
+      flashNotice(t('app.cliInstallFailed', { cli: provider }));
     }
     await refreshSnapshot();
   };
@@ -652,6 +669,7 @@ export function App() {
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
   return (
+    <I18nProvider rawLocale={rawLocale}>
     <div className="ws-shell">
       <TabBar
         tabs={tabs}
@@ -678,13 +696,13 @@ export function App() {
 
       <main className="ws-content">
         {!hydrated && activeTab.kind !== 'agent_session' ? (
-          <div className="ws-empty">Loading Workstream...</div>
+          <div className="ws-empty">{t('app.loading')}</div>
         ) : showProjectGate ? (
           <div className="ws-pane-pad">
             {!snapshot.state.workspaceRoot ? (
               <div className="ws-card">
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
-                  Connect to this project
+                  {t('app.connectTitle')}
                 </div>
                 <div
                   style={{
@@ -694,7 +712,7 @@ export function App() {
                     lineHeight: 1.45,
                   }}
                 >
-                  Send a message or run /workstream in chat to bind this panel to the current project.
+                  {t('app.connectDesc')}
                 </div>
                 <button
                   type="button"
@@ -702,13 +720,13 @@ export function App() {
                   disabled={connecting}
                   onClick={() => void handleConnectCurrentProject()}
                 >
-                  {connecting ? 'Connecting...' : 'Connect Current Project'}
+                  {connecting ? t('app.connecting') : t('app.connect')}
                 </button>
               </div>
             ) : (
               <div className="ws-card">
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
-                  Initialize Workstream
+                  {t('app.initTitle')}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
                   {snapshot.state.title}
@@ -721,7 +739,7 @@ export function App() {
                   className="ws-btn primary"
                   onClick={() => void handleInitWorkstream(snapshot.state.workspaceRoot)}
                 >
-                  Initialize Workstream
+                  {t('app.init')}
                 </button>
               </div>
             )}
@@ -736,8 +754,8 @@ export function App() {
             onNotifyOrchestrator={notifyOrchestratorForWorker}
             onOpenFile={handleOpenFile}
             onOpenExternal={handleOpenExternal}
-            onJumpToTask={() => openBuiltinTab('tasks', 'Tasks')}
-            onOpenSettings={() => openBuiltinTab('settings', 'Settings')}
+            onJumpToTask={() => openBuiltinTab('tasks', t('tab.tasks'))}
+            onOpenSettings={() => openBuiltinTab('settings', t('tab.settings'))}
             onInstallCli={handleInstallCli}
           />
         ) : activeTab.id === 'tasks' ? (
@@ -756,7 +774,7 @@ export function App() {
             onInterrupt={handleInterrupt}
             onNotifyOrchestrator={notifyOrchestratorForWorker}
             onArchiveWorker={handleArchiveWorker}
-            onOpenSettings={() => openBuiltinTab('settings', 'Settings')}
+            onOpenSettings={() => openBuiltinTab('settings', t('tab.settings'))}
           />
         ) : activeTab.id === 'prs' ? (
           <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} onMergePr={handleMergePr} />
@@ -789,5 +807,6 @@ export function App() {
 
       <MilestoneBar snapshot={snapshot} onOpenAgentSession={openAgentSession} />
     </div>
+    </I18nProvider>
   );
 }

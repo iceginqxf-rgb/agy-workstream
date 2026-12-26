@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { MergeMethodUi, PullRequestSummary } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import { IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
 import { SelectMenu } from './Controls';
 
@@ -21,11 +22,11 @@ function relativeTime(iso: string): string {
   return `${Math.floor(day / 7)}w`;
 }
 
-const MERGE_METHOD_OPTIONS = [
-  { value: 'squash', label: 'Squash', sublabel: 'Squash and merge' },
-  { value: 'merge', label: 'Merge', sublabel: 'Create a merge commit' },
-  { value: 'rebase', label: 'Rebase', sublabel: 'Rebase and merge' },
-];
+const MERGE_METHOD_KEYS: Record<MergeMethodUi, { labelKey: MessageKey; subKey: MessageKey }> = {
+  squash: { labelKey: 'prs.method.squash', subKey: 'prs.method.squashSub' },
+  merge: { labelKey: 'prs.method.merge', subKey: 'prs.method.mergeSub' },
+  rebase: { labelKey: 'prs.method.rebase', subKey: 'prs.method.rebaseSub' },
+};
 
 interface MergeState {
   method: MergeMethodUi;
@@ -34,6 +35,7 @@ interface MergeState {
 }
 
 export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
+  const { t } = useI18n();
   const [prs, setPrs] = useState<PullRequestSummary[]>([]);
   const [repo, setRepo] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,11 +70,11 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
       );
     });
     return [
-      { key: 'OPEN', label: 'Open', items: filtered.filter((p) => p.state === 'OPEN') },
-      { key: 'CLOSED', label: 'Closed', items: filtered.filter((p) => p.state === 'CLOSED') },
-      { key: 'MERGED', label: 'Merged', items: filtered.filter((p) => p.state === 'MERGED') },
+      { key: 'OPEN', label: t('prs.group.open'), items: filtered.filter((p) => p.state === 'OPEN') },
+      { key: 'CLOSED', label: t('prs.group.closed'), items: filtered.filter((p) => p.state === 'CLOSED') },
+      { key: 'MERGED', label: t('prs.group.merged'), items: filtered.filter((p) => p.state === 'MERGED') },
     ].filter((g) => g.items.length > 0);
-  }, [prs, query]);
+  }, [prs, query, t]);
 
   const canMerge = (pr: PullRequestSummary) => pr.state === 'OPEN' && !pr.isDraft;
 
@@ -113,10 +115,10 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search pull requests..."
+            placeholder={t('prs.searchPlaceholder')}
           />
         </div>
-        <button className="ws-icon-btn" onClick={() => void refresh(true)} title="Refresh PRs">
+        <button className="ws-icon-btn" onClick={() => void refresh(true)} title={t('prs.refresh')}>
           <IconRefresh spin={loading} />
         </button>
       </div>
@@ -124,10 +126,10 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
       {mergeError && <div className="ws-notice" style={{ color: 'var(--danger)' }}>{mergeError}</div>}
 
       {loading && prs.length === 0 ? (
-        <div className="ws-empty">Loading pull requests...</div>
+        <div className="ws-empty">{t('prs.loading')}</div>
       ) : groups.length === 0 ? (
         <div className="ws-empty">
-          {repo ? `No pull requests found in ${repo}.` : 'No GitHub repository detected.'}
+          {repo ? t('prs.emptyRepo', { repo }) : t('prs.empty')}
         </div>
       ) : (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
@@ -152,7 +154,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                         key={pr.number}
                         className="ws-pr-row"
                         onClick={() => onOpenExternal(pr.url)}
-                        title={`Open PR #${pr.number} on GitHub`}
+                        title={t('prs.openPr', { number: pr.number })}
                       >
                         <span style={{ marginTop: 2, flexShrink: 0 }}>
                           <IconPr state={pr.state} />
@@ -161,7 +163,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                           <div className="ws-pr-title">{pr.title}</div>
                           <div className="ws-pr-sub">
                             {pr.repo} #{pr.number} · {relativeTime(pr.updatedAt)}
-                            {pr.isDraft ? ' · Draft' : ''}
+                            {pr.isDraft ? ` · ${t('prs.draft')}` : ''}
                           </div>
                           {canMerge(pr) && (
                             <div
@@ -171,7 +173,11 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                               <SelectMenu
                                 compact
                                 value={st.method}
-                                options={MERGE_METHOD_OPTIONS}
+                                options={(['squash', 'merge', 'rebase'] as MergeMethodUi[]).map((m) => ({
+                                  value: m,
+                                  label: t(MERGE_METHOD_KEYS[m].labelKey),
+                                  sublabel: t(MERGE_METHOD_KEYS[m].subKey),
+                                }))}
                                 onChange={(v) =>
                                   setMergeFor(pr.number, {
                                     method: v as MergeMethodUi,
@@ -185,7 +191,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                                 disabled={st.busy}
                                 onClick={() => void handleMergeClick(pr)}
                               >
-                                {st.busy ? 'Merging…' : st.confirming ? 'Confirm' : 'Merge'}
+                                {st.busy ? t('prs.merging') : st.confirming ? t('prs.confirm') : t('prs.merge')}
                               </button>
                               {st.confirming && !st.busy && (
                                 <button
@@ -193,7 +199,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                                   className="ws-btn ws-btn-sm"
                                   onClick={() => setMergeFor(pr.number, { confirming: false })}
                                 >
-                                  Cancel
+                                  {t('prs.cancel')}
                                 </button>
                               )}
                             </div>

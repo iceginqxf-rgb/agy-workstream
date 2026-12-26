@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
 
 interface AgentsTabProps {
@@ -38,15 +39,19 @@ const TIME_WINDOW_CUTOFFS: Record<Exclude<TimeWindow, 'all'>, number> = {
   '7d': 7 * 24 * HOUR_MS,
 };
 
-const TIME_WINDOW_LABELS: Record<TimeWindow, string> = {
-  all: 'All',
-  '1h': '1 hour',
-  '4h': '4 hours',
-  '8h': '8 hours',
-  '1d': '1 day',
-  '2d': '2 days',
-  '7d': '7 days',
+const TIME_WINDOW_LABEL_KEYS: Record<TimeWindow, MessageKey> = {
+  all: 'agents.window.all',
+  '1h': 'agents.window.1h',
+  '4h': 'agents.window.4h',
+  '8h': 'agents.window.8h',
+  '1d': 'agents.window.1d',
+  '2d': 'agents.window.2d',
+  '7d': 'agents.window.7d',
 };
+
+function timeWindowLabel(window: TimeWindow, t: (key: MessageKey) => string): string {
+  return t(TIME_WINDOW_LABEL_KEYS[window]);
+}
 
 const TIME_WINDOW_OPTIONS: TimeWindow[] = [
   'all',
@@ -77,7 +82,8 @@ export function computeAgentGroups(
   taskStatusMap: Map<string, string>,
   waitingTaskSet: Set<string>,
   idleWindow: TimeWindow,
-  archivedWindow: TimeWindow
+  archivedWindow: TimeWindow,
+  t?: (key: MessageKey) => string
 ) {
   const isWaitingRaw = (w: WorkerRunMeta) =>
     w.status === 'waiting' ||
@@ -115,10 +121,10 @@ export function computeAgentGroups(
   const archived = archivedAll.filter((w) => matchesTimeWindow(w, archivedWindow));
 
   const groups = [
-    { key: 'waiting', label: 'Waiting on you', items: waiting, tone: 'active' as const },
-    { key: 'running', label: 'Running', items: running, tone: 'active' as const },
-    { key: 'idle', label: 'Idle', items: idle, tone: 'quiet' as const },
-    { key: 'archived', label: 'Archived', items: archived, tone: 'quiet' as const },
+    { key: 'waiting', label: t ? t('agents.group.waiting') : 'Waiting on you', items: waiting, tone: 'active' as const },
+    { key: 'running', label: t ? t('agents.group.running') : 'Running', items: running, tone: 'active' as const },
+    { key: 'idle', label: t ? t('agents.group.idle') : 'Idle', items: idle, tone: 'quiet' as const },
+    { key: 'archived', label: t ? t('agents.group.archived') : 'Archived', items: archived, tone: 'quiet' as const },
   ].filter(
     (g) =>
       g.items.length > 0 ||
@@ -139,6 +145,7 @@ interface TimeWindowFilterProps {
 // headers. Clicks inside stop propagating so they never collapse the group or
 // trigger the root outside-click closer.
 export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindowFilterProps) {
+  const { t } = useI18n();
   return (
     <div className="ws-idle-filter">
       <button
@@ -165,7 +172,7 @@ export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindow
           <circle cx="8" cy="8" r="5.6" />
           <path d="M8 4.6V8l2.4 1.6" />
         </svg>
-        {TIME_WINDOW_LABELS[value]}
+        {timeWindowLabel(value, t)}
         <svg
           width={9}
           height={9}
@@ -193,7 +200,7 @@ export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindow
               role="menuitem"
               onClick={() => onSelect(opt)}
             >
-              <span className="ws-popover-title">{TIME_WINDOW_LABELS[opt]}</span>
+              <span className="ws-popover-title">{timeWindowLabel(opt, t)}</span>
               {opt === value && (
                 <svg
                   width={12}
@@ -226,6 +233,7 @@ export function AgentsTab({
   onArchiveWorker,
   onOpenSettings,
 }: AgentsTabProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
   const [menuId, setMenuId] = useState<string | null>(null);
@@ -281,7 +289,7 @@ export function AgentsTab({
         w.model.toLowerCase().includes(q)
       );
     });
-    return computeAgentGroups(list, taskStatusMap, waitingTaskSet, idleWindow, archivedWindow);
+    return computeAgentGroups(list, taskStatusMap, waitingTaskSet, idleWindow, archivedWindow, t);
   }, [
     snapshot.workers,
     query,
@@ -289,6 +297,7 @@ export function AgentsTab({
     taskStatusMap,
     idleWindow,
     archivedWindow,
+    t,
   ]);
 
   const { groups, idleAllCount, archivedAllCount } = groupsMemo;
@@ -324,9 +333,9 @@ export function AgentsTab({
     setOpenFilterGroup(null);
   };
 
-  const EMPTY_BY_GROUP: Record<FilterGroup, string> = {
-    idle: 'No idle agents in this time range',
-    archived: 'No archived agents in this time range',
+  const EMPTY_BY_GROUP: Record<FilterGroup, MessageKey> = {
+    idle: 'agents.empty.idle',
+    archived: 'agents.empty.archived',
   };
 
   return (
@@ -343,13 +352,13 @@ export function AgentsTab({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search agents..."
+            placeholder={t('agents.searchPlaceholder')}
           />
         </div>
       </div>
 
       {groups.length === 0 ? (
-        <div className="ws-empty">No agents</div>
+        <div className="ws-empty">{t('agents.empty')}</div>
       ) : (
         <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
           {groups.map((group) => {
@@ -381,7 +390,7 @@ export function AgentsTab({
                   (group.key === 'idle' || group.key === 'archived') &&
                   ((group.key === 'idle' && idleAllCount > 0) ||
                     (group.key === 'archived' && archivedAllCount > 0)) && (
-                    <div className="ws-idle-empty">{EMPTY_BY_GROUP[group.key as FilterGroup]}</div>
+                    <div className="ws-idle-empty">{t(EMPTY_BY_GROUP[group.key as FilterGroup])}</div>
                   )}
 
                 {!isCollapsed &&
@@ -429,7 +438,7 @@ export function AgentsTab({
                           {showSubtitle && (
                             <div className={`ws-agent-sub${cliMissing ? ' ws-agent-sub-warn' : ''}`}>
                               {cliMissing
-                                ? `${cliLabel} not found — install or switch CLI in Settings`
+                                ? t('agents.cliMissing', { cli: cliLabel })
                                 : w.latestActivity}
                             </div>
                           )}
@@ -464,7 +473,7 @@ export function AgentsTab({
                                   onOpenSession(w);
                                 }}
                               >
-                                <span className="ws-popover-title">Open session</span>
+                                <span className="ws-popover-title">{t('agents.menu.openSession')}</span>
                               </button>
                               {w.status === 'running' && (
                                 <button
@@ -475,7 +484,7 @@ export function AgentsTab({
                                     onInterrupt(w.workerId);
                                   }}
                                 >
-                                  <span className="ws-popover-title">Stop</span>
+                                  <span className="ws-popover-title">{t('agents.menu.stop')}</span>
                                 </button>
                               )}
                               {(w.status === 'completed' || w.status === 'failed') &&
@@ -488,7 +497,7 @@ export function AgentsTab({
                                       onNotifyOrchestrator(w);
                                     }}
                                   >
-                                    <span className="ws-popover-title">Report to Orchestrator</span>
+                                    <span className="ws-popover-title">{t('agents.menu.report')}</span>
                                   </button>
                                 )}
                               {w.failureReason === 'cli_not_found' && onOpenSettings && (
@@ -500,7 +509,7 @@ export function AgentsTab({
                                     onOpenSettings();
                                   }}
                                 >
-                                  <span className="ws-popover-title">Open Settings</span>
+                                  <span className="ws-popover-title">{t('agents.menu.openSettings')}</span>
                                 </button>
                               )}
                               <button
@@ -512,7 +521,7 @@ export function AgentsTab({
                                 }}
                               >
                                 <span className="ws-popover-title">
-                                  {isEffectivelyArchived(w) ? 'Unarchive' : 'Archive'}
+                                  {isEffectivelyArchived(w) ? t('agents.menu.unarchive') : t('agents.menu.archive')}
                                 </span>
                               </button>
                             </div>

@@ -1,0 +1,164 @@
+import React, { createContext, useContext, useMemo } from 'react';
+import { en, type MessageKey, type Messages } from './locales/en';
+import { zhCN } from './locales/zh-CN';
+import { zhTW } from './locales/zh-TW';
+import { ja } from './locales/ja';
+import { ko } from './locales/ko';
+import { de } from './locales/de';
+import { fr } from './locales/fr';
+import { es } from './locales/es';
+import { ptBR } from './locales/pt-BR';
+import { ru } from './locales/ru';
+
+export { en, type MessageKey, type Messages };
+
+export const SUPPORTED_LOCALES = [
+  'en',
+  'zh-CN',
+  'zh-TW',
+  'ja',
+  'ko',
+  'de',
+  'fr',
+  'es',
+  'pt-BR',
+  'ru',
+] as const;
+
+export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
+
+export const DICTIONARIES: Record<SupportedLocale, Messages> = {
+  en,
+  'zh-CN': zhCN,
+  'zh-TW': zhTW,
+  ja,
+  ko,
+  de,
+  fr,
+  es,
+  'pt-BR': ptBR,
+  ru,
+};
+
+/**
+ * Normalize a BCP-47 locale string to a supported locale.
+ * Falls back to 'en' for unknown or empty values.
+ */
+export function resolveLocale(raw?: string | null): SupportedLocale {
+  if (!raw || typeof raw !== 'string') return 'en';
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return 'en';
+
+  // zh variants
+  if (lower.startsWith('zh')) {
+    const rest = lower.slice(2).replace(/^-/, '');
+    // Traditional Chinese: zh-hant, zh-hk, zh-mo, zh-tw
+    if (
+      lower.includes('hant') ||
+      lower.includes('hk') ||
+      lower.includes('mo') ||
+      lower.includes('tw')
+    ) {
+      return 'zh-TW';
+    }
+    return 'zh-CN';
+  }
+
+  // Portuguese variants -> pt-BR
+  if (lower.startsWith('pt')) return 'pt-BR';
+
+  // Primary language prefix matching
+  const primary = lower.split(/[-_]/)[0];
+  if (primary === 'ja') return 'ja';
+  if (primary === 'ko') return 'ko';
+  if (primary === 'de') return 'de';
+  if (primary === 'fr') return 'fr';
+  if (primary === 'es') return 'es';
+  if (primary === 'ru') return 'ru';
+
+  return 'en';
+}
+
+const VAR_RE = /\{\{(\w+)\}\}/g;
+
+function interpolate(template: string, vars?: Record<string, string | number>): string {
+  if (!vars) return template;
+  return template.replace(VAR_RE, (match, name) => {
+    const val = vars[name];
+    return val !== undefined ? String(val) : match;
+  });
+}
+
+/**
+ * Translate a message key for the given locale.
+ * Falls back to English if the key is missing in the locale dictionary.
+ * Supports {{var}} template interpolation.
+ */
+export function translate(
+  locale: SupportedLocale,
+  key: MessageKey,
+  vars?: Record<string, string | number>
+): string {
+  const dict = DICTIONARIES[locale];
+  let template = dict[key];
+  if (template === undefined || template === '') {
+    template = en[key];
+  }
+  return interpolate(template, vars);
+}
+
+/**
+ * Format an ISO timestamp as a short time string using the host locale.
+ * Returns empty string on invalid input.
+ */
+export function formatTimeShort(iso: string, rawLocale: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat(rawLocale, {
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(d);
+  } catch {
+    return '';
+  }
+}
+
+interface I18nContextValue {
+  locale: SupportedLocale;
+  rawLocale: string;
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string;
+}
+
+const I18nContext = createContext<I18nContextValue | null>(null);
+
+interface I18nProviderProps {
+  rawLocale: string;
+  children: React.ReactNode;
+}
+
+export function I18nProvider({ rawLocale, children }: I18nProviderProps) {
+  const locale = resolveLocale(rawLocale);
+  const value = useMemo<I18nContextValue>(
+    () => ({
+      locale,
+      rawLocale,
+      t: (key, vars) => translate(locale, key, vars),
+    }),
+    [locale, rawLocale]
+  );
+  return React.createElement(I18nContext.Provider, { value }, children);
+}
+
+export function useI18n(): I18nContextValue {
+  const ctx = useContext(I18nContext);
+  if (!ctx) {
+    // Fallback to English if used outside provider
+    return {
+      locale: 'en',
+      rawLocale: 'en',
+      t: (key, vars) => translate('en', key, vars),
+    };
+  }
+  return ctx;
+}
