@@ -5,12 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  buildPullProjectItemsQuery,
   classifyGitHubError,
   findTaskForPullRequest,
   GITHUB_TO_STATUS,
+  GitHubProjectSync,
   githubIssueNumberFromUrl,
   normalizeGitHubIssueOrPrUrl,
   parseGitHubRemote,
+  parseRemoteProjectNodes,
   reconcileRemoteProjectItems,
   selectTasksNeedingPush,
   STATUS_TO_GITHUB,
@@ -114,6 +117,38 @@ describe('WorkstreamStore', () => {
       const del = store.deleteTask('TASK-2');
       assert.equal(del.deleted, true);
       assert.equal(store.readTask('TASK-2'), null);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves updatedAt only for sync-metadata writes', () => {
+    const tmp = makeTempDir('ws-updated-at-');
+    try {
+      const store = new WorkstreamStore({ workspaceRoot: tmp, pluginDataDir: path.join(tmp, 'data') });
+      const created = store.createTask({ title: 'Sync me' });
+      const past = '2020-01-01T00:00:00.000Z';
+      fs.writeFileSync(store.taskJsonPath(created.id), JSON.stringify({ ...created, updatedAt: past }));
+
+      const githubIssue = {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 7,
+        url: 'https://github.com/acme/widgets/issues/7',
+        lastSyncedAt: new Date().toISOString(),
+      };
+      const synced = store.updateTask(created.id, {
+        githubIssue,
+        addLinks: [{ url: { url: githubIssue.url, label: '#7' } }],
+        preserveUpdatedAt: true,
+      });
+      assert.equal(synced.updatedAt, past);
+      assert.equal(store.readTask(created.id)?.updatedAt, past);
+      assert.equal(store.readTask(created.id)?.githubIssue?.number, 7);
+
+      const edited = store.updateTask(created.id, { status: 'done' });
+      assert.notEqual(edited.updatedAt, past);
+      assert.equal(store.readTask(created.id)?.updatedAt, edited.updatedAt);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -592,6 +627,215 @@ describe('selectTasksNeedingPush', () => {
     const res = selectTasksNeedingPush([task], remote, ctx);
     assert.equal(res.length, 1);
     assert.equal(res[0].id, 'TASK-5');
+  });
+});
+
+describe('GitHub Project pull query & parser', () => {
+  const singleSelect = (field: string, name: string) => ({ name, field: { name: field } });
+  const node = (itemId: string, content: Record<string, unknown>, status = 'In Progress') => ({
+    id: itemId,
+    fieldValues: { nodes: [{}, singleSelect('Status', status), singleSelect('Priority', 'High')] },
+    content,
+  });
+  const issueContent = {
+    __typename: 'Issue',
+    id: 'I_1',
+    number: 10,
+    title: '[TASK-1] Local title',
+    body: 'Body',
+    url: 'https://github.com/acme/widgets/issues/10',
+    state: 'OPEN',
+    repository: { nameWithOwner: 'acme/widgets' },
+  };
+
+  it('selects content.__typename for both root types', () => {
+    for (const rootType of ['user', 'organization'] as const) {
+      const query = buildPullProjectItemsQuery(rootType);
+      assert.ok(query.includes(`${rootType}(login: $owner)`));
+      assert.match(query, /content \{\s*__typename\s/);
+    }
+  });
+
+  it('parses Issue, PullRequest and DraftIssue nodes and skips nodes without a known __typename', () => {
+    const { __typename: _omitted, ...untyped } = issueContent;
+    const items = parseRemoteProjectNodes([
+      node('PVTI_1', issueContent),
+      node('PVTI_2', {
+        ...issueContent,
+        __typename: 'PullRequest',
+        id: 'PR_2',
+        number: 11,
+        url: 'https://github.com/acme/widgets/pull/11',
+        state: 'MERGED',
+      }),
+      node('PVTI_3', { __typename: 'DraftIssue', id: 'DI_3', title: 'Draft', body: 'Idea' }),
+      node('PVTI_4', untyped),
+      node('PVTI_5', { ...issueContent, __typename: 'Unknown' }),
+      { id: 'PVTI_6', content: null },
+    ]);
+
+    assert.deepEqual(
+      items.map((i) => i.itemId),
+      ['PVTI_1', 'PVTI_2', 'PVTI_3']
+    );
+    assert.deepEqual(items[0], {
+      itemId: 'PVTI_1',
+      issueNodeId: 'I_1',
+      number: 10,
+      title: '[TASK-1] Local title',
+      body: 'Body',
+      url: 'https://github.com/acme/widgets/issues/10',
+      state: 'OPEN',
+      repo: 'acme/widgets',
+      statusName: 'In Progress',
+      priorityName: 'High',
+    });
+    assert.equal(items[1].issueNodeId, 'PR_2');
+    assert.equal(items[1].number, 11);
+    assert.equal(items[1].state, 'MERGED');
+    assert.equal(items[2].issueNodeId, undefined);
+    assert.equal(items[2].number, undefined);
+    assert.equal(items[2].title, 'Draft');
+    assert.equal(items[2].body, 'Idea');
+  });
+
+  it('leaves an already-synced task out of the push set after parsing', () => {
+    const task: import('../server/types.js').TaskRecord = {
+      id: 'TASK-1',
+      title: 'Local title',
+      notes: '',
+      status: 'in_progress',
+      stage: null,
+      priority: 'High',
+      parentTaskId: null,
+      fields: {},
+      links: [],
+      githubIssue: {
+        owner: 'acme',
+        repo: 'widgets',
+        number: 10,
+        url: 'https://github.com/acme/widgets/issues/10',
+        nodeId: 'I_1',
+        projectItemId: 'PVTI_1',
+      },
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    const remote = parseRemoteProjectNodes([node('PVTI_1', issueContent)]);
+    assert.deepEqual(selectTasksNeedingPush([task], remote, { owner: 'acme', repo: 'widgets' }), []);
+  });
+});
+
+describe('GitHub Project sync with a working pull', () => {
+  const past = '2020-01-01T00:00:00.000Z';
+  const later = '2021-01-01T00:00:00.000Z';
+
+  const boardItem = (number: number, statusName: string, taskId = 'TASK-1'): RemoteProjectItem => ({
+    itemId: `PVTI_${number}`,
+    issueNodeId: `I_${number}`,
+    number,
+    title: `[${taskId}] Title`,
+    repo: 'acme/widgets',
+    url: `https://github.com/acme/widgets/issues/${number}`,
+    statusName,
+  });
+
+  async function runSync(
+    local: { status: 'todo' | 'done'; updatedAt: string; lastSyncedAt: string },
+    board: RemoteProjectItem[]
+  ) {
+    const tmp = makeTempDir('ws-sync-');
+    try {
+      const store = new WorkstreamStore({ workspaceRoot: tmp, pluginDataDir: path.join(tmp, 'data') });
+      store.saveState({
+        githubProject: {
+          ...store.getState().githubProject,
+          enabled: true,
+          owner: 'acme',
+          repo: 'widgets',
+          projectNumber: 1,
+          projectId: 'PVT_1',
+        },
+      });
+      const created = store.createTask({ title: 'Title', status: local.status });
+      fs.writeFileSync(
+        store.taskJsonPath(created.id),
+        JSON.stringify({
+          ...created,
+          updatedAt: local.updatedAt,
+          githubIssue: {
+            owner: 'acme',
+            repo: 'widgets',
+            number: 10,
+            url: 'https://github.com/acme/widgets/issues/10',
+            nodeId: 'I_10',
+            projectItemId: 'PVTI_10',
+            lastSyncedAt: local.lastSyncedAt,
+          },
+        })
+      );
+      const sync = new GitHubProjectSync(store);
+      const pushed: string[] = [];
+      sync.pullFromProject = async () => board;
+      sync.syncTask = async (task) => {
+        pushed.push(task.status);
+        return task;
+      };
+      await sync.syncAllTasks();
+      return { task: store.readTask(created.id)!, pushed };
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  it('leaves an unchanged task in place', async () => {
+    const { task, pushed } = await runSync(
+      { status: 'todo', updatedAt: past, lastSyncedAt: later },
+      [boardItem(10, 'Todo')]
+    );
+    assert.equal(task.updatedAt, past);
+    assert.deepEqual(pushed, []);
+  });
+
+  it('applies a board status change to a task with nothing unpushed', async () => {
+    const { task, pushed } = await runSync(
+      { status: 'todo', updatedAt: past, lastSyncedAt: later },
+      [boardItem(10, 'Done')]
+    );
+    assert.equal(task.status, 'done');
+    assert.notEqual(task.updatedAt, past);
+    assert.ok(task.githubIssue!.lastSyncedAt! >= task.updatedAt);
+    assert.deepEqual(pushed, []);
+  });
+
+  it('pushes, rather than reverts, a local status change newer than the last sync', async () => {
+    const { task, pushed } = await runSync(
+      { status: 'done', updatedAt: later, lastSyncedAt: past },
+      [boardItem(10, 'Todo')]
+    );
+    assert.equal(task.status, 'done');
+    assert.equal(task.updatedAt, later);
+    assert.equal(task.githubIssue!.lastSyncedAt, past);
+    assert.deepEqual(pushed, ['done']);
+  });
+
+  it('stamps a task that already matches the board without reordering it', async () => {
+    const { task } = await runSync(
+      { status: 'todo', updatedAt: later, lastSyncedAt: past },
+      [boardItem(10, 'Todo')]
+    );
+    assert.equal(task.updatedAt, later);
+    assert.ok(task.githubIssue!.lastSyncedAt! > later);
+  });
+
+  it('ignores a duplicate [TASK-N] issue when the linked issue is on the board', async () => {
+    const { task, pushed } = await runSync(
+      { status: 'done', updatedAt: past, lastSyncedAt: later },
+      [boardItem(9, 'In Progress'), boardItem(10, 'Done')]
+    );
+    assert.equal(task.status, 'done');
+    assert.equal(task.updatedAt, past);
+    assert.deepEqual(pushed, []);
   });
 });
 

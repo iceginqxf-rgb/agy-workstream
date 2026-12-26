@@ -155,6 +155,90 @@ export interface ReconcileResult {
   }>;
 }
 
+export function buildPullProjectItemsQuery(rootType: 'user' | 'organization'): string {
+  return `
+    query($owner: String!, $number: Int!, $cursor: String) {
+      ${rootType}(login: $owner) {
+        projectV2(number: $number) {
+          items(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              fieldValues(first: 20) {
+                nodes {
+                  ... on ProjectV2ItemFieldSingleSelectValue {
+                    name
+                    field { ... on ProjectV2SingleSelectField { name } }
+                  }
+                }
+              }
+              content {
+                __typename
+                ... on Issue {
+                  id number title body url state
+                  repository { nameWithOwner }
+                }
+                ... on PullRequest {
+                  id number title body url state
+                  repository { nameWithOwner }
+                }
+                ... on DraftIssue { id title body }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+}
+
+export function parseRemoteProjectNodes(nodes: Array<Record<string, unknown>>): RemoteProjectItem[] {
+  const items: RemoteProjectItem[] = [];
+  for (const node of nodes) {
+    const content = node?.content as Record<string, unknown> | null | undefined;
+    if (!content || typeof content !== 'object') continue;
+    const typename = (content.__typename as string) || '';
+    const isIssue = typename === 'Issue';
+    const isPr = typename === 'PullRequest';
+    const isDraft = typename === 'DraftIssue';
+    if (!isIssue && !isPr && !isDraft) continue;
+
+    let statusName: string | undefined;
+    let priorityName: string | undefined;
+    const fv = node.fieldValues as { nodes?: Array<Record<string, unknown>> } | undefined;
+    for (const fvn of fv?.nodes || []) {
+      const fieldObj = fvn.field as { name?: string } | undefined;
+      const fname = fieldObj?.name?.toLowerCase();
+      const valName = fvn.name as string | undefined;
+      if (!valName) continue;
+      if (fname === 'status') statusName = valName;
+      else if (fname === 'priority') priorityName = valName;
+    }
+
+    items.push({
+      itemId: String(node.id || ''),
+      issueNodeId: isIssue || isPr ? String(content.id || '') : undefined,
+      number: typeof content.number === 'number' ? content.number : undefined,
+      title: String(content.title || ''),
+      body: typeof content.body === 'string' ? content.body : undefined,
+      url: typeof content.url === 'string' ? content.url : undefined,
+      state: typeof content.state === 'string' ? content.state : undefined,
+      repo: (content.repository as { nameWithOwner?: string } | undefined)?.nameWithOwner,
+      statusName,
+      priorityName,
+    });
+  }
+  return items;
+}
+
+/**
+ * True only for GitHub's GraphQL "no such root object" answer. `classifyGitHubError`
+ * is too broad here: it also reports DNS failures ("no such host") as `not_found`.
+ */
+function isGraphQLNotFound(raw: unknown): boolean {
+  return /Could not resolve to (?:a User|an Organization|a ProjectV2)\b/i.test(rawErrorText(raw));
+}
+
 const TASK_PREFIX_RE = /^\[(TASK-\d+)\]\s*/;
 
 export function stripTaskPrefix(title: string): string {
@@ -304,6 +388,7 @@ export function reconcileRemoteProjectItems(
   }
 
   const claimed = new Set<string>();
+  const onBoard = new Set(remoteItems.map((i) => `${i.repo?.toLowerCase()}#${i.number}`));
 
   for (const item of remoteItems) {
     if (!item.number) continue; // PRs/drafts have no issue number; skip
@@ -320,7 +405,10 @@ export function reconcileRemoteProjectItems(
     }
     if (!matched) {
       const tid = taskIdFromTitle(item.title);
-      if (tid) matched = byTaskId.get(tid.toUpperCase());
+      const candidate = tid ? byTaskId.get(tid.toUpperCase()) : undefined;
+      const gi = candidate?.githubIssue;
+      // A duplicate issue with the same [TASK-N] prefix must not override the task's own linked item.
+      if (!gi || !onBoard.has(`${gi.owner}/${gi.repo}#${gi.number}`.toLowerCase())) matched = candidate;
     }
     if (!matched || claimed.has(matched.id)) continue;
     claimed.add(matched.id);
@@ -330,7 +418,13 @@ export function reconcileRemoteProjectItems(
     if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
 
     const mappedStatus = item.statusName ? GITHUB_TO_STATUS[item.statusName.toLowerCase()] : undefined;
-    if (mappedStatus && mappedStatus !== matched.status) patch.status = mappedStatus;
+    // Worker spawn and handoff change status without calling syncTask. Such a change is newer
+    // than the last sync, so the board is the stale side and the push phase must win.
+    const syncedAt = matched.githubIssue?.lastSyncedAt;
+    const unpushedStatus = Boolean(
+      mappedStatus && mappedStatus !== matched.status && syncedAt && matched.updatedAt > syncedAt
+    );
+    if (mappedStatus && mappedStatus !== matched.status && !unpushedStatus) patch.status = mappedStatus;
 
     const prio = item.priorityName as TaskPriority | undefined;
     if (prio && ['Urgent', 'High', 'Medium', 'Low'].includes(prio) && prio !== matched.priority) {
@@ -368,7 +462,7 @@ export function reconcileRemoteProjectItems(
         changed = true;
       }
       if (changed) {
-        nextGi.lastSyncedAt = new Date().toISOString();
+        if (!unpushedStatus) nextGi.lastSyncedAt = new Date().toISOString();
         patch.githubIssue = nextGi;
       }
     }
@@ -626,49 +720,17 @@ export class GitHubProjectSync {
     }
     const owner = gh.owner;
     const repo = gh.repo;
+    let lastError: unknown;
 
     const fetchPageFields = async (
       rootType: 'user' | 'organization',
       cursor?: string
     ): Promise<{ items: RemoteProjectItem[]; endCursor?: string; hasNextPage: boolean } | null> => {
-      const query = `
-        query($owner: String!, $number: Int!, $cursor: String) {
-          ${rootType}(login: $owner) {
-            projectV2(number: $number) {
-              items(first: 100, after: $cursor) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  id
-                  fieldValues(first: 20) {
-                    nodes {
-                      ... on ProjectV2ItemFieldSingleSelectValue {
-                        name
-                        field { ... on ProjectV2SingleSelectField { name } }
-                      }
-                    }
-                  }
-                  content {
-                    ... on Issue {
-                      id number title body url state
-                      repository { nameWithOwner }
-                    }
-                    ... on PullRequest {
-                      id number title body url state
-                      repository { nameWithOwner }
-                    }
-                    ... on DraftIssue { id title body }
-                  }
-                }
-              }
-            }
-          }
-        }
-      `;
       const args = [
         'api',
         'graphql',
         '-f',
-        `query=${query}`,
+        `query=${buildPullProjectItemsQuery(rootType)}`,
         '-f',
         `owner=${owner}`,
         '-F',
@@ -678,7 +740,9 @@ export class GitHubProjectSync {
       let raw: string;
       try {
         raw = await this.runGh(args, owner);
-      } catch {
+      } catch (err) {
+        // Keep real failures only, so the other root type's NOT_FOUND cannot mask them.
+        if (!isGraphQLNotFound(err)) lastError = err;
         return null;
       }
       const parsed = JSON.parse(raw) as {
@@ -691,43 +755,8 @@ export class GitHubProjectSync {
       const project = parsed.data?.[rootType]?.projectV2;
       if (!project?.items) return null;
       const nodes = (project.items.nodes || []) as Array<Record<string, unknown>>;
-      const items: RemoteProjectItem[] = [];
-      for (const node of nodes) {
-        const content = node?.content as Record<string, unknown> | null | undefined;
-        if (!content || typeof content !== 'object') continue;
-        const typename = (content.__typename as string) || '';
-        const isIssue = typename === 'Issue';
-        const isPr = typename === 'PullRequest';
-        const isDraft = typename === 'DraftIssue';
-        if (!isIssue && !isPr && !isDraft) continue;
-
-        let statusName: string | undefined;
-        let priorityName: string | undefined;
-        const fv = node.fieldValues as { nodes?: Array<Record<string, unknown>> } | undefined;
-        for (const fvn of fv?.nodes || []) {
-          const fieldObj = fvn.field as { name?: string } | undefined;
-          const fname = fieldObj?.name?.toLowerCase();
-          const valName = fvn.name as string | undefined;
-          if (!valName) continue;
-          if (fname === 'status') statusName = valName;
-          else if (fname === 'priority') priorityName = valName;
-        }
-
-        items.push({
-          itemId: String(node.id || ''),
-          issueNodeId: isIssue || isPr ? String(content.id || '') : undefined,
-          number: typeof content.number === 'number' ? content.number : undefined,
-          title: String(content.title || ''),
-          body: typeof content.body === 'string' ? content.body : undefined,
-          url: typeof content.url === 'string' ? content.url : undefined,
-          state: typeof content.state === 'string' ? content.state : undefined,
-          repo: (content.repository as { nameWithOwner?: string } | undefined)?.nameWithOwner,
-          statusName,
-          priorityName,
-        });
-      }
       return {
-        items,
+        items: parseRemoteProjectNodes(nodes),
         endCursor: project.items.pageInfo?.endCursor,
         hasNextPage: Boolean(project.items.pageInfo?.hasNextPage),
       };
@@ -753,6 +782,7 @@ export class GitHubProjectSync {
       }
       if (ok) return allItems;
     }
+    if (lastError) throw lastError;
     return [];
   }
 
@@ -957,6 +987,7 @@ export class GitHubProjectSync {
       const updated = this.store.updateTask(task.id, {
         githubIssue: ref,
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
+        preserveUpdatedAt: true,
       });
       this.store.saveState({
         githubProject: {
@@ -1040,6 +1071,9 @@ export class GitHubProjectSync {
             if (patch.status !== undefined) input.status = patch.status;
             if (patch.priority !== undefined) input.priority = patch.priority;
             if (patch.githubIssue !== undefined) input.githubIssue = patch.githubIssue;
+            const hasSemanticChange =
+              patch.title !== undefined || patch.status !== undefined || patch.priority !== undefined;
+            if (!hasSemanticChange) input.preserveUpdatedAt = true;
             this.store.updateTask(u.taskId, input);
             pulledUpdated += 1;
           } catch (err) {
@@ -1058,7 +1092,7 @@ export class GitHubProjectSync {
                 ? [{ url: { url: c.githubIssue.url, label: `#${c.githubIssue.number}` } }]
                 : [],
             });
-            this.store.updateTask(created.id, { githubIssue: c.githubIssue });
+            this.store.updateTask(created.id, { githubIssue: c.githubIssue, preserveUpdatedAt: true });
             pulledCreated += 1;
           } catch (err) {
             errors.push({ taskId: 'remote', error: err instanceof Error ? err.message : String(err) });
@@ -1087,6 +1121,16 @@ export class GitHubProjectSync {
       owner: gh.owner,
       repo: gh.repo,
     });
+    // The rest match the board. Stamp them so a later board edit is not mistaken for stale.
+    const pushing = new Set(needingPush.map((t) => t.id));
+    for (const task of tasks) {
+      const gi = task.githubIssue;
+      if (pushing.has(task.id) || !gi?.lastSyncedAt || task.updatedAt <= gi.lastSyncedAt) continue;
+      this.store.updateTask(task.id, {
+        githubIssue: { ...gi, lastSyncedAt: new Date().toISOString() },
+        preserveUpdatedAt: true,
+      });
+    }
     let synced = 0;
     for (const task of needingPush) {
       try {

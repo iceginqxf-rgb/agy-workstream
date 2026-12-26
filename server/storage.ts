@@ -470,6 +470,8 @@ export interface UpdateTaskInput {
   addLinks?: TaskLink[];
   removeLinks?: TaskLink[];
   githubIssue?: TaskRecord['githubIssue'];
+  /** For sync bookkeeping writes, which must not reorder "recently updated" views. */
+  preserveUpdatedAt?: boolean;
 }
 
 export class WorkstreamStore {
@@ -804,7 +806,7 @@ export class WorkstreamStore {
       githubIssue: input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue,
       fields,
       links,
-      updatedAt: nowIso(),
+      updatedAt: input.preserveUpdatedAt ? existing.updatedAt : nowIso(),
     };
     writeJsonAtomic(this.taskJsonPath(taskId), updated);
     return updated;
