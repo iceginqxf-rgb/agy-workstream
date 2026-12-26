@@ -339,6 +339,36 @@ export function isActiveContextFresh(
   return now - ts <= maxAge;
 }
 
+export type ActiveContextResolution =
+  | { kind: 'bound'; workspaceRoot: string }
+  | { kind: 'unbound' }
+  | { kind: 'missing' };
+
+/**
+ * Resolve the workspace root from an active-context snapshot.
+ *
+ * Unlike {@link isActiveContextFresh}, this does NOT impose any age limit:
+ * a context written hours or days ago still binds as long as the directory
+ * still exists. This fixes the "disconnected after >5 minutes idle" bug
+ * while preserving the explicit unbound gate for conversations with
+ * `workspaceRoot: null` (never falls back to cwd).
+ */
+export function resolveWorkspaceFromActiveContext(
+  ctx: ActiveWorkspaceContext | null,
+  opts?: { exists?: (p: string) => boolean }
+): ActiveContextResolution {
+  if (!ctx) return { kind: 'missing' };
+  if (ctx.workspaceRoot === null) return { kind: 'unbound' };
+  if (typeof ctx.workspaceRoot === 'string' && ctx.workspaceRoot.trim().length > 0) {
+    const resolved = path.resolve(ctx.workspaceRoot);
+    const exists = opts?.exists ?? fs.existsSync;
+    if (exists(resolved)) {
+      return { kind: 'bound', workspaceRoot: resolved };
+    }
+  }
+  return { kind: 'missing' };
+}
+
 export function recordConversationWorkspace(
   pluginDataDir: string,
   conversationId: string,

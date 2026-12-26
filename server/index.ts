@@ -24,12 +24,12 @@ import {
 import {
   defaultGitHubProjectConfig,
   defaultLedger,
-  isActiveContextFresh,
   isPluginInstallDir,
   listKnownProjects,
   readActiveWorkspaceContext,
   readGlobalProfiles,
   recordConversationWorkspace,
+  resolveWorkspaceFromActiveContext,
   updateGlobalProfiles,
   writeActiveWorkspaceContext,
   WorkstreamStore,
@@ -212,22 +212,11 @@ async function resolveTargetWorkspace(
   if (hostRoot) return path.resolve(hostRoot);
 
   // 3. Active workspace context (written by track-workspace hook).
-  const ctx = readActiveWorkspaceContext(dataDir);
-  if (ctx) {
-    if (ctx.workspaceRoot === null) {
-      // Explicitly unbound — do NOT fall through to cwd.
-      return null;
-    }
-    if (ctx.workspaceRoot && fs.existsSync(ctx.workspaceRoot)) {
-      if (opts?.requireFreshContext === true) {
-        if (isActiveContextFresh(ctx)) {
-          return path.resolve(ctx.workspaceRoot);
-        }
-        return null;
-      }
-      return path.resolve(ctx.workspaceRoot);
-    }
-  }
+  //    No freshness gate: a stale updatedAt still binds as long as the
+  //    directory exists, so >5min idle / sidebar reload stays connected.
+  const resolution = resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(dataDir));
+  if (resolution.kind === 'bound') return resolution.workspaceRoot;
+  if (resolution.kind === 'unbound') return null;
 
   // 4. cwd fallback: only when cwd is NOT the plugin install dir AND has .workstream/state.json.
   const cwd = process.cwd();
