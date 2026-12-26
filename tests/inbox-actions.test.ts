@@ -1,0 +1,224 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  extractMergeablePrNumbers,
+  isMergeApprovalAnswer,
+  shouldRunBackendMerge,
+} from '../ui/utils/inbox-actions';
+import type { PendingQuestionSet, TaskRecord } from '../ui/types';
+
+type Question = PendingQuestionSet['questions'][number];
+
+function question(partial: Partial<Question>): Question {
+  return { header: '审批', question: '', context: '', options: [], ...partial };
+}
+
+function set(questions: Partial<Question>[], taskId: string | null = null): PendingQuestionSet {
+  return {
+    id: 'qs_1',
+    owner: 'orchestrator',
+    taskId,
+    status: 'pending',
+    questions: questions.map(question),
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function task(id: string, links: TaskRecord['links']): TaskRecord {
+  return {
+    id,
+    title: id,
+    notes: '',
+    status: 'in_review',
+    stage: null,
+    links,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function answers(s: PendingQuestionSet, ...picks: Array<string | string[]>) {
+  return s.questions.map((q, i) => ({
+    header: q.header,
+    question: q.question,
+    answer: picks[i] ?? q.options[0] ?? '',
+  }));
+}
+
+const fromText = (text: string) => extractMergeablePrNumbers(set([{ question: text }]), []);
+
+describe('extractMergeablePrNumbers', () => {
+  it('reads a single PR', () => {
+    assert.deepEqual(fromText('PR #104 CI 通过，是否合并？'), [104]);
+    assert.deepEqual(fromText('Merge PR#7 now?'), [7]);
+    assert.deepEqual(fromText('是否合并 #105？'), [105]);
+    assert.deepEqual(fromText('#105 可以合并了吗'), [105]);
+  });
+
+  it('reads a wave of PRs', () => {
+    assert.deepEqual(fromText('合并 PR #104 和 #105？'), [104, 105]);
+    assert.deepEqual(fromText('合并 PR #68 & #69？'), [68, 69]);
+    assert.deepEqual(fromText('Merge PRs #68, #69, and #70?'), [68, 69, 70]);
+    assert.deepEqual(fromText('PR #104、#105 与 #106 均已通过'), [104, 105, 106]);
+    assert.deepEqual(fromText('PR #104 和 105 合并'), [104, 105]);
+    assert.deepEqual(fromText('合入 #104 & #105'), [104, 105]);
+  });
+
+  it('reads /pull/N links from detailedContext', () => {
+    const s = set([
+      {
+        question: '是否合并？',
+        detailedContext: '见 https://github.com/o/r/pull/88 与 https://github.com/o/r/pull/89',
+      },
+    ]);
+    assert.deepEqual(extractMergeablePrNumbers(s, []), [88, 89]);
+  });
+
+  it('ignores issue, task and count numbers', () => {
+    assert.deepEqual(fromText('TASK-53 合并后关闭 issue #12'), []);
+    assert.deepEqual(fromText('合并吗？本次改了 3 个文件'), []);
+    assert.deepEqual(fromText('PR #104, 3 files changed'), [104]);
+    assert.deepEqual(fromText('PR #104 和 issue #12'), [104]);
+  });
+
+  it('dedupes and keeps first-appearance order', () => {
+    const s = set([
+      { question: 'PR #105 和 PR #104', context: 'PR #104 依赖 PR #105', options: ['合并', '暂缓'] },
+    ]);
+    assert.deepEqual(extractMergeablePrNumbers(s, []), [105, 104]);
+  });
+
+  it('prefers merge options over prose, and ignores non-merge options', () => {
+    const s = set([
+      {
+        question: '是否合并？',
+        context: '依赖的 PR #101 已落地',
+        options: ['合并 PR #104 和 #105', '关闭 PR #99'],
+      },
+    ]);
+    assert.deepEqual(extractMergeablePrNumbers(s, []), [104, 105]);
+  });
+
+  it('takes context numbers only when the question and options name none', () => {
+    const named = set([{ question: '合并 PR #104？', context: '另有 PR #99 尚未审查' }]);
+    assert.deepEqual(extractMergeablePrNumbers(named, []), [104]);
+    const unnamed = set([{ question: '是否合并本波次？', context: 'PR #104、PR #105 已通过' }]);
+    assert.deepEqual(extractMergeablePrNumbers(unnamed, []), [104, 105]);
+  });
+
+  it('falls back to the pr_url links of the question task', () => {
+    const tasks = [
+      task('TASK-1', [{ pr_url: 'https://github.com/o/r/pull/1' }]),
+      task('TASK-2', [
+        { session_id: 'abc' },
+        { pr_url: 'https://github.com/o/r/pull/42' },
+        { url: { url: 'https://github.com/o/r/pull/7' } },
+      ]),
+    ];
+    const s = set([{ question: '是否合并？', options: ['合并'] }], 'TASK-2');
+    assert.deepEqual(extractMergeablePrNumbers(s, tasks), [42]);
+    assert.deepEqual(extractMergeablePrNumbers(set([{ question: '是否合并？' }]), tasks), []);
+  });
+});
+
+describe('isMergeApprovalAnswer', () => {
+  it('accepts Chinese and English approvals', () => {
+    for (const a of ['合并', '合入主干 (Recommended)', 'Merge now', '分别合并', '合并并保留分支']) {
+      assert.equal(isMergeApprovalAnswer(a), true, a);
+    }
+    assert.equal(isMergeApprovalAnswer(['合并 PR #1', '合并 PR #2']), true);
+  });
+
+  it('rejects refusals and deferrals, even when they mention merging', () => {
+    for (const a of [
+      '暂缓合并',
+      '不要合并',
+      '不合并',
+      '暂不合并',
+      '先不合入',
+      '取消合并',
+      '拒绝',
+      '稍后合并',
+      '修复后再合并',
+      '先审查再说',
+      'Hold the merge',
+      'Defer merge',
+      "Don't merge",
+      'Don’t merge',
+      'Do not merge',
+      'Not yet, merge tomorrow',
+      'Skip',
+      'Wait before merging',
+      'Merge later',
+      'Close without merging',
+      '修复后合并',
+      'CI 通过后合并',
+      '合并，但先改文案',
+      '除 #105 外全部合并',
+      '解决合并冲突',
+      'Merge after the tests pass',
+    ]) {
+      assert.equal(isMergeApprovalAnswer(a), false, a);
+    }
+  });
+
+  it('returns false for unrelated answers', () => {
+    for (const a of ['好的', 'Yes', 'Emergency rollback', '']) {
+      assert.equal(isMergeApprovalAnswer(a), false, a);
+    }
+  });
+});
+
+describe('shouldRunBackendMerge', () => {
+  const wave = set([
+    {
+      question: 'PR #104 和 #105 是否合并？',
+      options: ['全部合并 (Recommended)', '仅合并 PR #104', '暂缓'],
+    },
+  ]);
+
+  it('returns ordered PR numbers for an approval', () => {
+    assert.deepEqual(shouldRunBackendMerge(wave, answers(wave), []), [104, 105]);
+  });
+
+  it('merges only the PRs the chosen answer names', () => {
+    assert.deepEqual(shouldRunBackendMerge(wave, answers(wave, '仅合并 PR #104'), []), [104]);
+    assert.deepEqual(shouldRunBackendMerge(wave, answers(wave, '合并 #105'), []), [105]);
+  });
+
+  it('returns [] when the answer declines or no PR is known', () => {
+    assert.deepEqual(shouldRunBackendMerge(wave, answers(wave, '暂缓'), []), []);
+    assert.deepEqual(shouldRunBackendMerge(wave, answers(wave, '先看看日志'), []), []);
+    const noPr = set([{ question: '是否合并设计稿？', options: ['合并'] }]);
+    assert.deepEqual(shouldRunBackendMerge(noPr, answers(noPr), []), []);
+  });
+
+  it('leaves an unclear scope to the Orchestrator', () => {
+    for (const a of ['只合并 104', '仅合并第一个', '合并 #999', '合并 PR #104 和 106']) {
+      assert.deepEqual(shouldRunBackendMerge(wave, answers(wave, a), []), [], a);
+    }
+  });
+
+  it('does not merge a PR held back by another question in the same set', () => {
+    const s = set([
+      { question: '合并 PR #104？', options: ['合并', '暂缓'] },
+      { question: '合并 PR #105？', options: ['合并', '暂缓'] },
+    ]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并', '暂缓'), []), [104]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '暂缓', '合并'), []), [105]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并 PR #104', '合并'), []), [104, 105]);
+  });
+
+  it('keeps working when an unrelated question sits next to the merge one', () => {
+    const s = set([
+      { question: '合并 PR #104？', options: ['合并', '暂缓'] },
+      { question: '下一步做哪个？', options: ['TASK-9', 'TASK-10'] },
+    ]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s), []), [104]);
+  });
+
+  it('uses the task link fallback', () => {
+    const tasks = [task('TASK-2', [{ pr_url: 'https://github.com/o/r/pull/42' }])];
+    const s = set([{ question: '验收通过，是否合并？', options: ['合并', '暂缓'] }], 'TASK-2');
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s), tasks), [42]);
+  });
+});

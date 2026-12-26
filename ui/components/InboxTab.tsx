@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
+import { shouldRunBackendMerge } from '../utils/inbox-actions';
 import { AgentBrandIcon } from './Icons';
 
 interface InboxTabProps {
@@ -13,6 +14,7 @@ interface InboxTabProps {
   onOpenFile: (absPath: string) => void;
   bufferedCount?: number;
   onFlushBuffered?: () => void;
+  mergingSetId?: string | null;
 }
 
 type QueueItem =
@@ -76,6 +78,7 @@ export function InboxTab({
   onOpenFile,
   bufferedCount = 0,
   onFlushBuffered,
+  mergingSetId = null,
 }: InboxTabProps) {
   const { t } = useI18n();
   const pending = useMemo(
@@ -128,18 +131,26 @@ export function InboxTab({
     setSelected((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: opt } }));
   };
 
-  const submitSet = useMemo(
-    () =>
-      (set: PendingQuestionSet) => {
-        const answers = set.questions.map((q, idx) => {
-          const c = custom[set.id]?.[idx]?.trim();
-          const s = selected[set.id]?.[idx];
-          return { header: q.header, question: q.question, answer: c || s || q.options[0] || '' };
-        });
-        onAnswerQuestion(set, answers);
-      },
-    [custom, selected, onAnswerQuestion]
-  );
+  const buildAnswers = (set: PendingQuestionSet) =>
+    set.questions.map((q, idx) => {
+      const c = custom[set.id]?.[idx]?.trim();
+      const s = selected[set.id]?.[idx];
+      return { header: q.header, question: q.question, answer: c || s || q.options[0] || '' };
+    });
+
+  const mergeState = (set: PendingQuestionSet) => {
+    const merging = mergingSetId === set.id;
+    const isMerge =
+      merging || shouldRunBackendMerge(set, buildAnswers(set), snapshot.tasks).length > 0;
+    // Only one merge pipeline may run at a time.
+    const blocked = merging || (isMerge && mergingSetId !== null);
+    return { merging, isMerge, blocked };
+  };
+
+  const submitSet = (set: PendingQuestionSet) => {
+    if (mergeState(set).blocked) return;
+    onAnswerQuestion(set, buildAnswers(set));
+  };
 
   const moveActive = (delta: number) => {
     if (queueItems.length < 2) return;
@@ -214,6 +225,7 @@ export function InboxTab({
   const renderDecision = (set: PendingQuestionSet) => {
     const primary = set.questions[0];
     const optionCount = Math.max(1, ...set.questions.map((q) => q.options.length));
+    const merge = mergeState(set);
 
     return (
       <div className="ws-decision-card">
@@ -368,8 +380,19 @@ export function InboxTab({
         {/* Band 3 — Footer */}
         <div className="ws-decision-footer">
           <span className="ws-decision-hint">1–{optionCount} · ↵</span>
-          <button className="ws-btn primary ws-decision-confirm" onClick={() => submitSet(set)}>
-            {pending.length > 1 ? t('inbox.next') : t('inbox.confirm')}{' '}
+          <button
+            className="ws-btn primary ws-decision-confirm"
+            disabled={merge.blocked}
+            aria-busy={merge.merging}
+            onClick={() => submitSet(set)}
+          >
+            {merge.merging
+              ? t('inbox.mergingAndVerifying')
+              : merge.isMerge
+                ? t('inbox.mergeAndVerify')
+                : pending.length > 1
+                  ? t('inbox.next')
+                  : t('inbox.confirm')}{' '}
             <span className="ws-decision-confirm-hint">↵</span>
           </button>
         </div>
