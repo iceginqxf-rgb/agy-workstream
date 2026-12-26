@@ -70,6 +70,17 @@ export interface WorkerRunMeta {
   createdAt: string;
   updatedAt?: string;
   finishedAt?: string | null;
+  autoRetryCount?: number;
+}
+
+export interface MergeAndVerifyResult {
+  ok: boolean;
+  mergedPrs: number[];
+  cleanedTaskIds: string[];
+  headCommit?: string | null;
+  verifyResults: Array<{ command: string; exitCode: number; summary: string }>;
+  needsPluginReload?: boolean;
+  error?: string | null;
 }
 
 export interface HandoffRecord {

@@ -21,6 +21,7 @@ import type {
   DelegationMode,
   DynamicTab,
   HandoffRecord,
+  MergeAndVerifyResult,
   MergeMethodUi,
   PendingQuestionSet,
   PullRequestSummary,
@@ -33,6 +34,21 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
+import { isMergeApprovalAnswer, shouldRunBackendMerge } from './utils/inbox-actions';
+
+// Merging and then running typecheck/build/test outlasts the SDK's 60s default.
+const MERGE_AND_VERIFY_TIMEOUT_MS = 15 * 60_000;
+
+function mergeFailureSummary(res: MergeAndVerifyResult | undefined, fallback: string): string {
+  const failed = res?.verifyResults?.find((v) => v.exitCode !== 0);
+  const reason = (res?.error || (failed ? `${failed.command} exited ${failed.exitCode}` : fallback))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300)
+    .replace(/[.。]+$/, '');
+  const merged = res?.mergedPrs?.map((n) => `#${n}`).join(', ');
+  return merged ? `${reason} (already merged: ${merged})` : reason;
+}
 
 function createFallbackSnapshot(): WorkstreamSnapshot {
   return {
@@ -101,6 +117,8 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
+  const [mergingSetId, setMergingSetId] = useState<string | null>(null);
+  const mergeInFlightRef = useRef(false);
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
@@ -494,12 +512,100 @@ export function App() {
     }
   }, [bufferedAnswers, snapshot.pendingQuestions, flushBufferedAnswers]);
 
+  const runBackendMerge = async (
+    set: PendingQuestionSet,
+    answers: BufferedInboxAnswer['answers'],
+    prNumbers: number[]
+  ) => {
+    const app = appRef.current;
+    if (!app || mergeInFlightRef.current) return;
+    mergeInFlightRef.current = true;
+    setMergingSetId(set.id);
+    const ws = wsArg();
+    const prs = prNumbers.map((n) => '#' + n).join(', ');
+    const tellOrchestrator = async (text: string) => {
+      try {
+        await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+      } catch {
+        // Surface may not support sendMessage
+      }
+    };
+    try {
+      let res: MergeAndVerifyResult | undefined;
+      let failure: string | null = null;
+      try {
+        const out = await app.callServerTool(
+          {
+            name: 'app_merge_and_verify',
+            arguments: {
+              prNumbers,
+              method: 'squash',
+              deleteBranch: true,
+              verify: true,
+              questionSetId: set.id,
+              answers,
+              ...ws,
+            },
+          },
+          { timeout: MERGE_AND_VERIFY_TIMEOUT_MS }
+        );
+        res = out.structuredContent as unknown as MergeAndVerifyResult | undefined;
+        if (out.isError || res?.ok !== true) {
+          const text = out.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+          failure = mergeFailureSummary(res, text || 'unknown error');
+        }
+      } catch (err) {
+        failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
+      }
+
+      // Other answers in the same set still have to reach the Orchestrator.
+      const rest = answers.filter((a) => !isMergeApprovalAnswer(a.answer));
+      if (rest.length > 0) {
+        setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
+      }
+
+      if (failure !== null) {
+        // The pipeline may fail before persisting the answer, which would leave the card
+        // approvable a second time. Re-writing the same answer is harmless.
+        try {
+          await app.callServerTool({
+            name: 'app_answer_question',
+            arguments: { questionSetId: set.id, answers, ...ws },
+          });
+        } catch {
+          // The next snapshot shows the card again if nothing was persisted.
+        }
+        await tellOrchestrator(
+          `[Workstream] Auto-merge failed for ${prs}: ${failure}. Please inspect and resolve.`
+        );
+        flashNotice(t('app.mergeFailedFallback'));
+      } else if (res?.needsPluginReload) {
+        const commit = res.headCommit ? ` (${res.headCommit})` : '';
+        await tellOrchestrator(
+          `[Workstream] Merged & verified ${prs}${commit}. Please reload plugin (RefreshMcpServers).`
+        );
+        flashNotice(t('app.mergeVerifiedReload', { prs }));
+      } else {
+        flashNotice(t('app.mergeVerified', { prs }));
+      }
+      await refreshSnapshot();
+    } finally {
+      mergeInFlightRef.current = false;
+      setMergingSetId(null);
+    }
+  };
+
   const handleAnswerQuestion = async (
     set: PendingQuestionSet,
     answers: Array<{ header: string; question: string; answer: string | string[] }>
   ) => {
     const app = appRef.current;
     if (!app) return;
+    const prNumbers = shouldRunBackendMerge(set, answers, snapshot.tasks);
+    if (prNumbers.length > 0) {
+      await runBackendMerge(set, answers, prNumbers);
+      return;
+    }
     await app.callServerTool({
       name: 'app_answer_question',
       arguments: { questionSetId: set.id, answers, ...wsArg() },
@@ -850,6 +956,7 @@ export function App() {
             onOpenFile={handleOpenFile}
             bufferedCount={bufferedAnswers.length}
             onFlushBuffered={() => void flushBufferedAnswers(bufferedAnswers)}
+            mergingSetId={mergingSetId}
           />
         ) : (
           <div className="ws-pane-pad">
