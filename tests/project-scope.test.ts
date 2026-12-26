@@ -10,6 +10,7 @@ import {
   listKnownProjects,
   readActiveWorkspaceContext,
   readGlobalProfiles,
+  resolveWorkspaceFromActiveContext,
   updateGlobalProfiles,
   WorkstreamStore,
   writeActiveWorkspaceContext,
@@ -369,6 +370,86 @@ describe('Workspace Resolution Helpers', () => {
       assert.ok(raw.updatedAt);
       assert.equal(Number.isNaN(Date.parse(raw.updatedAt)), false);
       assert.ok(Date.now() - Date.parse(raw.updatedAt) < 60_000);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('resolveWorkspaceFromActiveContext binds regardless of updatedAt age when dir exists', () => {
+    const tmp = makeTempDir('ws-resolve-ctx-');
+    try {
+      const project = path.join(tmp, 'project-a');
+      fs.mkdirSync(project, { recursive: true });
+      const now = Date.now();
+
+      // 2 hours ago — previously outside the 5-minute freshness window.
+      const ctx2h = {
+        workspaceRoot: project,
+        conversationId: 'conv-old',
+        updatedAt: new Date(now - 2 * 60 * 60_000).toISOString(),
+      };
+      const res2h = resolveWorkspaceFromActiveContext(ctx2h);
+      assert.deepEqual(res2h, { kind: 'bound', workspaceRoot: project });
+
+      // 7 days ago — still bound as long as the directory exists.
+      const ctx7d = {
+        workspaceRoot: project,
+        conversationId: 'conv-ancient',
+        updatedAt: new Date(now - 7 * 24 * 60 * 60_000).toISOString(),
+      };
+      const res7d = resolveWorkspaceFromActiveContext(ctx7d);
+      assert.deepEqual(res7d, { kind: 'bound', workspaceRoot: project });
+
+      // workspaceRoot: null is an explicit unbound signal — never falls back.
+      const unboundFresh = {
+        workspaceRoot: null,
+        conversationId: 'conv-unbound',
+        updatedAt: new Date(now).toISOString(),
+      };
+      assert.deepEqual(resolveWorkspaceFromActiveContext(unboundFresh), { kind: 'unbound' });
+      const unboundStale = {
+        workspaceRoot: null,
+        conversationId: 'conv-unbound',
+        updatedAt: new Date(now - 30 * 24 * 60 * 60_000).toISOString(),
+      };
+      assert.deepEqual(resolveWorkspaceFromActiveContext(unboundStale), { kind: 'unbound' });
+
+      // Directory missing -> missing (allows cwd fallback downstream).
+      const missingDir = path.join(tmp, 'does-not-exist');
+      const ctxMissingDir = {
+        workspaceRoot: missingDir,
+        conversationId: 'conv-gone',
+        updatedAt: new Date(now).toISOString(),
+      };
+      assert.deepEqual(resolveWorkspaceFromActiveContext(ctxMissingDir), { kind: 'missing' });
+
+      // Empty / whitespace workspaceRoot -> missing.
+      assert.deepEqual(
+        resolveWorkspaceFromActiveContext({ workspaceRoot: '', updatedAt: new Date(now).toISOString() }),
+        { kind: 'missing' }
+      );
+      assert.deepEqual(
+        resolveWorkspaceFromActiveContext({ workspaceRoot: '   ', updatedAt: new Date(now).toISOString() }),
+        { kind: 'missing' }
+      );
+
+      // null context -> missing.
+      assert.deepEqual(resolveWorkspaceFromActiveContext(null), { kind: 'missing' });
+
+      // Custom exists predicate is honored (e.g. test doubles).
+      const ctxAny = {
+        workspaceRoot: '/virtual/root',
+        conversationId: 'conv-virtual',
+        updatedAt: new Date(now).toISOString(),
+      };
+      assert.deepEqual(
+        resolveWorkspaceFromActiveContext(ctxAny, { exists: () => true }),
+        { kind: 'bound', workspaceRoot: '/virtual/root' }
+      );
+      assert.deepEqual(
+        resolveWorkspaceFromActiveContext(ctxAny, { exists: () => false }),
+        { kind: 'missing' }
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
