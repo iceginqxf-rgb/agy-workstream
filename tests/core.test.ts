@@ -114,6 +114,77 @@ describe('WorkstreamStore', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  function writeWorkerMetaForTest(
+    store: WorkstreamStore,
+    workerId: string,
+    taskId: string,
+    status: 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted',
+    archived?: boolean
+  ) {
+    const meta = {
+      workerId,
+      taskId,
+      title: `Worker ${workerId}`,
+      role: 'default' as const,
+      provider: 'droid' as const,
+      model: 'test-model',
+      reasoningEffort: 'medium' as const,
+      sessionId: null,
+      status,
+      failureReason: null,
+      pid: null,
+      worktreePath: null,
+      branchName: null,
+      latestActivity: null,
+      exitCode: null,
+      handoffPath: null,
+      orchestratorNotified: false,
+      ...(archived !== undefined ? { archived } : {}),
+      directUserTurn: false,
+      nativeSubagentBrief: null,
+      createdAt: '2026-12-25T00:00:00Z',
+      updatedAt: '2026-12-25T00:00:00Z',
+      finishedAt: null,
+    };
+    store.saveWorkerMeta(meta as never);
+  }
+
+  it('archiveTerminalWorkersForTask archives terminal workers and leaves active/unrelated alone', () => {
+    const tmp = makeTempDir('ws-archive-');
+    try {
+      const store = new WorkstreamStore({ workspaceRoot: tmp, pluginDataDir: path.join(tmp, 'data') });
+      store.initializeProject('Archive test');
+      store.createTask({ title: 'Task A' });
+      store.createTask({ title: 'Task B' });
+
+      writeWorkerMetaForTest(store, 'wrk_done', 'TASK-1', 'completed');
+      writeWorkerMetaForTest(store, 'wrk_failed', 'TASK-1', 'failed');
+      writeWorkerMetaForTest(store, 'wrk_int', 'TASK-1', 'interrupted');
+      writeWorkerMetaForTest(store, 'wrk_run', 'TASK-1', 'running');
+      writeWorkerMetaForTest(store, 'wrk_pend', 'TASK-1', 'pending');
+      writeWorkerMetaForTest(store, 'wrk_other', 'TASK-2', 'completed');
+      writeWorkerMetaForTest(store, 'wrk_explicit', 'TASK-1', 'completed', false);
+      writeWorkerMetaForTest(store, 'wrk_already', 'TASK-1', 'completed', true);
+
+      const count = store.archiveTerminalWorkersForTask('TASK-1');
+      assert.equal(count, 3);
+
+      const metas = new Map(store.listWorkers().map((w) => [w.workerId, w]));
+      for (const id of ['wrk_done', 'wrk_failed', 'wrk_int']) {
+        assert.equal(metas.get(id)?.archived, true, `${id} should be archived`);
+        assert.equal(metas.get(id)?.orchestratorNotified, true, `${id} should be notified`);
+      }
+      for (const id of ['wrk_run', 'wrk_pend', 'wrk_other']) {
+        assert.notEqual(metas.get(id)?.archived, true, `${id} should not be archived`);
+      }
+      assert.equal(metas.get('wrk_explicit')?.archived, false, 'explicit unarchive respected');
+      assert.equal(metas.get('wrk_already')?.archived, true, 'already archived stays archived');
+      assert.equal(metas.get('wrk_other')?.archived, undefined, 'other task untouched');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('HandoffSubmissionSchema', () => {

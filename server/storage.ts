@@ -845,6 +845,24 @@ export class WorkstreamStore {
     return workers;
   }
 
+  // Archive every terminal worker belonging to a task that just reached a
+  // terminal state (done/canceled). Workers still running/pending, already
+  // archived, or explicitly unarchived by the user (archived === false) are
+  // left untouched.
+  archiveTerminalWorkersForTask(taskId: string): number {
+    let archived = 0;
+    for (const meta of this.listWorkers()) {
+      if (meta.taskId !== taskId) continue;
+      if (meta.status === 'running' || meta.status === 'pending') continue;
+      if (meta.archived === true || meta.archived === false) continue;
+      meta.archived = true;
+      meta.orchestratorNotified = true;
+      this.saveWorkerMeta(meta);
+      archived += 1;
+    }
+    return archived;
+  }
+
   appendWorkerEvent(workerId: string, event: Record<string, unknown>): void {
     const file = path.join(this.workerRunDir(workerId), 'events.jsonl');
     ensureDir(path.dirname(file));

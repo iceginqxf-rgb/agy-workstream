@@ -9,6 +9,7 @@ import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
+import { IconCheck } from './components/Icons';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
@@ -85,6 +86,7 @@ export function App() {
   const hydratedRef = useRef(false);
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
@@ -135,8 +137,15 @@ export function App() {
   );
 
   const flashNotice = useCallback((msg: string) => {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
     setNotice(msg);
-    setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3500);
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNotice((prev) => (prev === msg ? null : prev));
+    }, 2400);
   }, []);
 
   const notifyOrchestratorForWorker = useCallback(
@@ -153,7 +162,7 @@ export function App() {
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, ...wsArg() },
         });
-        flashNotice(`Sent ${worker.workerId} update to Orchestrator.`);
+        flashNotice('Update sent to Orchestrator');
       } catch {
         // Surface may not support sendMessage
       }
@@ -225,6 +234,7 @@ export function App() {
       if (timer) clearInterval(timer);
       if (connectClearTimerRef.current) clearTimeout(connectClearTimerRef.current);
       if (connectInitTimerRef.current) clearTimeout(connectInitTimerRef.current);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     };
   }, [refreshSnapshot, applySnapshot, markHydrated]);
 
@@ -429,9 +439,7 @@ export function App() {
       }
       setBufferedAnswers([]);
       flashNotice(
-        items.length === 1
-          ? `Submitted answer for ${items[0].setId}.`
-          : `Sent ${items.length} inbox answers to Orchestrator.`
+        items.length === 1 ? 'Decision sent' : `Sent ${items.length} decisions`
       );
     },
     [flashNotice]
@@ -465,7 +473,7 @@ export function App() {
       await flushBufferedAnswers(nextBuffer);
     } else {
       setBufferedAnswers(nextBuffer);
-      flashNotice(`Queued answer (${nextBuffer.length} ready).`);
+      flashNotice(`Queued · ${nextBuffer.length} ready`);
     }
     await refreshSnapshot();
   };
@@ -481,7 +489,7 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     await app.callServerTool({ name: 'app_interrupt_worker', arguments: { workerId, ...wsArg() } });
-    flashNotice(`Interrupted ${workerId}.`);
+    flashNotice('Worker stopped');
     await refreshSnapshot();
   };
 
@@ -501,7 +509,7 @@ export function App() {
     setSaving(true);
     try {
       await app.callServerTool({ name: 'app_update_worker_profile', arguments: { ...patch, ...wsArg() } });
-      flashNotice('Saved worker CLI settings.');
+      flashNotice('Settings saved');
       await refreshSnapshot();
     } finally {
       setSaving(false);
@@ -546,7 +554,7 @@ export function App() {
       name: 'app_bind_github_project',
       arguments: { projectNumber, ...wsArg() },
     });
-    flashNotice(`Bound GitHub Project #${projectNumber}.`);
+    flashNotice(`Connected Project #${projectNumber}`);
     await refreshSnapshot();
   }, [flashNotice, refreshSnapshot]);
 
@@ -562,7 +570,7 @@ export function App() {
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         applySnapshot(snap);
       }
-      flashNotice('Workstream initialized.');
+      flashNotice('Workstream initialized');
     } catch {
       flashNotice('Failed to initialize Workstream.');
     }
@@ -608,9 +616,9 @@ export function App() {
         name: 'app_install_cli',
         arguments: { provider, ...wsArg() },
       });
-      flashNotice(`Started install for ${provider}.`);
+      flashNotice(`Installing ${provider}...`);
     } catch {
-      flashNotice(`Failed to start install for ${provider}.`);
+      flashNotice(`Could not start ${provider} install`);
     }
     await refreshSnapshot();
   };
@@ -627,6 +635,14 @@ export function App() {
 
   const workerMetaById = new Map(
     snapshot.workers.map((w) => [w.workerId, { provider: w.provider, running: w.status === 'running' }])
+  );
+
+  const hasWaveDock = snapshot.workers.some(
+    (w) =>
+      w.status === 'running' ||
+      w.status === 'pending' ||
+      w.status === 'waiting' ||
+      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
   );
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
@@ -649,7 +665,16 @@ export function App() {
         onCloseTab={closeTab}
       />
 
-      {notice && <div className="ws-notice">{notice}</div>}
+      {notice && (
+        <div className={`ws-toast-layer${hasWaveDock ? ' above-dock' : ''}`}>
+          <div className="ws-toast" role="status" aria-live="polite">
+            <span className="ws-toast-icon">
+              <IconCheck />
+            </span>
+            <span>{notice}</span>
+          </div>
+        </div>
+      )}
 
       <main className="ws-content">
         {!hydrated && activeTab.kind !== 'agent_session' ? (
