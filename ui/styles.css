@@ -2470,10 +2470,22 @@ html, body, #root {
   color: var(--text-secondary);
 }
 .ws-idle-filter-menu {
-  top: auto;
-  right: 0;
-  bottom: calc(100% + 2px);
-  width: 132px;
+  top: calc(100% + 4px);
+  right: 10px;
+  bottom: auto;
+  width: 144px;
+  z-index: 70;
+}
+.ws-idle-filter-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+}
+.ws-idle-empty {
+  padding: 10px 14px;
+  font-size: 12px;
+  color: var(--text-tertiary);
 }
 
 /* === Zero-shift floating toast pill === */
