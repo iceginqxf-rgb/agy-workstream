@@ -12,6 +12,7 @@ import type {
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconUser } from './Icons';
 import { MarkdownView } from './MarkdownView';
+import { stripHandoffNotes, stripRawHandoffJson } from '../utils/handoff-display';
 
 interface AgentSessionTabProps {
   workerId: string;
@@ -51,11 +52,7 @@ function workerRoleIdentity(role?: WorkerRunMeta['role']): string {
 }
 
 function cleanAssistantText(text: string): string {
-  return text
-    .split('\n')
-    .filter((ln) => !/^\s*Handoff written to\s+`?\/.*handoffs\/.*\.json`?\.?\s*$/i.test(ln))
-    .join('\n')
-    .trim();
+  return stripHandoffNotes(text);
 }
 
 function firstNonEmptyLine(text: string): string {
@@ -64,14 +61,6 @@ function firstNonEmptyLine(text: string): string {
     .map((ln) => ln.trim())
     .find((ln) => ln.length > 0);
   return line || '';
-}
-
-function extractPromptSummary(text: string): string {
-  if (text.includes('# Workstream Task Assignment') && text.includes('## Task Brief')) {
-    const idx = text.indexOf('## Task Brief');
-    return firstNonEmptyLine(text.slice(idx + '## Task Brief'.length));
-  }
-  return firstNonEmptyLine(text);
 }
 
 /* ---------- Frameless disclosure row (prompt + work headers) ---------- */
@@ -135,7 +124,9 @@ function PromptRow({
 
   let label: React.ReactNode;
   let icon: React.ReactNode;
-  let summary: string;
+  // Orchestrator prompts collapse behind the disclosure card with no inline
+  // preview; short user follow-ups keep their text inline as the summary.
+  let summary: string | null;
 
   if (isUser) {
     icon = <IconUser />;
@@ -150,7 +141,7 @@ function PromptRow({
     } else {
       label = 'Follow-up from Orchestrator';
     }
-    summary = extractPromptSummary(text);
+    summary = null;
   }
 
   const lineCount = text.split('\n').filter((ln) => ln.trim().length > 0).length;
@@ -255,13 +246,11 @@ function WorkRow({
   isLast,
   isRunning,
   provider,
-  role,
 }: {
   round: TranscriptRound;
   isLast: boolean;
   isRunning: boolean;
   provider: WorkerRunMeta['provider'];
-  role?: WorkerRunMeta['role'];
 }) {
   const [open, setOpen] = useState(false);
   const { execution } = round;
@@ -281,7 +270,7 @@ function WorkRow({
   return (
     <DisclosureRow
       icon={<AgentBrandIcon provider={provider} running={running} size={14} />}
-      label={workerRoleIdentity(role)}
+      label={null}
       summary={summary}
       expandable={hasDetails}
       expanded={open}
@@ -339,13 +328,18 @@ function ReceiptBlock({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
-  const finalText = round.receipt.finalText ? cleanAssistantText(round.receipt.finalText) : '';
+  const humanProse = round.receipt.finalText
+    ? stripRawHandoffJson(cleanAssistantText(round.receipt.finalText))
+    : '';
   const activeHandoff = isLast ? handoff : null;
   const [verifyOpen, setVerifyOpen] = useState(false);
 
+  // Prefer human prose; when the receipt was pure machine JSON (historical
+  // workers, codex --output-schema), synthesize a clean editorial receipt
+  // from the parsed Handoff record instead.
   const prose =
-    finalText.length > 0
-      ? finalText
+    humanProse.length > 0
+      ? humanProse
       : activeHandoff
         ? activeHandoff.handoff.salientSummary
         : '';
@@ -355,6 +349,10 @@ function ReceiptBlock({
     (activeHandoff.handoff.verification.commandsRun.length > 0 ||
       activeHandoff.handoff.discoveredIssues.length > 0);
   const pill = activeHandoff ? receiptStatusPill(activeHandoff) : null;
+  const leftUndone =
+    activeHandoff && humanProse.length === 0
+      ? activeHandoff.handoff.whatWasLeftUndone?.trim() || ''
+      : '';
 
   if (prose.length === 0 && !activeHandoff) return null;
 
@@ -382,6 +380,27 @@ function ReceiptBlock({
           onTaskClick={onJumpToTask}
           onLinkClick={onOpenExternal}
         />
+      )}
+      {leftUndone && (
+        <div className="ws-receipt-undone">
+          <span className="ws-receipt-undone-label">Left undone</span>
+          <span className="ws-receipt-undone-text">{leftUndone}</span>
+        </div>
+      )}
+      {activeHandoff && activeHandoff.handoff.verification.commandsRun.length > 0 && (
+        <div className="ws-receipt-checks">
+          {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
+            <div key={i} className="ws-receipt-check">
+              <span className={`ws-receipt-check-mark ${c.exitCode === 0 ? 'ok' : 'fail'}`}>
+                {c.exitCode === 0 ? '✓' : '✗'}
+              </span>
+              <code className="ws-receipt-check-cmd">{c.command}</code>
+              <span className={`ws-receipt-check-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}>
+                {c.exitCode === 0 ? 'ok' : `exit ${c.exitCode}`}
+              </span>
+            </div>
+          ))}
+        </div>
       )}
       {activeHandoff && hasVerification && (
         <div className="ws-receipt-verify">
@@ -457,6 +476,8 @@ function ReceiptFallbackBlock({
   onOpenExternal: (url: string) => void;
   onJumpToTask: () => void;
 }) {
+  const cleaned = stripRawHandoffJson(text);
+  if (!cleaned) return null;
   return (
     <div className="ws-receipt">
       <div className="ws-receipt-head">
@@ -466,7 +487,7 @@ function ReceiptFallbackBlock({
         <span className="ws-receipt-role">{workerRoleIdentity(role)}</span>
       </div>
       <MarkdownView
-        text={text}
+        text={cleaned}
         onTaskClick={onJumpToTask}
         onLinkClick={onOpenExternal}
       />
@@ -621,7 +642,6 @@ function RoundBubbles({
         isLast={isLast}
         isRunning={isRunning}
         provider={worker.provider}
-        role={worker.role}
       />
       {hasReceiptContent ? (
         <ReceiptBlock
@@ -870,17 +890,14 @@ export function AgentSessionTab({
                   isLast={false}
                   isRunning={false}
                   provider={worker.provider}
-                  role={worker.role}
                 />
               );
             }
             if (entry.type === 'assistant_message') {
-              const cleaned = cleanAssistantText(entry.text);
-              if (!cleaned) return null;
               return (
                 <ReceiptFallbackBlock
                   key={idx}
-                  text={cleaned}
+                  text={entry.text}
                   provider={worker.provider}
                   role={worker.role}
                   onOpenExternal={onOpenExternal}
