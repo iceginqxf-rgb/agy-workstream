@@ -21,7 +21,11 @@ function renderInline(
     if (m.index > last) parts.push(line.slice(last, m.index));
     const tok = m[0];
     if (tok.startsWith('**') && tok.endsWith('**')) {
-      parts.push(<strong key={key++}>{tok.slice(2, -2)}</strong>);
+      parts.push(
+        <strong key={key++}>
+          {renderInline(tok.slice(2, -2), onTaskClick, onLinkClick)}
+        </strong>
+      );
     } else if (tok.startsWith('`') && tok.endsWith('`')) {
       const inner = tok.slice(1, -1);
       if (/^TASK-[1-9][0-9]*$/.test(inner) && onTaskClick) {
@@ -148,15 +152,71 @@ export function MarkdownView({ text, onTaskClick, onLinkClick }: MarkdownViewPro
     }
 
     if (/^\d+\.\s+/.test(line.trim())) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
-        i += 1;
+      // Preserve the real starting number so `3.` doesn't render as `1.`.
+      const firstMatch = /^(\d+)\.\s+/.exec(line.trim());
+      const startNum = firstMatch ? parseInt(firstMatch[1], 10) : 1;
+      // Each entry is the ordered item's inline content plus any nested
+      // content (bullet sub-lists) that follows it before the next numbered
+      // item, so numbering never resets to 1.
+      const entries: { inline: React.ReactNode; nested: React.ReactNode[] }[] = [];
+      const curEntry = () => entries[entries.length - 1];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        const numMatch = /^(\d+)\.\s+(.*)$/.exec(cur);
+        if (numMatch) {
+          entries.push({
+            inline: renderInline(numMatch[2], onTaskClick, onLinkClick),
+            nested: [],
+          });
+          i += 1;
+          continue;
+        }
+        if (/^[-*]\s+/.test(cur)) {
+          const target = entries.length > 0 ? curEntry() : null;
+          const subItems: string[] = [];
+          while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+            subItems.push(lines[i].trim().replace(/^[-*]\s+/, ''));
+            i += 1;
+          }
+          const bulletList = (
+            <ul className="ws-md-ul ws-md-sub">
+              {subItems.map((sub, idx) => (
+                <li key={idx}>{renderInline(sub, onTaskClick, onLinkClick)}</li>
+              ))}
+            </ul>
+          );
+          if (target) {
+            target.nested.push(bulletList);
+          } else {
+            blocks.push(
+              <ul key={bKey++} className="ws-md-ul">
+                {subItems.map((sub, idx) => (
+                  <li key={idx}>{renderInline(sub, onTaskClick, onLinkClick)}</li>
+                ))}
+              </ul>
+            );
+          }
+          continue;
+        }
+        if (cur === '') {
+          // Lookahead: if the next non-empty line is another numbered item,
+          // keep the ordered list open; otherwise the list is done.
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === '') j += 1;
+          if (j < lines.length && /^\d+\.\s+/.test(lines[j].trim())) {
+            i = j;
+            continue;
+          }
+        }
+        break;
       }
       blocks.push(
-        <ol key={bKey++} className="ws-md-ul">
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item, onTaskClick, onLinkClick)}</li>
+        <ol key={bKey++} start={startNum} className="ws-md-ol">
+          {entries.map((entry, idx) => (
+            <li key={idx}>
+              {entry.inline}
+              {entry.nested}
+            </li>
           ))}
         </ol>
       );

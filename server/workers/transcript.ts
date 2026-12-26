@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   ProducedFileRef,
@@ -409,6 +410,22 @@ export function parseWorkerTranscript(
     const absPath = path.isAbsolute(rawPath)
       ? path.resolve(rawPath)
       : path.resolve(baseRoot || process.cwd(), rawPath);
+    // Skip ephemeral temp files (scratch pads, build caches) — they are not
+    // deliverables and would clutter the produced-files cards.
+    const tmpRoots = ['/tmp', '/private/tmp', '/var/folders', os.tmpdir()]
+      .map((p) => path.resolve(p))
+      .filter(Boolean);
+    if (tmpRoots.some((root) => absPath === root || absPath.startsWith(root + path.sep))) {
+      return;
+    }
+    // When we know the worktree/workspace root, only count files strictly
+    // inside it so stray absolute paths outside the checkout are ignored.
+    if (baseRoot) {
+      const resolvedRoot = path.resolve(baseRoot);
+      if (absPath !== resolvedRoot && !absPath.startsWith(resolvedRoot + path.sep)) {
+        return;
+      }
+    }
     const relativePath =
       baseRoot && absPath.startsWith(path.resolve(baseRoot) + path.sep)
         ? path.relative(path.resolve(baseRoot), absPath)

@@ -95,7 +95,9 @@ function DisclosureRow({
         <span className="ws-session-row-icon" aria-hidden="true">
           {icon}
         </span>
-        <span className="ws-session-row-label">{label}</span>
+        {label ? (
+          <span className="ws-session-row-label">{label}</span>
+        ) : null}
         {summary != null && summary !== '' && (
           <span className="ws-session-row-summary" title={typeof summary === 'string' ? summary : undefined}>
             {summary}
@@ -348,6 +350,8 @@ function ReceiptBlock({
     activeHandoff != null &&
     (activeHandoff.handoff.verification.commandsRun.length > 0 ||
       activeHandoff.handoff.discoveredIssues.length > 0);
+  const commandCount =
+    activeHandoff?.handoff.verification.commandsRun.length ?? 0;
   const pill = activeHandoff ? receiptStatusPill(activeHandoff) : null;
   const leftUndone =
     activeHandoff && humanProse.length === 0
@@ -371,6 +375,11 @@ function ReceiptBlock({
             aria-expanded={hasVerification ? verifyOpen : undefined}
           >
             {pill.label}
+            {hasVerification && (
+              <span className="ws-receipt-pill-chevron">
+                <IconChevron open={verifyOpen} />
+              </span>
+            )}
           </button>
         )}
       </div>
@@ -387,44 +396,10 @@ function ReceiptBlock({
           <span className="ws-receipt-undone-text">{leftUndone}</span>
         </div>
       )}
-      {activeHandoff && activeHandoff.handoff.verification.commandsRun.length > 0 && (
-        <div className="ws-receipt-checks">
-          {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
-            <div key={i} className="ws-receipt-check">
-              <span className={`ws-receipt-check-mark ${c.exitCode === 0 ? 'ok' : 'fail'}`}>
-                {c.exitCode === 0 ? '✓' : '✗'}
-              </span>
-              <code className="ws-receipt-check-cmd">{c.command}</code>
-              <span className={`ws-receipt-check-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}>
-                {c.exitCode === 0 ? 'ok' : `exit ${c.exitCode}`}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-      {activeHandoff && hasVerification && (
-        <div className="ws-receipt-verify">
-          <button
-            type="button"
-            className="ws-receipt-verify-toggle"
-            onClick={() => setVerifyOpen((s) => !s)}
-            aria-expanded={verifyOpen}
-          >
-            <span>
-              Verification ·{' '}
-              {activeHandoff.handoff.verification.commandsRun.length +
-                activeHandoff.handoff.discoveredIssues.length}{' '}
-              check
-              {activeHandoff.handoff.verification.commandsRun.length +
-                activeHandoff.handoff.discoveredIssues.length ===
-              1
-                ? ''
-                : 's'}
-            </span>
-            <IconChevron open={verifyOpen} />
-          </button>
-          {verifyOpen && (
-            <div className="ws-receipt-verify-body">
+      {activeHandoff && hasVerification && verifyOpen && (
+        <div className="ws-receipt-verify-body">
+          {commandCount > 0 && (
+            <div className="ws-receipt-commands">
               {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
                 <div key={i} className="ws-receipt-command">
                   <code className="ws-receipt-command-text">{c.command}</code>
@@ -438,23 +413,23 @@ function ReceiptBlock({
                   )}
                 </div>
               ))}
-              {activeHandoff.handoff.discoveredIssues.length > 0 && (
-                <div className="ws-receipt-issues">
-                  {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
-                    <div key={i} className="ws-receipt-issue">
-                      <span
-                        className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
-                      >
-                        {issue.severity}
-                      </span>
-                      <span>{issue.description}</span>
-                      {issue.suggestedFix && (
-                        <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>
-                      )}
-                    </div>
-                  ))}
+            </div>
+          )}
+          {activeHandoff.handoff.discoveredIssues.length > 0 && (
+            <div className="ws-receipt-issues">
+              {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
+                <div key={i} className="ws-receipt-issue">
+                  <span
+                    className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
+                  >
+                    {issue.severity}
+                  </span>
+                  <span>{issue.description}</span>
+                  {issue.suggestedFix && (
+                    <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>
+                  )}
                 </div>
-              )}
+              ))}
             </div>
           )}
         </div>
