@@ -97,6 +97,7 @@ function extractJsonObject(raw: string): unknown | null {
 
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
+  private readonly steeringWorkers = new Set<string>();
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -259,25 +260,32 @@ export class WorkerRunner {
       typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
     const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
 
-    const meta = this.store.readWorkerMeta(workerId);
+    let meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
-    if (this.processes.has(workerId)) {
-      throw new Error(`Worker ${workerId} is still running; interrupt it first before resuming.`);
-    }
-
-    if (overrideModel) meta.model = overrideModel;
-    if (overrideEffort) meta.reasoningEffort = overrideEffort;
-    meta.directUserTurn = directUserTurn;
-
-    const eventType: 'orchestrator_rework' | 'user_followup' = directUserTurn
-      ? 'user_followup'
-      : 'orchestrator_rework';
-    this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
+    const wasRunning = this.processes.has(workerId) || meta.status === 'running';
 
     if (meta.provider === 'antigravity') {
-      meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
+      if (overrideModel) meta.model = overrideModel;
+      if (overrideEffort) meta.reasoningEffort = overrideEffort;
+      meta.directUserTurn = directUserTurn;
+
+      const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
+        wasRunning
+          ? directUserTurn
+            ? 'user_steer'
+            : 'orchestrator_steer'
+          : directUserTurn
+            ? 'user_followup'
+            : 'orchestrator_rework';
+      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
+
+      meta.latestActivity =
+        wasRunning
+          ? 'Steering agent with updated direction...'
+          : 'Use send_message to continue the native Antigravity subagent conversation.';
       meta.status = 'running';
       this.store.saveWorkerMeta(meta);
+      await onStatusChange?.(meta);
       return meta;
     }
 
@@ -291,6 +299,29 @@ export class WorkerRunner {
       this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
       throw new Error(meta.latestActivity);
     }
+
+    // Stop the live child first so its `close`/`error` events cannot clobber
+    // the replacement process or emit stale failure states, then re-read meta
+    // from disk so any sessionId captured just before the steer is preserved.
+    if (this.processes.has(workerId)) {
+      await this.stopRunningChildForSteer(workerId);
+      const fresh = this.store.readWorkerMeta(workerId);
+      if (fresh) meta = fresh;
+    }
+
+    if (overrideModel) meta.model = overrideModel;
+    if (overrideEffort) meta.reasoningEffort = overrideEffort;
+    meta.directUserTurn = directUserTurn;
+
+    const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
+      wasRunning
+        ? directUserTurn
+          ? 'user_steer'
+          : 'orchestrator_steer'
+        : directUserTurn
+          ? 'user_followup'
+          : 'orchestrator_rework';
+    this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
 
     const paths = this.getStartPaths(workerId);
     const params = {
@@ -314,14 +345,62 @@ export class WorkerRunner {
     meta.failureReason = null;
     meta.orchestratorNotified = false;
     meta.finishedAt = null;
-    meta.latestActivity = meta.sessionId
-      ? `Resuming session ${meta.sessionId}...`
-      : 'Restarting worker with follow-up instructions...';
+    meta.latestActivity = wasRunning
+      ? 'Steering agent with updated direction...'
+      : meta.sessionId
+        ? `Resuming session ${meta.sessionId}...`
+        : 'Restarting worker with follow-up instructions...';
     this.store.saveWorkerMeta(meta);
     await onStatusChange?.(meta);
 
     this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange);
     return meta;
+  }
+
+  private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<void> {
+    const child = this.processes.get(workerId);
+    if (!child) return;
+
+    // Detach the dying child from the live map before signalling so its
+    // `close`/`error` events cannot delete or overwrite the replacement.
+    this.steeringWorkers.add(workerId);
+    this.processes.delete(workerId);
+
+    try {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      const closed = new Promise<void>((resolve) => {
+        child.once('close', () => resolve());
+      });
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const termTimeout = new Promise<'timeout'>((resolve) => {
+        const t = setTimeout(() => resolve('timeout'), timeoutMs);
+        t.unref?.();
+      });
+      if ((await Promise.race([closed.then(() => 'closed' as const), termTimeout])) === 'timeout') {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+        const killTimeout = new Promise<'timeout'>((resolve) => {
+          const t = setTimeout(() => resolve('timeout'), 500);
+          t.unref?.();
+        });
+        await Promise.race([closed, killTimeout]);
+      }
+    } catch {
+      // Best-effort termination; the steer proceeds regardless.
+    } finally {
+      this.steeringWorkers.delete(workerId);
+    }
   }
 
   private launchChildProcess(
@@ -378,6 +457,9 @@ export class WorkerRunner {
     rlErr.on('line', (line) => handleLine('stderr', line));
 
     child.on('error', (err) => {
+      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
+        return;
+      }
       this.processes.delete(meta.workerId);
       meta.status = 'failed';
       meta.failureReason = 'process_error';
@@ -389,6 +471,9 @@ export class WorkerRunner {
     });
 
     child.on('close', (code) => {
+      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
+        return;
+      }
       this.processes.delete(meta.workerId);
       meta.exitCode = code;
       meta.finishedAt = nowIso();
