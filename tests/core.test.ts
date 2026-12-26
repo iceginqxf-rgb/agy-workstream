@@ -2012,6 +2012,18 @@ describe('buildWorkerBrief finalResponseAsJson', () => {
     assert.ok(!/--output-schema/.test(brief));
   });
 
+  it('both modes include the language-mirroring rule matching the Task Brief language', () => {
+    for (const brief of [
+      buildWorkerBrief(base),
+      buildWorkerBrief({ ...base, finalResponseAsJson: true }),
+    ]) {
+      assert.ok(/Language mirroring/i.test(brief));
+      assert.ok(/SAME language as the Task Brief/i.test(brief));
+      assert.ok(/whatWasImplemented/.test(brief));
+      assert.ok(/salientSummary/.test(brief));
+    }
+  });
+
   it('finalResponseAsJson: true instructs returning JSON matching --output-schema', () => {
     const brief = buildWorkerBrief({ ...base, finalResponseAsJson: true });
     assert.ok(/--output-schema/.test(brief));
