@@ -1,4 +1,4 @@
-import { isStandardStatus, isTerminalStatus, statusColumns } from '../../server/task-status';
+import { isCurrentStatus, isStandardStatus, isTerminalStatus, statusColumns, type StatusColumn } from '../../server/task-status';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
@@ -114,11 +114,13 @@ export function TasksTab({
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
 
   const [failed, setFailed] = useState(false);
-  const updateStatus = async (task: TaskRecord, status: TaskStatus) => {
-    if (task.status === status && !task.githubStatusPending) return;
+  const canSelect = (task: TaskRecord, column: StatusColumn) =>
+    column.writable && (!isCurrentStatus(task, column) || task.githubStatusPending === true);
+  const updateStatus = async (task: TaskRecord, column: StatusColumn) => {
+    if (!canSelect(task, column)) return;
     setFailed(false);
     try {
-      await onUpdateTaskStatus(task.id, status);
+      await onUpdateTaskStatus(task.id, column.key);
     } catch {
       setFailed(true);
     }
@@ -573,22 +575,22 @@ export function TasksTab({
       className="ws-popover ws-status-menu"
       onClick={(e) => e.stopPropagation()}
     >
-      {columns.map(({ key: opt, label, writable }) => (
+      {columns.map(col => (
         <button
-          key={opt}
-          disabled={!writable || (opt === task.status && !task.githubStatusPending)}
-          title={writable ? label : t('tasks.status.unavailable')}
+          key={col.key}
+          disabled={!canSelect(task, col)}
+          title={col.writable ? col.label : t('tasks.status.unavailable')}
           className="ws-popover-item"
           onClick={() => {
-            void updateStatus(task, opt);
+            void updateStatus(task, col);
             setPickerTaskId(null);
           }}
         >
-          <IconStatus status={opt} size={13} />
+          <IconStatus status={col.key} size={13} />
           <span className="ws-popover-title">
-            {label}
+            {col.label}
           </span>
-          {task.status === opt && <span className="ws-popover-open">✓</span>}
+          {isCurrentStatus(task, col) && <span className="ws-popover-open">✓</span>}
         </button>
       ))}
     </div>
@@ -884,7 +886,7 @@ export function TasksTab({
                   setDragOverCol(null);
                   setDraggingId(null);
                   if (canDrop && taskId === dragged.id) {
-                    void updateStatus(dragged, col.key);
+                    void updateStatus(dragged, col);
                   }
                 }}
               >

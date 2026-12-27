@@ -17,6 +17,13 @@ export interface StatusColumn {
   unset?: boolean;
 }
 
+export function isCurrentStatus(
+  task: { status: TaskStatus; githubStatusOptionId?: string },
+  column: StatusColumn
+): boolean {
+  return task.status === column.key && task.githubStatusOptionId === column.optionId;
+}
+
 export const STATUS_TO_GITHUB = {
   backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
   staging: 'Staging', done: 'Done', canceled: 'Canceled',

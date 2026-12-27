@@ -175,6 +175,7 @@ function readCatalog(project: GraphProject) {
 type Board = StatusCatalog & { owner?: string; repo?: string };
 
 class UnresolvedStatus extends Error {}
+class MissingProjectItem extends Error {}
 
 function needsLegacyStatusCheck(task: TaskRecord): boolean {
   return task.githubStatusPending === undefined || task.githubStatusInferred === true;
@@ -462,7 +463,7 @@ export function findTaskForPullRequest(
  *
  * Matching precedence for a remote item:
  *  1. Project item ID, then the actual repository and Issue number.
- *  2. A [TASK-N] prefix only within the bound repository.
+ *  2. A [TASK-N] prefix and matching title within the bound repository.
  *
  * Resolve both import and update through the same option ID index.
  */
@@ -498,7 +499,9 @@ export function reconcileRemoteProjectItems(
     const cleanTitle = stripTaskPrefix(item.title);
     const tid = repoName.toLowerCase() === boundRepo ? taskIdFromTitle(item.title) : undefined;
     const linked = byItem.get(item.itemId) ?? byIssueNumber.get(issueKey);
-    const matched = linked ?? (tid ? byTaskId.get(tid.toUpperCase()) : undefined);
+    const candidate = tid ? byTaskId.get(tid.toUpperCase()) : undefined;
+    // Local numbers can be reused in a different workspace on the same repo.
+    const matched = linked ?? (candidate?.title.trim() === cleanTitle && item.url ? candidate : undefined);
     // A duplicate [TASK-N] must never retarget an existing link.
     if (matched && (claimed.has(matched.id) || (!linked && matched.githubIssue))) continue;
     if (!matched) {
@@ -516,8 +519,10 @@ export function reconcileRemoteProjectItems(
 
     const patch: RemoteProjectItemPatch = {};
     if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
-    const pending = needsLegacyStatusCheck(matched)
-      ? legacyStatusPending(matched, mappedStatus) : matched.githubStatusPending === true;
+    // A title match recovers the link, but cannot authorize overwriting an
+    // existing card with a newly created task's default status.
+    const pending = !!linked && (needsLegacyStatusCheck(matched)
+      ? legacyStatusPending(matched, mappedStatus) : matched.githubStatusPending === true);
     const target = statuses.target(matched);
     const unpushedStatus = pending && mappedStatus !== target;
     const nextStatus = unpushedStatus ? target : mappedStatus;
@@ -866,6 +871,9 @@ export class GitHubProjectSync {
       try {
         raw = await this.runGh(args, owner);
       } catch (err) {
+        if (itemId && /Could not resolve to a node with the global id/i.test(rawErrorText(err))) {
+          throw new MissingProjectItem(rawErrorText(err));
+        }
         if (!isGraphQLNotFound(err)) lastError = err;
         continue;
       }
@@ -877,11 +885,15 @@ export class GitHubProjectSync {
       };
       const project = parsed.data?.[root]?.projectV2;
       if (parsed.errors?.length) {
+        if (project && itemId && parsed.errors.every(e => e.type === 'NOT_FOUND')) {
+          throw new MissingProjectItem(`Missing GitHub Project item: ${itemId}`);
+        }
         if (!project && parsed.errors.every(e => e.type === 'NOT_FOUND')) continue;
         throw new Error(parsed.errors.map(e => e.message).join(', '));
       }
       if (project) {
         const selected = itemId ? parsed.data?.item : undefined;
+        if (itemId && !selected) throw new MissingProjectItem(`Missing GitHub Project item: ${itemId}`);
         if (itemId && (selected?.id !== itemId || selected.project?.id !== project.id ||
             selected.statusValue === undefined)) {
           throw new Error('Cannot confirm GitHub Project item identity or status');
@@ -1069,16 +1081,37 @@ export class GitHubProjectSync {
       const expected = task.githubStatusOptionId ?? statuses.byKey.get(task.status)?.optionId;
       let remoteStatus: TaskStatus | undefined;
       if (!afterPull) {
-        const { project, item } = await this.projectMetadata(gh.owner, gh.projectNumber, ref?.projectItemId);
+        const metadata = await this.projectMetadata(gh.owner, gh.projectNumber, ref?.projectItemId).catch(error => {
+          if (error instanceof MissingProjectItem) return null;
+          throw error;
+        });
         this.assertBinding(gh);
-        const catalog = readCatalog(project);
-        if (project.id !== gh.projectId || gh.statusFieldId !== catalog.statusFieldId) {
-          throw new Error('GitHub Project Status field changed. Refresh the board.');
+        if (!metadata && ref) {
+          // A deleted node alone cannot authorize item-add. Verify absence in a
+          // complete snapshot and reuse the Issue's new item if it was re-added.
+          const items = await this.pullFromProject();
+          this.assertBinding(gh);
+          const repo = `${ref.owner}/${ref.repo}`.toLowerCase();
+          const number = ref.number;
+          const existing = items.find(i => i.repo?.toLowerCase() === repo && i.number === number);
+          statuses = statusResolver(this.store.getState().githubProject);
+          if (existing) {
+            ref.projectItemId = existing.itemId;
+            remoteStatus = statuses.read(existing);
+          } else {
+            restoreItem = true;
+          }
+        } else if (metadata) {
+          const { project, item } = metadata;
+          const catalog = readCatalog(project);
+          if (project.id !== gh.projectId || gh.statusFieldId !== catalog.statusFieldId) {
+            throw new Error('GitHub Project Status field changed. Refresh the board.');
+          }
+          Object.assign(gh, catalog);
+          statuses = statusResolver(gh);
+          if (item) remoteStatus = statuses.read({ itemId: item.id, ...readStatusValue(item.statusValue) });
+          this.store.saveState({ githubProject: { ...this.store.getState().githubProject, ...catalog } });
         }
-        Object.assign(gh, catalog);
-        statuses = statusResolver(gh);
-        if (item) remoteStatus = statuses.read({ itemId: item.id, ...readStatusValue(item.statusValue) });
-        this.store.saveState({ githubProject: { ...this.store.getState().githubProject, ...catalog } });
       }
       const target = statuses.target(task, expected);
       const optionId = target && statuses.byKey.get(target)?.optionId;
@@ -1419,7 +1452,7 @@ export class GitHubProjectSync {
     if (linked) {
       taskId = linked.id;
       try {
-        const updated = this.store.updateTask(linked.id, { status: 'done' });
+        const updated = linked.status === 'done' ? linked : this.store.updateTask(linked.id, { status: 'done' });
         this.store.archiveTerminalWorkersForTask(linked.id);
         // Sync the GitHub Project v2 status to Done (and close the issue below).
         if (this.store.getState().githubProject.autoSyncOnTaskUpdate) {

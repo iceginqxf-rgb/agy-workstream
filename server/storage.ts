@@ -1,4 +1,4 @@
-import { isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
+import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1034,7 +1034,11 @@ export class WorkstreamStore {
     if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
     const status = input.status ?? existing.status;
-    const retry = input.status !== undefined && existing.githubStatusPending && input.githubStatusPending === undefined;
+    // Only an explicit selection can replace a pinned ID for the same key.
+    const reselect = existing.taskSource === 'github_project' && input.status === existing.status &&
+      input.githubStatusPending === undefined && !input.preserveUpdatedAt;
+    const column = reselect ? statusIndex(this.getState().githubProject).byKey.get(status) : undefined;
+    const retry = column?.writable && (existing.githubStatusPending || !isCurrentStatus(existing, column));
     const issue = input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue;
     let change: Pick<TaskRecord, 'githubStatusPending' | 'githubStatusOptionId' | 'githubStatusInferred'> = {};
     if (input.githubStatusPending === false && !issue?.projectItemId) {

@@ -218,6 +218,44 @@ it('never claims a foreign [TASK-N] or writes its custom status, even with the s
   assert.deepEqual(edits().map(args => args[args.indexOf('--id') + 1]), ['added']);
 });
 
+it('imports a same-repository prefix collision separately without moving the existing QA item', async t => {
+  const { board, sync, store, task, edits } = await fixture(t);
+  store.createTask({ title: 'Unrelated new task' });
+  const remote = item('existing', 'Q', 'org/r', 77);
+  remote.content.title = '[TASK-1] Existing remote';
+  board.nodes = [remote];
+
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(remote.statusValue?.optionId, 'Q');
+    assert.equal(task().githubIssue?.number, 8);
+    assert.equal(task().status, 'todo');
+    assert.equal(store.listTasks().tasks.length, 2);
+    const imported = store.requireActiveTask('TASK-2');
+    assert.equal(imported.githubIssue?.number, 77);
+    assert.equal(imported.title, 'Existing remote');
+    assert.equal(imported.status, 'gh:P:Q');
+  }
+  assert.deepEqual(edits().map(c => c[c.indexOf('--id') + 1]), ['added']);
+});
+
+it('adopts the board status on a matching prefix and title even for a new pending task', async t => {
+  const { board, sync, store, task, edits, calls } = await fixture(t);
+  store.createTask({ title: 'Existing remote' });
+  board.nodes = [item('existing', 'Q', 'org/r', 77)];
+  board.nodes[0].content.title = '[TASK-1] Existing remote';
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().githubIssue?.number, 77);
+    assert.equal(task().status, 'gh:P:Q');
+    assert.equal(task().githubStatusOptionId, 'Q');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(store.listTasks().tasks.length, 1);
+  }
+  assert.deepEqual(edits(), []);
+  assert.equal(calls.some(c => c[1] === 'create'), false);
+});
+
 it('sends addSubIssue on a parent-only update without writing Status, even for an unset child', async t => {
   const { board, sync, store, calls } = await fixture(t);
   board.nodes.push(item('child', null, 'org/r', 2));
@@ -459,6 +497,59 @@ it('does not restore a deleted option by name or carry Done over to a different 
   assert.deepEqual((await sync.syncAllTasks()).errors, []);
   assert.equal(task().githubIssue?.projectItemId, 'added');
   assert.deepEqual(edits(), []);
+});
+
+for (const immediate of [false, true]) {
+  it(`restores a missing item to replacement Done only after explicit reselection (${immediate ? 'immediate' : 'full'} sync)`, async t => {
+    const { board, sync, store, task, calls, edits } = await fixture(t);
+    board.nodes = [item('old', 'D')];
+    await sync.syncAllTasks();
+    board.nodes = [];
+    board.options.find(o => o.id === 'D')!.id = 'D2';
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    store.updateTask(task().id, { notes: 'ordinary edit' });
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(board.nodes.length, 0);
+    assert.deepEqual(edits(), []);
+
+    const selected = store.updateTask(task().id, { status: 'done' });
+    assert.equal(selected.githubStatusOptionId, 'D2');
+    assert.equal(selected.githubStatusPending, true);
+    if (immediate) await sync.syncTask(selected);
+    else assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusOptionId, 'D2');
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, 'D2');
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, 'done');
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits().map(c => c.at(-1)), ['D2']);
+    assert.equal(store.updateTask(task().id, { status: 'done' }).githubStatusPending, false);
+  });
+}
+
+it('checks the full board before restoring a stale item and reuses a re-added Issue', async t => {
+  const { board, sync, store, task, calls, edits } = await fixture(t);
+  board.nodes = [item('old', 'D')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.options.find(o => o.id === 'D')!.id = 'D2';
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  const selected = store.updateTask(task().id, { status: 'done' });
+  board.incomplete = true;
+  await assert.rejects(sync.syncTask(selected), /Incomplete/);
+  assert.equal(task().githubStatusPending, true);
+  board.incomplete = false;
+  board.nodes = [item('re-added', 'D2')];
+  await sync.syncTask(task());
+  assert.equal(task().githubIssue?.projectItemId, 're-added');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'D2');
+  assert.deepEqual(edits(), []);
+  assert.equal(calls.some(c => c[1] === 'item-add'), false);
 });
 
 for (const linked of [true, false]) {

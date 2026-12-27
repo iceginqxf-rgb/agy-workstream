@@ -975,9 +975,9 @@ server.registerTool(
   async ({ taskId, prUrl, summary, ledgerCurrent, ledgerHistoryEntry, progressEstimate, question, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
-    store.requireActiveTask(taskId);
+    const current = store.requireActiveTask(taskId);
     const task = store.updateTask(taskId, {
-      status: 'in_review',
+      status: current.status === 'in_review' ? undefined : 'in_review',
       addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
     });
     ackTerminalWorkersForTask(store, taskId);

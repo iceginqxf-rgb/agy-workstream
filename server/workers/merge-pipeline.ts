@@ -526,7 +526,8 @@ export function createDefaultMergePipelineDeps(runtime: {
     readTask: (taskId) => (store.readTask(taskId) ? store.requireActiveTask(taskId) : null),
     listWorkers: () => store.listWorkers(),
     completeTask: async (taskId) => {
-      const task = store.updateTask(taskId, { status: 'done' });
+      const current = store.requireActiveTask(taskId);
+      const task = current.status === 'done' ? current : store.updateTask(taskId, { status: 'done' });
       store.archiveTerminalWorkersForTask(taskId);
       const project = store.getState().githubProject;
       if (project.enabled && project.autoSyncOnTaskUpdate) {
