@@ -122,6 +122,9 @@ describe('detectWorkspaceCapabilities', () => {
       ['git@github-lab:Org/project.v2.git', null],
       ['git@conflict:Org/project.v2.git', null],
       ['git@gitlab.com:Org/project.v2.git', null],
+      ['git@github.com:Org/r (old)/extra.git', null],
+      ['https://github.com/Org/r (fetch)/extra.git', null],
+      ['ssh://git@github-work:22/Org/r (push)', null],
       ['https://example.com/github.com/Org/project.v2.git', null],
       ['https://example.com/@github.com/Org/project.v2.git', null],
       ['https://github.com.example.com/Org/project.v2.git', null],
@@ -139,6 +142,27 @@ describe('detectWorkspaceCapabilities', () => {
     git(dir, 'remote', 'remove', 'origin');
     assert.equal(detectWorkspaceCapabilities(dir, resolveHost).hasGitHubRemote, true);
     assert.equal(await sync.detectRepo(resolveHost), null);
+  });
+
+  it('checks the full fetch and push URLs independently when their paths contain parentheses', async () => {
+    const dir = tmpDir('ws-push-url-');
+    initRepo(dir, 'main');
+    const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: tmpDir('ws-data-') });
+    const sync = new GitHubProjectSync(store);
+    const valid = 'git@github.com:Org/r.git';
+    const invalid = 'git@github.com:Org/r (old)/extra.git';
+    git(dir, 'remote', 'add', 'origin', invalid);
+    git(dir, 'remote', 'set-url', '--push', 'origin', valid);
+    assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, true);
+    assert.equal(await sync.detectRepo(), null);
+
+    git(dir, 'remote', 'set-url', '--push', 'origin', invalid);
+    assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, false);
+    assert.equal(await sync.detectRepo(), null);
+
+    git(dir, 'remote', 'set-url', 'origin', valid);
+    assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, true);
+    assert.deepEqual(await sync.detectRepo(), { owner: 'Org', repo: 'r' });
   });
 
   it('prefers origin/HEAD, then local main, then master, then the current branch', () => {

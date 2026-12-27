@@ -58,8 +58,9 @@ export function detectWorkspaceCapabilities(
     hasGitRepo: true,
     hasGitWorktree: hasRef(root, 'HEAD'),
     defaultBranch: detectDefaultBranch(root),
-    hasGitHubRemote: remotes.split('\n').some((line) => {
-      const url = /^\S+\s+(\S+)\s+\(/.exec(line)?.[1];
+    hasGitHubRemote: remotes.split(/\r?\n/).some((line) => {
+      // Spaces and parentheses may be part of the URL. Only strip Git's final marker.
+      const url = /^\S+\s+(.+) \((?:fetch|push)\)$/.exec(line)?.[1];
       return url && parseGitHubRemote(url, resolveSshHost);
     }),
   };
