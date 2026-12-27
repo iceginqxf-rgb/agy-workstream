@@ -31,6 +31,16 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+// Only the original five states can be compared using legacy timestamps.
+// A metadata edit may already have frozen the result before changing updatedAt.
+const legacyStatuses = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'canceled']);
+export function legacyStatusPending(task: TaskRecord, remote?: TaskStatus): boolean {
+  const syncedAt = task.githubIssue?.lastSyncedAt;
+  if (remote !== undefined && (!syncedAt || !legacyStatuses.has(remote))) return false;
+  if (!syncedAt) return !task.githubIssue?.projectItemId;
+  return legacyStatuses.has(task.status) && (task.githubStatusPending ?? task.updatedAt > syncedAt);
+}
+
 function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
@@ -780,10 +790,9 @@ export class WorkstreamStore {
     if (!changed.size) return;
     for (const task of this.listAllTasks().tasks) {
       if (task.taskSource !== 'github_project' || task.githubStatusOptionId) continue;
-      // A legacy task awaiting its first Issue still targets the old catalog.
+      // Legacy tasks awaiting an Issue or item still target the old catalog.
       // A board switch explicitly sets pending to false, including unlinked tasks.
-      const awaitingFirstIssue = !task.githubIssue && task.githubStatusPending === undefined;
-      if (!awaitingFirstIssue && !task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
+      if (task.githubStatusPending === false && !task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
       const oldId = changed.get(task.status);
       if (oldId) writeJsonAtomic(this.taskJsonPath(task.id), { ...task, githubStatusOptionId: oldId });
     }
@@ -1027,7 +1036,7 @@ export class WorkstreamStore {
     const status = input.status ?? existing.status;
     const retry = input.status !== undefined && existing.githubStatusPending && input.githubStatusPending === undefined;
     const issue = input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue;
-    let change: Pick<TaskRecord, 'githubStatusPending' | 'githubStatusOptionId'> = {};
+    let change: Pick<TaskRecord, 'githubStatusPending' | 'githubStatusOptionId' | 'githubStatusInferred'> = {};
     if (input.githubStatusPending === false && !issue?.projectItemId) {
       // Rebinding detaches the old board's identity.
       change = { githubStatusPending: false, githubStatusOptionId: undefined };
@@ -1037,6 +1046,20 @@ export class WorkstreamStore {
       change = { githubStatusPending: true };
     } else if (status !== existing.status || input.githubStatusPending !== undefined || retry) {
       change = this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true);
+    } else if (existing.taskSource === 'github_project' && existing.githubStatusPending === undefined && !input.preserveUpdatedAt) {
+      // Freeze the old comparison before a notes/title edit advances updatedAt.
+      const pending = legacyStatusPending(existing);
+      change.githubStatusPending = pending;
+      // An Issue-only link needs a pull even when the task was clean. Unlike a
+      // board switch, it may need to initialize a genuinely missing item.
+      if (pending || !existing.githubIssue?.projectItemId) {
+        change.githubStatusInferred = true;
+        change.githubStatusOptionId = existing.githubStatusOptionId ??
+          statusIndex(this.getState().githubProject).byKey.get(status)?.optionId;
+      }
+    }
+    if (existing.githubStatusInferred && change.githubStatusPending !== undefined) {
+      change.githubStatusInferred = undefined;
     }
     const updated: TaskRecord = {
       ...existing,

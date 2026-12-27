@@ -32,6 +32,8 @@ export interface TaskRecord {
   notes: string;
   status: TaskStatus;
   githubStatusPending?: boolean;
+  /** The legacy timestamp comparison still needs confirmation against the board. */
+  githubStatusInferred?: true;
   /** Last confirmed or pending option ID. A same-name replacement cannot inherit it. */
   githubStatusOptionId?: string;
   stage: string | null;

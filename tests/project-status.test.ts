@@ -52,6 +52,7 @@ async function fixture(t: TestContext) {
     incomplete: false,
     failView: false,
     onCreate: () => {},
+    onAdd: () => {},
     onEdit: () => {},
   };
   const calls: string[][] = [];
@@ -81,6 +82,7 @@ async function fixture(t: TestContext) {
       return 'I8';
     }
     if (command === 'project item-add') {
+      board.onAdd();
       const url = new URL(args[args.indexOf('--url') + 1]);
       const [, owner, repo, , number] = url.pathname.split('/');
       board.nodes.push(item('added', null, `${owner}/${repo}`, Number(number)));
@@ -232,6 +234,105 @@ it('sends addSubIssue on a parent-only update without writing Status, even for a
   assert.ok(calls[0].includes('subId=Ichild'));
 });
 
+async function legacyIssue(t: TestContext, status: 'todo' | 'done', newer: boolean, itemLinked: boolean) {
+  const context = await fixture(t);
+  const { sync, store, task } = context;
+  await sync.syncAllTasks();
+  const legacy = task();
+  legacy.status = status;
+  legacy.githubIssue!.lastSyncedAt = '2025-01-02T00:00:00Z';
+  legacy.updatedAt = newer ? '2025-01-03T00:00:00Z' : '2025-01-01T00:00:00Z';
+  if (!itemLinked) delete legacy.githubIssue!.projectItemId;
+  delete legacy.githubStatusPending;
+  delete legacy.githubStatusOptionId;
+  writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+  return { ...context, legacy };
+}
+
+it('freezes the pre-edit legacy timestamp so a notes edit cannot overwrite remote Done', async t => {
+  const { board, store, sync, task, edits } = await legacyIssue(t, 'todo', false, true);
+  board.nodes = [item('A', 'D')];
+  const edited = store.updateTask(task().id, { notes: 'local notes' });
+  assert.ok(edited.updatedAt > edited.githubIssue!.lastSyncedAt!);
+  await sync.syncTask(edited);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(edits(), []);
+  assert.equal(edited.githubStatusPending, false);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusOptionId, 'D');
+  assert.equal(task().notes, 'local notes');
+});
+
+for (const remote of ['T', 'Q']) {
+  it(`preserves a pre-existing legacy change across notes edits without guessing about option ${remote}`, async t => {
+    const { board, store, sync, task, edits } = await legacyIssue(t, 'done', true, true);
+    board.nodes = [item('A', remote)];
+    const edited = store.updateTask(task().id, { notes: 'local notes' });
+    assert.equal(edited.githubStatusPending, true);
+    assert.equal(edited.githubStatusOptionId, 'D');
+    await sync.syncTask(edited);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, remote === 'T' ? 'done' : 'gh:P:Q');
+    assert.deepEqual(edits().map(c => c.at(-1)), remote === 'T' ? ['D'] : []);
+    assert.equal(task().githubStatusPending, false);
+  });
+}
+
+for (const hasItem of [true, false]) {
+  it(`checks the board before syncing an older Issue-only task after a notes edit (item present: ${hasItem})`, async t => {
+    const { board, sync, store, task, calls, edits } = await legacyIssue(t, 'done', false, false);
+    board.nodes = hasItem ? [item('A', 'Q')] : [];
+    const edited = store.updateTask(task().id, { notes: 'local notes' });
+    assert.equal(edited.githubStatusPending, false);
+    await sync.syncTask(edited);
+    assert.equal(calls.some(c => c[1] === 'item-add'), false);
+    const first = await sync.syncAllTasks();
+    assert.deepEqual(first.errors, []);
+    assert.equal(first.pushed, hasItem ? 0 : 1);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, hasItem ? 'gh:P:Q' : 'done');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusInferred, undefined);
+    assert.deepEqual(edits().map(c => c.at(-1)), hasItem ? [] : ['D']);
+  });
+}
+
+for (const failFirst of [false, true]) {
+  it(`pins legacy Issue-only Done before item-add and keeps it after ${failFirst ? 'retry' : 'two syncs'}`, async t => {
+    const { board, sync, task, legacy, calls, edits } = await legacyIssue(t, 'done', true, false);
+    board.nodes = [];
+    const snapshots: typeof legacy[] = [];
+    board.onAdd = () => { snapshots.push(task()); };
+    if (failFirst) board.onEdit = () => { throw new Error('network'); };
+    const first = await sync.syncAllTasks();
+    assert.deepEqual(snapshots, [{ ...legacy, githubStatusPending: true, githubStatusOptionId: 'D' }]);
+    assert.equal(first.pushed, failFirst ? 0 : 1);
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(task().githubStatusPending, failFirst);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().status, 'done');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, failFirst ? undefined : 'D');
+    if (failFirst) {
+      assert.deepEqual(first.errors, [{ taskId: legacy.id, error: 'network' }]);
+      board.onEdit = () => {};
+      const retry = await sync.syncAllTasks();
+      assert.deepEqual(retry.errors, []);
+      assert.equal(retry.pushed, 1);
+    } else {
+      assert.deepEqual(first.errors, []);
+    }
+    const next = await sync.syncAllTasks();
+    assert.deepEqual(next.errors, []);
+    assert.equal(next.pushed, 0);
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().status, 'done');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, 'D');
+    assert.equal(calls.some(c => c[1] === 'create'), false);
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits().map(c => c.at(-1)), failFirst ? ['D', 'D'] : ['D']);
+  });
+}
+
 async function unlinkedLegacyDone(t: TestContext) {
   const context = await fixture(t);
   const { board, store } = context;
@@ -362,16 +463,7 @@ it('does not restore a deleted option by name or carry Done over to a different 
 
 for (const linked of [true, false]) {
   it(`keeps the legacy target pinned when Done is replaced (${linked ? 'item ID' : 'Issue link only'})`, async t => {
-    const { board, sync, store, task, edits } = await fixture(t);
-    await sync.syncAllTasks();
-    const legacy = task();
-    legacy.status = 'done';
-    legacy.githubIssue!.lastSyncedAt = '2025-01-01T00:00:00Z';
-    legacy.updatedAt = '2025-01-02T00:00:00Z';
-    if (!linked) delete legacy.githubIssue!.projectItemId;
-    delete legacy.githubStatusPending;
-    delete legacy.githubStatusOptionId;
-    writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+    const { board, sync, store, task, edits, legacy } = await legacyIssue(t, 'done', true, linked);
     board.options.find(o => o.id === 'D')!.id = 'D2';
 
     for (let round = 0; round < 2; round++) {

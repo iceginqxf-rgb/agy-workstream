@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseGitHubRemote, type SshHostResolver } from './remote-url.js';
-import type { WorkstreamStore } from '../storage.js';
+import { legacyStatusPending, type WorkstreamStore } from '../storage.js';
 import type {
   GitHubIssueRef,
   GitHubProjectConfig,
@@ -175,6 +175,10 @@ function readCatalog(project: GraphProject) {
 type Board = StatusCatalog & { owner?: string; repo?: string };
 
 class UnresolvedStatus extends Error {}
+
+function needsLegacyStatusCheck(task: TaskRecord): boolean {
+  return task.githubStatusPending === undefined || task.githubStatusInferred === true;
+}
 
 function statusResolver(board: Board = {}) {
   const index = statusIndex(board);
@@ -512,17 +516,14 @@ export function reconcileRemoteProjectItems(
 
     const patch: RemoteProjectItemPatch = {};
     if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
-    const syncedAt = matched.githubIssue?.lastSyncedAt;
-    // Only the old five-state format used task timestamps to infer pending writes.
-    const legacy = ['todo', 'in_progress', 'in_review', 'done', 'canceled'];
-    const pending = matched.githubStatusPending ?? Boolean(syncedAt && matched.updatedAt > syncedAt &&
-      legacy.includes(mappedStatus) && legacy.includes(matched.status));
+    const pending = needsLegacyStatusCheck(matched)
+      ? legacyStatusPending(matched, mappedStatus) : matched.githubStatusPending === true;
     const target = statuses.target(matched);
     const unpushedStatus = pending && mappedStatus !== target;
     const nextStatus = unpushedStatus ? target : mappedStatus;
     if (nextStatus !== undefined && nextStatus !== matched.status) patch.status = nextStatus;
     const refreshedOption = !pending && item.statusOptionId && item.statusOptionId !== matched.githubStatusOptionId;
-    if (patch.status !== undefined || matched.githubStatusPending !== unpushedStatus || refreshedOption) {
+    if (patch.status !== undefined || matched.githubStatusInferred || matched.githubStatusPending !== unpushedStatus || refreshedOption) {
       patch.githubStatusPending = unpushedStatus;
     }
 
@@ -1039,7 +1040,10 @@ export class GitHubProjectSync {
       return task;
     }
 
-    if (!restoreItem && !task.githubStatusPending && task.githubIssue?.projectItemId) {
+    // A timestamp alone cannot authorize an immediate write over an unknown
+    // board column. Wait for the full pull to resolve the Issue and its Status.
+    if ((!afterPull && task.githubIssue && needsLegacyStatusCheck(task)) ||
+        (!restoreItem && !task.githubStatusPending && task.githubIssue?.projectItemId)) {
       await this.syncParent(task, gh.owner);
       return this.store.requireActiveTask(task.id);
     }
@@ -1055,10 +1059,10 @@ export class GitHubProjectSync {
     };
 
     try {
-      // Legacy tasks had no pending flag. Pin the first write before creating
-      // the Issue so a retry cannot import the new item's temporary unset value.
+      // Pin the first write before creating an Issue or adding an existing
+      // Issue so a retry cannot import the new item's temporary unset value.
       // An explicit false after a board switch must stay read-only.
-      if (!ref && task.githubStatusPending === undefined) {
+      if (!ref?.projectItemId && needsLegacyStatusCheck(task)) {
         task = this.store.updateTask(task.id, { githubStatusPending: true, preserveUpdatedAt: true });
       }
       let statuses = statusResolver(gh);
@@ -1293,7 +1297,8 @@ export class GitHubProjectSync {
         const restoreItem = !!oldId && !itemIds.has(oldId);
         await this.pushTask(task, { afterPull: true, restoreItem });
         synced += 1;
-        if (restoreItem || !task.githubIssue || task.githubStatusPending) pushed += 1;
+        const initialStatus = !oldId && needsLegacyStatusCheck(task);
+        if (restoreItem || !task.githubIssue || task.githubStatusPending || initialStatus) pushed += 1;
       } catch (err) {
         errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
       }
