@@ -117,7 +117,19 @@ export interface HandoffRecord {
 
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
 
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type ReasoningEffort =
+  | 'none'
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra'
+  | 'persistent';
+
+export type CliAuthStatus = 'authenticated' | 'unauthenticated' | 'unknown';
 
 export type WorkerRole = 'default' | 'implementation' | 'review' | 'research' | 'verification';
 
@@ -299,10 +311,18 @@ export interface DetectedCliInfo {
   installState?: CliInstallState;
   installMessage?: string | null;
   suggestedModels: string[];
-  modelOptions?: Array<{ id: string; label: string }>;
+  modelOptions?: Array<{
+    id: string;
+    label: string;
+    supportedReasoningEfforts?: string[];
+    defaultReasoningEffort?: string;
+  }>;
   supportsResume: boolean;
   supportsOutputSchema: boolean;
   notes?: string;
+  authStatus?: CliAuthStatus;
+  authDetail?: string | null;
+  loginCommand?: string | null;
 }
 
 export interface SharedFileEntry {

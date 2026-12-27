@@ -145,7 +145,18 @@ export const WorkerProviderSchema = z.enum([
   'antigravity',
 ]);
 
-export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh']);
+export const ReasoningEffortSchema = z.enum([
+  'none',
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+]);
 
 export const WorkerRoleSchema = z.enum([
   'default',

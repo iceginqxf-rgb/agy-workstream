@@ -473,6 +473,7 @@ describe('task source Settings UI', () => {
       onSaveProfile: noop,
       onTriggerGitHubSync: noop,
       onRefreshClis: noop,
+      onRefreshCliStatus: noop,
       onInstallCli: noop,
       onListGitHubProjects: async () => ({ owner: null, repo: null, projects: [] }),
       onBindGitHubProject: async () => {},

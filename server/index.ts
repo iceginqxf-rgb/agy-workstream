@@ -39,6 +39,7 @@ import {
 import type { HandoffRecord, WorkstreamSnapshot } from './types.js';
 import {
   detectAllClis,
+  invalidateCliCache,
   pickBestAvailableProfile,
   startCliInstall,
 } from './workers/adapters.js';
@@ -1382,6 +1383,27 @@ server.registerTool(
   async () => {
     const clis = detectAllClis({ refreshCache: true });
     return jsonResult(`Detected ${clis.filter((c) => c.available).length} available CLI(s).`, { clis });
+  }
+);
+
+server.registerTool(
+  'app_refresh_cli_status',
+  {
+    title: 'Refresh CLI Login & Model Status',
+    description:
+      'Clear every CLI detection cache and rescan login state, installed versions, dynamic model lists, and per-model reasoning effort ladders. Never exposes credential material.',
+    inputSchema: {
+      workspaceRoot: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    invalidateCliCache();
+    const clis = detectAllClis({ refreshCache: true });
+    return jsonResult(
+      `Refreshed CLI status for ${clis.length} CLI(s).`,
+      { clis }
+    );
   }
 );
 

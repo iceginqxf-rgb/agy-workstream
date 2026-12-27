@@ -126,7 +126,14 @@ export function resolveBinary(name: string | null): string | null {
   return null;
 }
 
-function readDroidCustomModels(): Array<{ id: string; label: string }> {
+export interface ModelOptionEntry {
+  id: string;
+  label: string;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+}
+
+function readDroidCustomModels(): ModelOptionEntry[] {
   try {
     const settingsPath = path.join(os.homedir(), '.factory', 'settings.json');
     if (!fs.existsSync(settingsPath)) return [];
@@ -134,7 +141,7 @@ function readDroidCustomModels(): Array<{ id: string; label: string }> {
       customModels?: Array<{ id?: unknown; displayName?: unknown }>;
     };
     if (!Array.isArray(parsed.customModels)) return [];
-    const out: Array<{ id: string; label: string }> = [];
+    const out: ModelOptionEntry[] = [];
     const seen = new Set<string>();
     for (const entry of parsed.customModels) {
       if (!entry || typeof entry.id !== 'string' || !entry.id.trim()) continue;
@@ -153,9 +160,338 @@ function readDroidCustomModels(): Array<{ id: string; label: string }> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// droid exec --help parsing: built-in models with per-model reasoning efforts
+// ---------------------------------------------------------------------------
+
+export interface DroidHelpModelEntry {
+  id: string;
+  label: string;
+  efforts?: string[];
+  defaultEffort?: string;
+}
+
+export function parseDroidExecHelpModels(helpText: string): DroidHelpModelEntry[] {
+  if (!helpText || typeof helpText !== 'string') return [];
+  const lines = helpText.split('\n');
+
+  // 1) "Model details:" lines bind the display label to effort metadata:
+  //    "  - Opus 5.5: supports reasoning: Yes; supported: [low, medium]; default: medium"
+  //    "  - Auto Model: supports reasoning: No; supported: [none]; default: none"
+  const detailsByLabel = new Map<string, { efforts: string[]; defaultEffort?: string }>();
+  for (const line of lines) {
+    const m = line.match(/^\s+-\s+(.+?):\s+supports reasoning:\s+(Yes|No);\s+supported:\s+\[([^\]]*)\](?:;\s+default:\s+([A-Za-z]+))?/);
+    if (!m) continue;
+    const label = m[1].replace(/\s*\[Deprecated\]\s*$/, '').trim();
+    const efforts = m[3]
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    detailsByLabel.set(label, {
+      efforts,
+      defaultEffort: m[4] ? m[4].trim() : undefined,
+    });
+    // The "Available Models" row for the current default model carries a
+    // "(default)" suffix the detail lines do not, so index both spellings.
+    if (!detailsByLabel.has(`${label} (default)`)) {
+      detailsByLabel.set(`${label} (default)`, detailsByLabel.get(label)!);
+    }
+  }
+
+  // 2) "Available Models:" rows: padded model id followed by the display label.
+  //    Custom-model rows (custom:*) are excluded here because their labels do not
+  //    match the detail lines and settings.json covers them separately.
+  const out: DroidHelpModelEntry[] = [];
+  const seen = new Set<string>();
+  let inAvailable = false;
+  for (const line of lines) {
+    if (/^Available Models:\s*$/.test(line)) {
+      inAvailable = true;
+      continue;
+    }
+    if (!inAvailable) continue;
+    // Any unindented line (section headers like "Custom Models:" or "Model
+    // details:") ends the Available Models block.
+    if (/^\S/.test(line)) break;
+    if (line.trim() === '') continue;
+    const m = line.match(/^\s{2}(\S+)\s{2,}(.+?)\s*$/);
+    if (!m) continue;
+    const id = m[1];
+    if (id.startsWith('custom:')) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const label = m[2].replace(/\s*\[Deprecated\]\s*$/, '').trim();
+    const details = detailsByLabel.get(label);
+    out.push({
+      id,
+      label,
+      ...(details && details.efforts.length > 0 ? { efforts: details.efforts } : {}),
+      ...(details?.defaultEffort ? { defaultEffort: details.defaultEffort } : {}),
+    });
+  }
+  return out;
+}
+
+// 60s TTL cache for the droid exec --help probe.
+const DROID_HELP_CACHE_TTL_MS = 60_000;
+let droidHelpCache: { entries: DroidHelpModelEntry[]; expiresAt: number } | null = null;
+
+export function parseDroidExecHelpFromText(text: string): DroidHelpModelEntry[] {
+  return parseDroidExecHelpModels(text);
+}
+
+export function invalidateDroidHelpCache(): void {
+  droidHelpCache = null;
+}
+
+function readDroidBuiltinModels(binPath: string | null, refreshCache = false): DroidHelpModelEntry[] {
+  const now = Date.now();
+  if (!refreshCache && droidHelpCache && droidHelpCache.expiresAt > now) {
+    return droidHelpCache.entries;
+  }
+  let entries: DroidHelpModelEntry[] = [];
+  try {
+    const cmd = binPath && binPath !== 'builtin' ? binPath : resolveBinary('droid');
+    if (cmd) {
+      const res = spawnSync(cmd, ['exec', '--help'], {
+        timeout: 5_000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      entries = parseDroidExecHelpModels(out);
+    }
+  } catch {
+    entries = [];
+  }
+  droidHelpCache = { entries, expiresAt: now + DROID_HELP_CACHE_TTL_MS };
+  return entries;
+}
+
+// ---------------------------------------------------------------------------
+// codex ~/.codex/models_cache.json + config.toml parsing
+// ---------------------------------------------------------------------------
+
+export interface CodexModelsCacheEntry {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort?: string;
+}
+
+export function parseCodexModelsCacheJson(raw: string): CodexModelsCacheEntry[] {
+  try {
+    const parsed = JSON.parse(raw) as { models?: unknown };
+    if (!parsed || !Array.isArray(parsed.models)) return [];
+    const out: CodexModelsCacheEntry[] = [];
+    const seen = new Set<string>();
+    for (const entry of parsed.models as Array<Record<string, unknown>>) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.visibility !== 'list') continue;
+      const slug = typeof entry.slug === 'string' ? entry.slug.trim() : '';
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      const label =
+        typeof entry.display_name === 'string' && entry.display_name.trim()
+          ? entry.display_name.trim()
+          : slug;
+      const efforts: string[] = [];
+      if (Array.isArray(entry.supported_reasoning_levels)) {
+        for (const lvl of entry.supported_reasoning_levels as Array<Record<string, unknown>>) {
+          if (lvl && typeof lvl.effort === 'string' && lvl.effort.trim()) {
+            efforts.push(lvl.effort.trim());
+          }
+        }
+      }
+      const defaultEffort =
+        typeof entry.default_reasoning_level === 'string' && entry.default_reasoning_level.trim()
+          ? entry.default_reasoning_level.trim()
+          : undefined;
+      out.push({ id: slug, label, efforts, defaultEffort });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export interface CodexTomlDefaults {
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export function parseCodexConfigToml(raw: string): CodexTomlDefaults {
+  const out: CodexTomlDefaults = {};
+  if (!raw || typeof raw !== 'string') return out;
+  // Scan only top-level keys (before the first [section]); TOML section
+  // contents like [desktop] are unrelated to the CLI defaults.
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[')) break;
+    const m = trimmed.match(/^(model|model_reasoning_effort)\s*=\s*"([^"]+)"/);
+    if (!m) continue;
+    if (m[1] === 'model') out.model = m[2];
+    else out.reasoningEffort = m[2];
+  }
+  return out;
+}
+
+function readCodexModelOptions(): ModelOptionEntry[] {
+  try {
+    const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
+    if (!fs.existsSync(cachePath)) return [];
+    const entries = parseCodexModelsCacheJson(fs.readFileSync(cachePath, 'utf8'));
+    return entries.map((e) => ({
+      id: e.id,
+      label: e.label,
+      ...(e.efforts.length > 0 ? { supportedReasoningEfforts: e.efforts } : {}),
+      ...(e.defaultEffort ? { defaultReasoningEffort: e.defaultEffort } : {}),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CLI login-state probes. These NEVER read or surface credential material:
+// they only inspect file existence, environment-variable presence, and the
+// exit codes / redacted status lines of first-party `login status` commands.
+// ---------------------------------------------------------------------------
+
+export interface CliAuthProbe {
+  authStatus: 'authenticated' | 'unauthenticated' | 'unknown';
+  authDetail: string | null;
+  loginCommand: string | null;
+}
+
+function runStatusCommand(cmd: string, args: string[], timeoutMs = 4_000): { code: number | null; out: string } | null {
+  try {
+    const res = spawnSync(cmd, args, {
+      timeout: timeoutMs,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.error) return null;
+    return {
+      code: res.status,
+      out: `${res.stdout || ''}\n${res.stderr || ''}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function probeCodexAuth(binPath: string | null): CliAuthProbe {
+  const loginCommand = 'codex login';
+  if (!binPath || binPath === 'builtin') {
+    return { authStatus: 'unknown', authDetail: null, loginCommand };
+  }
+  const res = runStatusCommand(binPath, ['login', 'status']);
+  if (!res) return { authStatus: 'unknown', authDetail: null, loginCommand };
+  const out = res.out.toLowerCase();
+  if (res.code === 0 && /logged in|authenticated/.test(out)) {
+    return {
+      authStatus: 'authenticated',
+      authDetail: truncateMessage(res.out.split('\n').find((l) => l.trim()) || 'Logged in', 120),
+      loginCommand,
+    };
+  }
+  if (/not logged in|unauthenticated|no auth|login required/.test(out) || res.code !== 0) {
+    return { authStatus: 'unauthenticated', authDetail: null, loginCommand };
+  }
+  return { authStatus: 'unknown', authDetail: null, loginCommand };
+}
+
+function probeDroidAuth(): CliAuthProbe {
+  const loginCommand = 'droid';
+  // Presence of the keychain entry or an env key proves a credential is
+  // configured; contents are never read.
+  if (process.env.FACTORY_API_KEY && process.env.FACTORY_API_KEY.trim()) {
+    return { authStatus: 'authenticated', authDetail: 'FACTORY_API_KEY is set', loginCommand };
+  }
+  try {
+    const dir = path.join(os.homedir(), '.factory');
+    const entries = fs.readdirSync(dir);
+    if (entries.some((e) => /^auth.*\.loginkeychain$/.test(e))) {
+      return { authStatus: 'authenticated', authDetail: 'Signed in (keychain entry present)', loginCommand };
+    }
+  } catch {
+    return { authStatus: 'unknown', authDetail: null, loginCommand };
+  }
+  return { authStatus: 'unauthenticated', authDetail: null, loginCommand };
+}
+
+function probeClaudeAuth(binPath: string | null): CliAuthProbe {
+  const loginCommand = 'claude auth login';
+  if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()) {
+    return { authStatus: 'authenticated', authDetail: 'ANTHROPIC_API_KEY is set', loginCommand };
+  }
+  if (!binPath || binPath === 'builtin') {
+    return { authStatus: 'unknown', authDetail: null, loginCommand };
+  }
+  const res = runStatusCommand(binPath, ['auth', 'status']);
+  if (!res) return { authStatus: 'unknown', authDetail: null, loginCommand };
+  const out = res.out.toLowerCase();
+  if (res.code === 0 && /logged in|authenticated|active/.test(out)) {
+    return { authStatus: 'authenticated', authDetail: null, loginCommand };
+  }
+  if (/not logged in|unauthenticated|no credentials|login required/.test(out)) {
+    return { authStatus: 'unauthenticated', authDetail: null, loginCommand };
+  }
+  return { authStatus: 'unknown', authDetail: null, loginCommand };
+}
+
+const PI_PROVIDER_KEY_ENV_VARS = [
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'OPENROUTER_API_KEY',
+  'MISTRAL_API_KEY',
+  'GROQ_API_KEY',
+  'XAI_API_KEY',
+  'ZAI_API_KEY',
+];
+
+function probePiAuth(): CliAuthProbe {
+  const loginCommand = 'pi';
+  try {
+    const authPath = path.join(os.homedir(), '.pi', 'agent', 'auth.json');
+    if (fs.existsSync(authPath)) {
+      // Only the key shape is inspected, never credential values.
+      const parsed = JSON.parse(fs.readFileSync(authPath, 'utf8')) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+        return { authStatus: 'authenticated', authDetail: 'Provider credentials configured', loginCommand };
+      }
+    }
+  } catch {
+    // fall through to env probing
+  }
+  if (PI_PROVIDER_KEY_ENV_VARS.some((name) => Boolean(process.env[name] && process.env[name]?.trim()))) {
+    return { authStatus: 'authenticated', authDetail: 'Provider API key environment variable is set', loginCommand };
+  }
+  return { authStatus: 'unauthenticated', authDetail: null, loginCommand };
+}
+
+function probeAuthStatus(provider: WorkerProvider, binPath: string | null): CliAuthProbe {
+  switch (provider) {
+    case 'codex':
+      return probeCodexAuth(binPath);
+    case 'droid':
+      return probeDroidAuth();
+    case 'claude':
+      return probeClaudeAuth(binPath);
+    case 'pi':
+      return probePiAuth();
+    default:
+      return { authStatus: 'unknown', authDetail: null, loginCommand: null };
+  }
+}
+
 function makeDetect(
   adapter: WorkerCliAdapter,
-  modelOptions?: Array<{ id: string; label: string }>
+  modelOptions?: ModelOptionEntry[]
 ): DetectedCliInfo {
   const foundPath = adapter.provider === 'antigravity' ? 'builtin' : resolveBinary(adapter.binary);
   const suggestedModels =
@@ -168,6 +504,10 @@ function makeDetect(
     adapter.provider !== 'antigravity' && foundPath && foundPath !== 'builtin'
       ? readCliVersion(foundPath, false)
       : null;
+  const auth =
+    adapter.provider === 'antigravity'
+      ? { authStatus: 'unknown' as const, authDetail: null, loginCommand: null }
+      : probeAuthStatus(adapter.provider, foundPath);
   return {
     provider: adapter.provider,
     label: adapter.label,
@@ -184,6 +524,9 @@ function makeDetect(
     supportsResume: adapter.supportsResume,
     supportsOutputSchema: adapter.supportsOutputSchema,
     notes: adapter.notes,
+    authStatus: auth.authStatus,
+    authDetail: auth.authDetail,
+    loginCommand: auth.loginCommand,
   };
 }
 
@@ -259,7 +602,10 @@ const codexAdapter: WorkerCliAdapter = {
   supportsResume: true,
   supportsOutputSchema: true,
   notes: 'Uses codex exec --json with --output-schema for strict structured handoffs.',
-  detect() { return makeDetect(this); },
+  detect() {
+    const options = readCodexModelOptions();
+    return makeDetect(this, options.length > 0 ? options : undefined);
+  },
   buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
     const cmd = resolveBinary('codex') || 'codex';
     const brief = buildWorkerBrief({ ...params, finalResponseAsJson: true });
@@ -269,6 +615,7 @@ const codexAdapter: WorkerCliAdapter = {
       args: [
         'exec',
         '--json',
+        '--dangerously-bypass-approvals-and-sandbox',
         '-m',
         params.model,
         '-c',
@@ -295,6 +642,7 @@ const codexAdapter: WorkerCliAdapter = {
         'resume',
         sessionId,
         '--json',
+        '--dangerously-bypass-approvals-and-sandbox',
         '-m',
         params.model,
         '-c',
@@ -353,9 +701,28 @@ const droidAdapter: WorkerCliAdapter = {
   supportsOutputSchema: false,
   notes: 'Uses droid exec -o stream-json with -r reasoning effort, --trust-folder, and -s session resume.',
   detect() {
+    // Built-in models come from `droid exec --help` (with per-model reasoning
+    // effort ladders); custom models come from ~/.factory/settings.json.
+    const binPath = resolveBinary('droid');
+    const builtin = readDroidBuiltinModels(binPath);
     const custom = readDroidCustomModels();
-    const merged: Array<{ id: string; label: string }> = [...custom];
-    const seen = new Set(custom.map((m) => m.id));
+    const merged: ModelOptionEntry[] = [];
+    const seen = new Set<string>();
+    for (const entry of builtin) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      merged.push({
+        id: entry.id,
+        label: entry.label,
+        ...(entry.efforts && entry.efforts.length > 0 ? { supportedReasoningEfforts: entry.efforts } : {}),
+        ...(entry.defaultEffort ? { defaultReasoningEffort: entry.defaultEffort } : {}),
+      });
+    }
+    for (const entry of custom) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      merged.push(entry);
+    }
     for (const id of this.suggestedModels) {
       if (!seen.has(id)) {
         merged.push({ id, label: id });
@@ -457,7 +824,7 @@ const piAdapter: WorkerCliAdapter = {
   suggestedModels: ['deepseek/deepseek-reasoner', 'deepseek/deepseek-chat', 'openai/gpt-5-codex', 'anthropic/claude-sonnet-4'],
   supportsResume: true,
   supportsOutputSchema: false,
-  notes: 'Headless adapter for pi coding agent (--model, --thinking, --print, --session).',
+  notes: 'Headless adapter for pi coding agent (--mode json, --model, --thinking, --print, --session).',
   detect() { return makeDetect(this); },
   buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
     const cmd = resolveBinary('pi') || 'pi';
@@ -466,6 +833,8 @@ const piAdapter: WorkerCliAdapter = {
       command: cmd,
       cwd: params.worktreePath,
       args: [
+        '--mode',
+        'json',
         '--model',
         params.model,
         '--thinking',
@@ -481,6 +850,8 @@ const piAdapter: WorkerCliAdapter = {
       command: cmd,
       cwd: params.worktreePath,
       args: [
+        '--mode',
+        'json',
         '--session',
         sessionId,
         '--model',
@@ -495,12 +866,72 @@ const piAdapter: WorkerCliAdapter = {
   parseEventLine(line: string): ParsedCliEvent {
     const obj = safeJsonParse(line);
     if (obj) {
-      const sessionId = typeof obj.sessionId === 'string' ? obj.sessionId : undefined;
-      const text = typeof obj.text === 'string' ? obj.text : undefined;
+      const type = typeof obj.type === 'string' ? obj.type : '';
+      // Session header line: {"type":"session","id":"..."} is emitted first in
+      // --mode json and carries the resumable session id.
+      if (type === 'session') {
+        return {
+          sessionId: typeof obj.id === 'string' ? obj.id : undefined,
+          activity: 'session started',
+        };
+      }
+      const sessionId =
+        (typeof obj.sessionId === 'string' && obj.sessionId) ||
+        (typeof obj.session_id === 'string' && obj.session_id) ||
+        undefined;
+      if (type === 'tool_execution_start' || type === 'tool_execution_update') {
+        const toolName = typeof obj.toolName === 'string' ? obj.toolName : 'tool';
+        return { sessionId, activity: `tool: ${toolName}` };
+      }
+      if (type === 'tool_execution_end') {
+        const toolName = typeof obj.toolName === 'string' ? obj.toolName : 'tool';
+        return {
+          sessionId,
+          activity: `tool: ${toolName}`,
+          isError: obj.isError === true,
+        };
+      }
+      const message = obj.message as Record<string, unknown> | undefined;
+      const messageText = extractPiMessageText(message);
+      if (type === 'message_end' && message) {
+        const role = typeof message.role === 'string' ? message.role : '';
+        const stopReason = typeof message.stopReason === 'string' ? message.stopReason : '';
+        const errorMessage =
+          typeof message.errorMessage === 'string' && message.errorMessage
+            ? message.errorMessage
+            : undefined;
+        const isError = stopReason === 'error' || stopReason === 'aborted' || Boolean(errorMessage);
+        return {
+          sessionId,
+          textChunk: role === 'assistant' ? messageText : undefined,
+          activity: messageText
+            ? messageText.slice(0, 140)
+            : role
+              ? `message: ${role}`
+              : undefined,
+          isError,
+          errorMessage: isError ? errorMessage || messageText || 'pi error' : undefined,
+          candidateHandoffJson:
+            messageText && messageText.includes('"whatWasImplemented"') ? messageText : undefined,
+        };
+      }
+      if (type === 'error') {
+        return {
+          sessionId,
+          isError: true,
+          errorMessage: typeof obj.error === 'string' ? obj.error : 'pi error',
+        };
+      }
+      if (type === 'agent_start' || type === 'turn_start') {
+        return { sessionId, activity: `event: ${type}` };
+      }
+      // message_update / turn_end / agent_end and anything else: surface any
+      // text we can extract, otherwise stay quiet.
+      const text = messageText || (typeof obj.text === 'string' ? obj.text : undefined);
       return {
         sessionId,
-        textChunk: text,
-        activity: text ? text.slice(0, 140) : undefined,
+        textChunk: type === 'agent_end' ? text : undefined,
+        activity: text ? text.slice(0, 140) : type ? `event: ${type}` : undefined,
         candidateHandoffJson: text && text.includes('"whatWasImplemented"') ? text : undefined,
       };
     }
@@ -511,6 +942,43 @@ const piAdapter: WorkerCliAdapter = {
     };
   },
 };
+
+function extractPiMessageText(message: Record<string, unknown> | undefined): string | undefined {
+  if (!message || typeof message !== 'object') return undefined;
+  const content = message.content;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === 'object' &&
+      (block as Record<string, unknown>).type === 'text' &&
+      typeof (block as Record<string, unknown>).text === 'string'
+    ) {
+      parts.push((block as Record<string, unknown>).text as string);
+    }
+  }
+  const joined = parts.join('\n').trim();
+  return joined.length > 0 ? joined : undefined;
+}
+
+/**
+ * Claude Code `--effort` accepts low/medium/high only; richer effort ladders
+ * from other providers collapse onto that range.
+ */
+export function mapClaudeEffort(effort: string): 'low' | 'medium' | 'high' {
+  switch (effort) {
+    case 'none':
+    case 'off':
+    case 'minimal':
+    case 'low':
+      return 'low';
+    case 'medium':
+      return 'medium';
+    default:
+      return 'high';
+  }
+}
 
 const claudeAdapter: WorkerCliAdapter = {
   provider: 'claude',
@@ -531,8 +999,12 @@ const claudeAdapter: WorkerCliAdapter = {
         '-p',
         '--output-format',
         'stream-json',
+        '--verbose',
+        '--dangerously-skip-permissions',
         '--model',
         params.model,
+        '--effort',
+        mapClaudeEffort(params.reasoningEffort),
         brief,
       ],
     };
@@ -546,10 +1018,14 @@ const claudeAdapter: WorkerCliAdapter = {
         '-p',
         '--output-format',
         'stream-json',
+        '--verbose',
+        '--dangerously-skip-permissions',
         '--resume',
         sessionId,
         '--model',
         params.model,
+        '--effort',
+        mapClaudeEffort(params.reasoningEffort),
         message,
       ],
     };
@@ -625,6 +1101,7 @@ export function detectAllClis(opts?: { refreshCache?: boolean }): DetectedCliInf
 export function invalidateCliCache(): void {
   cachedClis = null;
   invalidateVersionCache();
+  droidHelpCache = null;
 }
 
 // === One-click CLI Install (Orca/T3-style) ===
