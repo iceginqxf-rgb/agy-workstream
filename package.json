@@ -15,6 +15,7 @@
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",
     "@modelcontextprotocol/sdk": "^1.32.3",
+    "marked": "^18.4.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "smol-toml": "^1.9.1",

@@ -27,12 +27,12 @@ it('preserves literal examples, escaped delimiters, unmatched tokens and large s
 
 it('renders six heading levels and ordered and unordered sublists across blank lines', () => {
   const titles = Array.from({ length: 6 }, (_, i) => '#'.repeat(i + 1) + ' **标题**');
-  const html = render([...titles, '3. 步骤', '  + 一', '    2. 甲', '  * 二', '', '1. 结束'].join('\r\n'));
+  const html = render([...titles, '3. 步骤', '   + 一', '     1. 甲', '   + 二', '', '1. 结束'].join('\r\n'));
   for (let i = 1; i <= 6; i++) {
     assert.ok(html.includes('<h' + i + ' class="ws-md-h ws-md-h' + i + '"><strong>标题</strong></h' + i + '>'));
   }
-  assert.ok(html.includes('<ol start="3" class="ws-md-ol"><li>步骤<ul class="ws-md-ul ws-md-sub"><li>一' +
-    '<ol start="2" class="ws-md-ol ws-md-sub"><li>甲</li></ol></li><li>二</li></ul></li><li>结束</li></ol>'));
+  assert.ok(html.includes('<ol start="3" class="ws-md-ol"><li><p class="ws-md-p">步骤</p><ul class="ws-md-ul ws-md-sub"><li>一' +
+    '<ol start="1" class="ws-md-ol ws-md-sub"><li>甲</li></ol></li><li>二</li></ul></li><li><p class="ws-md-p">结束</p></li></ol>'));
 });
 
 it('retains handoff examples in prompts and only removes duplicates in replies', () => {
@@ -65,7 +65,7 @@ it('keeps unmatched stars and malformed link targets local to their context', ()
   const html = render('**共 2*3 次测试** *斜体**加粗**斜体* **检查 src/**/*.ts 文件**\n[示例](未闭合\n**下一步** `pnpm test`');
   assert.ok(html.includes('<strong>共 2*3 次测试</strong> <em>斜体<strong>加粗</strong>斜体</em>'));
   assert.ok(html.includes('<strong>检查 src/**/*.ts 文件</strong>'));
-  assert.ok(html.includes('[示例](未闭合\n<strong>下一步</strong> <code class="ws-inline-code">pnpm test</code>'));
+  assert.ok(html.includes('[示例](未闭合<br/><strong>下一步</strong> <code class="ws-inline-code">pnpm test</code>'));
 });
 
 it('closes emphasis after directories and bare URLs without consuming glob wildcards', () => {
@@ -97,7 +97,7 @@ it('keeps root globs literal beside other globs and valid emphasis', () => {
     const globs = '匹配 **/*.ts、**/*.js';
     assert.ok(render(globs, variant).includes('<p class="ws-md-p">' + globs + '</p>'));
     const html = render('**/*.ts 和（**/*.js）\n**匹配 **/*.ts、**/*.js**。Use **src/**. See **https://example.org/**.', variant);
-    assert.ok(html.includes('**/*.ts 和（**/*.js）\n<strong>匹配 **/*.ts、**/*.js</strong>。'), html);
+    assert.ok(html.includes('**/*.ts 和（**/*.js）<br/><strong>匹配 **/*.ts、**/*.js</strong>。'), html);
     assert.ok(html.includes('Use <strong>src/</strong>. See <strong><a href="https://example.org/" class="ws-link">https://example.org/</a></strong>.'), html);
   }
 });
@@ -105,13 +105,15 @@ it('keeps root globs literal beside other globs and valid emphasis', () => {
 it('ends a numbered list before blank-separated peer bullets but retains nested steps and numbering', () => {
   const peer = render('1. 甲\n\n- 乙');
   assert.ok(peer.includes('<li>甲</li></ol><ul class="ws-md-ul"><li>乙</li></ul>'), peer);
-  const numbered = render('3. 甲\n\n  - 子项\n\n1. 乙\n- 兼容子项\n\n1. 丙\n \t\n+ 丁');
-  assert.ok(numbered.includes('<ol start="3" class="ws-md-ol"><li>甲<ul class="ws-md-ul ws-md-sub"><li>子项</li></ul></li>' +
-    '<li>乙<ul class="ws-md-ul ws-md-sub"><li>兼容子项</li></ul></li><li>丙</li></ol><ul class="ws-md-ul"><li>丁</li></ul>'), numbered);
-  for (const children of ['  - 子项', '- 子项\n- 子项二']) {
-    const html = render('1. 甲\n' + children + '\n\n- 乙');
-    assert.ok(html.includes('</ul></li></ol><ul class="ws-md-ul"><li>乙</li></ul>'), html);
-  }
+  const numbered = render('3. 甲\n\n   - 子项\n\n1. 乙\n   - 子项二\n\n1. 丙\n \t\n+ 丁');
+  assert.ok(numbered.includes('<ol start="3" class="ws-md-ol"><li><p class="ws-md-p">甲</p>' +
+    '<ul class="ws-md-ul ws-md-sub"><li>子项</li></ul></li><li><p class="ws-md-p">乙</p>' +
+    '<ul class="ws-md-ul ws-md-sub"><li>子项二</li></ul></li><li><p class="ws-md-p">丙</p></li></ol>' +
+    '<ul class="ws-md-ul"><li>丁</li></ul>'), numbered);
+  const nested = render('1. 甲\n   - 子项\n   - 子项二\n\n- 乙');
+  assert.ok(nested.includes('</ul></li></ol><ul class="ws-md-ul"><li>乙</li></ul>'), nested);
+  const legacy = render('1. 甲\n- 子项\n2. 乙');
+  assert.ok(legacy.includes('<li>甲<ul class="ws-md-ul ws-md-sub"><li>子项</li></ul></li><li>乙</li>'), legacy);
 });
 
 it('balances nested brackets in link labels while skipping code and escapes', () => {
@@ -122,4 +124,49 @@ it('balances nested brackets in link labels while skipping code and escapes', ()
     '\\] <code class="ws-inline-code">a[0]]</code> \\[</a>'), mixed);
   assert.equal(mixed.match(/<a /g)?.length, 1);
   assert.doesNotMatch(render('[文档 [<img>]](javascript:alert(1))'), /<a |<img/);
+});
+
+it('distinguishes bold commands and absolute paths from recursive globs and URL wildcards', () => {
+  for (const variant of ['prompt', 'reply'] as const) {
+    const html = render('**/workstream**、**/usr/bin/git**。Use **src/**. See **https://example.org/**.\n' +
+      '匹配 **/*.ts、**/*.js\nhttps://example.org/search?q=*.ts', variant);
+    assert.ok(html.includes('<strong>/workstream</strong>、<strong>/usr/bin/git</strong>。Use <strong>src/</strong>.'), html);
+    assert.ok(html.includes('See <strong><a href="https://example.org/" class="ws-link">https://example.org/</a></strong>.'), html);
+    assert.ok(html.includes('匹配 **/*.ts、**/*.js'), html);
+    assert.ok(html.includes('<a href="https://example.org/search?q=*.ts" class="ws-link">https://example.org/search?q=*.ts</a>'), html);
+  }
+});
+
+it('keeps fences inside list items, resumes prose and preserves ordered list numbering', () => {
+  const code = '<pre class="ws-pre"><code>**literal** `TASK-74` &lt;img&gt;</code></pre>';
+  const bullets = render('- ```txt\n  **literal** `TASK-74` <img>\n  ```\n后续 **正文**');
+  assert.ok(bullets.includes('<ul class="ws-md-ul"><li>' + code + '</li></ul><p class="ws-md-p">后续 <strong>正文</strong></p>'), bullets);
+  const ordered = render('3. 开始\n   - ```txt\n     **literal** `TASK-74` <img>\n     ```\n4. **继续**');
+  assert.ok(ordered.includes('<ol start="3" class="ws-md-ol"><li>开始<ul class="ws-md-ul ws-md-sub"><li>' +
+    code + '</li></ul></li><li><strong>继续</strong></li></ol>'), ordered);
+  const example = '- ```json\n  {"whatWasImplemented":"示例"}\n  ```\n- 正文';
+  assert.match(render(example), /<li><pre class="ws-pre"><code>.*whatWasImplemented/);
+  assert.doesNotMatch(render(example, 'reply'), /whatWasImplemented/);
+  assert.match(render(example, 'reply'), /<li>正文<\/li>/);
+});
+
+it('renders GFM quotes, tables, strikethrough, breaks, rules and task lists', () => {
+  const html = render('> **引用**\n> ~~删除~~\n\n---\n\n名称 | 值\n--- | ---\n*项目* | `code`\n\n- [x] 完成\n- [ ] 待办');
+  assert.match(html, /<blockquote[^>]*><p class="ws-md-p"><strong>引用<\/strong><br\/><del>删除<\/del><\/p><\/blockquote>/);
+  assert.match(html, /<hr\/>/);
+  assert.match(html, /<table[^>]*><thead><tr><th>名称<\/th><th>值<\/th><\/tr><\/thead>/);
+  assert.match(html, /<tbody><tr><td><em>项目<\/em><\/td><td><code class="ws-inline-code">code<\/code><\/td><\/tr><\/tbody><\/table>/);
+  assert.equal(html.match(/<input [^>]*disabled/g)?.length, 2);
+  assert.equal(html.match(/checked=""/g)?.length, 1);
+});
+
+it('renders HTML and images literally and never puts task buttons inside links', () => {
+  const html = render('<script>alert(1)</script>\n\n![**图**](https://example.org/a.png) <img src=x onerror="evil()">\n' +
+    '[点我](javascript:alert(1)) `TASK-74` [**`TASK-74`**](https://example.org)');
+  assert.doesNotMatch(html, /<script|<img|<link |href="javascript:/i);
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(html.includes('![**图**](https://example.org/a.png) &lt;img src=x onerror=&quot;evil()&quot;&gt;'));
+  assert.equal(html.match(/<button /g)?.length, 1);
+  assert.match(html, /class="ws-inline-task">TASK-74<\/button>/);
+  assert.match(html, /<a href="https:\/\/example.org" class="ws-link"><strong><code class="ws-inline-code">TASK-74<\/code><\/strong><\/a>/);
 });

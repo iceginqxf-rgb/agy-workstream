@@ -91,9 +91,9 @@ it('shares safe Markdown between both prompts and unfinished items', () => {
     }),
   }));
   assert.deepEqual([...html.matchAll(/<code class="ws-inline-code">([^<]+)<\/code>/g)].map(m => m[1]),
-    ['resumeWorker', 'nested', 'code', 'resumeWorker', 'nested', 'code', 'resumeWorker', 'nested', 'code', 'ui/App.tsx']);
+    ['resumeWorker', 'literal `nested` text', 'code', 'resumeWorker', 'literal `nested` text', 'code', 'resumeWorker', 'literal `nested` text', 'code', 'ui/App.tsx']);
   assert.equal(html.split('<strong>literal</strong> &lt;b&gt; <a href="https://example.invalid"').length - 1, 3);
-  assert.ok(html.includes('``literal <code class="ws-inline-code">nested</code> text``'));
+  assert.ok(html.includes('<code class="ws-inline-code">literal `nested` text</code>'));
   assert.equal(html.split('<pre class="ws-pre"><code>\n`fenced`</code></pre>').length - 1, 3);
   for (const [, body] of html.matchAll(/<div class="ws-md">([\s\S]*?)<\/div>/g)) {
     assert.doesNotMatch(body, /<b>|<script|<img|\*\*/);
@@ -135,16 +135,17 @@ it('only applies backslash escapes outside single-backtick code', () => {
   }
 });
 
-it('keeps entire backtick runs literal without blocking later isolated ticks', () => {
+it('uses matching GFM backtick runs and preserves literal ticks inside code', () => {
   const text = [
-    '*原样* ``多重 ```标记 `ok` 和 `未闭合',
+    '*原样* ``多重 `标记` 示例`` 和 `ok`',
     '```literal``` 后接 `next`',
     '`a``b` 和 ``',
   ].join('\n');
   const expected = [
-    '<em>原样</em> ``多重 ```标记 <code class="ws-inline-code">ok</code> 和 `未闭合',
-    '```literal``` 后接 <code class="ws-inline-code">next</code>',
+    '<em>原样</em> <code class="ws-inline-code">多重 `标记` 示例</code> 和 <code class="ws-inline-code">ok</code>',
+    '<code class="ws-inline-code">literal</code> 后接 <code class="ws-inline-code">next</code>',
     '<code class="ws-inline-code">a``b</code> 和 ``',
-  ].join('\n');
+  ].join('<br/>');
   assert.ok(renderPrompt(text).includes('<p class="ws-md-p">' + expected + '</p>'));
+  assert.ok(renderPrompt('`跨\n行`').includes('<code class="ws-inline-code">跨 行</code>'));
 });
