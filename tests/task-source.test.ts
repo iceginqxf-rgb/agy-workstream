@@ -1,4 +1,5 @@
 import { after, describe, it } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { GitHubProjectSync } from '../server/github/github-sync.js';
 import { inferRecordTaskSource, inferStateTaskSource, WorkstreamStore } from '../server/storage.js';
-import type { TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
+import type { DetectedCliInfo, TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
 import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from '../server/workers/merge-pipeline.js';
 import { WorkerRunner } from '../server/workers/runner.js';
 import { TaskSourceConfirmDialog } from '../ui/components/TaskSourceConfirmDialog.js';
@@ -340,15 +341,14 @@ describe('GitHub sync and task source', () => {
 });
 
 describe('task source over MCP', () => {
-  async function withServer(run: (call: Client['callTool']) => Promise<void>) {
-    const home = tmpDir();
+  async function withServer(run: (call: Client['callTool']) => Promise<void>, home = tmpDir()) {
     const client = new Client({ name: 'task-source-test', version: '0.0.0' });
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
         args: ['--import', import.meta.resolve('tsx'), path.join(repoRoot, 'server', 'index.ts')],
         cwd: home,
-        env: { ...(process.env as Record<string, string>), HOME: home, PLUGIN_DATA: tmpDir(), WORKSTREAM_DATA_DIR: tmpDir() },
+        env: { ...(process.env as Record<string, string>), HOME: home, PATH: home + path.delimiter + process.env.PATH, PLUGIN_DATA: tmpDir(), WORKSTREAM_DATA_DIR: tmpDir() },
       })
     );
     try {
@@ -367,6 +367,158 @@ describe('task source over MCP', () => {
       }
     });
     assert.deepEqual(fs.readdirSync(workspaceRoot), []);
+  });
+
+  it('skips gh and all workspace writes until state.json exists, even on forced PR refresh', async () => {
+    const home = tmpDir();
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '[]'; fi
+`, { mode: 0o755 });
+    const remote = tmpDir();
+    execFileSync('git', ['init', '-q'], { cwd: remote });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/widgets.git'], { cwd: remote });
+    const residual = tmpDir();
+    fs.mkdirSync(path.join(residual, '.workstream'));
+    await withServer(async (call) => {
+      const list = async (workspaceRoot: string, forceRefresh: boolean) => {
+        const res = await call({ name: 'app_list_prs', arguments: { workspaceRoot, forceRefresh } });
+        assert.notEqual(res.isError, true);
+        return res.structuredContent;
+      };
+      for (const root of [tmpDir(), residual, remote]) {
+        const snapshot = () => fs.readdirSync(root, { recursive: true }).sort();
+        const before = snapshot();
+        for (const refresh of [false, true]) {
+          assert.deepEqual(await list(root, refresh), { repo: null, prs: [] });
+        }
+        assert.deepEqual(snapshot(), before);
+      }
+      assert.equal(fs.existsSync(log), false);
+      for (const workspaceRoot of [path.join(home, 'missing'), path.parse(home).root]) {
+        const res = await call({ name: 'app_list_prs', arguments: { workspaceRoot } });
+        assert.equal(res.isError, true);
+      }
+      newStore(remote).saveState({ title: 'initialized' });
+      for (const refresh of [false, false, true]) {
+        assert.deepEqual(await list(remote, refresh), { repo: 'acme/widgets', prs: [] });
+      }
+      assert.equal(fs.readFileSync(log, 'utf8').match(/^pr list/gm)?.length, 2);
+    }, home);
+  });
+
+  it('rejects hidden, mismatched and missing handoff targets before writing in either source', async () => {
+    const { store, native, board } = await bothSources();
+    const submission = {
+      successState: 'success' as const,
+      returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented: 'Verified that the worker and its task belong to the active source.',
+        whatWasLeftUndone: '',
+        verification: { commandsRun: [] },
+        discoveredIssues: [],
+        salientSummary: 'Original worker result.',
+      },
+    };
+    for (const task of [native, board]) {
+      store.saveHandoff({ ...submission, workerId: meta(task).workerId, taskId: task.id, timestamp: task.createdAt });
+    }
+    await withServer(async (call) => {
+      for (const [active, hidden] of [[native, board], [board, native]]) {
+        store.saveState({ taskSource: active.taskSource });
+        const other = store.createTask({ title: 'unrelated task' });
+        const worker = meta(active).workerId;
+        const hiddenWorker = meta(hidden).workerId;
+        const snapshot = () => [
+          ...[active, hidden, other].map((task) => store.readTask(task.id)),
+          store.readWorkerMeta(worker), store.readWorkerMeta(hiddenWorker), store.listHandoffs(),
+        ];
+        const before = snapshot();
+        for (const [workerId, taskId] of [
+          [hiddenWorker, hidden.id], [hiddenWorker, active.id], [worker, hidden.id],
+          [worker, other.id], [worker, 'TASK-missing'], ['wrk_missing', active.id],
+        ]) {
+          const res = await call({
+            name: 'submit_handoff',
+            arguments: { workspaceRoot: store.workspaceRoot, ...submission, workerId, taskId },
+          });
+          assert.equal(res.isError, true, `${workerId} -> ${taskId}`);
+          assert.deepEqual(snapshot(), before);
+        }
+        const valid = await call({
+          name: 'submit_handoff',
+          arguments: { workspaceRoot: store.workspaceRoot, ...submission, workerId: worker, taskId: active.id },
+        });
+        assert.notEqual(valid.isError, true);
+        assert.equal(store.readTask(active.id)?.status, 'in_review');
+      }
+    });
+  });
+
+  it('refreshes Codex models from visible cache, top-level defaults or suggestions independently of login', async () => {
+    const home = tmpDir();
+    const bin = path.join(home, '.local', 'bin');
+    const dir = path.join(home, '.codex');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(dir);
+    for (const name of ['droid', 'claude', 'pi']) {
+      fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+    fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh
+if [ "$1 $2" = "login status" ]; then
+  cat "$HOME/status"
+  grep -q "^Not logged in" "$HOME/status" && exit 1
+  exit 0
+fi
+echo codex-cli 1.0.0
+`, { mode: 0o755 });
+    const cache = path.join(dir, 'models_cache.json');
+    const config = (toml: string) => fs.writeFileSync(path.join(dir, 'config.toml'), 'unrelated = "PRIVATE_CONFIG"\n' + toml);
+    await withServer(async (call) => {
+      const refresh = async (status = 'Not logged in') => {
+        fs.writeFileSync(path.join(home, 'status'), status);
+        const res = await call({ name: 'app_refresh_cli_status', arguments: {} });
+        assert.notEqual(res.isError, true);
+        assert.doesNotMatch(JSON.stringify(res), /PRIVATE_CONFIG/);
+        const { clis } = res.structuredContent as unknown as { clis: DetectedCliInfo[] };
+        const cli = clis.find((c) => c.provider === 'codex')!;
+        assert.equal(cli.authStatus, status === 'Not logged in' ? 'unauthenticated' :
+          status === 'Logged in' ? 'authenticated' : 'unknown');
+        return cli;
+      };
+      const suggestions = (await refresh()).suggestedModels;
+      config('developer_instructions = """\nmodel = "PRIVATE_CONFIG"\n"""');
+      assert.deepEqual((await refresh()).suggestedModels, suggestions);
+      config('model = " toml-model " # default\nmodel_reasoning_effort = "low"');
+      const toml = await refresh();
+      assert.deepEqual(toml.suggestedModels, ['toml-model', ...suggestions]);
+      assert.deepEqual(toml.modelOptions?.[0], { id: 'toml-model', label: 'toml-model', defaultReasoningEffort: 'low' });
+      writeJson(cache, { models: [
+        { slug: 'cached', display_name: 'Cached', visibility: 'list', default_reasoning_level: 'high',
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }] },
+        { slug: 'hidden', visibility: 'hidden' },
+      ] });
+      const cached = await refresh('Logged in');
+      assert.deepEqual(cached.suggestedModels, ['cached']);
+      assert.deepEqual(cached.modelOptions?.[0], { id: 'cached', label: 'Cached',
+        supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high' });
+      fs.writeFileSync(cache, '{broken');
+      assert.deepEqual((await refresh('unrecognized')).modelOptions, toml.modelOptions);
+      writeJson(cache, { models: [] });
+      config(`model = "${suggestions[1]}"\nmodel_reasoning_effort = "bogus"`);
+      const duplicate = await refresh();
+      assert.equal(duplicate.suggestedModels[0], suggestions[1]);
+      assert.equal(duplicate.modelOptions?.[0].defaultReasoningEffort, undefined);
+      assert.equal(duplicate.suggestedModels.length, suggestions.length);
+      for (const invalid of ['[desktop]\nmodel = "nested"', 'model = " "', 'model = "bad" invalid']) {
+        config(invalid);
+        assert.deepEqual((await refresh()).suggestedModels, suggestions);
+      }
+      writeJson(cache, { models: [{ slug: 'hidden', visibility: 'hidden' }, { slug: suggestions[0], visibility: 'hide' }] });
+      config('model = "hidden"');
+      assert.deepEqual((await refresh()).suggestedModels, suggestions.slice(1));
+    }, home);
   });
 
   it('hides and rejects the other source on every tool', async () => {

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema } from '../schemas.js';
 import type { WorkstreamStore } from '../storage.js';
 import type {
@@ -15,7 +16,14 @@ import type {
   WorkerRunMeta,
   WorkspaceCapabilities,
 } from '../types.js';
-import { buildWorkerBrief, detectAllClis, invalidateCliCache, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
+import {
+  buildWorkerBrief,
+  detectAllClis,
+  HANDOFF_EXAMPLE,
+  invalidateCliCache,
+  pickBestAvailableProfile,
+  WORKER_ADAPTERS,
+} from './adapters.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 
 export interface SpawnWorkerOptions {
@@ -132,11 +140,28 @@ export function shouldDeferFailureInSubmitHandoff(
   );
 }
 
-function buildAutoRetryPrompt(input: {
+interface StoppingChild {
+  child: ChildProcess;
+  closed: Promise<boolean>;
+  sessionId?: string;
+}
+
+interface ResumeWorkerOptions {
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  directUserTurn?: boolean;
+  autoRetry?: RetryAttempt;
+  onStatusChange?: SpawnWorkerOptions['onStatusChange'];
+}
+
+interface RetryAttempt {
   failureReason: WorkerFailureReason;
   exitCode: number | null;
   attempt: number;
   limit: number;
+}
+
+function buildAutoRetryPrompt(input: RetryAttempt & {
   handoffOutputPath: string;
   previousHandoffPath: string | null;
   originalBrief: string | null;
@@ -150,7 +175,8 @@ function buildAutoRetryPrompt(input: {
   }
   lines.push(
     `Then write a valid Handoff JSON object to ${input.handoffOutputPath} (if you cannot write there, return the raw JSON as your final response). Required shape:`,
-    '{"successState":"success|partial|failure","returnToOrchestrator":true,"handoff":{"whatWasImplemented":"<at least 50 characters>","whatWasLeftUndone":"","verification":{"commandsRun":[{"command":"...","exitCode":0,"observation":"..."}]},"discoveredIssues":[],"salientSummary":"<1-4 sentences>"}}',
+    HANDOFF_EXAMPLE,
+    'Replace all placeholders and set successState to success, partial or failure.',
     'Report the outcome honestly and keep the language of the original task brief.'
   );
   if (input.originalBrief) {
@@ -332,9 +358,43 @@ export function containsTemplatePlaceholder(value: unknown): boolean {
   return false;
 }
 
+// Plan the names before building the retry prompt, but only move files once
+// the replacement command is ready. Keep both files under the same suffix.
+function planOutputArchive(
+  { runDir, handoffOutputPath, lastMessagePath }: { runDir: string; handoffOutputPath: string; lastMessagePath: string },
+  attempt?: number
+) {
+  let suffix = attempt ? `attempt-${attempt}` : `resume-${crypto.randomUUID()}`;
+  while (
+    fs.existsSync(path.join(runDir, `handoff-${suffix}.json`)) ||
+    fs.existsSync(path.join(runDir, `last-message-${suffix}.txt`))
+  ) {
+    suffix = `${suffix}-${crypto.randomUUID()}`;
+  }
+  const handoff = path.join(runDir, `handoff-${suffix}.json`);
+  const lastMessage = path.join(runDir, `last-message-${suffix}.txt`);
+  const moved: [string, string][] = [];
+  return {
+    previousHandoffPath: fs.existsSync(handoffOutputPath) ? handoff : null,
+    move() {
+      for (const [from, to] of [[handoffOutputPath, handoff], [lastMessagePath, lastMessage]]) {
+        if (!fs.existsSync(from)) continue;
+        fs.renameSync(from, to);
+        moved.push([from, to]);
+      }
+    },
+    rollback() {
+      for (const [from, to] of moved) {
+        if (!fs.existsSync(from)) fs.renameSync(to, from);
+      }
+    },
+  };
+}
+
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
-  private readonly steeringWorkers = new Set<string>();
+  private readonly stoppingWorkers = new Map<string, StoppingChild>();
+  private readonly pendingResumes = new Map<string, symbol>();
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -405,7 +465,7 @@ export class WorkerRunner {
     for (const meta of this.store.listWorkers()) {
       if (meta.taskId !== taskId) continue;
       if (meta.status === 'running' || meta.status === 'pending') continue;
-      if (this.processes.has(meta.workerId)) continue;
+      if (this.processes.has(meta.workerId) || this.stoppingWorkers.has(meta.workerId)) continue;
 
       const wtPath = meta.worktreePath;
       const branch = meta.branchName;
@@ -579,23 +639,30 @@ export class WorkerRunner {
   async resumeWorker(
     workerId: string,
     message: string,
-    opts?:
-      | ((meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>)
-      | {
-          model?: string;
-          reasoningEffort?: ReasoningEffort;
-          directUserTurn?: boolean;
-          autoRetry?: boolean;
-          onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
-        }
+    opts?: ResumeWorkerOptions | SpawnWorkerOptions['onStatusChange']
   ): Promise<WorkerRunMeta> {
-    const onStatusChange = typeof opts === 'function' ? opts : opts?.onStatusChange;
-    const overrideModel = typeof opts === 'object' && opts?.model ? opts.model : undefined;
-    const overrideEffort =
-      typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
-    const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
-    const autoRetry = typeof opts === 'object' ? Boolean(opts?.autoRetry) : false;
+    // Only the current resume may archive or launch. An interrupt invalidates
+    // its token even when the worker was already interrupted on disk.
+    if (this.pendingResumes.has(workerId)) throw new Error(`Worker ${workerId} is already being resumed.`);
+    const token = Symbol(workerId);
+    this.pendingResumes.set(workerId, token);
+    const isCurrent = () => this.pendingResumes.get(workerId) === token;
+    try {
+      const options = typeof opts === 'function' ? { onStatusChange: opts } : opts ?? {};
+      return await this.performResume(workerId, message, options, isCurrent);
+    } finally {
+      if (isCurrent()) this.pendingResumes.delete(workerId);
+    }
+  }
 
+  private async performResume(
+    workerId: string,
+    message: string,
+    options: ResumeWorkerOptions,
+    isCurrent: () => boolean
+  ): Promise<WorkerRunMeta> {
+    const { onStatusChange, directUserTurn = false, autoRetry } = options;
+    const stopping = this.stoppingWorkers.get(workerId);
     let meta = this.store.requireActiveWorker(workerId);
     const task = this.store.readTask(meta.taskId);
     if (task && task.taskSource !== meta.taskSource) {
@@ -607,35 +674,9 @@ export class WorkerRunner {
       this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
-    if (meta.provider === 'antigravity') {
-      if (overrideModel) meta.model = overrideModel;
-      if (overrideEffort) meta.reasoningEffort = overrideEffort;
-      meta.directUserTurn = directUserTurn;
-
-      const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
-        wasRunning
-          ? directUserTurn
-            ? 'user_steer'
-            : 'orchestrator_steer'
-          : directUserTurn
-            ? 'user_followup'
-            : 'orchestrator_rework';
-      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
-
-      meta.latestActivity =
-        wasRunning
-          ? 'Steering agent with updated direction...'
-          : 'Use send_message to continue the native Antigravity subagent conversation.';
-      meta.status = 'running';
-      meta.archived = false;
-      this.store.saveWorkerMeta(meta);
-      await onStatusChange?.(meta);
-      return meta;
-    }
-
+    const native = meta.provider === 'antigravity';
     const adapter = WORKER_ADAPTERS[meta.provider];
-    const detected = adapter.detect();
-    if (!detected.available) {
+    if (!native && !adapter.detect().available) {
       invalidateCliCache();
       meta.failureReason = 'cli_not_found';
       meta.latestActivity = `CLI "${adapter.binary}" is not installed on this machine. Install it or switch CLI in Settings.`;
@@ -644,17 +685,26 @@ export class WorkerRunner {
       throw new Error(meta.latestActivity);
     }
 
-    // Stop the live child first so its `close`/`error` events cannot clobber
-    // the replacement process or emit stale failure states, then re-read meta
-    // from disk so any sessionId captured just before the steer is preserved.
-    if (this.processes.has(workerId)) {
-      await this.stopRunningChildForSteer(workerId);
-      const fresh = this.store.readWorkerMeta(workerId);
-      if (fresh) meta = fresh;
+    const previous = stopping?.child ?? this.processes.get(workerId);
+    if (previous) {
+      await this.waitForPreviousChild(workerId, isCurrent);
+      // The close handler has committed the session header. Honor a newer
+      // interrupt or a different process owner before touching the outputs.
+      const current = this.store.requireActiveWorker(workerId);
+      if (current.pid !== previous.pid || this.processes.has(workerId)) {
+        throw new Error(`Worker ${workerId} changed while waiting for its previous process to close.`);
+      }
+      if (current.status !== meta.status) {
+        throw new Error(`Worker ${workerId} became ${current.status} while waiting to resume.`);
+      }
+      if (!isCurrent()) return current;
+      meta = current;
+      // An interrupted worker releases its write slot while the old CLI drains.
+      if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
-    if (overrideModel) meta.model = overrideModel;
-    if (overrideEffort) meta.reasoningEffort = overrideEffort;
+    if (options.model) meta.model = options.model;
+    if (options.reasoningEffort) meta.reasoningEffort = options.reasoningEffort;
     meta.directUserTurn = directUserTurn;
 
     const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
@@ -665,9 +715,17 @@ export class WorkerRunner {
         : directUserTurn
           ? 'user_followup'
           : 'orchestrator_rework';
-    this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
-
     const paths = this.getStartPaths(workerId);
+    const ended = meta.status === 'completed' || meta.status === 'failed' || meta.status === 'interrupted';
+    const archive = native && !ended ? null : planOutputArchive(paths, autoRetry?.attempt);
+    if (autoRetry) {
+      message = buildAutoRetryPrompt({
+        ...autoRetry,
+        handoffOutputPath: paths.handoffOutputPath,
+        previousHandoffPath: archive?.previousHandoffPath ?? null,
+        originalBrief: meta.sessionId ? null : this.readOriginalBrief(workerId),
+      });
+    }
     const params = {
       workerId,
       taskId: meta.taskId,
@@ -681,73 +739,152 @@ export class WorkerRunner {
       handoffOutputPath: paths.handoffOutputPath,
     };
 
-    const spec = meta.sessionId
-      ? adapter.buildResumeCommand(params, meta.sessionId, message)
-      : adapter.buildStartCommand(params);
-
-    meta.status = 'running';
-    meta.failureReason = null;
-    meta.orchestratorNotified = false;
-    meta.archived = false;
-    meta.finishedAt = null;
-    if (!autoRetry) {
-      meta.latestActivity = wasRunning
-        ? 'Steering agent with updated direction...'
+    const rollback = () => {
+      archive?.rollback();
+      if (archive) meta.handoffPath = fs.existsSync(paths.handoffOutputPath) ? paths.handoffOutputPath : null;
+    };
+    try {
+      const spec = native
+        ? null
         : meta.sessionId
+          ? adapter.buildResumeCommand(params, meta.sessionId, message)
+          : adapter.buildStartCommand(params);
+
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      if (archive) {
+        archive.move();
+        meta.handoffPath = null;
+        meta.orchestratorNotified = false;
+        meta.finishedAt = null;
+        meta.failureReason = null;
+        meta.pid = null;
+      }
+      if (autoRetry) {
+        const { attempt, limit, failureReason } = autoRetry;
+        meta.autoRetryCount = attempt;
+        meta.exitCode = autoRetry.exitCode;
+        meta.latestActivity = `Auto-retrying (${attempt}/${limit})...`;
+        this.store.appendWorkerEvent(workerId, { type: 'auto_retry', attempt, limit, reason: failureReason });
+      } else if (wasRunning) {
+        meta.latestActivity = 'Steering agent with updated direction...';
+      } else if (native) {
+        meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
+      } else {
+        meta.latestActivity = meta.sessionId
           ? `Resuming session ${meta.sessionId}...`
           : 'Restarting worker with follow-up instructions...';
+      }
+      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
+      meta.status = 'running';
+      meta.archived = false;
+      this.store.saveWorkerMeta(meta);
+      if (onStatusChange) {
+        await onStatusChange(meta);
+        // A stop during the notification must not be undone by a late launch.
+        const current = this.store.requireActiveWorker(workerId);
+        if (current.status !== 'running' || current.pid !== meta.pid) return current;
+        meta = current;
+      }
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      if (spec) {
+        this.launchChildProcess(
+          meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange, rollback
+        );
+      }
+      return meta;
+    } catch (err) {
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      rollback();
+      if (archive && !autoRetry) {
+        meta.status = 'failed';
+        meta.failureReason = 'process_error';
+        meta.finishedAt = nowIso();
+        meta.latestActivity = `Resume failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 180);
+        this.store.saveWorkerMeta(meta);
+      }
+      throw err;
     }
-    this.store.saveWorkerMeta(meta);
-    await onStatusChange?.(meta);
-
-    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange);
-    return meta;
   }
 
-  private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<void> {
-    const child = this.processes.get(workerId);
-    if (!child) return;
+  private persistDrainedSession(workerId: string, { child, sessionId }: StoppingChild): void {
+    if (!sessionId || !child.pid || this.processes.has(workerId)) return;
+    const current = this.store.readWorkerMeta(workerId);
+    if (current?.workerId !== workerId || current.pid !== child.pid || current.sessionId === sessionId) return;
+    this.store.saveWorkerMeta({ ...current, sessionId });
+  }
 
-    // Detach the dying child from the live map before signalling so its
-    // `close`/`error` events cannot delete or overwrite the replacement.
-    this.steeringWorkers.add(workerId);
-    this.processes.delete(workerId);
-
-    try {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        return;
-      }
-      const closed = new Promise<void>((resolve) => {
-        child.once('close', () => resolve());
-      });
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      const termTimeout = new Promise<'timeout'>((resolve) => {
-        const t = setTimeout(() => resolve('timeout'), timeoutMs);
-        t.unref?.();
-      });
-      if ((await Promise.race([closed.then(() => 'closed' as const), termTimeout])) === 'timeout') {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+  // Detach terminal handlers immediately, but keep ownership of the fixed
+  // output paths until 'close'. Both SIGTERM and 'exit' can precede late writes.
+  private detachChild(workerId: string, child: ChildProcess): StoppingChild {
+    const closed = new Promise<boolean>((resolve) => {
+      child.once('close', () => {
+        // A resume may not be waiting yet. Persist only the drained session
+        // header while this exact child still owns the on-disk record.
+        if (this.stoppingWorkers.get(workerId) === stopping) {
+          this.persistDrainedSession(workerId, stopping);
+          this.stoppingWorkers.delete(workerId);
         }
-        const killTimeout = new Promise<'timeout'>((resolve) => {
-          const t = setTimeout(() => resolve('timeout'), 500);
-          t.unref?.();
-        });
-        await Promise.race([closed, killTimeout]);
+        resolve(true);
+      });
+    });
+    const stopping: StoppingChild = { child, closed };
+    this.stoppingWorkers.set(workerId, stopping);
+    this.processes.delete(workerId);
+    return stopping;
+  }
+
+  private async waitForPreviousChild(
+    workerId: string,
+    isCurrent: () => boolean,
+    timeoutMs = 2500
+  ): Promise<void> {
+    const pending = this.stoppingWorkers.get(workerId);
+    const child = pending?.child ?? this.processes.get(workerId);
+    if (!child) return;
+    const stopping = pending ?? this.detachChild(workerId, child);
+    const waitForClose = (ms: number) => Promise.race([stopping.closed, delay(ms, false, { ref: false })]);
+    const running = () => child.exitCode === null && child.signalCode === null;
+    const signal = (name: NodeJS.Signals) => {
+      if (!running()) return;
+      try {
+        child.kill(name);
+      } catch {
+        // The child may already have exited. Check again after the timeout.
       }
-    } catch {
-      // Best-effort termination; the steer proceeds regardless.
-    } finally {
-      this.steeringWorkers.delete(workerId);
+    };
+    // Explicit interrupt already sent SIGTERM. Do not signal twice or
+    // discard the pending close on timeout: later resumes must also wait.
+    if (!pending) signal('SIGTERM');
+    if ((await waitForClose(timeoutMs)) || !isCurrent()) return;
+    if (pending) {
+      throw new Error(`Timed out waiting for worker ${workerId} to close. Cannot safely replace its output files.`);
     }
+    signal('SIGKILL');
+    if ((await waitForClose(500)) || !isCurrent()) return;
+
+    // A descendant can keep a pipe open after the worker exits. Abort the
+    // steer instead of restarting with incomplete session information.
+    const stillRunning = running();
+    if (stillRunning) {
+      this.stoppingWorkers.delete(workerId);
+      this.processes.set(workerId, child);
+    }
+    const reason = stillRunning ? 'is still running' : 'has not closed its output streams';
+    const error = new Error(`Worker ${workerId} ${reason}. Cannot safely replace its output files.`);
+    const current = this.store.readWorkerMeta(workerId);
+    if (current?.status === 'running' && current.pid === child.pid) {
+      if (stopping.sessionId) current.sessionId = stopping.sessionId;
+      if (!stillRunning) {
+        // Keep the PID until the pipes close so a late session header
+        // can still be attributed to this failed turn.
+        current.status = 'failed';
+        current.failureReason = 'process_error';
+        current.latestActivity = error.message;
+        current.finishedAt = nowIso();
+      }
+      this.store.saveWorkerMeta(current);
+    }
+    throw error;
   }
 
   private launchChildProcess(
@@ -756,7 +893,8 @@ export class WorkerRunner {
     provider: WorkerProvider,
     lastMessagePath: string,
     handoffOutputPath: string,
-    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>,
+    rollbackStart?: () => void
   ): void {
     const adapter = WORKER_ADAPTERS[provider];
     let candidateHandoffText = '';
@@ -777,6 +915,13 @@ export class WorkerRunner {
 
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (!line.trim()) return;
+      const stopping = this.stoppingWorkers.get(meta.workerId);
+      if (stopping?.child === child) {
+        const { sessionId } = adapter.parseEventLine(line);
+        if (sessionId) stopping.sessionId = sessionId;
+        return;
+      }
+      if (this.processes.get(meta.workerId) !== child) return;
       const parsed = adapter.parseEventLine(line);
       this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
 
@@ -804,10 +949,9 @@ export class WorkerRunner {
     rlErr.on('line', (line) => handleLine('stderr', line));
 
     child.on('error', (err) => {
-      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
-        return;
-      }
+      if (this.processes.get(meta.workerId) !== child) return;
       this.processes.delete(meta.workerId);
+      if (!child.pid) rollbackStart?.();
       meta.status = 'failed';
       meta.failureReason = 'process_error';
       meta.latestActivity = `Process error: ${err.message}`;
@@ -818,9 +962,7 @@ export class WorkerRunner {
     });
 
     child.on('close', (code) => {
-      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
-        return;
-      }
+      if (this.processes.get(meta.workerId) !== child) return;
       this.processes.delete(meta.workerId);
       meta.exitCode = code;
       meta.finishedAt = nowIso();
@@ -841,7 +983,7 @@ export class WorkerRunner {
           : 'process_error';
       const mode = this.store.getProfiles().delegationMode;
       if (retryReason && shouldAutoRetryWorker(meta, retryReason, mode)) {
-        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), lastMessagePath, handoffOutputPath, onStatusChange);
+        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), onStatusChange);
         return;
       }
 
@@ -882,50 +1024,18 @@ export class WorkerRunner {
     meta: WorkerRunMeta,
     failureReason: WorkerFailureReason,
     limit: number,
-    lastMessagePath: string,
-    handoffOutputPath: string,
     onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
   ): void {
     const attempt = (meta.autoRetryCount ?? 0) + 1;
-    const runDir = this.store.workerRunDir(meta.workerId);
-    const archive = (from: string, name: string): string | null => {
-      if (!fs.existsSync(from)) return null;
-      const to = path.join(runDir, name);
-      fs.renameSync(from, to);
-      return to;
-    };
-    // Left in place, the failed attempt's output would be collected again as the retry's result.
-    const previousHandoffPath = archive(handoffOutputPath, `handoff-attempt-${attempt}.json`);
-    archive(lastMessagePath, `last-message-attempt-${attempt}.txt`);
-
-    meta.autoRetryCount = attempt;
-    meta.status = 'running';
-    meta.failureReason = null;
-    meta.handoffPath = null;
-    meta.finishedAt = null;
-    meta.latestActivity = `Auto-retrying (${attempt}/${limit})...`;
-    this.store.appendWorkerEvent(meta.workerId, { type: 'auto_retry', attempt, limit, reason: failureReason });
-    this.store.saveWorkerMeta(meta);
-
-    const retryPrompt = buildAutoRetryPrompt({
-      failureReason,
-      exitCode: meta.exitCode ?? null,
-      attempt,
-      limit,
-      handoffOutputPath,
-      previousHandoffPath,
-      // Without a session id the CLI starts fresh and would not know the task.
-      originalBrief: meta.sessionId ? null : this.readOriginalBrief(meta.workerId),
-    });
-
-    void this.resumeWorker(meta.workerId, retryPrompt, { autoRetry: true, onStatusChange }).catch(
+    const autoRetry = { attempt, limit, failureReason, exitCode: meta.exitCode ?? null };
+    void this.resumeWorker(meta.workerId, '', { autoRetry, onStatusChange }).catch(
       (err: unknown) => {
         const current = this.store.readWorkerMeta(meta.workerId) ?? meta;
         const message = err instanceof Error ? err.message : String(err);
-        if (previousHandoffPath && !fs.existsSync(handoffOutputPath)) {
-          fs.renameSync(previousHandoffPath, handoffOutputPath);
-          current.handoffPath = handoffOutputPath;
-        }
+        current.autoRetryCount = attempt;
+        current.exitCode = autoRetry.exitCode;
+        const handoffPath = path.join(this.store.handoffsDir, `${meta.workerId}.json`);
+        if (fs.existsSync(handoffPath)) current.handoffPath = handoffPath;
         current.status = 'failed';
         current.failureReason = current.failureReason ?? failureReason;
         current.latestActivity = `Auto-retry failed: ${message}`.slice(0, 180);
@@ -997,6 +1107,7 @@ export class WorkerRunner {
   }
 
   interruptWorker(workerId: string): WorkerRunMeta {
+    this.pendingResumes.delete(workerId);
     const meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     const child = this.processes.get(workerId);
@@ -1007,8 +1118,8 @@ export class WorkerRunner {
       meta.finishedAt = nowIso();
       this.store.saveWorkerMeta(meta);
       this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
+      this.detachChild(workerId, child);
       child.kill('SIGTERM');
-      this.processes.delete(workerId);
     } else if (meta.status === 'running' || meta.status === 'pending') {
       meta.status = 'interrupted';
       meta.failureReason = 'interrupted';

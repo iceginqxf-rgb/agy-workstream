@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { WorkstreamStore } from '../server/storage.js';
 import type { DelegationMode, WorkerFailureReason, WorkerRunMeta } from '../server/types.js';
-import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
+import { HANDOFF_EXAMPLE, WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import {
   createDefaultMergePipelineDeps,
   detectLockfileInstallCommand,
@@ -209,6 +209,7 @@ process.exitCode = step === 'crash' ? 3 : 0;
     assert.equal(run.read().autoRetryCount, 1);
     assert.deepEqual(launches.map((l) => l.kind), ['start', 'resume']);
     assert.match(launches[1].prompt, /Automatic retry 1\/1.*worker_exited_without_handoff/);
+    assert.ok(launches[1].prompt.includes(HANDOFF_EXAMPLE));
     assert.ok(!run.statuses.includes('failed'), run.statuses.join(','));
     const events = run.store.readWorkerLogs(run.workerId, 500).map((l) => JSON.parse(l));
     const retry = events.find((e) => e.type === 'auto_retry');
@@ -250,7 +251,30 @@ process.exitCode = step === 'crash' ? 3 : 0;
     const run = await runWorker('balanced', ['crash', 'success'], { session: '' });
     assert.equal(run.read().status, 'completed');
     assert.deepEqual(launches.map((l) => l.kind), ['start', 'start']);
+    assert.ok(launches[1].prompt.includes(HANDOFF_EXAMPLE));
     assert.match(launches[1].prompt, /ORIGINAL TASK BRIEF/);
+  });
+
+  it('preserves earlier attempt archives and rolls back both outputs on retry spawn failure', async (t) => {
+    let retryPrompt = '';
+    t.mock.method(pi, 'buildResumeCommand', (params: WorkerStartParams, _session: string, prompt: string) => {
+      const dir = path.dirname(params.lastMessagePath);
+      retryPrompt = prompt;
+      return { command: path.join(dir, 'missing-cli'), cwd: dir, args: [] };
+    });
+    const start = pi.buildStartCommand;
+    t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+      fs.writeFileSync(path.join(path.dirname(params.lastMessagePath), 'handoff-attempt-1.json'), 'earlier attempt');
+      fs.writeFileSync(params.lastMessagePath, 'failed last message');
+      return start(params);
+    });
+    const run = await runWorker('balanced', ['failure']);
+    const dir = run.store.workerRunDir(run.workerId);
+    assert.equal(run.read().status, 'failed');
+    assert.equal(run.store.readHandoff(run.workerId)?.successState, 'failure');
+    assert.match(retryPrompt, /handoff-attempt-1-[\w-]+\.json/);
+    assert.equal(fs.readFileSync(path.join(dir, 'handoff-attempt-1.json'), 'utf8'), 'earlier attempt');
+    assert.equal(fs.readFileSync(path.join(dir, 'last-message.txt'), 'utf8'), 'failed last message');
   });
 
   it('marks the worker failed and keeps the handoff when the retry cannot start', async () => {

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, type TestContext } from 'node:test';
+import type { WorkerRunMeta } from '../server/types.js';
+import type { WorkerStartParams } from '../server/workers/types.js';
 
 // The runner resolves worker CLIs from PATH at module load time and the real
 // `codex`/`droid` binaries exist on this machine, so instead of PATH shims the
@@ -132,6 +136,138 @@ async function interruptAndWait(runner: InstanceType<typeof WorkerRunner>, worke
 }
 
 describe('WorkerRunner mid-run steering', () => {
+  async function bufferedSession(t: TestContext) {
+    const task = store.createTask({ title: 'buffered session header' });
+    const runner = new WorkerRunner(store);
+    const ready = path.join(tmpRoot, `header-written-${task.id}`);
+    const launches: string[][] = [];
+    const idle = { command: process.execPath, cwd: tmpRoot, args: ['-e', 'setTimeout(() => {}, 30000)'] };
+    t.mock.method(piAdapter, 'buildStartCommand', () => {
+      launches.push(['start']);
+      return {
+        ...idle,
+        args: ['-e', `
+          const fs = require('node:fs');
+          fs.writeSync(1, JSON.stringify({ type: 'session', id: 'sess-pending' }) + '\\n');
+          fs.writeSync(1, JSON.stringify({ text: 'stale activity' }) + '\\n');
+          fs.writeFileSync(process.argv[1], 'ready');
+          setTimeout(() => {}, 30000);
+        `, ready],
+      };
+    });
+    t.mock.method(piAdapter, 'buildResumeCommand', (_params: unknown, session: string, message: string) => {
+      launches.push(['resume', session, message]);
+      return idle;
+    });
+
+    const { workerId } = await spawnPiWorker(runner, task.id);
+    t.after(() => interruptAndWait(runner, workerId));
+    // Keep the header in the pipe until the test explicitly releases it.
+    const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
+    const child = processes.get(workerId)!;
+    child.stdout.pause();
+    await waitFor(() => fs.existsSync(ready));
+    assert.equal(store.requireActiveWorker(workerId).sessionId, null);
+    return { runner, child, workerId, launches };
+  }
+
+  for (const phase of ['running', 'exited']) {
+    it(`resumes the original session when its header is still buffered at steer time (${phase})`, async (t) => {
+      const { runner, child, workerId, launches } = await bufferedSession(t);
+      const steer = () => {
+        const steering = runner.resumeWorker(workerId, 'redirect');
+        child.stdout.resume();
+        return steering;
+      };
+      const resumed = phase === 'running'
+        ? await steer()
+        : await new Promise<WorkerRunMeta>((resolve) => {
+            // Run synchronously in 'exit', before Node flushes the paused stream.
+            child.once('exit', () => resolve(steer()));
+            child.kill('SIGTERM');
+          });
+
+      assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'redirect']]);
+      assert.equal(resumed.sessionId, 'sess-pending');
+      assert.equal(store.requireActiveWorker(workerId).sessionId, 'sess-pending');
+      assert.equal(resumed.latestActivity, 'Steering agent with updated direction...');
+      assert.equal(resumed.status, 'running');
+      assert.equal(store.readHandoff(workerId), null);
+      assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
+    });
+  }
+
+  it('persists a buffered session after interrupt and close before a later resume', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    // Changes made after the interrupt must survive the old child's close.
+    const handoffPath = path.join(store.handoffsDir, workerId + '.json');
+    fs.writeFileSync(handoffPath, '{"saved":true}');
+    store.saveWorkerMeta({ ...interrupted, handoffPath, orchestratorNotified: true, archived: true });
+    const before = store.requireActiveWorker(workerId);
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    await closed;
+
+    const after = store.requireActiveWorker(workerId);
+    assert.equal(after.status, 'interrupted');
+    assert.deepEqual(after, { ...before, sessionId: 'sess-pending', updatedAt: after.updatedAt });
+    assert.equal(fs.readFileSync(handoffPath, 'utf8'), '{"saved":true}');
+    assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
+    const resumed = await runner.resumeWorker(workerId, 'continue');
+    assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'continue']]);
+    assert.equal(resumed.sessionId, 'sess-pending');
+  });
+
+  it('ignores a buffered session after interrupt when a different PID owns the worker', async (t) => {
+    const { runner, child, workerId } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    store.saveWorkerMeta({ ...interrupted, pid: process.pid, sessionId: 'new-owner' });
+    const before = store.requireActiveWorker(workerId);
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    await closed;
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+  });
+
+  it('keeps the buffered session without relaunching if interrupted during steer', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const steering = runner.resumeWorker(workerId, 'redirect');
+    runner.interruptWorker(workerId);
+    child.stdout.resume();
+    await assert.rejects(steering, /interrupted/);
+    const saved = store.requireActiveWorker(workerId);
+    assert.equal(saved.status, 'interrupted');
+    assert.equal(saved.sessionId, 'sess-pending');
+    assert.deepEqual(launches, [['start']]);
+  });
+
+  it('honors a stop during the resume notification before launching the replacement', async (t) => {
+    const { runner, child, workerId } = await bufferedSession(t);
+    runner.interruptWorker(workerId);
+    const resume = runner.resumeWorker(workerId, 'continue', () => {
+      runner.interruptWorker(workerId);
+    });
+    child.stdout.resume();
+    const current = await resume;
+    assert.equal(current.sessionId, 'sess-pending');
+    assert.equal(current.status, 'interrupted');
+    assert.equal(store.requireActiveWorker(workerId).status, 'interrupted');
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+  });
+
+  it('does not overwrite a replacement PID or its session while awaiting close', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    const resume = runner.resumeWorker(workerId, 'continue');
+    store.saveWorkerMeta({ ...interrupted, pid: process.pid, sessionId: 'new-owner' });
+    const before = store.requireActiveWorker(workerId);
+    child.stdout.resume();
+    await assert.rejects(resume, /changed/);
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+    assert.deepEqual(launches, [['start']]);
+  });
+
   it('steers a live running child: old child exits, meta stays running with new pid, orchestrator_steer recorded', async () => {
     const task = store.createTask({ title: 'steer live worker' });
     const runner = new WorkerRunner(store);
@@ -240,5 +376,307 @@ describe('WorkerRunner mid-run steering', () => {
 
     await interruptAndWait(runner, orchMeta.workerId);
     await interruptAndWait(runner, userMeta.workerId);
+  });
+});
+
+describe('WorkerRunner immediate resume after explicit interrupt', () => {
+  function result(salientSummary: string) {
+    return JSON.stringify({
+      successState: 'success', returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented: 'The worker wrote its final structured result before exiting this turn.',
+        whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary,
+      },
+    });
+  }
+
+  for (const output of ['new result', 'silent exit']) {
+    it(`isolates a late SIGTERM handoff from the next turn (${output})`, async (t) => {
+      const runner = new WorkerRunner(store);
+      const task = store.createTask({ title: `interrupt then resume: ${output}` });
+      const written = path.join(tmpRoot, task.id + '-old-written');
+      t.mock.method(piAdapter, 'buildStartCommand', (params: WorkerStartParams) => ({
+        command: process.execPath, cwd: tmpRoot,
+        args: ['-e', `
+          const fs = require('node:fs');
+          process.once('SIGTERM', () => setTimeout(() => {
+            fs.writeFileSync(process.argv[1], process.argv[2]);
+            fs.writeFileSync(process.argv[3], 'done');
+            process.exit(0);
+          }, 400));
+          console.log(JSON.stringify({ type: 'session', id: 'sess-interrupt' }));
+          setTimeout(() => {}, 10000);
+        `, params.handoffOutputPath, result('OLD TURN RESULT'), written],
+      }));
+      t.mock.method(piAdapter, 'buildResumeCommand', (params: WorkerStartParams) => ({
+        command: process.execPath, cwd: tmpRoot,
+        // Ensure the old write precedes collection even on the buggy runner.
+        args: ['-e', `
+          const fs = require('node:fs');
+          if (process.argv[2]) fs.writeFileSync(process.argv[1], process.argv[2]);
+          const poll = setInterval(() => {
+            if (fs.existsSync(process.argv[3])) clearInterval(poll);
+          }, 10);
+          setTimeout(() => process.exit(2), 5000).unref();
+        `, params.lastMessagePath, output === 'new result' ? result('NEW TURN RESULT') : '', written],
+      }));
+
+      const { workerId } = await spawnPiWorker(runner, task.id);
+      const read = () => store.requireActiveWorker(workerId);
+      await waitFor(() => read().sessionId === 'sess-interrupt');
+      assert.equal(runner.interruptWorker(workerId).status, 'interrupted');
+      const resumed = await runner.resumeWorker(workerId, 'continue');
+      assert.equal(resumed.status, 'running');
+      assert.equal(store.readHandoff(workerId), null);
+      await waitFor(() => read().status !== 'running');
+      if (output === 'new result') {
+        assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'NEW TURN RESULT');
+        assert.equal(read().status, 'completed');
+        assert.equal(store.readTask(task.id)?.status, 'in_review');
+      } else {
+        assert.equal(read().status, 'failed');
+        assert.equal(read().failureReason, 'worker_exited_without_handoff');
+        assert.equal(store.readHandoff(workerId), null);
+        assert.equal(store.readTask(task.id)?.status, 'in_progress');
+      }
+      const dir = store.workerRunDir(workerId);
+      const archives = fs.readdirSync(dir).filter((name) => name.startsWith('handoff-resume-'));
+      assert.equal(archives.length, 1);
+      assert.equal(fs.readFileSync(path.join(dir, archives[0]), 'utf8'), result('OLD TURN RESULT'));
+      const events = store.readWorkerLogs(workerId, 100).map((line) => JSON.parse(line).type);
+      assert.ok(events.includes('orchestrator_rework'));
+      assert.ok(!events.includes('orchestrator_steer'));
+    });
+  }
+
+  it('cancels the pending resume on a second interrupt even when already interrupted', async (t) => {
+    const runner = new WorkerRunner(store);
+    const task = store.createTask({ title: 'stop again while closing' });
+    const release = path.join(tmpRoot, 'second-interrupt');
+    t.mock.method(piAdapter, 'buildStartCommand', (params: WorkerStartParams) => ({
+      command: process.execPath, cwd: tmpRoot,
+      args: ['-e', `
+        const fs = require('node:fs');
+        process.once('SIGTERM', () => setTimeout(() => {
+          // Keep the race deterministic even if the test process is descheduled.
+          setInterval(() => {
+            if (!fs.existsSync(process.argv[3])) return;
+            fs.writeFileSync(process.argv[1], process.argv[2]);
+            process.exit(0);
+          }, 10);
+        }, 250));
+        console.log(JSON.stringify({ type: 'session', id: 'sess-stop-twice' }));
+        setTimeout(() => process.exit(2), 10000);
+      `, params.handoffOutputPath, result('OLD TURN RESULT'), release],
+    }));
+    const resume = t.mock.method(piAdapter, 'buildResumeCommand');
+    const { workerId } = await spawnPiWorker(runner, task.id);
+    t.after(() => {
+      fs.writeFileSync(release, 'ok');
+      runner.interruptWorker(workerId);
+    });
+    const read = () => store.requireActiveWorker(workerId);
+    await waitFor(() => read().sessionId === 'sess-stop-twice');
+    const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
+    const closed = once(processes.get(workerId)!, 'close');
+    runner.interruptWorker(workerId);
+    const before = read();
+    const pending = runner.resumeWorker(workerId, 'cancel this follow-up');
+    await sleep(60);
+    assert.equal(runner.interruptWorker(workerId).status, 'interrupted');
+    fs.writeFileSync(release, 'ok');
+    await closed;
+    assert.equal((await pending).status, 'interrupted');
+    assert.deepEqual(read(), before);
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+    assert.equal(resume.mock.callCount(), 0);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'OLD TURN RESULT');
+    assert.ok(!fs.readdirSync(store.workerRunDir(workerId)).some((name) => name.includes('-resume-')));
+  });
+
+  it('rejects a timeout without archiving or losing track of the interrupted child', async (t) => {
+    const runner = new WorkerRunner(store);
+    const task = store.createTask({ title: 'interrupted process still closing' });
+    const release = path.join(tmpRoot, 'release-interrupted-child');
+    t.mock.method(piAdapter, 'buildStartCommand', (params: WorkerStartParams) => ({
+      command: process.execPath, cwd: tmpRoot,
+      args: ['-e', `
+        const fs = require('node:fs');
+        process.once('SIGTERM', () => {
+          fs.writeFileSync(process.argv[1], process.argv[2]);
+          setInterval(() => {
+            if (fs.existsSync(process.argv[3])) process.exit(0);
+          }, 10);
+        });
+        console.log(JSON.stringify({ type: 'session', id: 'sess-slow' }));
+        setTimeout(() => process.exit(2), 10000);
+      `, params.handoffOutputPath, result('OLD TURN RESULT'), release],
+    }));
+    const resume = t.mock.method(piAdapter, 'buildResumeCommand', () => ({
+      command: process.execPath, cwd: tmpRoot, args: ['-e', ''],
+    }));
+    const { workerId } = await spawnPiWorker(runner, task.id);
+    const read = () => store.requireActiveWorker(workerId);
+    await waitFor(() => read().sessionId === 'sess-slow');
+    runner.interruptWorker(workerId);
+    try {
+      await assert.rejects(runner.resumeWorker(workerId, 'too early'), /Timed out waiting/);
+      assert.equal(read().status, 'interrupted');
+      assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'OLD TURN RESULT');
+      assert.equal(resume.mock.callCount(), 0);
+      const retry = runner.resumeWorker(workerId, 'try again');
+      await assert.rejects(runner.resumeWorker(workerId, 'duplicate'), /already being resumed/);
+      fs.writeFileSync(release, 'ok');
+      await retry;
+      await waitFor(() => read().status !== 'running');
+      assert.equal(resume.mock.callCount(), 1);
+      assert.equal(store.readHandoff(workerId), null);
+      assert.equal(read().failureReason, 'worker_exited_without_handoff');
+    } finally {
+      fs.writeFileSync(release, 'ok');
+    }
+  });
+});
+
+describe('WorkerRunner output archives', () => {
+  async function previousTurn(provider: 'pi' | 'antigravity' = 'pi') {
+    const runner = new WorkerRunner(store);
+    const task = store.createTask({ title: 'resume with old output' });
+    const meta = await runner.spawnWorker({
+      taskId: task.id, title: task.title, prompt: 'initial', provider: 'antigravity',
+    });
+    const { workerId } = meta;
+    const output = (salientSummary: string) => ({
+      workerId, taskId: task.id, timestamp: new Date().toISOString(),
+      successState: 'success' as const, returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented: 'The previous attempt wrote a successful structured result to disk.',
+        whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary,
+      },
+    });
+    const handoffPath = store.saveHandoff(output('old handoff'));
+    const runDir = store.workerRunDir(workerId);
+    const last = path.join(runDir, 'last-message.txt');
+    fs.writeFileSync(last, JSON.stringify(output('old last message')));
+    store.saveWorkerMeta({ ...meta, provider, status: 'completed', handoffPath, sessionId: 'old-session' });
+    const read = () => store.requireActiveWorker(workerId);
+    return { runner, workerId, output, handoffPath, runDir, last, read, task };
+  }
+
+  it('lets only the current resume launch after overlapping notifications', async () => {
+    const { runner, workerId } = await previousTurn();
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const first = runner.resumeWorker(workerId, 'stale', () => new Promise<void>((done) => { releaseFirst = done; }));
+    runner.interruptWorker(workerId);
+    const second = runner.resumeWorker(workerId, 'current', () => new Promise<void>((done) => { releaseSecond = done; }));
+    try {
+      releaseFirst();
+      await first;
+      assert.equal(runner.isWorkerProcessRunning(workerId), false);
+      await assert.rejects(runner.resumeWorker(workerId, 'duplicate'), /already being resumed/);
+      releaseSecond();
+      await second;
+      assert.equal(runner.isWorkerProcessRunning(workerId), true);
+    } finally {
+      releaseSecond();
+      await second;
+      await interruptAndWait(runner, workerId);
+    }
+  });
+
+  it('clears both outputs before running and collects only the new last message', async (t) => {
+    const { runner, workerId, output, last, read } = await previousTurn();
+    t.mock.method(piAdapter, 'buildResumeCommand', () => ({
+      command: process.execPath, cwd: tmpRoot,
+      args: ['-e', "require('fs').writeFileSync(process.argv[1], process.argv[2])", last, JSON.stringify(output('new last message'))],
+    }));
+    await runner.resumeWorker(workerId, 'rework', (meta) => {
+      if (meta.status !== 'running') return;
+      assert.equal(read().handoffPath, null);
+      assert.equal(store.readHandoff(workerId), null);
+      assert.equal(fs.existsSync(last), false);
+    });
+    await waitFor(() => read().status !== 'running');
+    assert.equal(read().status, 'completed');
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'new last message');
+  });
+
+  it('preserves distinct paired outputs across consecutive replacements', async () => {
+    const { runner, workerId, output, last, runDir } = await previousTurn();
+    try {
+      await runner.resumeWorker(workerId, 'rework');
+      for (const turn of [1, 2]) {
+        store.saveHandoff(output('handoff ' + turn));
+        fs.writeFileSync(last, JSON.stringify(output('last ' + turn)));
+        await runner.resumeWorker(workerId, 'steer ' + turn, { directUserTurn: turn === 1 });
+        assert.equal(store.readHandoff(workerId), null);
+        assert.equal(fs.existsSync(last), false);
+      }
+      const summaries = (prefix: string) => fs.readdirSync(runDir)
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => JSON.parse(fs.readFileSync(path.join(runDir, name), 'utf8')).handoff.salientSummary).sort();
+      assert.deepEqual(summaries('handoff-resume-'), ['handoff 1', 'handoff 2', 'old handoff']);
+      assert.deepEqual(summaries('last-message-resume-'), ['last 1', 'last 2', 'old last message']);
+    } finally {
+      await interruptAndWait(runner, workerId);
+    }
+  });
+
+  it('does not collect stale last messages from silent restarts, including direct user turns', async (t) => {
+    t.mock.method(piAdapter, 'buildStartCommand', () => ({ command: process.execPath, cwd: tmpRoot, args: ['-e', ''] }));
+    for (const directUserTurn of [false, true]) {
+      const { runner, workerId, handoffPath, read, task } = await previousTurn();
+      fs.unlinkSync(handoffPath);
+      store.saveWorkerMeta({ ...read(), sessionId: null });
+      await runner.resumeWorker(workerId, 'restart', { directUserTurn });
+      await waitFor(() => read().status !== 'running');
+      assert.equal(read().status, directUserTurn ? 'completed' : 'failed');
+      assert.equal(read().failureReason, directUserTurn ? null : 'worker_exited_without_handoff');
+      assert.equal(read().handoffPath, null);
+      assert.equal(store.readHandoff(workerId), null);
+      assert.equal(store.readTask(task.id)?.status, 'in_progress');
+    }
+  });
+
+  it('leaves native steer files alone and archives them on reopening', async () => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn('antigravity');
+    store.saveWorkerMeta({ ...read(), status: 'running' });
+    await runner.resumeWorker(workerId, 'native steer');
+    assert.equal(read().handoffPath, handoffPath);
+    assert.ok(store.readHandoff(workerId));
+    assert.ok(fs.existsSync(last));
+    store.saveWorkerMeta({ ...read(), status: 'completed' });
+    await runner.resumeWorker(workerId, 'reopen');
+    assert.equal(read().handoffPath, null);
+    assert.equal(store.readHandoff(workerId), null);
+    assert.equal(fs.existsSync(last), false);
+    runner.interruptWorker(workerId);
+  });
+
+  it('restores the first file and aborts if moving the second fails', async (t) => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn();
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (from === last) throw new Error('archive failed');
+      rename(from, to);
+    });
+    await assert.rejects(runner.resumeWorker(workerId, 'rework'), /archive failed/);
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+    assert.equal(read().handoffPath, handoffPath);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'old handoff');
+    assert.ok(fs.existsSync(last));
+  });
+
+  it('rolls back both files if the replacement fails to spawn', async (t) => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn();
+    t.mock.method(piAdapter, 'buildResumeCommand', () => ({
+      command: path.join(tmpRoot, 'missing-cli'), cwd: tmpRoot, args: [],
+    }));
+    await runner.resumeWorker(workerId, 'rework');
+    await waitFor(() => read().status === 'failed');
+    assert.equal(read().handoffPath, handoffPath);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'old handoff');
+    assert.equal(JSON.parse(fs.readFileSync(last, 'utf8')).handoff.salientSummary, 'old last message');
   });
 });

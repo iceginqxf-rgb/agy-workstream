@@ -20,6 +20,7 @@ import {
   countOperations,
   formatDuration,
   handoffRoundAt,
+  processingStartedAt,
   replyState,
   roundDurationMs,
   splitReply,
@@ -728,7 +729,7 @@ export function AgentSessionTab({
   const rounds = transcript?.rounds || [];
   const interruptible = worker.status === 'running' || worker.status === 'pending';
   const processingSince = interruptible
-    ? rounds[rounds.length - 1]?.prompt.ts ?? worker.createdAt
+    ? processingStartedAt(rounds, worker.createdAt)
     : null;
   const hasDraft = draft.trim() !== '';
   const showStopButton = interruptible && !hasDraft;

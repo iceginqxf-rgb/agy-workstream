@@ -2,6 +2,8 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
+import { ReasoningEffortSchema } from '../schemas.js';
 import type { DetectedCliInfo, WorkerProfileSelection, WorkerProvider } from '../types.js';
 import type { ParsedCliEvent, WorkerCliAdapter, WorkerCommandSpec, WorkerStartParams } from './types.js';
 
@@ -279,7 +281,7 @@ export interface CodexModelsCacheEntry {
   defaultEffort?: string;
 }
 
-export function parseCodexModelsCacheJson(raw: string): CodexModelsCacheEntry[] {
+export function parseCodexModelsCacheJson(raw: string, hidden?: Set<string>): CodexModelsCacheEntry[] {
   try {
     const parsed = JSON.parse(raw) as { models?: unknown };
     if (!parsed || !Array.isArray(parsed.models)) return [];
@@ -287,8 +289,11 @@ export function parseCodexModelsCacheJson(raw: string): CodexModelsCacheEntry[] 
     const seen = new Set<string>();
     for (const entry of parsed.models as Array<Record<string, unknown>>) {
       if (!entry || typeof entry !== 'object') continue;
-      if (entry.visibility !== 'list') continue;
       const slug = typeof entry.slug === 'string' ? entry.slug.trim() : '';
+      if (entry.visibility !== 'list') {
+        if (slug && entry.visibility) hidden?.add(slug);
+        continue;
+      }
       if (!slug || seen.has(slug)) continue;
       seen.add(slug);
       const label =
@@ -321,35 +326,54 @@ export interface CodexTomlDefaults {
 }
 
 export function parseCodexConfigToml(raw: string): CodexTomlDefaults {
-  const out: CodexTomlDefaults = {};
-  if (!raw || typeof raw !== 'string') return out;
-  // Scan only top-level keys (before the first [section]); TOML section
-  // contents like [desktop] are unrelated to the CLI defaults.
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('[')) break;
-    const m = trimmed.match(/^(model|model_reasoning_effort)\s*=\s*"([^"]+)"/);
-    if (!m) continue;
-    if (m[1] === 'model') out.model = m[2];
-    else out.reasoningEffort = m[2];
+  try {
+    // A line resembling a model assignment can be part of a multiline instruction.
+    const { model, model_reasoning_effort } = parseToml(raw);
+    const defaults: CodexTomlDefaults = {};
+    if (typeof model === 'string' && !/[\r\n]/.test(model)) defaults.model = model.trim();
+    if (typeof model_reasoning_effort === 'string') defaults.reasoningEffort = model_reasoning_effort.trim();
+    return defaults;
+  } catch {
+    // Parse errors can contain excerpts of the user's configuration.
+    return {};
   }
-  return out;
 }
 
-function readCodexModelOptions(): ModelOptionEntry[] {
+function readCodexModelOptions(suggestions: string[]): ModelOptionEntry[] | undefined {
+  const dir = path.join(os.homedir(), '.codex');
+  const hidden = new Set<string>();
   try {
-    const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
-    if (!fs.existsSync(cachePath)) return [];
-    const entries = parseCodexModelsCacheJson(fs.readFileSync(cachePath, 'utf8'));
-    return entries.map((e) => ({
-      id: e.id,
-      label: e.label,
-      ...(e.efforts.length > 0 ? { supportedReasoningEfforts: e.efforts } : {}),
-      ...(e.defaultEffort ? { defaultReasoningEffort: e.defaultEffort } : {}),
-    }));
+    const entries = parseCodexModelsCacheJson(fs.readFileSync(path.join(dir, 'models_cache.json'), 'utf8'), hidden);
+    if (entries.length) {
+      return entries.map((e) => ({
+        id: e.id,
+        label: e.label,
+        ...(e.efforts.length > 0 ? { supportedReasoningEfforts: e.efforts } : {}),
+        ...(e.defaultEffort ? { defaultReasoningEffort: e.defaultEffort } : {}),
+      }));
+    }
   } catch {
-    return [];
+    // Missing or unreadable cache. Try the CLI defaults independently.
   }
+
+  const fallback = suggestions.filter((id) => !hidden.has(id));
+  try {
+    const { model, reasoningEffort } = parseCodexConfigToml(fs.readFileSync(path.join(dir, 'config.toml'), 'utf8'));
+    if (model && !hidden.has(model)) {
+      const effort = ReasoningEffortSchema.safeParse(reasoningEffort);
+      return [
+        {
+          id: model,
+          label: model,
+          ...(effort.success && effort.data !== 'off' ? { defaultReasoningEffort: effort.data } : {}),
+        },
+        ...fallback.filter((id) => id !== model).map((id) => ({ id, label: id })),
+      ];
+    }
+  } catch {
+    // Never include local config or read errors in the detection result.
+  }
+  return fallback.length === suggestions.length ? undefined : fallback.map((id) => ({ id, label: id }));
 }
 
 // ---------------------------------------------------------------------------
@@ -494,10 +518,7 @@ function makeDetect(
   modelOptions?: ModelOptionEntry[]
 ): DetectedCliInfo {
   const foundPath = adapter.provider === 'antigravity' ? 'builtin' : resolveBinary(adapter.binary);
-  const suggestedModels =
-    modelOptions && modelOptions.length > 0
-      ? modelOptions.map((m) => m.id)
-      : adapter.suggestedModels;
+  const suggestedModels = modelOptions?.map((m) => m.id) ?? adapter.suggestedModels;
   const spec = CLI_INSTALL_SPECS[adapter.provider];
   const installState = installStates.get(adapter.provider);
   const version =
@@ -540,6 +561,23 @@ function safeJsonParse(line: string): Record<string, unknown> | null {
   }
 }
 
+export const HANDOFF_EXAMPLE = JSON.stringify({
+  successState: 'success',
+  returnToOrchestrator: true,
+  commitId: null,
+  validatorsPassed: null,
+  handoff: {
+    whatWasImplemented: '<at least 50 characters describing concrete work done>',
+    whatWasLeftUndone: '',
+    verification: {
+      commandsRun: [{ command: '...', exitCode: 0, observation: '...' }],
+      interactiveChecks: null,
+    },
+    discoveredIssues: [{ severity: 'non_blocking', description: '...', suggestedFix: null }],
+    salientSummary: '<1-4 concise sentences>',
+  },
+}, null, 2);
+
 export function buildWorkerBrief(params: {
   workerId: string;
   taskId: string;
@@ -578,18 +616,8 @@ export function buildWorkerBrief(params: {
     '1. Stay focused strictly on this deliverable. Save cross-agent findings or artifacts in the Shared Folder above.',
     '2. Run concrete checks/tests covering your change and capture exact command outputs and exit codes.',
     '3. Language mirroring: write your final delivery summary, PR title/description, and every human-readable Handoff JSON field (whatWasImplemented, whatWasLeftUndone, salientSummary, observation, description, suggestedFix) in the SAME language as the Task Brief above; keep code identifiers, file paths, branch names, JSON keys, and shell commands unchanged.',
-    '4. Before exiting, produce a valid structured Handoff JSON object matching this exact shape:',
-    '   {',
-    '     "successState": "success",',
-    '     "returnToOrchestrator": true,',
-    '     "handoff": {',
-    '       "whatWasImplemented": "<at least 50 characters describing concrete work done>",',
-    '       "whatWasLeftUndone": "",',
-    '       "verification": { "commandsRun": [{ "command": "...", "exitCode": 0, "observation": "..." }] },',
-    '       "discoveredIssues": [{ "severity": "non_blocking", "description": "...", "suggestedFix": "..." }],',
-    '       "salientSummary": "<1-4 concise sentences>"',
-    '     }',
-    '   }',
+    '4. Report success, partial or failure in successState. Replace all placeholders in this Handoff JSON example:',
+    HANDOFF_EXAMPLE,
     finalRule,
   ].join('\n');
 }
@@ -603,8 +631,7 @@ const codexAdapter: WorkerCliAdapter = {
   supportsOutputSchema: true,
   notes: 'Uses codex exec --json with --output-schema for strict structured handoffs.',
   detect() {
-    const options = readCodexModelOptions();
-    return makeDetect(this, options.length > 0 ? options : undefined);
+    return makeDetect(this, readCodexModelOptions(this.suggestedModels));
   },
   buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
     const cmd = resolveBinary('codex') || 'codex';
