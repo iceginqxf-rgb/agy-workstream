@@ -20,6 +20,7 @@ import {
   stripTaskPrefix,
   type RemoteProjectItem,
 } from '../server/github/github-sync.js';
+import { createSshHostResolver } from '../server/github/remote-url.js';
 import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS, buildWorkerBrief } from '../server/workers/adapters.js';
@@ -329,7 +330,9 @@ describe('GitHub Project helpers', () => {
     for (const [status, option] of Object.entries(STATUS_TO_GITHUB)) {
       assert.equal(GITHUB_TO_STATUS[option.toLowerCase()], status);
     }
+  });
 
+  it('matches the complete GitHub host and removes just one trailing .git', () => {
     assert.deepEqual(parseGitHubRemote('https://github.com/iceginqxf-rgb/agy-workstream.git'), {
       owner: 'iceginqxf-rgb',
       repo: 'agy-workstream',
@@ -338,6 +341,80 @@ describe('GitHub Project helpers', () => {
       owner: 'iceginqxf-rgb',
       repo: 'rail',
     });
+    for (const url of [
+      ' github.com:Org/my.git.repo.git\n',
+      'ssh://git@SSH.GITHUB.COM:443/Org/my.git.repo.git',
+      'ssh://github.com:22/Org/my.git.repo',
+      'https://user@GitHub.com/Org/my.git.repo.git/',
+    ]) {
+      assert.deepEqual(parseGitHubRemote(url), { owner: 'Org', repo: 'my.git.repo' }, url);
+    }
+    assert.deepEqual(parseGitHubRemote('git@github.com:Org/r.git.git'), { owner: 'Org', repo: 'r.git' });
+    for (const url of [
+      'https://example.com/github.com/o/r.git',
+      'https://github.com@example.com/o/r.git',
+      'https://notgithub.com/o/r.git',
+      'git@github.com.example:o/r.git',
+      'git@gitlab.com:o/r.git',
+      'ssh://git@github.com:bad/o/r.git',
+      'ssh://git@github.com:65536/o/r.git',
+      'ssh://github.com/o/extra/r.git',
+      'https://github.com/other/../o/r',
+      'https://github.com/o/.git',
+      'https://github.com/o/..',
+      'https://github.com/o',
+      'git://github.com/o/r',
+    ]) {
+      assert.equal(parseGitHubRemote(url, () => null), null, url);
+    }
+  });
+
+  it('reads simple SSH aliases lazily, once per scan, and never for HTTPS', () => {
+    let reads = 0;
+    const resolveHost = createSshHostResolver(() => {
+      reads++;
+      return `
+        # work account
+        Host GitHub-Work
+          User git
+          HostName = GITHUB.COM  # direct
+          IdentityFile ~/.ssh/work
+        Host tunnel
+          HostName ssh.github.com
+        Host *
+          ServerAliveInterval 60
+      `;
+    });
+    const expected = { owner: 'o', repo: 'r' };
+    assert.equal(parseGitHubRemote('https://github-work/o/r', resolveHost), null);
+    assert.deepEqual(parseGitHubRemote('git@github.com:o/r', resolveHost), expected);
+    assert.equal(reads, 0);
+    assert.deepEqual(parseGitHubRemote('git@github-work:o/r', resolveHost), expected);
+    assert.deepEqual(parseGitHubRemote('ssh://git@tunnel:443/o/r.git', resolveHost), expected);
+    assert.equal(parseGitHubRemote('git@github-other:o/r', resolveHost), null);
+    assert.equal(reads, 1);
+  });
+
+  it('rejects ambiguous, indirect, missing and non-GitHub SSH mappings', () => {
+    const remote = 'git@work:o/r.git';
+    const exact = 'Host work\n  HostName github.com';
+    for (const config of [
+      '',
+      'Host work\n  HostName gitlab.com',
+      'Host work\n  HostName github.com.example',
+      'Host work\n  HostName other\nHost other\n  HostName github.com',
+      'Host w*\n  HostName github.com',
+      'Host work other\n  HostName github.com',
+      exact + '\n  HostName example.com',
+      exact + '\nHost WORK\n  HostName ssh.github.com',
+      'Host *\n  HostName other.com\n' + exact,
+      'Include extra.conf\n' + exact,
+      'Match exec "false"\n  HostName example.com\n' + exact,
+    ]) {
+      assert.equal(parseGitHubRemote(remote, createSshHostResolver(() => config)), null, config);
+    }
+    const missing = createSshHostResolver(() => { throw new Error('ENOENT'); });
+    assert.equal(parseGitHubRemote(remote, missing), null);
   });
 
   it('classifies raw gh errors into network/auth/not_found/unknown', () => {

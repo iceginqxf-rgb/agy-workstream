@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createSshHostResolver, parseGitHubRemote } from '../github/remote-url.js';
 import type { WorkspaceCapabilities } from '../types.js';
 
 const NO_GIT: WorkspaceCapabilities = {
@@ -7,8 +8,6 @@ const NO_GIT: WorkspaceCapabilities = {
   defaultBranch: null,
   hasGitHubRemote: false,
 };
-
-const GITHUB_URL = /(^|@|\/\/)(ssh\.)?github\.com[:/]/i;
 
 function git(root: string, args: string[]): string | null {
   try {
@@ -49,13 +48,20 @@ export function resolveBaseRef(root: string, defaultBranch: string): string {
 }
 
 /** Probed on every call: the user can `git init`, commit or add a remote at any time. */
-export function detectWorkspaceCapabilities(root: string): WorkspaceCapabilities {
+export function detectWorkspaceCapabilities(
+  root: string,
+  resolveSshHost = createSshHostResolver()
+): WorkspaceCapabilities {
   if (!root || git(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return { ...NO_GIT };
   const remotes = git(root, ['remote', '-v']) ?? '';
   return {
     hasGitRepo: true,
     hasGitWorktree: hasRef(root, 'HEAD'),
     defaultBranch: detectDefaultBranch(root),
-    hasGitHubRemote: remotes.split('\n').some((line) => GITHUB_URL.test(line.split(/\s+/)[1] ?? '')),
+    hasGitHubRemote: remotes.split(/\r?\n/).some((line) => {
+      // Keep spaces and parentheses in the URL. Git may append a partial clone filter after (fetch).
+      const url = /^\S+\s+(.+) \((?:fetch|push)\)(?:\s+\[[^\]]+\])?$/.exec(line)?.[1];
+      return url && parseGitHubRemote(url, resolveSshHost);
+    }),
   };
 }
