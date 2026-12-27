@@ -143,8 +143,15 @@ export function shouldDeferFailureInSubmitHandoff(
 interface StoppingChild {
   child: ChildProcess;
   closed: Promise<boolean>;
-  resuming: boolean;
   sessionId?: string;
+}
+
+interface ResumeWorkerOptions {
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  directUserTurn?: boolean;
+  autoRetry?: RetryAttempt;
+  onStatusChange?: SpawnWorkerOptions['onStatusChange'];
 }
 
 interface RetryAttempt {
@@ -387,6 +394,7 @@ function planOutputArchive(
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
   private readonly stoppingWorkers = new Map<string, StoppingChild>();
+  private readonly pendingResumes = new Map<string, symbol>();
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -631,25 +639,30 @@ export class WorkerRunner {
   async resumeWorker(
     workerId: string,
     message: string,
-    opts?:
-      | ((meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>)
-      | {
-          model?: string;
-          reasoningEffort?: ReasoningEffort;
-          directUserTurn?: boolean;
-          autoRetry?: RetryAttempt;
-          onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
-        }
+    opts?: ResumeWorkerOptions | SpawnWorkerOptions['onStatusChange']
   ): Promise<WorkerRunMeta> {
-    const onStatusChange = typeof opts === 'function' ? opts : opts?.onStatusChange;
-    const overrideModel = typeof opts === 'object' && opts?.model ? opts.model : undefined;
-    const overrideEffort =
-      typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
-    const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
-    const autoRetry = typeof opts === 'object' ? opts.autoRetry : undefined;
+    // Only the current resume may archive or launch. An interrupt invalidates
+    // its token even when the worker was already interrupted on disk.
+    if (this.pendingResumes.has(workerId)) throw new Error(`Worker ${workerId} is already being resumed.`);
+    const token = Symbol(workerId);
+    this.pendingResumes.set(workerId, token);
+    const isCurrent = () => this.pendingResumes.get(workerId) === token;
+    try {
+      const options = typeof opts === 'function' ? { onStatusChange: opts } : opts ?? {};
+      return await this.performResume(workerId, message, options, isCurrent);
+    } finally {
+      if (isCurrent()) this.pendingResumes.delete(workerId);
+    }
+  }
 
+  private async performResume(
+    workerId: string,
+    message: string,
+    options: ResumeWorkerOptions,
+    isCurrent: () => boolean
+  ): Promise<WorkerRunMeta> {
+    const { onStatusChange, directUserTurn = false, autoRetry } = options;
     const stopping = this.stoppingWorkers.get(workerId);
-    if (stopping?.resuming) throw new Error(`Worker ${workerId} is already being resumed.`);
     let meta = this.store.requireActiveWorker(workerId);
     const task = this.store.readTask(meta.taskId);
     if (task && task.taskSource !== meta.taskSource) {
@@ -674,7 +687,7 @@ export class WorkerRunner {
 
     const previous = stopping?.child ?? this.processes.get(workerId);
     if (previous) {
-      await this.waitForPreviousChild(workerId);
+      await this.waitForPreviousChild(workerId, isCurrent);
       // The close handler has committed the session header. Honor a newer
       // interrupt or a different process owner before touching the outputs.
       const current = this.store.requireActiveWorker(workerId);
@@ -684,13 +697,14 @@ export class WorkerRunner {
       if (current.status !== meta.status) {
         throw new Error(`Worker ${workerId} became ${current.status} while waiting to resume.`);
       }
+      if (!isCurrent()) return current;
       meta = current;
       // An interrupted worker releases its write slot while the old CLI drains.
       if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
-    if (overrideModel) meta.model = overrideModel;
-    if (overrideEffort) meta.reasoningEffort = overrideEffort;
+    if (options.model) meta.model = options.model;
+    if (options.reasoningEffort) meta.reasoningEffort = options.reasoningEffort;
     meta.directUserTurn = directUserTurn;
 
     const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
@@ -736,6 +750,7 @@ export class WorkerRunner {
           ? adapter.buildResumeCommand(params, meta.sessionId, message)
           : adapter.buildStartCommand(params);
 
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
       if (archive) {
         archive.move();
         meta.handoffPath = null;
@@ -770,6 +785,7 @@ export class WorkerRunner {
         if (current.status !== 'running' || current.pid !== meta.pid) return current;
         meta = current;
       }
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
       if (spec) {
         this.launchChildProcess(
           meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange, rollback
@@ -777,6 +793,7 @@ export class WorkerRunner {
       }
       return meta;
     } catch (err) {
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
       rollback();
       if (archive && !autoRetry) {
         meta.status = 'failed';
@@ -810,18 +827,21 @@ export class WorkerRunner {
         resolve(true);
       });
     });
-    const stopping: StoppingChild = { child, closed, resuming: false };
+    const stopping: StoppingChild = { child, closed };
     this.stoppingWorkers.set(workerId, stopping);
     this.processes.delete(workerId);
     return stopping;
   }
 
-  private async waitForPreviousChild(workerId: string, timeoutMs = 2500): Promise<void> {
+  private async waitForPreviousChild(
+    workerId: string,
+    isCurrent: () => boolean,
+    timeoutMs = 2500
+  ): Promise<void> {
     const pending = this.stoppingWorkers.get(workerId);
     const child = pending?.child ?? this.processes.get(workerId);
     if (!child) return;
     const stopping = pending ?? this.detachChild(workerId, child);
-    stopping.resuming = true;
     const waitForClose = (ms: number) => Promise.race([stopping.closed, delay(ms, false, { ref: false })]);
     const running = () => child.exitCode === null && child.signalCode === null;
     const signal = (name: NodeJS.Signals) => {
@@ -832,43 +852,39 @@ export class WorkerRunner {
         // The child may already have exited. Check again after the timeout.
       }
     };
-    try {
-      // Explicit interrupt already sent SIGTERM. Do not signal twice or
-      // discard the pending close on timeout: later resumes must also wait.
-      if (!pending) signal('SIGTERM');
-      if (await waitForClose(timeoutMs)) return;
-      if (pending) {
-        throw new Error(`Timed out waiting for worker ${workerId} to close. Cannot safely replace its output files.`);
-      }
-      signal('SIGKILL');
-      if (await waitForClose(500)) return;
-
-      // A descendant can keep a pipe open after the worker exits. Abort the
-      // steer instead of restarting with incomplete session information.
-      const stillRunning = running();
-      if (stillRunning) {
-        this.stoppingWorkers.delete(workerId);
-        this.processes.set(workerId, child);
-      }
-      const reason = stillRunning ? 'is still running' : 'has not closed its output streams';
-      const error = new Error(`Worker ${workerId} ${reason}. Cannot safely replace its output files.`);
-      const current = this.store.readWorkerMeta(workerId);
-      if (current?.status === 'running' && current.pid === child.pid) {
-        if (stopping.sessionId) current.sessionId = stopping.sessionId;
-        if (!stillRunning) {
-          // Keep the PID until the pipes close so a late session header
-          // can still be attributed to this failed turn.
-          current.status = 'failed';
-          current.failureReason = 'process_error';
-          current.latestActivity = error.message;
-          current.finishedAt = nowIso();
-        }
-        this.store.saveWorkerMeta(current);
-      }
-      throw error;
-    } finally {
-      stopping.resuming = false;
+    // Explicit interrupt already sent SIGTERM. Do not signal twice or
+    // discard the pending close on timeout: later resumes must also wait.
+    if (!pending) signal('SIGTERM');
+    if ((await waitForClose(timeoutMs)) || !isCurrent()) return;
+    if (pending) {
+      throw new Error(`Timed out waiting for worker ${workerId} to close. Cannot safely replace its output files.`);
     }
+    signal('SIGKILL');
+    if ((await waitForClose(500)) || !isCurrent()) return;
+
+    // A descendant can keep a pipe open after the worker exits. Abort the
+    // steer instead of restarting with incomplete session information.
+    const stillRunning = running();
+    if (stillRunning) {
+      this.stoppingWorkers.delete(workerId);
+      this.processes.set(workerId, child);
+    }
+    const reason = stillRunning ? 'is still running' : 'has not closed its output streams';
+    const error = new Error(`Worker ${workerId} ${reason}. Cannot safely replace its output files.`);
+    const current = this.store.readWorkerMeta(workerId);
+    if (current?.status === 'running' && current.pid === child.pid) {
+      if (stopping.sessionId) current.sessionId = stopping.sessionId;
+      if (!stillRunning) {
+        // Keep the PID until the pipes close so a late session header
+        // can still be attributed to this failed turn.
+        current.status = 'failed';
+        current.failureReason = 'process_error';
+        current.latestActivity = error.message;
+        current.finishedAt = nowIso();
+      }
+      this.store.saveWorkerMeta(current);
+    }
+    throw error;
   }
 
   private launchChildProcess(
@@ -1091,6 +1107,7 @@ export class WorkerRunner {
   }
 
   interruptWorker(workerId: string): WorkerRunMeta {
+    this.pendingResumes.delete(workerId);
     const meta = this.store.readWorkerMeta(workerId);
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     const child = this.processes.get(workerId);

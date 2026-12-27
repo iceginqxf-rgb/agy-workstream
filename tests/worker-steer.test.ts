@@ -449,6 +449,51 @@ describe('WorkerRunner immediate resume after explicit interrupt', () => {
     });
   }
 
+  it('cancels the pending resume on a second interrupt even when already interrupted', async (t) => {
+    const runner = new WorkerRunner(store);
+    const task = store.createTask({ title: 'stop again while closing' });
+    const release = path.join(tmpRoot, 'second-interrupt');
+    t.mock.method(piAdapter, 'buildStartCommand', (params: WorkerStartParams) => ({
+      command: process.execPath, cwd: tmpRoot,
+      args: ['-e', `
+        const fs = require('node:fs');
+        process.once('SIGTERM', () => setTimeout(() => {
+          // Keep the race deterministic even if the test process is descheduled.
+          setInterval(() => {
+            if (!fs.existsSync(process.argv[3])) return;
+            fs.writeFileSync(process.argv[1], process.argv[2]);
+            process.exit(0);
+          }, 10);
+        }, 250));
+        console.log(JSON.stringify({ type: 'session', id: 'sess-stop-twice' }));
+        setTimeout(() => process.exit(2), 10000);
+      `, params.handoffOutputPath, result('OLD TURN RESULT'), release],
+    }));
+    const resume = t.mock.method(piAdapter, 'buildResumeCommand');
+    const { workerId } = await spawnPiWorker(runner, task.id);
+    t.after(() => {
+      fs.writeFileSync(release, 'ok');
+      runner.interruptWorker(workerId);
+    });
+    const read = () => store.requireActiveWorker(workerId);
+    await waitFor(() => read().sessionId === 'sess-stop-twice');
+    const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
+    const closed = once(processes.get(workerId)!, 'close');
+    runner.interruptWorker(workerId);
+    const before = read();
+    const pending = runner.resumeWorker(workerId, 'cancel this follow-up');
+    await sleep(60);
+    assert.equal(runner.interruptWorker(workerId).status, 'interrupted');
+    fs.writeFileSync(release, 'ok');
+    await closed;
+    assert.equal((await pending).status, 'interrupted');
+    assert.deepEqual(read(), before);
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+    assert.equal(resume.mock.callCount(), 0);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'OLD TURN RESULT');
+    assert.ok(!fs.readdirSync(store.workerRunDir(workerId)).some((name) => name.includes('-resume-')));
+  });
+
   it('rejects a timeout without archiving or losing track of the interrupted child', async (t) => {
     const runner = new WorkerRunner(store);
     const task = store.createTask({ title: 'interrupted process still closing' });
@@ -517,6 +562,28 @@ describe('WorkerRunner output archives', () => {
     const read = () => store.requireActiveWorker(workerId);
     return { runner, workerId, output, handoffPath, runDir, last, read, task };
   }
+
+  it('lets only the current resume launch after overlapping notifications', async () => {
+    const { runner, workerId } = await previousTurn();
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const first = runner.resumeWorker(workerId, 'stale', () => new Promise<void>((done) => { releaseFirst = done; }));
+    runner.interruptWorker(workerId);
+    const second = runner.resumeWorker(workerId, 'current', () => new Promise<void>((done) => { releaseSecond = done; }));
+    try {
+      releaseFirst();
+      await first;
+      assert.equal(runner.isWorkerProcessRunning(workerId), false);
+      await assert.rejects(runner.resumeWorker(workerId, 'duplicate'), /already being resumed/);
+      releaseSecond();
+      await second;
+      assert.equal(runner.isWorkerProcessRunning(workerId), true);
+    } finally {
+      releaseSecond();
+      await second;
+      await interruptAndWait(runner, workerId);
+    }
+  });
 
   it('clears both outputs before running and collects only the new last message', async (t) => {
     const { runner, workerId, output, last, read } = await previousTurn();
