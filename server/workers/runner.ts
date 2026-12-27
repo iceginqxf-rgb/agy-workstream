@@ -140,8 +140,10 @@ export function shouldDeferFailureInSubmitHandoff(
   );
 }
 
-interface SteeringChild {
+interface StoppingChild {
   child: ChildProcess;
+  closed: Promise<boolean>;
+  resuming: boolean;
   sessionId?: string;
 }
 
@@ -384,7 +386,7 @@ function planOutputArchive(
 
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
-  private readonly steeringWorkers = new Map<string, SteeringChild>();
+  private readonly stoppingWorkers = new Map<string, StoppingChild>();
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -455,7 +457,7 @@ export class WorkerRunner {
     for (const meta of this.store.listWorkers()) {
       if (meta.taskId !== taskId) continue;
       if (meta.status === 'running' || meta.status === 'pending') continue;
-      if (this.processes.has(meta.workerId)) continue;
+      if (this.processes.has(meta.workerId) || this.stoppingWorkers.has(meta.workerId)) continue;
 
       const wtPath = meta.worktreePath;
       const branch = meta.branchName;
@@ -646,7 +648,8 @@ export class WorkerRunner {
     const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
     const autoRetry = typeof opts === 'object' ? opts.autoRetry : undefined;
 
-    if (this.steeringWorkers.has(workerId)) throw new Error(`Worker ${workerId} is already being steered.`);
+    const stopping = this.stoppingWorkers.get(workerId);
+    if (stopping?.resuming) throw new Error(`Worker ${workerId} is already being resumed.`);
     let meta = this.store.requireActiveWorker(workerId);
     const task = this.store.readTask(meta.taskId);
     if (task && task.taskSource !== meta.taskSource) {
@@ -671,10 +674,11 @@ export class WorkerRunner {
 
     // The session header may still be in the pipe. Merge only its ID into
     // fresh metadata, never the stopping child's activity or terminal state.
-    if (this.processes.has(workerId)) {
-      const sessionId = await this.stopRunningChildForSteer(workerId);
-      const fresh = this.store.readWorkerMeta(workerId);
-      if (fresh) meta = fresh;
+    if (stopping || this.processes.has(workerId)) {
+      const sessionId = await this.waitForPreviousChild(workerId);
+      meta = this.store.requireActiveWorker(workerId);
+      // An interrupted worker releases its write slot while the old CLI drains.
+      if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
       if (sessionId) meta.sessionId = sessionId;
     }
 
@@ -772,20 +776,28 @@ export class WorkerRunner {
     }
   }
 
-  private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<string | undefined> {
-    const child = this.processes.get(workerId);
-    if (!child) return;
-
-    // Detach the dying child from the live map before signalling so its
-    // `close`/`error` events cannot delete or overwrite the replacement.
-    const steering: SteeringChild = { child };
-    this.steeringWorkers.set(workerId, steering);
+  // Detach terminal handlers immediately, but keep ownership of the fixed
+  // output paths until 'close'. Both SIGTERM and 'exit' can precede late writes.
+  private detachChild(workerId: string, child: ChildProcess): StoppingChild {
+    const closed = new Promise<boolean>((resolve) => {
+      child.once('close', () => {
+        if (this.stoppingWorkers.get(workerId)?.child === child) this.stoppingWorkers.delete(workerId);
+        resolve(true);
+      });
+    });
+    const stopping: StoppingChild = { child, closed, resuming: false };
+    this.stoppingWorkers.set(workerId, stopping);
     this.processes.delete(workerId);
+    return stopping;
+  }
 
-    // 'exit' can precede the final readline events. Only 'close' means both
-    // output streams have drained, even if the child had already exited.
-    const closed = new Promise<boolean>((resolve) => child.once('close', () => resolve(true)));
-    const waitForClose = (ms: number) => Promise.race([closed, delay(ms, false, { ref: false })]);
+  private async waitForPreviousChild(workerId: string, timeoutMs = 2500): Promise<string | undefined> {
+    const pending = this.stoppingWorkers.get(workerId);
+    const child = pending?.child ?? this.processes.get(workerId);
+    if (!child) return;
+    const stopping = pending ?? this.detachChild(workerId, child);
+    stopping.resuming = true;
+    const waitForClose = (ms: number) => Promise.race([stopping.closed, delay(ms, false, { ref: false })]);
     const running = () => child.exitCode === null && child.signalCode === null;
     const signal = (name: NodeJS.Signals) => {
       if (!running()) return;
@@ -796,20 +808,28 @@ export class WorkerRunner {
       }
     };
     try {
-      signal('SIGTERM');
-      if (await waitForClose(timeoutMs)) return steering.sessionId;
+      // Explicit interrupt already sent SIGTERM. Do not signal twice or
+      // discard the pending close on timeout: later resumes must also wait.
+      if (!pending) signal('SIGTERM');
+      if (await waitForClose(timeoutMs)) return stopping.sessionId;
+      if (pending) {
+        throw new Error(`Timed out waiting for worker ${workerId} to close. Cannot safely replace its output files.`);
+      }
       signal('SIGKILL');
-      if (await waitForClose(500)) return steering.sessionId;
+      if (await waitForClose(500)) return stopping.sessionId;
 
       // A descendant can keep a pipe open after the worker exits. Abort the
       // steer instead of restarting with incomplete session information.
       const stillRunning = running();
-      if (stillRunning) this.processes.set(workerId, child);
+      if (stillRunning) {
+        this.stoppingWorkers.delete(workerId);
+        this.processes.set(workerId, child);
+      }
       const reason = stillRunning ? 'is still running' : 'has not closed its output streams';
       const error = new Error(`Worker ${workerId} ${reason}. Cannot safely replace its output files.`);
       const current = this.store.readWorkerMeta(workerId);
       if (current?.status === 'running' && current.pid === child.pid) {
-        if (steering.sessionId) current.sessionId = steering.sessionId;
+        if (stopping.sessionId) current.sessionId = stopping.sessionId;
         if (!stillRunning) {
           current.pid = null;
           current.status = 'failed';
@@ -821,7 +841,7 @@ export class WorkerRunner {
       }
       throw error;
     } finally {
-      this.steeringWorkers.delete(workerId);
+      stopping.resuming = false;
     }
   }
 
@@ -853,10 +873,10 @@ export class WorkerRunner {
 
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (!line.trim()) return;
-      const steering = this.steeringWorkers.get(meta.workerId);
-      if (steering?.child === child) {
+      const stopping = this.stoppingWorkers.get(meta.workerId);
+      if (stopping?.child === child) {
         const { sessionId } = adapter.parseEventLine(line);
-        if (sessionId) steering.sessionId = sessionId;
+        if (sessionId) stopping.sessionId = sessionId;
         return;
       }
       if (this.processes.get(meta.workerId) !== child) return;
@@ -887,9 +907,7 @@ export class WorkerRunner {
     rlErr.on('line', (line) => handleLine('stderr', line));
 
     child.on('error', (err) => {
-      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
-        return;
-      }
+      if (this.processes.get(meta.workerId) !== child) return;
       this.processes.delete(meta.workerId);
       if (!child.pid) rollbackStart?.();
       meta.status = 'failed';
@@ -902,9 +920,7 @@ export class WorkerRunner {
     });
 
     child.on('close', (code) => {
-      if (this.processes.get(meta.workerId) !== child || this.steeringWorkers.has(meta.workerId)) {
-        return;
-      }
+      if (this.processes.get(meta.workerId) !== child) return;
       this.processes.delete(meta.workerId);
       meta.exitCode = code;
       meta.finishedAt = nowIso();
@@ -1059,8 +1075,8 @@ export class WorkerRunner {
       meta.finishedAt = nowIso();
       this.store.saveWorkerMeta(meta);
       this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
+      this.detachChild(workerId, child);
       child.kill('SIGTERM');
-      this.processes.delete(workerId);
     } else if (meta.status === 'running' || meta.status === 'pending') {
       meta.status = 'interrupted';
       meta.failureReason = 'interrupted';
