@@ -385,6 +385,22 @@ describe('codex models_cache.json parsing', () => {
 });
 
 describe('codex config.toml parsing', () => {
+  it('ignores assignments inside multiline instructions and rejects malformed documents', () => {
+    for (const quotes of ['"""', "'''"]) {
+      const instructions = [
+        `developer_instructions = ${quotes}`,
+        'model = "private-example"',
+        'model_reasoning_effort = "high"',
+        quotes,
+      ].join('\n');
+      assert.deepEqual(parseCodexConfigToml(instructions), {});
+      assert.deepEqual(parseCodexConfigToml(`model = 'actual'\n${instructions}\nmodel_reasoning_effort = "low"`),
+        { model: 'actual', reasoningEffort: 'low' });
+    }
+    assert.deepEqual(parseCodexConfigToml('model = "first"\nmodel = "duplicate"'), {});
+    assert.deepEqual(parseCodexConfigToml('model = "actual"\ninvalid = '), {});
+  });
+
   it('reads top-level model and model_reasoning_effort', () => {
     const toml = parseCodexConfigToml(
       [

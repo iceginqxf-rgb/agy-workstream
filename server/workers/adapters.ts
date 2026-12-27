@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import { ReasoningEffortSchema } from '../schemas.js';
 import type { DetectedCliInfo, WorkerProfileSelection, WorkerProvider } from '../types.js';
 import type { ParsedCliEvent, WorkerCliAdapter, WorkerCommandSpec, WorkerStartParams } from './types.js';
@@ -325,20 +326,17 @@ export interface CodexTomlDefaults {
 }
 
 export function parseCodexConfigToml(raw: string): CodexTomlDefaults {
-  const out: CodexTomlDefaults = {};
-  if (!raw || typeof raw !== 'string') return out;
-  // Scan only top-level keys (before the first [section]); TOML section
-  // contents like [desktop] are unrelated to the CLI defaults.
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('[')) break;
-    const m = trimmed.match(/^(model|model_reasoning_effort)\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$/);
-    if (!m) continue;
-    const value = m[2] ?? m[3];
-    if (m[1] === 'model') out.model = value;
-    else out.reasoningEffort = value;
+  try {
+    // A line resembling a model assignment can be part of a multiline instruction.
+    const { model, model_reasoning_effort } = parseToml(raw);
+    const defaults: CodexTomlDefaults = {};
+    if (typeof model === 'string' && !/[\r\n]/.test(model)) defaults.model = model.trim();
+    if (typeof model_reasoning_effort === 'string') defaults.reasoningEffort = model_reasoning_effort.trim();
+    return defaults;
+  } catch {
+    // Parse errors can contain excerpts of the user's configuration.
+    return {};
   }
-  return out;
 }
 
 function readCodexModelOptions(suggestions: string[]): ModelOptionEntry[] | undefined {
@@ -360,10 +358,9 @@ function readCodexModelOptions(suggestions: string[]): ModelOptionEntry[] | unde
 
   const fallback = suggestions.filter((id) => !hidden.has(id));
   try {
-    const defaults = parseCodexConfigToml(fs.readFileSync(path.join(dir, 'config.toml'), 'utf8'));
-    const model = defaults.model?.trim();
+    const { model, reasoningEffort } = parseCodexConfigToml(fs.readFileSync(path.join(dir, 'config.toml'), 'utf8'));
     if (model && !hidden.has(model)) {
-      const effort = ReasoningEffortSchema.safeParse(defaults.reasoningEffort?.trim());
+      const effort = ReasoningEffortSchema.safeParse(reasoningEffort);
       return [
         {
           id: model,

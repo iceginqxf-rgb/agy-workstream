@@ -488,6 +488,8 @@ echo codex-cli 1.0.0
         return cli;
       };
       const suggestions = (await refresh()).suggestedModels;
+      config('developer_instructions = """\nmodel = "PRIVATE_CONFIG"\n"""');
+      assert.deepEqual((await refresh()).suggestedModels, suggestions);
       config('model = " toml-model " # default\nmodel_reasoning_effort = "low"');
       const toml = await refresh();
       assert.deepEqual(toml.suggestedModels, ['toml-model', ...suggestions]);
