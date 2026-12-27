@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GitHubProjectSync, MergeMethod } from '../github/github-sync.js';
 import type { WorkstreamStore } from '../storage.js';
+import type { TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types.js';
 import { resolveBinary } from './adapters.js';
-import type { WorkerRunner } from './runner.js';
+import { detectWorkspaceCapabilities } from './capabilities.js';
+import { isWritingRole, type WorkerRunner } from './runner.js';
 
 export interface MergeVerifyStepResult {
   command: string;
@@ -12,8 +14,13 @@ export interface MergeVerifyStepResult {
   summary: string;
 }
 
+export type TaskDeliveryAction = 'local_merge' | 'accept';
+
 export interface MergeAndVerifyResult {
   ok: boolean;
+  mode?: 'pr' | TaskDeliveryAction;
+  baseBranch?: string | null;
+  mergedBranches?: string[];
   mergedPrs: number[];
   cleanedTaskIds: string[];
   headCommit?: string | null;
@@ -38,7 +45,14 @@ export interface MergePipelineDeps {
     method?: MergeMethod;
     deleteBranch?: boolean;
   }): Promise<{ taskId: string | null }>;
-  cleanupWorktreesForTask(taskId: string): void;
+  cleanupWorktreesForTask(
+    taskId: string,
+    keepUnmerged?: { baseBranch: string; mergedWorkerIds: string[] }
+  ): void;
+  capabilities(): WorkspaceCapabilities;
+  readTask(taskId: string): TaskRecord | null;
+  listWorkers(): WorkerRunMeta[];
+  completeTask(taskId: string): Promise<void>;
   runCommand(command: string, args: string[], options: { cwd: string; timeoutMs: number }): Promise<CommandResult>;
   readFile(filePath: string): string | null;
   fileExists(filePath: string): boolean;
@@ -81,10 +95,99 @@ export function detectLockfileInstallCommand(
   return null;
 }
 
+interface PipelineContext {
+  deps: MergePipelineDeps;
+  result: MergeAndVerifyResult;
+  fail(error: string): MergeAndVerifyResult;
+  run(command: string, args: string[]): Promise<CommandResult>;
+  inRoot(name: string): string;
+}
+
+/** Installs when the lockfile changed, then runs the verify scripts. Returns the error, if any. */
+async function verifyWorkspace(
+  { deps, result, run, inRoot }: PipelineContext,
+  preHead: string
+): Promise<string | null> {
+  if (!deps.fileExists(inRoot('package.json'))) return null;
+  let scripts: Record<string, unknown>;
+  try {
+    scripts = JSON.parse(deps.readFile(inRoot('package.json')) ?? '').scripts ?? {};
+  } catch (err) {
+    return `Could not read package.json: ${errorMessage(err)}`;
+  }
+  if (preHead && (!result.headCommit || !preHead.startsWith(result.headCommit))) {
+    const diffRes = await run('git', ['diff', '--name-only', preHead, 'HEAD']);
+    const installCmd =
+      diffRes.exitCode === 0
+        ? detectLockfileInstallCommand(diffRes.stdout.split(/\r?\n/), {
+            hasPnpmLock: deps.fileExists(inRoot('pnpm-lock.yaml')),
+            hasPackageLock: deps.fileExists(inRoot('package-lock.json')),
+          })
+        : null;
+    if (installCmd) {
+      const command = `${installCmd.command} ${installCmd.args.join(' ')}`;
+      const step = await run(installCmd.command, installCmd.args);
+      result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
+      if (step.exitCode !== 0) return `${command} failed with exit code ${step.exitCode}.`;
+    }
+  }
+  const packageManager = deps.fileExists(inRoot('pnpm-lock.yaml')) ? 'pnpm' : 'npm';
+  for (const script of VERIFY_SCRIPTS) {
+    if (typeof scripts[script] !== 'string') continue;
+    const command = `${packageManager} run ${script}`;
+    const step = await run(packageManager, ['run', script]);
+    result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
+    if (step.exitCode !== 0) return `${command} failed with exit code ${step.exitCode}.`;
+  }
+  return null;
+}
+
+async function readHead(run: PipelineContext['run']): Promise<string> {
+  const res = await run('git', ['rev-parse', 'HEAD']);
+  return res.exitCode === 0 ? res.stdout.trim() : '';
+}
+
+async function readShortHead(run: PipelineContext['run']): Promise<string | null> {
+  const res = await run('git', ['rev-parse', '--short', 'HEAD']);
+  return res.exitCode === 0 ? res.stdout.trim() || null : null;
+}
+
+// Reporting must not turn a finished delivery into a failure.
+function report(
+  { deps, result, inRoot }: PipelineContext,
+  input: { zh: boolean; current: string; taskIds: string[] }
+): MergeAndVerifyResult {
+  const { zh, current } = input;
+  const tasks = input.taskIds.map((id) => `\`${id}\``).join(' ');
+  const checks = result.verifyResults.map((r) => r.command).join(', ');
+  result.needsPluginReload =
+    deps.fileExists(inRoot('plugin.json')) && deps.fileExists(inRoot('mcp_config.json'));
+  result.ok = true;
+  const details = [
+    current,
+    tasks && (zh ? `任务：${tasks}` : `Tasks: ${tasks}`),
+    checks ? (zh ? `验证通过：${checks}` : `Verified: ${checks}`) : zh ? '未运行验证。' : 'Verification not run.',
+    result.needsPluginReload && (zh ? '需要重新加载插件。' : 'Reload the plugin.'),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  try {
+    deps.postThreadUpdate({ text: details, author: 'system' });
+    deps.updateLedger({ current, historyEntry: current });
+  } catch (err) {
+    result.error = `Delivered, but the thread/ledger update failed: ${errorMessage(err)}`;
+  }
+  return result;
+}
+
 export async function runMergeAndVerifyPipeline(
   deps: MergePipelineDeps,
   input: {
-    prNumbers: number[];
+    prNumbers?: number[];
+    /** Delivers a task that has no pull request. */
+    taskId?: string;
+    /** What the user was shown; the run is refused if the workspace no longer matches. */
+    action?: TaskDeliveryAction;
     method?: MergeMethod;
     deleteBranch?: boolean;
     verify?: boolean;
@@ -101,22 +204,38 @@ export async function runMergeAndVerifyPipeline(
     needsPluginReload: false,
     error: null,
   };
-  const fail = (error: string): MergeAndVerifyResult => ({ ...result, ok: false, error });
   const cwd = deps.workspaceRoot;
-  const inRoot = (name: string) => path.join(cwd, name);
-  const run = (command: string, args: string[]) =>
-    deps.runCommand(command, args, { cwd, timeoutMs: COMMAND_TIMEOUT_MS });
+  const ctx: PipelineContext = {
+    deps,
+    result,
+    fail: (error) => ({ ...result, ok: false, error }),
+    run: (command, args) => deps.runCommand(command, args, { cwd, timeoutMs: COMMAND_TIMEOUT_MS }),
+    inRoot: (name) => path.join(cwd, name),
+  };
 
   if (input.questionSetId && input.answers) {
     try {
       deps.answerQuestionSet(input.questionSetId, input.answers);
     } catch (err) {
-      return fail(`Failed to record answers: ${errorMessage(err)}`);
+      return ctx.fail(`Failed to record answers: ${errorMessage(err)}`);
     }
   }
 
+  const prNumbers = [...new Set(input.prNumbers ?? [])];
+  if (prNumbers.length > 0) return mergePullRequests(ctx, prNumbers, input);
+  if (!input.taskId) return ctx.fail('Nothing to deliver: pass prNumbers or taskId.');
+  return deliverTask(ctx, input.taskId, input);
+}
+
+async function mergePullRequests(
+  ctx: PipelineContext,
+  prNumbers: number[],
+  input: { method?: MergeMethod; deleteBranch?: boolean; verify?: boolean }
+): Promise<MergeAndVerifyResult> {
+  const { deps, result, fail, run } = ctx;
+  result.mode = 'pr';
   const linkedTaskIds: string[] = [];
-  for (const prNumber of new Set(input.prNumbers)) {
+  for (const prNumber of prNumbers) {
     let taskId: string | null;
     try {
       ({ taskId } = await deps.mergePullRequest({
@@ -138,83 +257,155 @@ export async function runMergeAndVerifyPipeline(
     }
   }
 
-  const checkout = await run('git', ['checkout', 'main']);
-  if (checkout.exitCode !== 0) return fail(`git checkout main failed: ${summarize(checkout)}`);
-  let preHead = '';
-  if (input.verify !== false) {
-    const preHeadRes = await run('git', ['rev-parse', 'HEAD']);
-    if (preHeadRes.exitCode === 0) preHead = preHeadRes.stdout.trim();
-  }
-  const pullArgs = ['pull', '--ff-only', 'origin', 'main'];
+  const branch = deps.capabilities().defaultBranch;
+  if (!branch) return fail('Merged, but the default branch could not be determined.');
+  result.baseBranch = branch;
+  const checkout = await run('git', ['checkout', branch]);
+  if (checkout.exitCode !== 0) return fail(`git checkout ${branch} failed: ${summarize(checkout)}`);
+  const preHead = input.verify !== false ? await readHead(run) : '';
+  const pullArgs = ['pull', '--ff-only', 'origin', branch];
   let pull = await run('git', pullArgs);
   if (pull.exitCode !== 0 && TRANSIENT_GIT_ERROR.test(`${pull.stderr}\n${pull.stdout}`)) {
     pull = await run('git', pullArgs);
   }
-  if (pull.exitCode !== 0) return fail(`git pull --ff-only origin main failed: ${summarize(pull)}`);
-  const head = await run('git', ['rev-parse', '--short', 'HEAD']);
-  result.headCommit = head.exitCode === 0 ? head.stdout.trim() || null : null;
+  if (pull.exitCode !== 0) return fail(`git pull --ff-only origin ${branch} failed: ${summarize(pull)}`);
+  result.headCommit = await readShortHead(run);
 
-  if (input.verify !== false && deps.fileExists(inRoot('package.json'))) {
-    let scripts: Record<string, unknown>;
-    try {
-      scripts = JSON.parse(deps.readFile(inRoot('package.json')) ?? '').scripts ?? {};
-    } catch (err) {
-      return fail(`Could not read package.json: ${errorMessage(err)}`);
-    }
-    if (preHead && (!result.headCommit || !preHead.startsWith(result.headCommit))) {
-      const diffRes = await run('git', ['diff', '--name-only', preHead, 'HEAD']);
-      const installCmd =
-        diffRes.exitCode === 0
-          ? detectLockfileInstallCommand(diffRes.stdout.split(/\r?\n/), {
-              hasPnpmLock: deps.fileExists(inRoot('pnpm-lock.yaml')),
-              hasPackageLock: deps.fileExists(inRoot('package-lock.json')),
-            })
-          : null;
-      if (installCmd) {
-        const command = `${installCmd.command} ${installCmd.args.join(' ')}`;
-        const step = await run(installCmd.command, installCmd.args);
-        result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
-        if (step.exitCode !== 0) return fail(`${command} failed with exit code ${step.exitCode}.`);
-      }
-    }
-    const packageManager = deps.fileExists(inRoot('pnpm-lock.yaml')) ? 'pnpm' : 'npm';
-    for (const script of VERIFY_SCRIPTS) {
-      if (typeof scripts[script] !== 'string') continue;
-      const command = `${packageManager} run ${script}`;
-      const step = await run(packageManager, ['run', script]);
-      result.verifyResults.push({ command, exitCode: step.exitCode, summary: summarize(step) });
-      if (step.exitCode !== 0) return fail(`${command} failed with exit code ${step.exitCode}.`);
-    }
+  if (input.verify !== false) {
+    const error = await verifyWorkspace(ctx, preHead);
+    if (error) return fail(error);
   }
-
-  result.needsPluginReload =
-    deps.fileExists(inRoot('plugin.json')) && deps.fileExists(inRoot('mcp_config.json'));
-  result.ok = true;
 
   const zh = deps.prefersChinese?.(linkedTaskIds) ?? false;
   const prs = result.mergedPrs.map((n) => `#${n}`).join(zh ? '、' : ', ');
-  const tasks = linkedTaskIds.map((id) => `\`${id}\``).join(' ');
   const commit = result.headCommit ?? 'unknown';
-  const checks = result.verifyResults.map((r) => r.command).join(', ');
-  const current = zh
-    ? `已合并 PR ${prs}，main 位于 ${commit}。`
-    : `Merged PR ${prs}; main is at ${commit}.`;
-  const details = [
-    current,
-    tasks && (zh ? `任务：${tasks}` : `Tasks: ${tasks}`),
-    checks ? (zh ? `验证通过：${checks}` : `Verified: ${checks}`) : zh ? '未运行验证。' : 'Verification not run.',
-    result.needsPluginReload && (zh ? '需要重新加载插件。' : 'Reload the plugin.'),
-  ]
-    .filter(Boolean)
-    .join('\n');
-  // Reporting must not turn a finished merge into a failure.
-  try {
-    deps.postThreadUpdate({ text: details, author: 'system' });
-    deps.updateLedger({ current, historyEntry: current });
-  } catch (err) {
-    result.error = `Merged, but the thread/ledger update failed: ${errorMessage(err)}`;
+  const current = zh ? `已合并 PR ${prs}，${branch} 位于 ${commit}。` : `Merged PR ${prs}; ${branch} is at ${commit}.`;
+  return report(ctx, { zh, current, taskIds: linkedTaskIds });
+}
+
+/** Squash-merges the task's local worker branches into `base`, one commit per branch. */
+async function squashLocalBranches(
+  ctx: PipelineContext,
+  task: TaskRecord,
+  writers: WorkerRunMeta[],
+  base: string
+): Promise<{ error: string } | { mergedWorkerIds: string[]; preHead: string }> {
+  const { deps, result, run } = ctx;
+  const pending: Array<{ workerId: string; branch: string }> = [];
+  // listWorkers is newest first; replay the work in the order it was done.
+  for (const worker of [...writers].reverse()) {
+    const branch = worker.branchName;
+    if (worker.status !== 'completed' || !branch) continue;
+    const exists = await run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+    if (exists.exitCode !== 0) continue;
+    const wtPath = worker.worktreePath;
+    if (wtPath && path.resolve(wtPath) !== path.resolve(deps.workspaceRoot) && deps.fileExists(wtPath)) {
+      const status = await run('git', ['-C', wtPath, 'status', '--porcelain']);
+      if (status.exitCode !== 0 || status.stdout.trim()) {
+        return { error: `${worker.workerId} has uncommitted changes in its worktree; resume it to commit them first.` };
+      }
+    }
+    if (worker.baseCommit) {
+      const onBase = await run('git', ['merge-base', '--is-ancestor', worker.baseCommit, base]);
+      if (onBase.exitCode !== 0) {
+        return { error: `${branch} was forked from a commit that is not on ${base}; merging it would bring unrelated work along.` };
+      }
+    }
+    const ahead = await run('git', ['rev-list', '--count', `${base}..${branch}`]);
+    if (ahead.exitCode !== 0) return { error: `Could not compare ${branch} with ${base}: ${summarize(ahead)}` };
+    if (Number(ahead.stdout.trim()) > 0) pending.push({ workerId: worker.workerId, branch });
   }
-  return result;
+  if (pending.length === 0) {
+    return { error: `No committed changes on the worker branches of ${task.id} to merge into ${base}.` };
+  }
+
+  const dirty = await run('git', ['status', '--porcelain', '--untracked-files=no']);
+  if (dirty.exitCode !== 0 || dirty.stdout.trim()) {
+    return { error: 'The workspace has uncommitted changes; commit or stash them before merging.' };
+  }
+  const checkout = await run('git', ['checkout', base]);
+  if (checkout.exitCode !== 0) return { error: `git checkout ${base} failed: ${summarize(checkout)}` };
+  const preHead = await readHead(run);
+
+  for (const { branch } of pending) {
+    // `merge --squash` records no MERGE_HEAD, so `reset --merge` is the way to undo it.
+    const squash = await run('git', ['merge', '--squash', branch]);
+    if (squash.exitCode !== 0) {
+      await run('git', ['reset', '--merge']);
+      return { error: `git merge --squash ${branch} failed: ${summarize(squash)}` };
+    }
+    const staged = await run('git', ['diff', '--cached', '--quiet']);
+    if (staged.exitCode !== 0) {
+      const commit = await run('git', ['commit', '-m', `${task.title} (${task.id})`]);
+      if (commit.exitCode !== 0) {
+        await run('git', ['reset', '--merge']);
+        return { error: `git commit of ${branch} failed: ${summarize(commit)}` };
+      }
+    }
+    result.mergedBranches?.push(branch);
+  }
+  return { mergedWorkerIds: pending.map((p) => p.workerId), preHead };
+}
+
+async function deliverTask(
+  ctx: PipelineContext,
+  taskId: string,
+  input: { action?: TaskDeliveryAction; verify?: boolean }
+): Promise<MergeAndVerifyResult> {
+  const { deps, result, fail, run } = ctx;
+  const task = deps.readTask(taskId);
+  if (!task) return fail(`Task ${taskId} not found.`);
+
+  const capabilities = deps.capabilities();
+  const action: TaskDeliveryAction = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
+  result.mode = action;
+  if (input.action && input.action !== action) {
+    return fail('The Git state of the workspace changed since this decision was shown.');
+  }
+  const writers = deps.listWorkers().filter((w) => w.taskId === taskId && isWritingRole(w.role));
+  const busy = writers.find((w) => w.status === 'running' || w.status === 'pending');
+  if (busy) return fail(`${busy.workerId} is still ${busy.status} on ${taskId}.`);
+
+  if (action === 'local_merge') {
+    if (capabilities.hasGitHubRemote) return fail('This repository has a GitHub remote; merge its pull request instead.');
+    const base = capabilities.defaultBranch;
+    if (!base) return fail('The default branch could not be determined.');
+    result.baseBranch = base;
+    result.mergedBranches = [];
+    const merged = await squashLocalBranches(ctx, task, writers, base);
+    if ('error' in merged) return fail(merged.error);
+    result.headCommit = await readShortHead(run);
+    try {
+      // Before verifying, so test runners do not pick up the copies under .workstream/worktrees.
+      deps.cleanupWorktreesForTask(taskId, { baseBranch: base, mergedWorkerIds: merged.mergedWorkerIds });
+      result.cleanedTaskIds.push(taskId);
+    } catch {
+      // The merge already succeeded; leftover worktrees are harmless.
+    }
+    if (input.verify !== false) {
+      const error = await verifyWorkspace(ctx, merged.preHead);
+      if (error) return fail(`Merged into ${base}, but verification failed: ${error}`);
+    }
+  }
+
+  try {
+    await deps.completeTask(taskId);
+  } catch (err) {
+    return fail(`Could not mark ${taskId} done: ${errorMessage(err)}`);
+  }
+
+  const zh = deps.prefersChinese?.([taskId]) ?? false;
+  const branches = (result.mergedBranches ?? []).join(zh ? '、' : ', ');
+  const commit = result.headCommit ?? 'unknown';
+  const current =
+    action === 'accept'
+      ? zh
+        ? `${taskId} 已验收并标记完成（无 Git，跳过合并）。`
+        : `Accepted ${taskId} and marked it done (no Git worktree, nothing to merge).`
+      : zh
+        ? `已将 ${branches} 本地 squash 合并到 ${result.baseBranch}（${commit}）。`
+        : `Squash-merged ${branches} into ${result.baseBranch}, now at ${commit}.`;
+  return report(ctx, { zh, current, taskIds: [taskId] });
 }
 
 function runCommand(
@@ -282,8 +473,23 @@ export function createDefaultMergePipelineDeps(runtime: {
       store.answerQuestionSet(questionSetId, answers);
     },
     mergePullRequest: (input) => github.mergePullRequest(input),
-    cleanupWorktreesForTask: (taskId) => {
-      runner.cleanupWorktreesForTask(taskId);
+    cleanupWorktreesForTask: (taskId, keepUnmerged) => {
+      runner.cleanupWorktreesForTask(taskId, keepUnmerged);
+    },
+    capabilities: () => detectWorkspaceCapabilities(store.workspaceRoot),
+    readTask: (taskId) => store.readTask(taskId),
+    listWorkers: () => store.listWorkers(),
+    completeTask: async (taskId) => {
+      const task = store.updateTask(taskId, { status: 'done' });
+      store.archiveTerminalWorkersForTask(taskId);
+      const project = store.getState().githubProject;
+      if (project.enabled && project.autoSyncOnTaskUpdate) {
+        try {
+          await github.syncTask(task);
+        } catch {
+          // Non-fatal; recorded in state.githubProject.lastError.
+        }
+      }
     },
     runCommand,
     readFile: (filePath) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null),

@@ -62,6 +62,7 @@ export interface WorkerRunMeta {
   model: string;
   reasoningEffort: ReasoningEffort;
   sessionId?: string | null;
+  branchName?: string | null;
   status: 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted';
   failureReason?: string | null;
   latestActivity?: string | null;
@@ -73,8 +74,18 @@ export interface WorkerRunMeta {
   autoRetryCount?: number;
 }
 
+export interface WorkspaceCapabilities {
+  hasGitRepo: boolean;
+  hasGitWorktree: boolean;
+  defaultBranch: string | null;
+  hasGitHubRemote: boolean;
+}
+
 export interface MergeAndVerifyResult {
   ok: boolean;
+  mode?: 'pr' | 'local_merge' | 'accept';
+  baseBranch?: string | null;
+  mergedBranches?: string[];
   mergedPrs: number[];
   cleanedTaskIds: string[];
   headCommit?: string | null;
@@ -336,4 +347,5 @@ export interface WorkstreamSnapshot {
   };
   detectedClis: DetectedCliInfo[];
   knownProjects?: KnownProjectSummary[];
+  capabilities?: WorkspaceCapabilities;
 }

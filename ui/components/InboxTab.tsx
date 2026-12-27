@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
-import { shouldRunBackendMerge } from '../utils/inbox-actions';
+import { resolveBackendAction } from '../utils/inbox-actions';
 import { AgentBrandIcon } from './Icons';
 
 interface InboxTabProps {
@@ -140,11 +140,12 @@ export function InboxTab({
 
   const mergeState = (set: PendingQuestionSet) => {
     const merging = mergingSetId === set.id;
-    const isMerge =
-      merging || shouldRunBackendMerge(set, buildAnswers(set), snapshot.tasks).length > 0;
+    const action = resolveBackendAction(set, buildAnswers(set), snapshot);
     // Only one merge pipeline may run at a time.
-    const blocked = merging || (isMerge && mergingSetId !== null);
-    return { merging, isMerge, blocked };
+    const blocked = merging || (action !== null && mergingSetId !== null);
+    // A running pipeline may already have changed the snapshot the action was derived from.
+    const accept = action ? action.kind === 'accept' : snapshot.capabilities?.hasGitWorktree === false;
+    return { merging, action, accept, blocked };
   };
 
   const submitSet = (set: PendingQuestionSet) => {
@@ -387,9 +388,9 @@ export function InboxTab({
             onClick={() => submitSet(set)}
           >
             {merge.merging
-              ? t('inbox.mergingAndVerifying')
-              : merge.isMerge
-                ? t('inbox.mergeAndVerify')
+              ? t(merge.accept ? 'inbox.accepting' : 'inbox.mergingAndVerifying')
+              : merge.action
+                ? t(merge.accept ? 'inbox.acceptAndDone' : 'inbox.mergeAndVerify')
                 : pending.length > 1
                   ? t('inbox.next')
                   : t('inbox.confirm')}{' '}

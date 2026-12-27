@@ -54,7 +54,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
    - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
    - In `balanced` / `extreme` mode the backend first retries mechanical failures itself (see "Automatic retry" below); step in only once the worker is `failed`.
-   - Move task status to `in_review` whenever the ball is in the user's court (decision pending, plan approval, PR review/merge). Only mark `done` after acceptance or merge.
+   - Move task status to `in_review` whenever the ball is in the user's court (decision pending, plan approval, delivery review/merge/acceptance). Only mark `done` after acceptance or merge.
 6. **Non-blocking human interaction:**
    - Use `queue_ask_user` for decisions you genuinely cannot make yourself (1–4 questions per card, every question MUST include `context`, put the `(Recommended)` option first, never include an `Other` option).
    - Continue unrelated work while questions remain queued. Answers arrive via a message from the sidebar Inbox tab.
@@ -68,8 +68,21 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
 ## Automatic retry, independent review, merge and verify
 
 - **Automatic retry:** when a worker exits without a valid handoff, its process fails, or it reports `successState: failure`, the backend resumes the same session up to 0 (`default`), 1 (`balanced`), or 2 (`extreme`) times. The worker stays `running` meanwhile, so watchers do not wake you. `review` workers, `antigravity` subagents, user-initiated turns, `cli_not_found`, and interrupted workers are never retried.
-- **`spawn_validator`:** pass `taskId` (optionally `workerId`, `prUrl`, `branchName`) to dispatch a read-only `review` worker with `plan.md`, the implementer's summary, and the diff target. Watch it like any worker. Its `salientSummary` starts with `VERDICT: PASS` or `VERDICT: REJECT`; on REJECT, send the findings back to the implementer with `send_worker_message`.
-- **`app_merge_and_verify`:** sidebar-only (you cannot call it). The user's approval merges the PRs in order, cleans worktrees, fast-forwards `main`, runs `typecheck` / `build` / `test`, and records the thread and ledger update. Do not repeat those steps after it reports success.
+- **`spawn_validator`:** pass `taskId` (optionally `workerId`, `prUrl`, `branchName`) to dispatch a read-only `review` worker with `plan.md`, the implementer's summary, and the review target (a diff, or without a Git worktree the files listed in the Handoff). Watch it like any worker. Its `salientSummary` starts with `VERDICT: PASS` or `VERDICT: REJECT`; on REJECT, send the findings back to the implementer with `send_worker_message`.
+- **`app_merge_and_verify`:** sidebar-only (you cannot call it). The user's approval delivers the result, runs `typecheck` / `build` / `test` where Git is available, and records the thread and ledger update. What it does depends on the workspace (see "Adaptive delivery"). Do not repeat those steps after it reports success.
+
+## Adaptive delivery
+
+Git capabilities are probed live and apply in every orchestration mode. The backend adds the matching delivery instruction to each writing worker's brief, so do not repeat or contradict it in `prompt`.
+
+| Workspace | Worker delivers | Inbox approval the sidebar can execute |
+| --- | --- | --- |
+| GitHub remote | Pushed `ws/<workerId>` branch and a PR | Name the PR, e.g. "Merge PR #12" |
+| Git, no GitHub remote | Commits on local `ws/<workerId>` | "Merge" / "合并": local squash merge into the default branch |
+| No Git, or no commit yet | Direct edits, listed in the Handoff | "Accept and mark done" / "验收通过": marks the task done |
+
+- For the last two rows, queue the card with the task's `taskId` while the task is `in_review`. The sidebar leaves anything conditional, partial, or unclear to you.
+- Without a Git worktree only one writing worker may run at a time; `spawn_worker` and resumes are refused while another is running. Give read-only work `role: "research"` or `"review"`, which stay parallel.
 
 ## Orchestration Modes (`delegationMode`)
 
@@ -77,9 +90,9 @@ The user picks a mode in sidebar Settings. For `balanced` and `extreme`, the `Pr
 
 | Mode | Research | Plan | Review |
 | --- | --- | --- | --- |
-| `default` | Orchestrator reads code directly | Detailed `plan.md` | Orchestrator checks the handoff |
-| `balanced` | Cross-module research and root-cause work goes to a `research` worker | Goals, constraints, acceptance criteria | Large or multi-file PRs go to an independent `review` worker |
-| `extreme` | All source reading goes to a `research` worker | 5–8 line validation contract | Every PR goes to a `review` worker; read only its PASS/REJECT summary |
+| `default` | Orchestrator reads project files directly | Detailed `plan.md` | Orchestrator checks the handoff |
+| `balanced` | Cross-module research and root-cause work goes to a `research` worker | Goals, constraints, acceptance criteria | Large or multi-file deliverables go to an independent `review` worker |
+| `extreme` | All reading of project files goes to a `research` worker | 5–8 line validation contract | Every deliverable goes to a `review` worker; read only its PASS/REJECT summary |
 
 In every mode:
 - `spawn_worker` inlines the task's `plan.md` into the worker brief, so do not repeat the spec in `prompt`.

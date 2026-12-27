@@ -846,7 +846,7 @@ export function AgentSessionTab({
       const friendly = /cli_not_found|not available|ENOENT|not installed/i.test(raw)
         ? t('session.sendError.cli', { cli: cliInfo?.label || worker.provider })
         : t('session.sendError.generic');
-      setSendError(friendly);
+      setSendError(/writing workers run one at a time/i.test(raw) ? t('session.sendError.busy') : friendly);
       setDraft(text);
     } finally {
       setSending(false);

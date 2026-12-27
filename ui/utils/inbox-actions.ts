@@ -1,4 +1,4 @@
-import type { PendingQuestionSet, TaskRecord } from '../types';
+import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
 
 type Question = PendingQuestionSet['questions'][number];
 type Answer = { header: string; question: string; answer: string | string[] };
@@ -74,12 +74,68 @@ export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRe
   );
 }
 
+function isHoldAnswer(text: string): boolean {
+  return DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text);
+}
+
 export function isMergeApprovalAnswer(answer: string | string[]): boolean {
   const text = answerText(answer);
-  if (DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text)) {
-    return false;
-  }
-  return APPROVE_RE.test(text);
+  return !isHoldAnswer(text) && APPROVE_RE.test(text);
+}
+
+// Acceptance needs explicit wording: a bare "approve" also answers plan approval cards.
+const ACCEPT_RE =
+  /验收通过|通过验收|确认验收|同意验收|确认完成|标记?为?(?:已?完成|\s*done)|驗收通過|通過驗收|確認驗收|同意驗收|確認完成|標記?為?(?:已?完成|\s*done)|\bmark(?:ed)?\b[^.;,]{0,30}\bdone\b|\baccept(?:ed)?\b(?:\s+(?:the\s+)?(?:deliverables?|delivery|work|results?)\b|\s*(?:&|and)\s*(?:mark|close)\b|\s*(?:\(recommended\))?\s*$)|\bsign[- ]?off\b/i;
+const NOT_ACCEPT_RE =
+  /[不未别別勿]|[没沒]有?(?:通过|通過|完成)|无需|無需|禁止|修改|返工|[后後再才](?:验收|驗收|完成|标|標)|\b(?:not|never|without|no)\b|n['’]t\b/i;
+
+export function isAcceptanceAnswer(answer: string | string[]): boolean {
+  const text = answerText(answer);
+  return !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
+}
+
+export type BackendAction =
+  | { kind: 'pr'; prNumbers: number[] }
+  | { kind: 'local_merge' | 'accept'; taskId: string };
+
+export interface BackendActionContext {
+  tasks: TaskRecord[];
+  workers: WorkerRunMeta[];
+  capabilities?: WorkspaceCapabilities;
+}
+
+/**
+ * What the sidebar may do itself for these answers, or null to leave it to the Orchestrator.
+ * Without a pull request, a task awaiting review is squash-merged locally (Git, no GitHub
+ * remote) or accepted directly (no Git worktree).
+ */
+export function resolveBackendAction(
+  set: PendingQuestionSet,
+  answers: Answer[],
+  { tasks, workers, capabilities }: BackendActionContext
+): BackendAction | null {
+  const prNumbers = shouldRunBackendMerge(set, answers, tasks);
+  if (prNumbers.length > 0) return { kind: 'pr', prNumbers };
+  if (!capabilities) return null;
+  if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
+  const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
+
+  const task = tasks.find((t) => t.id === set.taskId);
+  if (!task || task.status !== 'in_review' || task.links.some((link) => 'pr_url' in link)) return null;
+  const writers = workers.filter(
+    (w) => w.taskId === task.id && w.role !== 'research' && w.role !== 'review'
+  );
+  if (writers.some((w) => w.status === 'running' || w.status === 'pending')) return null;
+  if (!writers.some((w) => w.status === 'completed' && (kind === 'accept' || w.branchName))) return null;
+
+  const texts = answers.map((a) => answerText(a.answer));
+  const unclear = (text: string) =>
+    isHoldAnswer(text) ||
+    /只|仅|僅|\bonly\b/i.test(text) ||
+    (text.match(/TASK-\d+/gi) ?? []).some((id) => id.toUpperCase() !== task.id);
+  if (texts.some(unclear)) return null;
+  const approves = kind === 'accept' ? isAcceptanceAnswer : isMergeApprovalAnswer;
+  return texts.some(approves) ? { kind, taskId: task.id } : null;
 }
 
 /**

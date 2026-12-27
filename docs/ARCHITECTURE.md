@@ -133,7 +133,7 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 ### Closed-Loop Handoff & Wake-Up
 
 1. Orchestrator calls `create_task` → writes `plan.md` → calls `spawn_worker(taskId, prompt, role?)`.
-2. Backend creates an isolated git worktree under `.workstream/worktrees/<workerId>` (or falls back to workspace root if not a git repo), writes `handoff-schema.json`, injects shared-folder & handoff instructions into the brief, spawns the CLI detached in the background, and updates the task status to `in_progress`.
+2. Backend creates an isolated git worktree under `.workstream/worktrees/<workerId>` (or falls back to the workspace root without a git repo or first commit, where writing workers run one at a time), writes `handoff-schema.json`, injects shared-folder & handoff instructions into the brief, spawns the CLI detached in the background, and updates the task status to `in_progress`.
 3. Worker runs and exits; runner parses `last-message.txt` / JSONL output / `handoffs/<workerId>.json` and validates strictly against `HandoffSchema`.
    - Valid handoff → `state = "completed"`, task moves to `in_review` (if `returnToOrchestrator` or `partial`) or keeps ready for orchestrator acceptance.
    - Missing or invalid handoff → `state = "failed"`, `failureReason = "worker_exited_without_handoff"` (Orchestrator should prefer `send_worker_message` / resume over spawning a brand-new worker).

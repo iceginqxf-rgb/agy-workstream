@@ -42,6 +42,7 @@ import {
   pickBestAvailableProfile,
   startCliInstall,
 } from './workers/adapters.js';
+import { detectWorkspaceCapabilities, resolveBaseRef } from './workers/capabilities.js';
 import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './workers/merge-pipeline.js';
 import {
   buildValidatorPrompt,
@@ -348,6 +349,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     },
     detectedClis,
     knownProjects: listKnownProjects(pluginDataDir()),
+    capabilities: detectWorkspaceCapabilities(store.workspaceRoot),
   };
 }
 
@@ -659,7 +661,7 @@ server.registerTool(
   {
     title: 'Spawn Workstream Worker',
     description:
-      'Dispatch a non-blocking worker for an existing taskId using the configured CLI (codex, droid, pi, claude) or native antigravity fallback.',
+      'Dispatch a non-blocking worker for an existing taskId using the configured CLI (codex, droid, pi, claude) or native antigravity fallback. Delivery instructions (PR, local branch, or direct edits) are added to the brief from the live Git capabilities. Without a Git worktree only one writing worker may run at a time; use role research or review for read-only work.',
     inputSchema: {
       taskId: TaskIdSchema,
       title: z.string().min(1),
@@ -698,7 +700,7 @@ server.registerTool(
   {
     title: 'Spawn Independent Validator',
     description:
-      'Dispatch a read-only review worker (role "review", using the review role profile) for a task. It receives plan.md, the implementation worker handoff summary, and the branch/PR, and reports VERDICT: PASS or REJECT.',
+      'Dispatch a read-only review worker (role "review", using the review role profile) for a task. It receives plan.md, the implementation worker handoff summary, and the branch/PR (or, without a Git worktree, the files listed in the Handoff), and reports VERDICT: PASS or REJECT.',
     inputSchema: {
       taskId: TaskIdSchema,
       workerId: z.string().optional(),
@@ -727,6 +729,7 @@ server.registerTool(
     const handoff = implementer ? store.readHandoff(implementer.workerId) : null;
     const linkedPr = task.links.flatMap((link) => ('pr_url' in link ? [link.pr_url] : [])).at(-1);
     const planPath = store.taskPlanPath(taskId);
+    const { hasGitWorktree, defaultBranch } = detectWorkspaceCapabilities(store.workspaceRoot);
 
     const meta = await runtime.runner.spawnWorker({
       taskId,
@@ -737,6 +740,9 @@ server.registerTool(
         branchName: branchName ?? implementer?.branchName,
         prUrl: prUrl ?? linkedPr,
         planContent: fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : null,
+        hasGitWorktree,
+        baseRef: defaultBranch ? resolveBaseRef(store.workspaceRoot, defaultBranch) : null,
+        handoffPath: handoff && implementer ? path.join(store.handoffsDir, `${implementer.workerId}.json`) : null,
         workerSummary: handoff
           ? [
               handoff.handoff.salientSummary,
@@ -1476,9 +1482,11 @@ server.registerTool(
   {
     title: 'Merge and Verify (UI)',
     description:
-      'Merge one or more pull requests in order, clean up worker worktrees, fast-forward main, run the typecheck/build/test scripts, and record the result, without spending Orchestrator tokens.',
+      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: merge them in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge the task worker branches into the local default branch (no GitHub remote) or, without a Git worktree, accept the result and mark the task done.',
     inputSchema: {
-      prNumbers: z.array(z.number().int().positive()).min(1),
+      prNumbers: z.array(z.number().int().positive()).optional(),
+      taskId: TaskIdSchema.optional(),
+      action: z.enum(['local_merge', 'accept']).optional(),
       method: z.enum(['squash', 'merge', 'rebase']).optional(),
       deleteBranch: z.boolean().optional(),
       verify: z.boolean().optional(),
@@ -1499,11 +1507,14 @@ server.registerTool(
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
-    const merged = result.mergedPrs.map((n) => `#${n}`).join(', ') || 'none';
+    const merged =
+      [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';
+    const done =
+      result.mode === 'accept'
+        ? `Accepted ${input.taskId} and marked it done.`
+        : `Merged ${merged}; ${result.baseBranch ?? 'default branch'} at ${result.headCommit ?? 'unknown'}.`;
     return jsonResult(
-      result.ok
-        ? `Merged ${merged}; main at ${result.headCommit ?? 'unknown'}.`
-        : `Merge and verify failed (merged: ${merged}): ${result.error}`,
+      result.ok ? done : `Merge and verify failed (merged: ${merged}): ${result.error}`,
       result
     );
   }
