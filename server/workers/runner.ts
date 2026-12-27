@@ -515,6 +515,7 @@ export class WorkerRunner {
         handoffOutputPath: paths.handoffOutputPath,
       });
       this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: prompt });
       this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
       await opts.onStatusChange?.(meta);
       return meta;
@@ -983,6 +984,7 @@ export class WorkerRunner {
       meta.latestActivity = 'Interrupted by orchestrator/user.';
       meta.finishedAt = nowIso();
       this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
       child.kill('SIGTERM');
       this.processes.delete(workerId);
     } else if (meta.status === 'running' || meta.status === 'pending') {
@@ -990,6 +992,7 @@ export class WorkerRunner {
       meta.failureReason = 'interrupted';
       meta.finishedAt = nowIso();
       this.store.saveWorkerMeta(meta);
+      this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
     }
     return meta;
   }
