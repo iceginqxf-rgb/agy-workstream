@@ -221,6 +221,8 @@ export const en = {
 
   // SettingsTab
   'settings.project': 'Project',
+  'settings.disconnect': 'Disconnect',
+  'settings.disconnectHint': 'Disconnect this panel from the project and pick another one. Nothing on the server or in the project changes.',
   'settings.appearance': 'Appearance',
   'settings.language': 'Language',
   'settings.languageAuto': 'Auto ({{locale}})',

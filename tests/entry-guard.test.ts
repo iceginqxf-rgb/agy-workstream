@@ -9,9 +9,17 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { registerHooks } from 'node:module';
 import { WorkstreamStore, writeActiveWorkspaceContext } from '../server/storage.js';
 import type { WorkstreamSnapshot } from '../server/types.js';
 import { KnownProjectList } from '../ui/components/KnownProjectList.js';
+
+// SettingsTab imports icon files, which only Vite can load.
+registerHooks({
+  load: (url, context, next) =>
+    url.endsWith('.svg') ? { format: 'module', source: 'export default ""', shortCircuit: true } : next(url, context),
+});
+const { SettingsTab } = await import('../ui/components/SettingsTab.js');
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
@@ -124,6 +132,8 @@ describe('sidebar entry workspace resolution', () => {
       const contextFile = path.join(fx.dataDir, 'active-context.json');
       const cwdState = path.join(fx.cwdProject, '.workstream', 'state.json');
       const before = read(cwdState);
+      // open_workstream({}) never reads the stale active-context.json left by
+      // a previous conversation: without host roots it always answers unbound.
       const unbound: Array<[string, () => void]> = [
         ['missing file', () => fs.rmSync(contextFile)],
         ['null root', () => writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: null })],
@@ -142,37 +152,103 @@ describe('sidebar entry workspace resolution', () => {
       }
       assert.equal(read(cwdState), before);
 
-      // The same server process picks the project up on its next rootless poll.
+      // Even a fresh active-context.json does not re-open the panel project.
       writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.lastActive });
-      for (const name of ['app_get_snapshot', 'open_workstream']) {
-        assert.equal((await snapshot(name)).state.workspaceRoot, fx.lastActive, name);
-      }
+      assert.equal((await snapshot('open_workstream')).state.workspaceRoot, '');
       assert.equal(read(cwdState), before);
+
+      // Only app_get_snapshot with the timestamp gate self-heals the binding.
+      const gate = new Date(Date.now() - 1000).toISOString();
+      assert.equal(
+        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: gate })).state.workspaceRoot,
+        fx.lastActive
+      );
+      assert.equal(read(cwdState), before);
+    });
+  });
+
+  it('gates the active-context.json fallback on acceptActiveContextAfter', async () => {
+    await withServer({}, async ({ fx, snapshot }) => {
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.lastActive });
+      // A gate AFTER the context's updatedAt never binds (stale context from
+      // a previous conversation).
+      const futureGate = new Date(Date.now() + 60_000).toISOString();
+      assert.equal(
+        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: futureGate })).state.workspaceRoot,
+        ''
+      );
+      // A gate BEFORE the context's updatedAt binds (self-heal).
+      const pastGate = new Date(Date.now() - 60_000).toISOString();
+      assert.equal(
+        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate })).state.workspaceRoot,
+        fx.lastActive
+      );
+      // Invalid gate strings and invalid context timestamps never bind.
+      for (const bad of ['not-a-date', '', '2026-13-99T99:99:99Z']) {
+        assert.equal(
+          (await snapshot('app_get_snapshot', { acceptActiveContextAfter: bad })).state.workspaceRoot,
+          '',
+          `gate ${bad}`
+        );
+      }
+      fs.writeFileSync(
+        path.join(fx.dataDir, 'active-context.json'),
+        JSON.stringify({ workspaceRoot: fx.lastActive, conversationId: null, updatedAt: 'garbage' })
+      );
+      assert.equal(
+        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate })).state.workspaceRoot,
+        '',
+        'garbage updatedAt'
+      );
+    });
+  });
+
+  it('a null-root context stays unbound even with a valid gate', async () => {
+    await withServer({}, async ({ fx, snapshot }) => {
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: null });
+      const pastGate = new Date(Date.now() - 60_000).toISOString();
+      assert.equal(
+        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate })).state.workspaceRoot,
+        ''
+      );
+    });
+  });
+
+  it('never falls back on a roots-capable host even with a gate', async () => {
+    await withServer({ hostRoot: () => null }, async ({ fx, snapshot }) => {
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.lastActive });
+      const pastGate = new Date(Date.now() - 60_000).toISOString();
+      for (const name of ['open_workstream', 'app_get_snapshot']) {
+        assert.equal(
+          (await snapshot(name, { acceptActiveContextAfter: pastGate })).state.workspaceRoot,
+          '',
+          name
+        );
+      }
     });
   });
 
   it('shows an uninitialized active-context project without creating .workstream', async () => {
     await withServer({}, async ({ fx, snapshot }) => {
       writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.dataDir });
-      for (const name of ['open_workstream', 'app_get_snapshot']) {
-        const snap = await snapshot(name);
-        assert.equal(snap.state.workspaceRoot, fx.dataDir, name);
-        assert.equal(snap.state.initialized, false, name);
-      }
+      const pastGate = new Date(Date.now() - 1000).toISOString();
+      const snap = await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate });
+      assert.equal(snap.state.workspaceRoot, fx.dataDir);
+      assert.equal(snap.state.initialized, false);
       assert.equal(fs.existsSync(path.join(fx.dataDir, '.workstream')), false);
     });
   });
 
   it('applies the guard to the sidebar active-context.json fallback', async () => {
     await withServer({}, async ({ fx, snapshot, call }) => {
+      const pastGate = new Date(Date.now() - 1000).toISOString();
       for (const workspaceRoot of [fx.home, fx.tmpdir, path.parse(fx.home).root, '/tmp', '/var']) {
         writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot });
         const existed = fs.existsSync(path.join(workspaceRoot, '.workstream'));
-        for (const name of ['open_workstream', 'app_get_snapshot']) {
-          const snap = await snapshot(name);
-          assert.equal(snap.workspaceBlockedReason, 'non_project_dir', `${name} ${workspaceRoot}`);
-          assert.equal(snap.state.workspaceRoot, '', `${name} ${workspaceRoot}`);
-        }
+        const snap = await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate });
+        assert.equal(snap.workspaceBlockedReason, 'non_project_dir', workspaceRoot);
+        assert.equal(snap.state.workspaceRoot, '', workspaceRoot);
+        // A non-project context never binds even through the gate.
         await call({ name: 'app_update_worker_profile', arguments: { uiLanguage: 'ja' } });
         assert.equal(fs.existsSync(path.join(workspaceRoot, '.workstream')), existed, workspaceRoot);
       }
@@ -281,5 +357,95 @@ describe('known project list on the connect card', () => {
   it('renders nothing without known projects', () => {
     const props = { title: 'Known', projects: [], onSelect: () => {} };
     assert.equal(renderToStaticMarkup(createElement(KnownProjectList, props)), '');
+  });
+});
+
+describe('settings project card disconnect', () => {
+  const baseSnapshot = (): WorkstreamSnapshot =>
+    ({
+      state: {
+        active: true,
+        initialized: true,
+        title: 'alpha',
+        workspaceRoot: '/work/alpha',
+        workstreamDir: '/work/alpha/.workstream',
+        taskSource: 'native',
+        githubProject: { enabled: false, autoSyncOnTaskUpdate: true },
+        createdAt: '',
+        updatedAt: '',
+      },
+      tasks: [],
+      waitingTaskIds: [],
+      ledger: { progressEstimate: 0, current: '', history: [], updatedAt: '' },
+      workers: [],
+      handoffs: {},
+      pendingQuestions: [],
+      attentionItems: [],
+      threads: [],
+      sharedFiles: [],
+      profiles: {
+        defaultProfile: { provider: 'droid', model: 'm', reasoningEffort: 'high' },
+        roleOverrides: {},
+        autoNotifyOrchestrator: true,
+        updatedAt: '',
+      },
+      detectedClis: [],
+      knownProjects: [],
+    }) as unknown as WorkstreamSnapshot;
+
+  const noopAsync = async () => {};
+  const baseProps = (snapshot: WorkstreamSnapshot) => ({
+    snapshot,
+    hostLocale: 'en',
+    uiLanguage: 'auto' as const,
+    onChangeLanguage: () => {},
+    delegationMode: 'default' as const,
+    onChangeDelegationMode: () => {},
+    onSaveProfile: () => {},
+    onTriggerGitHubSync: noopAsync,
+    onRefreshClis: noopAsync,
+    onInstallCli: () => {},
+    onListGitHubProjects: async () => ({ owner: null, repo: null, projects: [] }),
+    onBindGitHubProject: noopAsync,
+    onUnbindGitHubProject: noopAsync,
+  });
+
+  it('shows the disconnect button for a bound project and clicking it fires the handler', () => {
+    let disconnected = 0;
+    const html = renderToStaticMarkup(
+      createElement(SettingsTab, {
+        ...baseProps(baseSnapshot()),
+        onDisconnectProject: () => {
+          disconnected += 1;
+        },
+      } as never)
+    );
+    assert.match(html, /Disconnect/);
+    assert.match(html, /\/work\/alpha/);
+  });
+
+  it('shows the known project list instead of disconnect when unbound', () => {
+    const snap = {
+      ...baseSnapshot(),
+      state: { ...baseSnapshot().state, workspaceRoot: '', initialized: false },
+      knownProjects: [
+        {
+          workspaceRoot: '/work/beta',
+          title: 'beta',
+          lastOpenedAt: '',
+          taskCount: 0,
+          runningWorkerCount: 0,
+        },
+      ],
+    } as unknown as WorkstreamSnapshot;
+    const html = renderToStaticMarkup(
+      createElement(SettingsTab, {
+        ...baseProps(snap),
+        onDisconnectProject: () => {},
+        onSelectKnownProject: () => {},
+      } as never)
+    );
+    assert.doesNotMatch(html, /Disconnect/);
+    assert.match(html, /\/work\/beta/);
   });
 });

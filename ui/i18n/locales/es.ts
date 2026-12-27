@@ -223,6 +223,8 @@ export const es: Messages = {
 
   // SettingsTab
   'settings.project': 'Proyecto',
+  'settings.disconnect': 'Desconectar',
+  'settings.disconnectHint': 'Desconecta este panel del proyecto para elegir otro. Nada cambia en el servidor ni en el proyecto.',
   'settings.appearance': 'Apariencia',
   'settings.language': 'Idioma',
   'settings.languageAuto': 'Automático ({{locale}})',

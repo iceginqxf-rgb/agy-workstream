@@ -104,6 +104,11 @@ const DEFAULT_TABS: DynamicTab[] = [
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  // Timestamp gate for the server-side active-context.json fallback: only a
+  // context written after this panel mounted (or the user clicked connect /
+  // disconnect) may self-heal the binding, so a stale context left by a
+  // previous conversation never hijacks this panel.
+  const acceptAfterRef = useRef<string>(new Date().toISOString());
   const taskSourceRef = useRef<WorkstreamSnapshot['state']['taskSource'] | null>(null);
   const blockedReasonRef = useRef<WorkstreamSnapshot['workspaceBlockedReason']>(undefined);
   const hydratedRef = useRef(false);
@@ -244,7 +249,10 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     try {
-      const args = wsArg();
+      const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
+      if (!args.workspaceRoot) {
+        args.acceptActiveContextAfter = acceptAfterRef.current;
+      }
       const res = await app.callServerTool({
         name: 'app_get_snapshot',
         arguments: args,
@@ -817,6 +825,9 @@ export function App() {
       flashNotice(t('app.connectHint'));
       return;
     }
+    // The gate moves to now so only an active-context.json written by the
+    // /workstream turn (or a later message) can bind this panel.
+    acceptAfterRef.current = new Date().toISOString();
     setConnecting(true);
     try {
       await app.sendMessage({
@@ -851,6 +862,19 @@ export function App() {
     },
     [applySnapshot, flashNotice, t]
   );
+
+  const handleDisconnectProject = useCallback(() => {
+    // Panel-side only: clear the lock so the connect card returns, and move
+    // the acceptance gate to now so neither the previous project's snapshots
+    // nor its pre-existing active-context.json can rebind the panel.
+    boundWorkspaceRef.current = null;
+    taskSourceRef.current = null;
+    blockedReasonRef.current = undefined;
+    acceptAfterRef.current = new Date().toISOString();
+    resetProjectScopedUi();
+    setSnapshot(createFallbackSnapshot());
+    void refreshSnapshot();
+  }, [resetProjectScopedUi, refreshSnapshot]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
@@ -1071,6 +1095,8 @@ export function App() {
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
               onUnbindGitHubProject={handleUnbindGitHubProject}
+              onDisconnectProject={handleDisconnectProject}
+              onSelectKnownProject={(root) => void handleBindKnownProject(root)}
               saving={saving}
             />
           </div>

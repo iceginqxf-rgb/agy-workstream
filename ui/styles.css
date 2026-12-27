@@ -1871,6 +1871,9 @@ html, body, #root {
   cursor: pointer;
 }
 .ws-known-project:hover { background: var(--bg-hover); border-color: var(--border-secondary); }
+/* Nested inside a card (e.g. the Settings project card when unbound), the
+   list needs no extra top margin of its own beyond what the parent provides. */
+.ws-card .ws-known-projects { margin-top: 0; }
 .ws-known-project-name,
 .ws-known-project-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-known-project-name { font-size: 12px; font-weight: 500; }

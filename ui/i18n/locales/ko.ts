@@ -223,6 +223,8 @@ export const ko: Messages = {
 
   // SettingsTab
   'settings.project': '프로젝트',
+  'settings.disconnect': '연결 해제',
+  'settings.disconnectHint': '이 패널을 프로젝트에서 연결 해제하고 다른 프로젝트를 선택합니다. 서버나 프로젝트의 상태는 변경되지 않습니다.',
   'settings.appearance': '모양',
   'settings.language': '언어',
   'settings.languageAuto': '자동（{{locale}}）',
