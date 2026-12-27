@@ -74,7 +74,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 The MCP server process outlives conversations, so the two kinds of caller resolve a missing `workspaceRoot` differently:
 
-- **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`, `app_update_worker_profile`) use only the host's MCP `listRoots()`. Without a root they return an unbound snapshot; they never guess from `active-context.json` or `cwd`.
+- **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`, `app_update_worker_profile`) use the host's MCP `listRoots()`. A host that declares the `roots` capability but reports no root gets an unbound snapshot. A host that does not declare it falls back to `active-context.json` (missing or `workspaceRoot: null` stays unbound), so an open panel binds on its next poll once a hook or `/workstream` writes that file. Entry points never use `cwd`. An unbound panel also lists the known projects, and picking one binds that panel.
 - **Model-side tools** go through `resolveRuntime`, which still falls back to `active-context.json`, then `cwd`.
 
 Both paths reject the home, filesystem root, temp and system directories themselves (`isDisallowedWorkspaceRoot`; projects underneath them stay valid). Entry points answer with `workspaceBlockedReason: 'non_project_dir'`, other tools fail with a readable message, and nothing is written there.

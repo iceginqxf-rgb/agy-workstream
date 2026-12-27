@@ -271,6 +271,7 @@ export function listKnownProjects(pluginDataDir: string): KnownProjectSummary[] 
     const workspaceRoot = path.resolve(rec.workspaceRoot);
     const stateFile = path.join(workspaceRoot, '.workstream', 'state.json');
     if (!fs.existsSync(workspaceRoot) || !fs.existsSync(stateFile)) continue;
+    if (isDisallowedWorkspaceRoot(workspaceRoot)) continue;
     out.push({
       workspaceRoot,
       title: rec.title || projectTitleFor(workspaceRoot),

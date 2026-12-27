@@ -8,6 +8,8 @@ export const zhCN: Messages = {
   'app.connect': '连接当前项目',
   'app.connecting': '正在连接...',
   'app.connectHint': '在聊天中发送 /workstream 以连接此项目。',
+  'app.knownProjects': '或直接选择已有项目',
+  'app.bindProjectFailed': '无法连接到该项目。',
   'app.nonProjectTitle': '当前不是项目目录',
   'app.nonProjectDesc': 'Workstream 不会在主目录、根目录、临时目录或系统目录中运行。请在具体的项目文件夹中打开。',
   'app.initTitle': '初始化 Workstream',

@@ -7,8 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { createElement, type ReactElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkstreamStore, writeActiveWorkspaceContext } from '../server/storage.js';
 import type { WorkstreamSnapshot } from '../server/types.js';
+import { KnownProjectList } from '../ui/components/KnownProjectList.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
@@ -23,7 +26,8 @@ interface Fixture {
 }
 
 async function withServer(
-  opts: { hostRoot?: (fx: Fixture) => string },
+  /** `hostRoot` declares the roots capability; returning null reports no roots. */
+  opts: { hostRoot?: (fx: Fixture) => string | null },
   run: (ctx: {
     fx: Fixture;
     snapshot: (name: string, args?: Record<string, unknown>) => Promise<WorkstreamSnapshot>;
@@ -45,14 +49,14 @@ async function withServer(
   }
   writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.lastActive });
 
-  const hostRoot = opts.hostRoot?.(fx);
   const client = new Client(
     { name: 'entry-guard-test', version: '0.0.0' },
-    { capabilities: hostRoot ? { roots: {} } : {} }
+    { capabilities: opts.hostRoot ? { roots: {} } : {} }
   );
-  if (hostRoot) {
+  if (opts.hostRoot) {
+    const hostRoot = opts.hostRoot(fx);
     client.setRequestHandler(ListRootsRequestSchema, () => ({
-      roots: [{ uri: pathToFileURL(hostRoot).href }],
+      roots: hostRoot ? [{ uri: pathToFileURL(hostRoot).href }] : [],
     }));
   }
   const transport = new StdioClientTransport({
@@ -93,8 +97,8 @@ async function withServer(
 const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null);
 
 describe('sidebar entry workspace resolution', () => {
-  it('stays unbound without host roots instead of guessing from active-context.json or cwd', async () => {
-    await withServer({}, async ({ fx, snapshot, call }) => {
+  it('stays unbound when a roots-capable host reports no roots', async () => {
+    await withServer({ hostRoot: () => null }, async ({ fx, snapshot, call }) => {
       const states = [fx.lastActive, fx.cwdProject].map((p) =>
         path.join(p, '.workstream', 'state.json')
       );
@@ -112,6 +116,77 @@ describe('sidebar entry workspace resolution', () => {
       const res = await call({ name: 'create_task', arguments: { title: 'fallback' } });
       assert.notEqual(res.isError, true);
       assert.equal(fs.existsSync(path.join(fx.lastActive, '.workstream', 'tasks', 'TASK-1')), true);
+    });
+  });
+
+  it('stays unbound without the roots capability until active-context.json names a project', async () => {
+    await withServer({}, async ({ fx, snapshot }) => {
+      const contextFile = path.join(fx.dataDir, 'active-context.json');
+      const cwdState = path.join(fx.cwdProject, '.workstream', 'state.json');
+      const before = read(cwdState);
+      const unbound: Array<[string, () => void]> = [
+        ['missing file', () => fs.rmSync(contextFile)],
+        ['null root', () => writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: null })],
+        [
+          'deleted directory',
+          () => writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: path.join(fx.dataDir, 'gone') }),
+        ],
+      ];
+      for (const [label, arrange] of unbound) {
+        arrange();
+        for (const name of ['open_workstream', 'app_get_snapshot']) {
+          const snap = await snapshot(name);
+          assert.equal(snap.state.workspaceRoot, '', `${name} ${label}`);
+          assert.equal(snap.workspaceBlockedReason, undefined, `${name} ${label}`);
+        }
+      }
+      assert.equal(read(cwdState), before);
+
+      // The same server process picks the project up on its next rootless poll.
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.lastActive });
+      for (const name of ['app_get_snapshot', 'open_workstream']) {
+        assert.equal((await snapshot(name)).state.workspaceRoot, fx.lastActive, name);
+      }
+      assert.equal(read(cwdState), before);
+    });
+  });
+
+  it('shows an uninitialized active-context project without creating .workstream', async () => {
+    await withServer({}, async ({ fx, snapshot }) => {
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fx.dataDir });
+      for (const name of ['open_workstream', 'app_get_snapshot']) {
+        const snap = await snapshot(name);
+        assert.equal(snap.state.workspaceRoot, fx.dataDir, name);
+        assert.equal(snap.state.initialized, false, name);
+      }
+      assert.equal(fs.existsSync(path.join(fx.dataDir, '.workstream')), false);
+    });
+  });
+
+  it('applies the guard to the sidebar active-context.json fallback', async () => {
+    await withServer({}, async ({ fx, snapshot, call }) => {
+      for (const workspaceRoot of [fx.home, fx.tmpdir, path.parse(fx.home).root, '/tmp', '/var']) {
+        writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot });
+        const existed = fs.existsSync(path.join(workspaceRoot, '.workstream'));
+        for (const name of ['open_workstream', 'app_get_snapshot']) {
+          const snap = await snapshot(name);
+          assert.equal(snap.workspaceBlockedReason, 'non_project_dir', `${name} ${workspaceRoot}`);
+          assert.equal(snap.state.workspaceRoot, '', `${name} ${workspaceRoot}`);
+        }
+        await call({ name: 'app_update_worker_profile', arguments: { uiLanguage: 'ja' } });
+        assert.equal(fs.existsSync(path.join(workspaceRoot, '.workstream')), existed, workspaceRoot);
+      }
+    });
+  });
+
+  it('offers known projects to an unbound panel, without non-project directories', async () => {
+    await withServer({ hostRoot: () => null }, async ({ fx, snapshot }) => {
+      new WorkstreamStore({ workspaceRoot: fx.home, pluginDataDir: fx.dataDir }).initializeProject();
+      const known = (await snapshot('app_get_snapshot')).knownProjects?.map((p) => p.workspaceRoot);
+      assert.deepEqual(known?.sort(), [fx.cwdProject, fx.lastActive]);
+      // Picking one is an explicit workspaceRoot, which binds on any host.
+      const picked = await snapshot('app_get_snapshot', { workspaceRoot: fx.cwdProject });
+      assert.equal(picked.state.workspaceRoot, fx.cwdProject);
     });
   });
 
@@ -174,5 +249,37 @@ describe('sidebar entry workspace resolution', () => {
       assert.match(JSON.stringify(res.content), /not a project folder/);
       assert.equal(fs.existsSync(path.join(fx.home, '.workstream')), false);
     });
+  });
+});
+
+describe('known project list on the connect card', () => {
+  const projects = ['/work/alpha', '/work/beta'].map((workspaceRoot) => ({
+    workspaceRoot,
+    title: path.basename(workspaceRoot),
+    lastOpenedAt: '',
+    taskCount: 0,
+    runningWorkerCount: 0,
+  }));
+
+  type Node = ReactElement<{ children?: unknown; onClick?: () => void }>;
+  const clickables = (node: unknown): Node[] => {
+    if (Array.isArray(node)) return node.flatMap(clickables);
+    const el = node as Node | null;
+    if (!el?.props) return [];
+    return [...(el.props.onClick ? [el] : []), ...clickables(el.props.children)];
+  };
+
+  it('selects the workspaceRoot of the clicked project', () => {
+    const picked: string[] = [];
+    const props = { title: 'Known', projects, onSelect: (root: string) => picked.push(root) };
+    for (const button of clickables(KnownProjectList(props))) button.props.onClick?.();
+    assert.deepEqual(picked, ['/work/alpha', '/work/beta']);
+    const html = renderToStaticMarkup(createElement(KnownProjectList, props));
+    assert.match(html, /Known.*alpha.*\/work\/alpha.*beta.*\/work\/beta/);
+  });
+
+  it('renders nothing without known projects', () => {
+    const props = { title: 'Known', projects: [], onSelect: () => {} };
+    assert.equal(renderToStaticMarkup(createElement(KnownProjectList, props)), '');
   });
 });
