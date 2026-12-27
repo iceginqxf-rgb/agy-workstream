@@ -16,6 +16,11 @@ import {
   replyState,
   splitReply,
 } from '../ui/utils/session-view.js';
+import {
+  canonicalWorkerRole,
+  stripDuplicatedRolePrefix,
+  workerRoleLabelKey,
+} from '../ui/utils/worker-roles.js';
 
 // The conversation component pulls in SVG brand icons, which only Vite can load.
 register(
@@ -359,6 +364,61 @@ describe('conversation view', () => {
     const { rounds } = parse([brief(0)], 'codex');
     const html = render(rounds, { ...worker('failed', 'codex'), failureReason: 'process_error' });
     assert.ok(html.includes('process_error'));
+  });
+
+  it('renders prompts without bubble chrome and labels replies with the canonical role', () => {
+    const { rounds } = parse(TRANSCRIPTS.droid, 'droid');
+    const html = render(rounds, worker('completed'), handoff(at(20)), 'zh-CN');
+    // Role label comes from the Settings role dictionary (实现), not session.role.worker.
+    assert.ok(html.includes('>实现<'), html);
+    // Frameless editorial flow: orchestrator/user prompts carry no bubble surface styles.
+    const styles = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
+    const msgRule = /\.ws-msg\s*\{[^}]*\}/.exec(styles)?.[0] ?? '';
+    assert.ok(!/border-radius|background/.test(msgRule), msgRule);
+    assert.ok(!/\.ws-msg-orchestrator\s*\{/.test(styles), 'orchestrator bubble rule should be gone');
+    assert.ok(!/\.ws-msg-user\s*\{/.test(styles), 'user bubble rule should be gone');
+  });
+
+  it('keeps the clamped five-line collapse for long orchestrator briefs', () => {
+    const longBrief = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`).join('\n');
+    const { rounds } = parse([brief(0, longBrief)], 'droid');
+    const html = render(rounds, worker('running'));
+    assert.ok(html.includes('ws-msg-body clamped'), html);
+    assert.ok(html.includes(translate('zh-CN', 'session.expand')));
+  });
+
+  it('maps every worker role onto the four canonical Settings labels', () => {
+    assert.equal(canonicalWorkerRole('research'), 'research');
+    assert.equal(canonicalWorkerRole('implementation'), 'implementation');
+    assert.equal(canonicalWorkerRole('review'), 'review');
+    assert.equal(canonicalWorkerRole('verification'), 'verification');
+    // Historical default and missing roles display as implementation.
+    assert.equal(canonicalWorkerRole('default'), 'implementation');
+    assert.equal(canonicalWorkerRole(undefined), 'implementation');
+    assert.equal(workerRoleLabelKey('default'), 'settings.roles.implementation');
+    assert.equal(workerRoleLabelKey('review'), 'settings.roles.review');
+  });
+
+  it('shows the translated role name in the reply header across locales', () => {
+    const { rounds } = parse(TRANSCRIPTS.droid, 'droid');
+    const meta = { ...worker('completed'), role: 'review' as const };
+    const zh = render(rounds, meta, handoff(at(20)), 'zh-CN');
+    assert.ok(zh.includes(`>${translate('zh-CN', 'settings.roles.review')}<`));
+    const en = render(rounds, meta, handoff(at(20)), 'en');
+    assert.ok(en.includes('>Review<'));
+    assert.ok(!en.includes('>Reviewer<'));
+    const impl = render(rounds, { ...worker('completed'), role: 'default' }, handoff(at(20)), 'en');
+    assert.ok(impl.includes('>Implementation<'));
+  });
+
+  it('strips duplicated legacy review prefixes from titles', () => {
+    assert.equal(stripDuplicatedRolePrefix('审查 TASK-61'), 'TASK-61');
+    assert.equal(stripDuplicatedRolePrefix('審查 TASK-61'), 'TASK-61');
+    assert.equal(stripDuplicatedRolePrefix('Review TASK-61'), 'TASK-61');
+    assert.equal(stripDuplicatedRolePrefix('review 检查会话'), '检查会话');
+    assert.equal(stripDuplicatedRolePrefix('TASK-61 会话统一'), 'TASK-61 会话统一');
+    assert.equal(stripDuplicatedRolePrefix('审查'), '审查');
+    assert.equal(stripDuplicatedRolePrefix('实现 TASK-62'), '实现 TASK-62');
   });
 
   it('records the brief and the interruption of a native run', async () => {

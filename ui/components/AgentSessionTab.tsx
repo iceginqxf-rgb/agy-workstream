@@ -13,7 +13,8 @@ import type {
 } from '../types';
 import { formatTimeShort, useI18n, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
-import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconUser } from './Icons';
+import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
+import { workerRoleLabelKey } from '../utils/worker-roles';
 import { MarkdownView } from './MarkdownView';
 import {
   countOperations,
@@ -51,16 +52,7 @@ const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 const PRODUCED_FILES_COLLAPSE_AT = 4;
 
 function workerRoleIdentity(role: WorkerRunMeta['role'] | undefined, t: (key: MessageKey) => string): string {
-  switch (role) {
-    case 'review':
-      return t('session.role.reviewer');
-    case 'research':
-      return t('session.role.researcher');
-    case 'verification':
-      return t('session.role.verifier');
-    default:
-      return t('session.role.worker');
-  }
+  return t(workerRoleLabelKey(role));
 }
 
 function firstNonEmptyLine(text: string): string {
@@ -713,10 +705,12 @@ export function AgentSessionTab({
     : null;
 
   const rounds = transcript?.rounds || [];
-  const processingSince =
-    worker.status === 'running' || worker.status === 'pending'
-      ? rounds[rounds.length - 1]?.prompt.ts ?? worker.createdAt
-      : null;
+  const interruptible = worker.status === 'running' || worker.status === 'pending';
+  const processingSince = interruptible
+    ? rounds[rounds.length - 1]?.prompt.ts ?? worker.createdAt
+    : null;
+  const hasDraft = draft.trim() !== '';
+  const showStopButton = interruptible && !hasDraft;
 
   return (
     <div className="ws-session-wrap">
@@ -742,11 +736,6 @@ export function AgentSessionTab({
           </div>
         </div>
         <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
-          {worker.status === 'running' && (
-            <button className="ws-btn ws-btn-sm danger" onClick={() => onInterrupt(worker.workerId)}>
-              {t('session.stop')}
-            </button>
-          )}
           {(worker.status === 'completed' || worker.status === 'failed') &&
             !worker.orchestratorNotified && (
               <button
@@ -833,18 +822,26 @@ export function AgentSessionTab({
                 onChange={(val) => setEffort(val as ReasoningEffort)}
               />
             </div>
-            <button
-              className="ws-send-btn"
-              disabled={!draft.trim() || sending}
-              onClick={() => void handleSend()}
-              title={
-                worker.status === 'running'
-                  ? t('session.sendSteer')
-                  : t('session.sendMessage')
-              }
-            >
-              <IconSend />
-            </button>
+            {showStopButton ? (
+              <button
+                className="ws-send-btn ws-stop-btn"
+                onClick={() => onInterrupt(worker.workerId)}
+                title={t('session.stop')}
+                aria-label={t('session.stop')}
+              >
+                <IconStop />
+              </button>
+            ) : (
+              <button
+                className="ws-send-btn"
+                disabled={!draft.trim() || sending}
+                onClick={() => void handleSend()}
+                title={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
+                aria-label={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
+              >
+                <IconSend />
+              </button>
+            )}
           </div>
         </div>
       </div>

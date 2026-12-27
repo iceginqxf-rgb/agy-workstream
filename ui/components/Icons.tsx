@@ -190,6 +190,14 @@ export function IconSend() {
   );
 }
 
+export function IconStop() {
+  return (
+    <svg width={10} height={10} viewBox="0 0 10 10" aria-hidden="true">
+      <rect x="1" y="1" width="8" height="8" rx="1.2" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function IconInbox() {
   return (
     <svg {...p}>

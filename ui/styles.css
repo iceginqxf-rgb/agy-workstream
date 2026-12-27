@@ -1175,16 +1175,16 @@ html, body, #root {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* Frameless editorial conversation: prompts are plain blocks, roles are told
+   apart by the [icon] name + time header and vertical rhythm alone. */
 .ws-msg {
-  border-radius: 9px;
-  padding: 8px 10px;
+  padding: 1px 2px;
   min-width: 0;
 }
-.ws-msg-orchestrator {
-  border: 1px solid var(--border-subtle);
-}
-.ws-msg-user {
-  background: var(--bg-group);
+.ws-msg + .ws-reply,
+.ws-reply + .ws-msg {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
 }
 .ws-msg-head,
 .ws-reply-head {
@@ -1223,9 +1223,6 @@ html, body, #root {
 .ws-msg-body.clamped {
   max-height: calc(5 * 1.55em);
   overflow: hidden;
-}
-.ws-msg-orchestrator .ws-msg-body {
-  color: var(--text-secondary);
 }
 .ws-msg-body.faded {
   -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
@@ -1728,6 +1725,76 @@ html, body, #root {
   flex-shrink: 0;
 }
 .ws-send-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+.ws-send-btn.ws-stop-btn {
+  background: var(--danger);
+  color: #ffffff;
+}
+.ws-send-btn.ws-stop-btn:hover { filter: brightness(1.06); }
+.ws-send-btn.ws-stop-btn:active { filter: brightness(0.94); }
+
+/* === Muted semantic role chips (research/implementation/review/verification) === */
+.ws-role-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  user-select: none;
+}
+.ws-role-research {
+  color: #3a5fa8;
+  background: rgba(74, 111, 181, 0.13);
+}
+.ws-role-implementation {
+  color: #6754b8;
+  background: rgba(122, 102, 204, 0.13);
+}
+.ws-role-review {
+  color: #a3720e;
+  background: rgba(196, 141, 26, 0.14);
+}
+.ws-role-verification {
+  color: #2c7a4f;
+  background: rgba(60, 155, 106, 0.13);
+}
+[data-theme="dark"] .ws-role-research {
+  color: #8ca8d8;
+  background: rgba(116, 152, 214, 0.16);
+}
+[data-theme="dark"] .ws-role-implementation {
+  color: #a794e0;
+  background: rgba(148, 128, 216, 0.16);
+}
+[data-theme="dark"] .ws-role-review {
+  color: #d4ab54;
+  background: rgba(216, 171, 84, 0.15);
+}
+[data-theme="dark"] .ws-role-verification {
+  color: #74bd92;
+  background: rgba(106, 186, 138, 0.15);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ws-role-research {
+    color: #8ca8d8;
+    background: rgba(116, 152, 214, 0.16);
+  }
+  :root:not([data-theme="light"]) .ws-role-implementation {
+    color: #a794e0;
+    background: rgba(148, 128, 216, 0.16);
+  }
+  :root:not([data-theme="light"]) .ws-role-review {
+    color: #d4ab54;
+    background: rgba(216, 171, 84, 0.15);
+  }
+  :root:not([data-theme="light"]) .ws-role-verification {
+    color: #74bd92;
+    background: rgba(106, 186, 138, 0.15);
+  }
+}
 
 /* === Markdown === */
 .ws-md { font-size: 12.5px; line-height: 1.62; color: var(--text-primary); }
