@@ -7,17 +7,24 @@ import type {
   TranscriptActionKind,
   TranscriptEntry,
   TranscriptRound,
-  TranscriptTimelineStep,
+  TranscriptRoundStatus,
+  TranscriptSegment,
+  TranscriptWorkStep,
+  WorkerProvider,
   WorkerTranscript,
 } from '../types.js';
 
 function classifyTool(toolName: string): TranscriptActionKind {
   const n = toolName.toLowerCase();
   if (n === 'create' || n === 'write_file' || n === 'write') return 'create';
-  if (n === 'edit' || n === 'edit_file' || n === 'applypatch' || n === 'multiedit') return 'edit';
+  if (n === 'edit' || n === 'edit_file' || n === 'applypatch' || n === 'multiedit' || n === 'notebookedit') {
+    return 'edit';
+  }
   if (n === 'execute' || n === 'run_command' || n === 'bash' || n === 'shell') return 'command';
   if (n === 'read' || n === 'read_file' || n === 'view_file') return 'read';
-  if (n === 'grep' || n === 'glob' || n === 'search' || n === 'ls') return 'search';
+  if (['grep', 'glob', 'search', 'ls', 'find', 'web_search', 'websearch'].includes(n)) {
+    return 'search';
+  }
   return 'other';
 }
 
@@ -137,217 +144,106 @@ function recoverTruncatedUserMessage(raw: string): string | null {
   return out.trim() ? out : null;
 }
 
-interface TimelineEvent {
-  ts?: string;
-  action?: TranscriptAction;
-  // Index into RoundBuilder.assistantMessages; set only for note events.
-  noteIndex?: number;
-}
+const THINKING_LIMIT = 4000;
 
 interface RoundBuilder {
   index: number;
-  prompt: { kind: 'orchestrator' | 'user'; text: string; ts?: string; isSteer?: boolean };
-  actions: TranscriptAction[];
-  intermediateNotes: string[];
-  assistantMessages: string[]; // all assistant texts in order; last one is receipt.finalText
-  timelineEvents: TimelineEvent[];
-  lastAssistantText: string;
-  producedFilePaths: Set<string>; // absPath keys for dedupe
+  prompt: TranscriptRound['prompt'];
+  segments: TranscriptSegment[];
+  status?: TranscriptRoundStatus;
+  endedAt?: string;
   durationMs?: number;
+  producedFilePaths: Set<string>; // absPath keys for dedupe
 }
 
-function createRound(
-  index: number,
-  kind: 'orchestrator' | 'user',
-  text: string,
-  ts?: string,
-  isSteer?: boolean
-): RoundBuilder {
-  return {
-    index,
-    prompt: { kind, text, ts, isSteer },
-    actions: [],
-    intermediateNotes: [],
-    assistantMessages: [],
-    timelineEvents: [],
-    lastAssistantText: '',
-    producedFilePaths: new Set(),
-  };
+// Consecutive thinking and tool calls share one activity group; any text breaks it.
+function addStep(rb: RoundBuilder, step: TranscriptWorkStep) {
+  const last = rb.segments[rb.segments.length - 1];
+  if (last?.kind === 'activity') last.steps.push(step);
+  else rb.segments.push({ kind: 'activity', steps: [step], ts: step.ts });
 }
 
-// Every assistant message is recorded both in assistantMessages (for the legacy
-// finalText/intermediateNotes split) and as a chronological note event in
-// timelineEvents. noteIndex lets finalizeRound drop the receipt note — the last
-// assistant message — without disturbing true event order.
-function recordAssistantMessage(rb: RoundBuilder, text: string, ts?: string) {
-  rb.assistantMessages.push(text);
-  rb.lastAssistantText = text;
-  rb.timelineEvents.push({ ts, noteIndex: rb.assistantMessages.length - 1 });
-}
-
-function recordTimelineAction(rb: RoundBuilder, action: TranscriptAction) {
-  rb.timelineEvents.push({ ts: action.ts, action });
-}
-
-function summarizeExploreStep(reads: number, searches: number): string {
-  const parts: string[] = [];
-  if (reads > 0) parts.push(`${reads} file${reads === 1 ? '' : 's'}`);
-  if (searches > 0) parts.push(`${searches} search${searches === 1 ? '' : 'es'}`);
-  if (parts.length === 0) return 'Explored';
-  if (parts.length === 1) return `Explored ${parts[0]}`;
-  return `Explored ${parts[0]}, ${parts[1]}`;
-}
-
-function buildTimeline(rb: RoundBuilder): TranscriptTimelineStep[] | undefined {
-  const receiptIndex = rb.assistantMessages.length > 0 ? rb.assistantMessages.length - 1 : -1;
-  const steps: TranscriptTimelineStep[] = [];
-  let exploreBuffer: TimelineEvent[] = [];
-  let lastTs: string | undefined;
-
-  const noteSeconds = (ts: string | undefined): number | undefined => {
-    if (!ts || !lastTs) return undefined;
-    const t0 = Date.parse(lastTs);
-    const t1 = Date.parse(ts);
-    if (Number.isNaN(t0) || Number.isNaN(t1)) return undefined;
-    const delta = Math.round((t1 - t0) / 1000);
-    return delta >= 1 && delta <= 120 ? delta : undefined;
-  };
-
-  const flushExplore = () => {
-    if (exploreBuffer.length === 0) return;
-    let reads = 0;
-    let searches = 0;
-    const actions: TranscriptAction[] = [];
-    for (const ev of exploreBuffer) {
-      const a = ev.action;
-      if (!a) continue;
-      actions.push(a);
-      if (a.kind === 'read') reads += 1;
-      else if (a.kind === 'search') searches += 1;
-      if (a.ts) lastTs = a.ts;
+// CLIs usually repeat the last message as their final result, so an identical
+// commentary is moved into the conclusion instead of being shown twice.
+function concludeRound(rb: RoundBuilder, text: string, ts?: string) {
+  rb.segments = rb.segments.map((s) => (s.kind === 'conclusion' ? { ...s, kind: 'commentary' } : s));
+  for (let i = rb.segments.length - 1; i >= 0; i--) {
+    const s = rb.segments[i];
+    if (s.kind === 'commentary' && s.text === text) {
+      rb.segments.splice(i, 1);
+      break;
     }
-    if (actions.length === 0) {
-      exploreBuffer = [];
+  }
+  rb.segments.push({ kind: 'conclusion', text, ts });
+}
+
+function concludeWithLastCommentary(rb: RoundBuilder) {
+  for (let i = rb.segments.length - 1; i >= 0; i--) {
+    const s = rb.segments[i];
+    if (s.kind === 'conclusion') return;
+    if (s.kind === 'commentary') {
+      concludeRound(rb, s.text, s.ts);
       return;
     }
-    steps.push({
-      kind: 'explore',
-      summary: summarizeExploreStep(reads, searches),
-      reads,
-      searches,
-      actions,
-      ts: exploreBuffer[0]?.ts,
-    });
-    exploreBuffer = [];
-  };
-
-  for (const ev of rb.timelineEvents) {
-    const isExploreAction =
-      ev.action != null && (ev.action.kind === 'read' || ev.action.kind === 'search');
-    if (isExploreAction) {
-      exploreBuffer.push(ev);
-      continue;
-    }
-    flushExplore();
-
-    if (ev.noteIndex !== undefined) {
-      // Skip the receipt assistant message — it renders as editorial prose.
-      if (ev.noteIndex === receiptIndex) continue;
-      const text = rb.assistantMessages[ev.noteIndex];
-      if (!text) continue;
-      const durationSec = noteSeconds(ev.ts);
-      steps.push({ kind: 'note', text, ts: ev.ts, durationSec });
-      if (ev.ts) lastTs = ev.ts;
-      continue;
-    }
-
-    if (ev.action) {
-      steps.push({ kind: 'action', action: ev.action, ts: ev.ts ?? ev.action.ts });
-      const ts = ev.ts ?? ev.action.ts;
-      if (ts) lastTs = ts;
-    }
   }
-  flushExplore();
-
-  return steps.length > 0 ? steps : undefined;
 }
 
-function finalizeRound(
-  rb: RoundBuilder,
-  fileMap: Map<string, ProducedFileRef>
-): TranscriptRound {
-  const counts = { created: 0, edited: 0, commands: 0, other: 0 };
-  for (const a of rb.actions) {
-    if (a.kind === 'create') counts.created += 1;
-    else if (a.kind === 'edit') counts.edited += 1;
-    else if (a.kind === 'command') counts.commands += 1;
-    else counts.other += 1;
+// How a round without an end marker finished, judged by what came after it.
+function inferStatus(next: RoundBuilder, rb: RoundBuilder, provider?: WorkerProvider): TranscriptRoundStatus {
+  if (next.prompt.isSteer) return 'interrupted';
+  if (next.prompt.kind === 'auto_retry' || rb.segments.some((s) => s.kind === 'error')) return 'failed';
+  // These CLIs always report completion, so a missing report means the turn was cut off.
+  const reportsCompletion = provider === 'droid' || provider === 'codex' || provider === 'claude';
+  return reportsCompletion ? 'interrupted' : 'completed';
+}
+
+function finalizeRound(rb: RoundBuilder, fileMap: Map<string, ProducedFileRef>): TranscriptRound {
+  let durationMs = rb.durationMs;
+  if (durationMs == null && rb.prompt.ts && rb.endedAt) {
+    const delta = Date.parse(rb.endedAt) - Date.parse(rb.prompt.ts);
+    if (delta >= 0) durationMs = delta;
   }
-
-  // Build crisp summary: e.g. "Made 2 edits · ran 8 commands · 65s"
-  const parts: string[] = [];
-  if (counts.created > 0) parts.push(`created ${counts.created} file${counts.created === 1 ? '' : 's'}`);
-  if (counts.edited > 0) parts.push(`made ${counts.edited} edit${counts.edited === 1 ? '' : 's'}`);
-  if (counts.commands > 0) parts.push(`ran ${counts.commands} command${counts.commands === 1 ? '' : 's'}`);
-  if (counts.other > 0) parts.push(`performed ${counts.other} other action${counts.other === 1 ? '' : 's'}`);
-
-  let summary = '';
-  if (parts.length === 0) {
-    summary = 'No tool actions';
-  } else if (parts.length === 1) {
-    summary = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
-  } else if (parts.length === 2) {
-    summary = `${parts[0].charAt(0).toUpperCase() + parts[0].slice(1)} · ${parts[1]}`;
-  } else {
-    summary = `${parts[0].charAt(0).toUpperCase() + parts[0].slice(1)} · ${parts.slice(1).join(' · ')}`;
-  }
-
-  if (rb.durationMs != null) {
-    const secs = Math.round(rb.durationMs / 1000);
-    summary += ` · ${secs}s`;
-  }
-
-  // Only the LAST assistant message is the receipt; earlier ones are intermediate notes
-  const finalText = rb.assistantMessages.length > 0
-    ? rb.assistantMessages[rb.assistantMessages.length - 1]
-    : null;
-  const intermediateNotes = rb.assistantMessages.slice(0, -1);
-
-  // Collect produced files that were touched during this round
   const producedFiles: ProducedFileRef[] = [];
   for (const absPath of rb.producedFilePaths) {
     const ref = fileMap.get(absPath);
     if (ref) producedFiles.push(ref);
   }
-
-  const timeline = buildTimeline(rb);
-
   return {
     index: rb.index,
     prompt: rb.prompt,
-    execution: {
-      summary,
-      counts,
-      actions: rb.actions,
-      intermediateNotes,
-      durationMs: rb.durationMs,
-      timeline,
-    },
-    receipt: {
-      finalText,
-      producedFiles,
-    },
+    status: rb.status,
+    endedAt: rb.endedAt,
+    durationMs,
+    segments: rb.segments,
+    producedFiles,
   };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+// Claude and pi carry content either as a plain string or as typed blocks.
+function blockText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((b) => asRecord(b)?.text)
+    .filter((t): t is string => typeof t === 'string')
+    .join('\n');
 }
 
 export function parseWorkerTranscript(
   workerId: string,
   eventsPath: string,
   worktreePath?: string | null,
-  fallbackWorkspaceRoot?: string | null
+  fallbackWorkspaceRoot?: string | null,
+  provider?: WorkerProvider
 ): WorkerTranscript {
   const entries: TranscriptEntry[] = [];
-  const rounds: TranscriptRound[] = [];
+  const builders: RoundBuilder[] = [];
   const fileMap = new Map<string, ProducedFileRef>();
   const actionById = new Map<string, TranscriptAction>();
   const metrics: WorkerTranscript['metrics'] = {};
@@ -360,7 +256,9 @@ export function parseWorkerTranscript(
 
   // Round state — use a ref object so TS doesn't narrow `current` to `null`
   const roundState: { current: RoundBuilder | null } = { current: null };
-  let roundIndex = 0;
+  // pi --print streams its answer as plain text lines.
+  let textLines: string[] = [];
+  let textTs: string | undefined;
 
   const flushActions = () => {
     if (pendingActions.length === 0) return;
@@ -372,32 +270,110 @@ export function parseWorkerTranscript(
       actions: pendingActions,
       ts: pendingActions[0].ts,
     });
-    if (roundState.current) {
-      roundState.current.actions.push(...pendingActions);
-    }
     pendingActions = [];
   };
 
   const startNewRound = (
-    kind: 'orchestrator' | 'user',
+    kind: TranscriptRound['prompt']['kind'],
     text: string,
     ts?: string,
     isSteer?: boolean
-  ) => {
-    if (roundState.current) {
-      rounds.push(finalizeRound(roundState.current, fileMap));
-    }
-    roundIndex += 1;
-    roundState.current = createRound(roundIndex, kind, text, ts, isSteer);
+  ): RoundBuilder => {
+    const rb: RoundBuilder = {
+      index: builders.length + 1,
+      prompt: { kind, text, ts, isSteer },
+      segments: [],
+      producedFilePaths: new Set(),
+    };
+    builders.push(rb);
+    roundState.current = rb;
     lastPrompt = text;
+    // Codex restarts item ids on every resume.
+    actionById.clear();
+    return rb;
   };
 
-  // Safety net: guarantee Round 1 exists whenever any real event arrives, so a
-  // run with events never produces an empty `rounds` array.
-  const ensureRound = (ts?: string) => {
-    if (roundState.current === null) {
-      startNewRound('orchestrator', 'Task brief', ts);
+  // Guarantees a round exists whenever a reply event arrives.
+  const ensureRound = (ts?: string, briefText = 'Task brief'): RoundBuilder =>
+    roundState.current ?? startNewRound('orchestrator', briefText, ts);
+
+  const addAssistantText = (text: string, ts?: string) => {
+    flushActions();
+    const rb = ensureRound(ts);
+    lastAssistantText = text;
+    entries.push({ type: 'assistant_message', text, ts });
+    rb.segments.push({ kind: 'commentary', text, ts });
+    rb.endedAt = ts ?? rb.endedAt;
+  };
+
+  const addThinking = (raw: unknown, ts?: string) => {
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    if (!text) return;
+    const rb = ensureRound(ts);
+    addStep(rb, { kind: 'thinking', text: text.slice(0, THINKING_LIMIT), ts });
+    rb.endedAt = ts ?? rb.endedAt;
+  };
+
+  const addError = (text: string, ts?: string) => {
+    flushActions();
+    const rb = ensureRound(ts, '');
+    entries.push({ type: 'error', text, ts });
+    rb.segments.push({ kind: 'error', text, ts });
+    rb.endedAt = ts ?? rb.endedAt;
+  };
+
+  const addAction = (
+    id: string,
+    toolName: string,
+    params: Record<string, unknown> | undefined,
+    ts?: string
+  ) => {
+    const rb = ensureRound(ts);
+    const kind = classifyTool(toolName);
+    const { label, detail } = buildActionDetail(kind, toolName, params);
+    const action: TranscriptAction = { id, kind, toolName, label, detail, ts };
+    pendingActions.push(action);
+    actionById.set(id, action);
+    addStep(rb, { kind: 'action', action, ts });
+    rb.endedAt = ts ?? rb.endedAt;
+    if (kind === 'create' || kind === 'edit') {
+      const fp = extractFilePathFromParams(params);
+      if (fp) recordProducedFile(fp, kind === 'create' ? 'created' : 'edited');
     }
+  };
+
+  const setResult = (id: string, isError: boolean, output: string, ts?: string) => {
+    const action = actionById.get(id);
+    if (!action) return;
+    if (isError) action.isError = true;
+    if (output.trim()) action.outputPreview = output.trim().slice(0, 600);
+    if (roundState.current) roundState.current.endedAt = ts ?? roundState.current.endedAt;
+  };
+
+  // The CLI's own end-of-turn report.
+  const finishRound = (status: TranscriptRoundStatus, finalText: string, ts?: string) => {
+    flushActions();
+    const rb = ensureRound(ts);
+    rb.status = status;
+    rb.endedAt = ts ?? rb.endedAt;
+    if (!finalText) return;
+    if (finalText !== lastAssistantText) {
+      lastAssistantText = finalText;
+      entries.push({ type: 'assistant_message', text: finalText, ts });
+    }
+    concludeRound(rb, finalText, ts);
+  };
+
+  const addUsage = (usage: unknown) => {
+    const u = asRecord(usage);
+    if (typeof u?.input_tokens === 'number') metrics.inputTokens = u.input_tokens;
+    if (typeof u?.output_tokens === 'number') metrics.outputTokens = u.output_tokens;
+  };
+
+  const flushText = () => {
+    const text = textLines.join('\n').trim();
+    textLines = [];
+    if (text) addAssistantText(text, textTs);
   };
 
   const recordProducedFile = (rawPath: string, kind: 'created' | 'edited') => {
@@ -448,7 +424,7 @@ export function parseWorkerTranscript(
   };
 
   if (!fs.existsSync(eventsPath)) {
-    return { workerId, entries, rounds, producedFiles: [], metrics, eventCount: 0 };
+    return { workerId, entries, rounds: [], producedFiles: [], metrics, eventCount: 0 };
   }
 
   const lines = fs
@@ -456,69 +432,97 @@ export function parseWorkerTranscript(
     .split('\n')
     .filter((l) => l.trim().length > 0);
 
+  const addPrompt = (
+    kind: 'orchestrator' | 'user',
+    text: string,
+    ts?: string,
+    isSteer?: boolean
+  ) => {
+    flushActions();
+    lastAssistantText = '';
+    if (kind === 'orchestrator') seenBrief = true;
+    entries.push({ type: kind === 'user' ? 'user_followup' : 'orchestrator_brief', text, ts });
+    startNewRound(kind, text, ts, isSteer);
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const outer = safeJson(lines[i]);
     if (!outer) continue;
     eventCount += 1;
     const outerTs = typeof outer.ts === 'string' ? outer.ts : undefined;
+    const raw = typeof outer.raw === 'string' ? outer.raw : null;
+    let ev = raw ? safeJson(raw) : null;
 
-    if (outer.type === 'user_followup' && typeof outer.text === 'string') {
+    if (provider === 'pi' && raw && typeof ev?.type !== 'string') {
+      if (outer.stream === 'stderr') continue;
+      if (textLines.length === 0) textTs = outerTs;
+      textLines.push(raw);
+      if (roundState.current) roundState.current.endedAt = outerTs;
+      continue;
+    }
+    flushText();
+
+    if (typeof outer.text === 'string') {
+      if (outer.type === 'user_followup' || outer.type === 'user_steer') {
+        addPrompt('user', outer.text, outerTs, outer.type === 'user_steer' || undefined);
+        continue;
+      }
+      if (outer.type === 'orchestrator_rework') {
+        const rb = roundState.current;
+        // The retry prompt is machine-written; it belongs to the retry notice.
+        if (rb?.prompt.kind === 'auto_retry' && !rb.prompt.text) {
+          rb.prompt.text = outer.text;
+          lastPrompt = outer.text;
+          lastAssistantText = '';
+          continue;
+        }
+        addPrompt('orchestrator', outer.text, outerTs);
+        continue;
+      }
+      if (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_steer') {
+        addPrompt('orchestrator', outer.text, outerTs, outer.type === 'orchestrator_steer' || undefined);
+        continue;
+      }
+    }
+
+    if (outer.type === 'auto_retry') {
       flushActions();
       lastAssistantText = '';
-      entries.push({ type: 'user_followup', text: outer.text, ts: outerTs });
-      startNewRound('user', outer.text, outerTs);
+      if (roundState.current) roundState.current.status = 'failed';
+      const rb = startNewRound('auto_retry', '', outerTs);
+      if (typeof outer.attempt === 'number') rb.prompt.attempt = outer.attempt;
+      if (typeof outer.limit === 'number') rb.prompt.limit = outer.limit;
       continue;
     }
 
-    if (outer.type === 'user_steer' && typeof outer.text === 'string') {
-      flushActions();
-      lastAssistantText = '';
-      entries.push({ type: 'user_followup', text: outer.text, ts: outerTs });
-      startNewRound('user', outer.text, outerTs, true);
+    if (outer.type === 'interrupted') {
+      const rb = roundState.current;
+      if (rb) {
+        rb.status ??= 'interrupted';
+        rb.endedAt = outerTs ?? rb.endedAt;
+      }
       continue;
     }
 
-    if (
-      (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_rework') &&
-      typeof outer.text === 'string'
-    ) {
-      flushActions();
-      lastAssistantText = '';
-      seenBrief = true;
-      entries.push({ type: 'orchestrator_brief', text: outer.text, ts: outerTs });
-      startNewRound('orchestrator', outer.text, outerTs);
-      continue;
-    }
-
-    if (outer.type === 'orchestrator_steer' && typeof outer.text === 'string') {
-      flushActions();
-      lastAssistantText = '';
-      seenBrief = true;
-      entries.push({ type: 'orchestrator_brief', text: outer.text, ts: outerTs });
-      startNewRound('orchestrator', outer.text, outerTs, true);
+    // Native Antigravity runs emit no stream of their own; the Handoff is their reply.
+    if (outer.type === 'native_brief_ready') {
+      ensureRound(outerTs, '');
       continue;
     }
 
     if (outer.type === 'error' && typeof outer.message === 'string') {
-      flushActions();
-      entries.push({ type: 'error', text: outer.message, ts: outerTs });
+      addError(outer.message, outerTs);
       continue;
     }
 
-    const raw = typeof outer.raw === 'string' ? outer.raw : null;
     if (!raw) continue;
-    let ev = safeJson(raw);
     if (!ev) {
       // Backward-compat: recover user messages truncated by the old 4KB slice.
       const recovered = recoverTruncatedUserMessage(raw);
       if (recovered) {
         flushActions();
         lastAssistantText = '';
-        if (!seenBrief) {
-          seenBrief = true;
-          entries.push({ type: 'orchestrator_brief', text: recovered, ts: outerTs });
-          startNewRound('orchestrator', recovered, outerTs);
-        }
+        if (!seenBrief) addPrompt('orchestrator', recovered, outerTs);
       }
       continue;
     }
@@ -536,179 +540,215 @@ export function parseWorkerTranscript(
       if (!text) continue;
       if (role === 'user') {
         flushActions();
-        // If we already have an orchestrator/user round whose prompt matches this
-        // echoed user message (buildWorkerBrief wraps the prompt), don't start a
-        // duplicate round.
-        const currentKind = roundState.current?.prompt.kind;
+        // An echo of the current prompt (buildWorkerBrief wraps it) must not
+        // open a duplicate round.
         const promptMatches =
           lastPrompt.length > 0 &&
           (text === lastPrompt || text.includes(lastPrompt) || lastPrompt.includes(text));
-        if (
-          seenBrief &&
-          (currentKind === 'orchestrator' || currentKind === 'user') &&
-          promptMatches
-        ) {
-          continue;
-        }
+        if (seenBrief && roundState.current && promptMatches) continue;
         if (!seenBrief) {
-          seenBrief = true;
-          entries.push({ type: 'orchestrator_brief', text, ts: evTs });
-          startNewRound('orchestrator', text, evTs);
+          addPrompt('orchestrator', text, evTs);
         } else {
           // Avoid duplicating a user_followup marker we already logged
           const prev = entries[entries.length - 1];
           if (!(prev && prev.type === 'user_followup' && prev.text.trim() === text)) {
-            entries.push({ type: 'user_followup', text, ts: evTs });
-            startNewRound('user', text, evTs);
+            addPrompt('user', text, evTs);
           }
         }
       } else if (role === 'assistant') {
-        flushActions();
-        ensureRound(evTs);
-        lastAssistantText = text;
-        entries.push({ type: 'assistant_message', text, ts: evTs });
-        if (roundState.current) {
-          recordAssistantMessage(roundState.current, text, evTs);
-        }
+        addAssistantText(text, evTs);
       }
       continue;
     }
 
+    if (evType === 'reasoning') {
+      addThinking(ev.text, evTs);
+      continue;
+    }
+
     if (evType === 'tool_call') {
-      ensureRound(evTs);
       const toolName =
         typeof ev.toolName === 'string'
           ? ev.toolName
           : typeof ev.toolId === 'string'
             ? ev.toolId
             : 'Tool';
-      const params =
-        ev.parameters && typeof ev.parameters === 'object'
-          ? (ev.parameters as Record<string, unknown>)
-          : undefined;
-      const kind = classifyTool(toolName);
-      const { label, detail } = buildActionDetail(kind, toolName, params);
-      const id = typeof ev.id === 'string' ? ev.id : `act_${i}`;
-      const action: TranscriptAction = { id, kind, toolName, label, detail, ts: evTs };
-      pendingActions.push(action);
-      actionById.set(id, action);
-      if (roundState.current) {
-        recordTimelineAction(roundState.current, action);
-      }
-
-      if (kind === 'create' || kind === 'edit') {
-        const fp = extractFilePathFromParams(params);
-        if (fp) recordProducedFile(fp, kind === 'create' ? 'created' : 'edited');
-      }
+      addAction(typeof ev.id === 'string' ? ev.id : `act_${i}`, toolName, asRecord(ev.parameters), evTs);
       continue;
     }
 
     if (evType === 'tool_result') {
-      const id = typeof ev.id === 'string' ? ev.id : '';
-      const action = actionById.get(id);
-      if (action) {
-        if (ev.isError === true) action.isError = true;
-        if (typeof ev.value === 'string' && ev.value.trim()) {
-          action.outputPreview = ev.value.trim().slice(0, 600);
-        }
-      }
+      setResult(
+        typeof ev.id === 'string' ? ev.id : '',
+        ev.isError === true,
+        typeof ev.value === 'string' ? ev.value : '',
+        evTs
+      );
       continue;
     }
 
     if (evType === 'completion') {
-      flushActions();
-      ensureRound(evTs);
       if (typeof ev.durationMs === 'number') metrics.durationMs = ev.durationMs;
       if (typeof ev.numTurns === 'number') metrics.numTurns = ev.numTurns;
-      if (ev.usage && typeof ev.usage === 'object') {
-        const u = ev.usage as Record<string, unknown>;
-        if (typeof u.input_tokens === 'number') metrics.inputTokens = u.input_tokens;
-        if (typeof u.output_tokens === 'number') metrics.outputTokens = u.output_tokens;
-      }
-      // Attach durationMs to the last round
+      addUsage(ev.usage);
+      finishRound('completed', typeof ev.finalText === 'string' ? ev.finalText.trim() : '', evTs);
       if (typeof ev.durationMs === 'number' && roundState.current) {
         roundState.current.durationMs = ev.durationMs;
-      }
-      const finalText = typeof ev.finalText === 'string' ? ev.finalText.trim() : '';
-      if (finalText && finalText !== lastAssistantText) {
-        lastAssistantText = finalText;
-        entries.push({ type: 'assistant_message', text: finalText, ts: evTs });
-        if (roundState.current) {
-          recordAssistantMessage(roundState.current, finalText, evTs);
-        }
       }
       continue;
     }
 
     // === Codex JSONL events ===
-    if (evType === 'item.completed' && ev.item && typeof ev.item === 'object') {
-      ensureRound(evTs);
-      const item = ev.item as Record<string, unknown>;
+    const item = asRecord(ev.item);
+    if ((evType === 'item.started' || evType === 'item.completed') && item) {
+      const done = evType === 'item.completed';
+      const itemType = typeof item.type === 'string' ? item.type : '';
+      const id = typeof item.id === 'string' ? item.id : `cx_${i}`;
+      // item.started and item.completed describe the same call.
       if (typeof item.command === 'string') {
-        const commandAction: TranscriptAction = {
-          id: typeof item.id === 'string' ? item.id : `cx_${i}`,
-          kind: 'command',
-          toolName: 'Execute',
-          label: 'Execute',
-          detail: item.command.slice(0, 180),
-          outputPreview:
-            typeof item.aggregated_output === 'string'
-              ? item.aggregated_output.slice(0, 600)
-              : undefined,
-          ts: evTs,
-        };
-        pendingActions.push(commandAction);
-        if (roundState.current) {
-          recordTimelineAction(roundState.current, commandAction);
+        if (!actionById.has(id)) addAction(id, 'Execute', { command: item.command }, evTs);
+        setResult(
+          id,
+          typeof item.exit_code === 'number' && item.exit_code !== 0,
+          typeof item.aggregated_output === 'string' ? item.aggregated_output : '',
+          evTs
+        );
+      } else if (itemType === 'mcp_tool_call') {
+        if (!actionById.has(id)) {
+          addAction(id, typeof item.tool === 'string' ? item.tool : 'mcp', asRecord(item.arguments), evTs);
         }
+        setResult(id, item.status === 'failed', '', evTs);
+      } else if (!done) {
+        continue;
+      } else if (itemType === 'file_change' && Array.isArray(item.changes)) {
+        item.changes.forEach((change, n) => {
+          const c = asRecord(change);
+          if (typeof c?.path !== 'string') return;
+          addAction(`${id}_${n}`, c.kind === 'add' ? 'Create' : 'Edit', { file_path: c.path }, evTs);
+        });
+      } else if (itemType === 'web_search') {
+        addAction(id, 'web_search', { query: item.query }, evTs);
+      } else if (itemType === 'reasoning') {
+        addThinking(item.text, evTs);
+      } else if (itemType === 'error' && typeof item.message === 'string') {
+        addError(item.message, evTs);
       } else if (typeof item.text === 'string' && item.text.trim()) {
-        flushActions();
-        const text = item.text.trim();
-        lastAssistantText = text;
-        entries.push({ type: 'assistant_message', text, ts: evTs });
-        if (roundState.current) {
-          recordAssistantMessage(roundState.current, text, evTs);
+        addAssistantText(item.text.trim(), evTs);
+      }
+      continue;
+    }
+
+    if (evType === 'turn.completed') {
+      flushActions();
+      const rb = ensureRound(evTs);
+      addUsage(ev.usage);
+      rb.status = 'completed';
+      rb.endedAt = evTs ?? rb.endedAt;
+      concludeWithLastCommentary(rb);
+      continue;
+    }
+
+    if (evType === 'turn.failed') {
+      addError(String(asRecord(ev.error)?.message || 'Worker error'), evTs);
+      if (roundState.current) roundState.current.status = 'failed';
+      continue;
+    }
+
+    // === Claude stream-json ===
+    const message = asRecord(ev.message);
+    if ((evType === 'assistant' || evType === 'user') && message) {
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      for (const [n, value] of blocks.entries()) {
+        const block = asRecord(value);
+        if (!block) continue;
+        if (block.type === 'tool_result') {
+          setResult(String(block.tool_use_id), block.is_error === true, blockText(block.content), evTs);
+        } else if (evType !== 'assistant') {
+          continue;
+        } else if (block.type === 'tool_use') {
+          addAction(
+            typeof block.id === 'string' ? block.id : `cl_${i}_${n}`,
+            String(block.name || 'Tool'),
+            asRecord(block.input),
+            evTs
+          );
+        } else if (ev.parent_tool_use_id) {
+          // Subagent chatter is not the worker talking.
+          continue;
+        } else if (block.type === 'thinking') {
+          addThinking(block.thinking, evTs);
+        } else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          addAssistantText(block.text.trim(), evTs);
         }
       }
       continue;
     }
 
-    // === Claude stream-json result ===
-    if (evType === 'result' && typeof ev.result === 'string' && ev.result.trim()) {
-      flushActions();
-      ensureRound(evTs);
-      const text = ev.result.trim();
-      lastAssistantText = text;
-      entries.push({
-        type: ev.is_error === true ? 'error' : 'assistant_message',
-        text,
-        ts: evTs,
-      });
-      if (roundState.current && ev.is_error !== true) {
-        recordAssistantMessage(roundState.current, text, evTs);
+    if (evType === 'result') {
+      const text = typeof ev.result === 'string' ? ev.result.trim() : '';
+      if (typeof ev.duration_ms === 'number') metrics.durationMs = ev.duration_ms;
+      if (typeof ev.num_turns === 'number') metrics.numTurns = ev.num_turns;
+      addUsage(ev.usage);
+      if (ev.is_error === true) {
+        addError(text || String(ev.subtype || 'Worker error'), evTs);
+        if (roundState.current) roundState.current.status = 'failed';
+      } else {
+        finishRound('completed', text, evTs);
       }
+      if (typeof ev.duration_ms === 'number' && roundState.current) {
+        roundState.current.durationMs = ev.duration_ms;
+      }
+      continue;
+    }
+
+    // === pi JSON mode ===
+    if (evType === 'message_end' && message) {
+      if (message.role !== 'assistant') continue;
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      for (const value of blocks) {
+        const block = asRecord(value);
+        if (block?.type === 'thinking') addThinking(block.thinking, evTs);
+        else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          addAssistantText(block.text.trim(), evTs);
+        }
+      }
+      continue;
+    }
+
+    if (evType === 'tool_execution_start') {
+      addAction(String(ev.toolCallId), String(ev.toolName || 'Tool'), asRecord(ev.args), evTs);
+      continue;
+    }
+
+    if (evType === 'tool_execution_end') {
+      setResult(String(ev.toolCallId), ev.isError === true, blockText(asRecord(ev.result)?.content), evTs);
+      continue;
+    }
+
+    if (evType === 'agent_settled') {
+      flushActions();
+      const rb = ensureRound(evTs);
+      rb.status = ev.aborted === true ? 'interrupted' : 'completed';
+      rb.endedAt = evTs ?? rb.endedAt;
+      if (rb.status === 'completed') concludeWithLastCommentary(rb);
       continue;
     }
 
     if (evType === 'error' || ev.error) {
-      flushActions();
-      entries.push({
-        type: 'error',
-        text: String(ev.message || ev.error || 'Worker error'),
-        ts: evTs,
-      });
+      addError(String(ev.message || ev.error || 'Worker error'), evTs);
     }
   }
 
+  flushText();
   flushActions();
-  if (roundState.current) {
-    rounds.push(finalizeRound(roundState.current, fileMap));
+  for (let i = 0; i < builders.length - 1; i++) {
+    builders[i].status ??= inferStatus(builders[i + 1], builders[i], provider);
   }
 
   return {
     workerId,
     entries,
-    rounds,
+    rounds: builders.map((rb) => finalizeRound(rb, fileMap)),
     producedFiles: [...fileMap.values()],
     metrics,
     eventCount,

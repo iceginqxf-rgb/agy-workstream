@@ -359,17 +359,18 @@ export type TranscriptEntry =
       ts?: string;
     };
 
-export type TranscriptTimelineStep =
-  | { kind: 'note'; text: string; ts?: string; durationSec?: number }
-  | {
-      kind: 'explore';
-      summary: string;
-      reads: number;
-      searches: number;
-      actions: TranscriptAction[];
-      ts?: string;
-    }
+export type TranscriptWorkStep =
+  | { kind: 'thinking'; text: string; ts?: string }
   | { kind: 'action'; action: TranscriptAction; ts?: string };
+
+/** One chronological piece of a Worker reply. */
+export type TranscriptSegment =
+  | { kind: 'activity'; steps: TranscriptWorkStep[]; ts?: string }
+  | { kind: 'commentary'; text: string; ts?: string }
+  | { kind: 'error'; text: string; ts?: string }
+  | { kind: 'conclusion'; text: string; ts?: string };
+
+export type TranscriptRoundStatus = 'completed' | 'failed' | 'interrupted';
 
 export interface ProducedFileRef {
   name: string;
@@ -382,28 +383,20 @@ export interface ProducedFileRef {
 export interface TranscriptRound {
   index: number; // 1-based
   prompt: {
-    kind: 'orchestrator' | 'user';
+    kind: 'orchestrator' | 'user' | 'auto_retry';
+    /** Empty when the event stream never recorded the brief. */
     text: string;
     ts?: string;
     isSteer?: boolean;
+    attempt?: number;
+    limit?: number;
   };
-  execution: {
-    summary: string;
-    counts: {
-      created: number;
-      edited: number;
-      commands: number;
-      other: number;
-    };
-    actions: TranscriptAction[];
-    intermediateNotes: string[];
-    durationMs?: number;
-    timeline?: TranscriptTimelineStep[];
-  };
-  receipt: {
-    finalText: string | null;
-    producedFiles: ProducedFileRef[];
-  };
+  /** Absent on the last round when the events hold no end marker; the worker status decides then. */
+  status?: TranscriptRoundStatus;
+  endedAt?: string;
+  durationMs?: number;
+  segments: TranscriptSegment[];
+  producedFiles: ProducedFileRef[];
 }
 
 export interface WorkerTranscript {

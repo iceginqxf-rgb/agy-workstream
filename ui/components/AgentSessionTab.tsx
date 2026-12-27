@@ -1,20 +1,30 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   HandoffRecord,
   ReasoningEffort,
   TranscriptAction,
+  TranscriptActionKind,
   TranscriptRound,
-  TranscriptTimelineStep,
+  TranscriptSegment,
+  TranscriptWorkStep,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../types';
-import { useI18n, type MessageKey } from '../i18n';
+import { formatTimeShort, useI18n, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconUser } from './Icons';
 import { MarkdownView } from './MarkdownView';
-import { stripHandoffNotes, stripRawHandoffJson } from '../utils/handoff-display';
+import {
+  countOperations,
+  formatDuration,
+  handoffRoundAt,
+  replyState,
+  roundDurationMs,
+  splitReply,
+  summarizeSteps,
+  type ReplyState,
+} from '../utils/session-view';
 
 interface AgentSessionTabProps {
   workerId: string;
@@ -53,10 +63,6 @@ function workerRoleIdentity(role: WorkerRunMeta['role'] | undefined, t: (key: Me
   }
 }
 
-function cleanAssistantText(text: string): string {
-  return stripHandoffNotes(text);
-}
-
 function firstNonEmptyLine(text: string): string {
   const line = text
     .split('\n')
@@ -65,7 +71,7 @@ function firstNonEmptyLine(text: string): string {
   return line || '';
 }
 
-/* ---------- Frameless disclosure row (prompt + work headers) ---------- */
+/* ---------- Frameless disclosure row (work, summary and error rows) ---------- */
 
 function DisclosureRow({
   icon,
@@ -114,64 +120,75 @@ function DisclosureRow({
   );
 }
 
-/* ---------- Prompt row ---------- */
+/* ---------- Orchestrator / user messages and system lines ---------- */
 
-function PromptRow({
-  round,
-}: {
-  round: TranscriptRound;
-}) {
+const CLAMP_LINES = 5;
+
+function ClampedText({ text }: { text: string }) {
   const { t } = useI18n();
+  const ref = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
-  const text = round.prompt.text;
-  const isUser = round.prompt.kind === 'user';
-  const isSteer = round.prompt.isSteer === true;
+  // Guess from the source text until the wrapped height can be measured.
+  const [overflows, setOverflows] = useState(() => text.split('\n').length > CLAMP_LINES);
 
-  let label: React.ReactNode;
-  let icon: React.ReactNode;
-  // Orchestrator prompts collapse behind the disclosure card with no inline
-  // preview; short user follow-ups keep their text inline as the summary.
-  let summary: string | null;
-
-  if (isUser) {
-    icon = <IconUser />;
-    label = isSteer ? t('session.youSteered') : t('session.you');
-    summary = firstNonEmptyLine(text);
-  } else {
-    icon = <AgentBrandIcon provider="antigravity" size={14} />;
-    if (isSteer) {
-      label = t('session.steeredDirection');
-    } else if (round.index === 1) {
-      label = t('session.fromOrchestrator');
-    } else {
-      label = t('session.followupFromOrchestrator');
-    }
-    summary = null;
-  }
-
-  const lineCount = text.split('\n').filter((ln) => ln.trim().length > 0).length;
-  const shortMessage = text.length <= 160 && lineCount <= 2;
-  // Short user messages render their text inline as the summary; orchestrator
-  // prompts always collapse behind the disclosure card.
-  const inlineText = isUser && shortMessage ? text.trim() : null;
-
-  const expandable = text.length > 0 && !(isUser && shortMessage);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return;
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, open]);
 
   return (
-    <DisclosureRow
-      icon={icon}
-      label={label}
-      summary={inlineText ?? summary}
-      expandable={expandable}
-      expanded={open}
-      onToggle={() => setOpen((s) => !s)}
-    >
-      <div className="ws-session-card ws-session-card-scroll">{text}</div>
-    </DisclosureRow>
+    <>
+      <div
+        ref={ref}
+        className={`ws-msg-body${open ? '' : ' clamped'}${!open && overflows ? ' faded' : ''}`}
+      >
+        {text}
+      </div>
+      {overflows && (
+        <button type="button" className="ws-msg-toggle" onClick={() => setOpen((s) => !s)} aria-expanded={open}>
+          {open ? t('session.showLess') : t('session.expand')}
+        </button>
+      )}
+    </>
   );
 }
 
-/* ---------- Work row + left-bordered timeline ---------- */
+function PromptMessage({ prompt }: { prompt: TranscriptRound['prompt'] }) {
+  const { t, rawLocale } = useI18n();
+  const time = prompt.ts ? formatTimeShort(prompt.ts, rawLocale) : '';
+
+  if (prompt.kind === 'auto_retry') {
+    return (
+      <div className="ws-system-line">
+        {t('session.autoRetry', { attempt: prompt.attempt ?? 1, limit: prompt.limit ?? 1 })}
+        {time && ` · ${time}`}
+      </div>
+    );
+  }
+  if (!prompt.text) return null;
+
+  const isUser = prompt.kind === 'user';
+  return (
+    <div className={`ws-msg ${isUser ? 'ws-msg-user' : 'ws-msg-orchestrator'}`}>
+      <div className="ws-msg-head">
+        <span className="ws-msg-icon" aria-hidden="true">
+          {isUser ? <IconUser /> : <AgentBrandIcon provider="antigravity" size={14} />}
+        </span>
+        <span className="ws-msg-name">{isUser ? t('session.you') : 'Orchestrator'}</span>
+        {time && <time className="ws-msg-time">{time}</time>}
+      </div>
+      {isUser ? <div className="ws-msg-body">{prompt.text}</div> : <ClampedText text={prompt.text} />}
+    </div>
+  );
+}
+
+/* ---------- Worker reply: chronological process + conclusion ---------- */
 
 function actionLine(a: TranscriptAction, t: (key: MessageKey) => string): string {
   const verb =
@@ -187,407 +204,6 @@ function actionLine(a: TranscriptAction, t: (key: MessageKey) => string): string
               ? t('session.searched')
               : a.label;
   return a.detail ? `${verb} ${a.detail}` : `${verb} ${a.label}`;
-}
-
-function TimelineStepView({ step }: { step: TranscriptTimelineStep }) {
-  const { t } = useI18n();
-  if (step.kind === 'note') {
-    return (
-      <div className="ws-tl-item ws-tl-note">
-        {step.durationSec != null && (
-          <div className="ws-tl-meta">{t('session.thoughtFor', { seconds: step.durationSec })}</div>
-        )}
-        <div className="ws-tl-note-text">{step.text}</div>
-      </div>
-    );
-  }
-
-  if (step.kind === 'explore') {
-    return <ExploreStepView step={step} />;
-  }
-
-  const a = step.action;
-  return (
-    <div className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
-      <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
-    </div>
-  );
-}
-
-function ExploreStepView({
-  step,
-}: {
-  step: Extract<TranscriptTimelineStep, { kind: 'explore' }>;
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="ws-tl-item ws-tl-explore">
-      <button
-        type="button"
-        className="ws-tl-explore-head"
-        onClick={() => setOpen((s) => !s)}
-        aria-expanded={open}
-      >
-        <span>{step.summary}</span>
-        <IconChevron open={open} />
-      </button>
-      {open && (
-        <div className="ws-tl-explore-list">
-          {step.actions.map((a) => (
-            <div
-              key={a.id}
-              className={`ws-tl-action${a.isError ? ' error' : ''}`}
-            >
-              <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function WorkRow({
-  round,
-  isLast,
-  isRunning,
-  provider,
-}: {
-  round: TranscriptRound;
-  isLast: boolean;
-  isRunning: boolean;
-  provider: WorkerRunMeta['provider'];
-}) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const { execution } = round;
-  const running = isLast && isRunning;
-  const hasDetails =
-    execution.timeline != null && execution.timeline.length > 0
-      ? true
-      : execution.actions.length > 0 || execution.intermediateNotes.length > 0;
-
-  const summary =
-    running && execution.actions.length === 0
-      ? t('session.working')
-      : execution.summary;
-
-  const timeline = execution.timeline;
-
-  return (
-    <DisclosureRow
-      icon={<AgentBrandIcon provider={provider} running={running} size={14} />}
-      label={null}
-      summary={summary}
-      expandable={hasDetails}
-      expanded={open}
-      onToggle={() => setOpen((s) => !s)}
-    >
-      {timeline && timeline.length > 0 ? (
-        <div className="ws-timeline">
-          {timeline.map((step, i) => (
-            <TimelineStepView key={i} step={step} />
-          ))}
-        </div>
-      ) : (
-        <div className="ws-timeline">
-          {execution.intermediateNotes.map((note, i) => (
-            <div key={`n-${i}`} className="ws-tl-item ws-tl-note">
-              <div className="ws-tl-note-text">{note}</div>
-            </div>
-          ))}
-          {execution.actions.map((a) => (
-            <div key={a.id} className={`ws-tl-item ws-tl-action${a.isError ? ' error' : ''}`}>
-              <span className="ws-tl-action-verb">{actionLine(a, t)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </DisclosureRow>
-  );
-}
-
-/* ---------- Editorial receipt (default expanded) ---------- */
-
-function receiptStatusPill(handoff: HandoffRecord, t: (key: MessageKey, vars?: Record<string, string | number>) => string): { label: string; cls: string } {
-  const checks = handoff.handoff.verification.commandsRun.length;
-  const state = handoff.successState;
-  const cls = state === 'success' ? 'ok' : state === 'partial' ? 'warn' : 'danger';
-  const labelKey = state === 'success' ? 'session.receiptSuccess' : state === 'partial' ? 'session.receiptPartial' : 'session.receiptFailed';
-  const label = t(labelKey);
-  const checksKey = checks === 1 ? 'session.receiptChecks_one' : 'session.receiptChecks';
-  return { label: t(checksKey, { label, count: checks }), cls };
-}
-
-function ReceiptBlock({
-  round,
-  isLast,
-  provider,
-  role,
-  handoff,
-  scrollContainerRef,
-  dockHostRef,
-  onOpenFile,
-  onOpenExternal,
-  onJumpToTask,
-}: {
-  round: TranscriptRound;
-  isLast: boolean;
-  provider: WorkerRunMeta['provider'];
-  role?: WorkerRunMeta['role'];
-  handoff: HandoffRecord | null;
-  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
-  dockHostRef?: React.RefObject<HTMLDivElement | null>;
-  onOpenFile: (absPath: string) => void;
-  onOpenExternal: (url: string) => void;
-  onJumpToTask: () => void;
-}) {
-  const { t } = useI18n();
-  const humanProse = round.receipt.finalText
-    ? stripRawHandoffJson(cleanAssistantText(round.receipt.finalText))
-    : '';
-  const activeHandoff = isLast ? handoff : null;
-  const [verifyOpen, setVerifyOpen] = useState(false);
-  const inlineHeadRef = useRef<HTMLDivElement | null>(null);
-  const [isDocked, setIsDocked] = useState(false);
-  const [scrollbarWidth, setScrollbarWidth] = useState(0);
-
-  // Dock the last receipt header flush against the session title card while
-  // its inline position scrolls above the scrollport top. The inline head
-  // stays rendered at all times so document flow height never changes and no
-  // layout jitter or scroll jump occurs on dock/undock transitions.
-  useEffect(() => {
-    if (!isLast) {
-      setIsDocked(false);
-      setScrollbarWidth(0);
-      return;
-    }
-    const scrollEl = scrollContainerRef?.current;
-    const inlineHeadEl = inlineHeadRef.current;
-    if (!scrollEl || !inlineHeadEl) return;
-
-    let rafId = 0;
-    let pending = false;
-
-    const measure = () => {
-      pending = false;
-      const shouldDock =
-        inlineHeadEl.getBoundingClientRect().top < scrollEl.getBoundingClientRect().top;
-      setIsDocked((prev) => (prev === shouldDock ? prev : shouldDock));
-      const sbWidth = Math.max(0, scrollEl.offsetWidth - scrollEl.clientWidth);
-      setScrollbarWidth((prev) => (prev === sbWidth ? prev : sbWidth));
-    };
-
-    const schedule = () => {
-      if (pending) return;
-      pending = true;
-      rafId = requestAnimationFrame(measure);
-    };
-
-    scrollEl.addEventListener('scroll', schedule, { passive: true });
-
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(schedule);
-      observer.observe(scrollEl);
-      observer.observe(inlineHeadEl);
-    }
-
-    // Synchronous initial measurement so the dock state is correct on mount.
-    measure();
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      scrollEl.removeEventListener('scroll', schedule);
-      observer?.disconnect();
-    };
-  }, [isLast, scrollContainerRef]);
-
-  // Prefer human prose; when the receipt was pure machine JSON (historical
-  // workers, codex --output-schema), synthesize a clean editorial receipt
-  // from the parsed Handoff record instead.
-  const prose =
-    humanProse.length > 0
-      ? humanProse
-      : activeHandoff
-        ? activeHandoff.handoff.salientSummary
-        : '';
-
-  const hasVerification =
-    activeHandoff != null &&
-    (activeHandoff.handoff.verification.commandsRun.length > 0 ||
-      activeHandoff.handoff.discoveredIssues.length > 0);
-  const commandCount =
-    activeHandoff?.handoff.verification.commandsRun.length ?? 0;
-  const pill = activeHandoff ? receiptStatusPill(activeHandoff, t) : null;
-  const leftUndone =
-    activeHandoff && humanProse.length === 0
-      ? activeHandoff.handoff.whatWasLeftUndone?.trim() || ''
-      : '';
-
-  if (prose.length === 0 && !activeHandoff && round.receipt.producedFiles.length === 0) {
-    return null;
-  }
-
-  const head = (
-    <div className="ws-receipt-head">
-      <span className="ws-receipt-brand">
-        <AgentBrandIcon provider={provider} size={14} />
-      </span>
-      <span className="ws-receipt-role">{workerRoleIdentity(role, t)}</span>
-      {pill && (
-        <button
-          type="button"
-          className={`ws-badge ${pill.cls} ws-receipt-pill`}
-          onClick={() => hasVerification && setVerifyOpen((s) => !s)}
-          aria-expanded={hasVerification ? verifyOpen : undefined}
-        >
-          {pill.label}
-          {hasVerification && (
-            <span className="ws-receipt-pill-chevron">
-              <IconChevron open={verifyOpen} />
-            </span>
-          )}
-        </button>
-      )}
-    </div>
-  );
-
-  const verifyBody = activeHandoff && hasVerification && verifyOpen ? (
-    <div className="ws-receipt-verify-body">
-      {commandCount > 0 && (
-        <div className="ws-receipt-commands">
-          {activeHandoff.handoff.verification.commandsRun.map((c, i) => (
-            <div key={i} className="ws-receipt-command">
-              <code className="ws-receipt-command-text">{c.command}</code>
-              <span
-                className={`ws-receipt-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}
-              >
-                exit {c.exitCode}
-              </span>
-              {c.observation && (
-                <div className="ws-receipt-observation">{c.observation}</div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-      {activeHandoff.handoff.discoveredIssues.length > 0 && (
-        <div className="ws-receipt-issues">
-          {activeHandoff.handoff.discoveredIssues.map((issue, i) => (
-            <div key={i} className="ws-receipt-issue">
-              <span
-                className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
-              >
-                {issue.severity}
-              </span>
-              <span>{issue.description}</span>
-              {issue.suggestedFix && (
-                <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  ) : null;
-
-  const body = (
-    <>
-      {prose.length > 0 && (
-        <MarkdownView
-          text={prose}
-          onTaskClick={onJumpToTask}
-          onLinkClick={onOpenExternal}
-        />
-      )}
-      {leftUndone && (
-        <div className="ws-receipt-undone">
-          <span className="ws-receipt-undone-label">{t('session.leftUndone')}</span>
-          <span className="ws-receipt-undone-text">{leftUndone}</span>
-        </div>
-      )}
-      {round.receipt.producedFiles.length > 0 && (
-        <ProducedFiles files={round.receipt.producedFiles} onOpenFile={onOpenFile} />
-      )}
-    </>
-  );
-
-  // The final round keeps its header + expanded verification panel docked
-  // flush against the session title card while scrolling through prose and
-  // file cards; earlier rounds stay in normal static flow. The inline head
-  // is always rendered so the document flow height stays constant and the
-  // dock toggle never causes layout jitter or scroll jumps.
-  if (isLast) {
-    const dockedNode =
-      isDocked && dockHostRef?.current
-        ? createPortal(
-            <div
-              className="ws-receipt-docked"
-              style={
-                scrollbarWidth > 0 ? { right: `${scrollbarWidth}px` } : undefined
-              }
-            >
-              {head}
-              {verifyBody}
-            </div>,
-            dockHostRef.current
-          )
-        : null;
-
-    return (
-      <div className="ws-receipt">
-        <div ref={inlineHeadRef} className="ws-receipt-inline-head">
-          {head}
-        </div>
-        {!isDocked && verifyBody}
-        {body}
-        {dockedNode}
-      </div>
-    );
-  }
-
-  return (
-    <div className="ws-receipt">
-      {head}
-      {body}
-      {verifyBody}
-    </div>
-  );
-}
-
-function ReceiptFallbackBlock({
-  text,
-  provider,
-  role,
-  onOpenExternal,
-  onJumpToTask,
-}: {
-  text: string;
-  provider: WorkerRunMeta['provider'];
-  role?: WorkerRunMeta['role'];
-  onOpenExternal: (url: string) => void;
-  onJumpToTask: () => void;
-}) {
-  const { t } = useI18n();
-  const cleaned = stripRawHandoffJson(text);
-  if (!cleaned) return null;
-  return (
-    <div className="ws-receipt">
-      <div className="ws-receipt-head">
-        <span className="ws-receipt-brand">
-          <AgentBrandIcon provider={provider} size={14} />
-        </span>
-        <span className="ws-receipt-role">{workerRoleIdentity(role, t)}</span>
-      </div>
-      <MarkdownView
-        text={cleaned}
-        onTaskClick={onJumpToTask}
-        onLinkClick={onOpenExternal}
-      />
-    </div>
-  );
 }
 
 function ErrorRow({
@@ -612,6 +228,303 @@ function ErrorRow({
     >
       <div className="ws-session-card ws-session-card-error">{text}</div>
     </DisclosureRow>
+  );
+}
+
+const GROUP_KEYS: Record<TranscriptActionKind, MessageKey> = {
+  read: 'session.group.read',
+  search: 'session.group.search',
+  command: 'session.group.command',
+  edit: 'session.group.edit',
+  create: 'session.group.create',
+  other: 'session.group.other',
+};
+
+function ActivityRow({ steps }: { steps: TranscriptWorkStep[] }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const { thinking, counts } = summarizeSteps(steps);
+  const summary = [
+    ...(thinking ? [t('session.group.thinking')] : []),
+    ...counts.map(({ kind, count }) =>
+      t((count === 1 ? `${GROUP_KEYS[kind]}_one` : GROUP_KEYS[kind]) as MessageKey, { count })
+    ),
+  ].join(' · ');
+  const failed = steps.some((s) => s.kind === 'action' && s.action.isError);
+
+  return (
+    <DisclosureRow
+      icon={failed ? <span className="ws-activity-dot error" /> : <span className="ws-activity-dot" />}
+      label={null}
+      summary={summary}
+      expandable
+      expanded={open}
+      onToggle={() => setOpen((s) => !s)}
+    >
+      <div className="ws-timeline">
+        {steps.map((step, i) =>
+          step.kind === 'thinking' ? (
+            <div key={i} className="ws-tl-item ws-tl-thinking">
+              {step.text}
+            </div>
+          ) : (
+            <div
+              key={i}
+              className={`ws-tl-item ws-tl-action${step.action.isError ? ' error' : ''}`}
+              title={step.action.outputPreview}
+            >
+              {actionLine(step.action, t)}
+            </div>
+          )
+        )}
+      </div>
+    </DisclosureRow>
+  );
+}
+
+function Timeline({
+  segments,
+  onOpenExternal,
+  onJumpToTask,
+}: {
+  segments: TranscriptSegment[];
+  onOpenExternal: (url: string) => void;
+  onJumpToTask: () => void;
+}) {
+  return (
+    <div className="ws-process">
+      {segments.map((segment, i) => {
+        if (segment.kind === 'activity') return <ActivityRow key={i} steps={segment.steps} />;
+        if (segment.kind === 'error') {
+          return <ErrorRow key={i} text={segment.text} kindKey="session.status.error" />;
+        }
+        return (
+          <div key={i} className="ws-commentary">
+            <MarkdownView text={segment.text} onTaskClick={onJumpToTask} onLinkClick={onOpenExternal} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function receiptStatusPill(handoff: HandoffRecord, t: (key: MessageKey, vars?: Record<string, string | number>) => string): { label: string; cls: string } {
+  const checks = handoff.handoff.verification.commandsRun.length;
+  const state = handoff.successState;
+  const cls = state === 'success' ? 'ok' : state === 'partial' ? 'warn' : 'danger';
+  const labelKey = state === 'success' ? 'session.receiptSuccess' : state === 'partial' ? 'session.receiptPartial' : 'session.receiptFailed';
+  const label = t(labelKey);
+  const checksKey = checks === 1 ? 'session.receiptChecks_one' : 'session.receiptChecks';
+  return { label: t(checksKey, { label, count: checks }), cls };
+}
+
+function VerificationDetails({ handoff }: { handoff: HandoffRecord }) {
+  const { verification, discoveredIssues } = handoff.handoff;
+  return (
+    <div className="ws-receipt-verify-body">
+      {verification.commandsRun.length > 0 && (
+        <div className="ws-receipt-commands">
+          {verification.commandsRun.map((c, i) => (
+            <div key={i} className="ws-receipt-command">
+              <code className="ws-receipt-command-text">{c.command}</code>
+              <span className={`ws-receipt-exit ${c.exitCode === 0 ? 'ok' : 'fail'}`}>exit {c.exitCode}</span>
+              {c.observation && <div className="ws-receipt-observation">{c.observation}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+      {discoveredIssues.length > 0 && (
+        <div className="ws-receipt-issues">
+          {discoveredIssues.map((issue, i) => (
+            <div key={i} className="ws-receipt-issue">
+              <span
+                className={`ws-badge ${issue.severity === 'blocking' ? 'danger' : issue.severity === 'suggestion' ? 'info' : 'warn'}`}
+              >
+                {issue.severity}
+              </span>
+              <span>{issue.description}</span>
+              {issue.suggestedFix && <span className="ws-receipt-issue-fix">→ {issue.suggestedFix}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkerReply({
+  round,
+  state,
+  isLast,
+  worker,
+  handoff,
+  onOpenFile,
+  onOpenExternal,
+  onJumpToTask,
+}: {
+  round: TranscriptRound;
+  state: ReplyState;
+  isLast: boolean;
+  worker: WorkerRunMeta;
+  handoff: HandoffRecord | null;
+  onOpenFile: (absPath: string) => void;
+  onOpenExternal: (url: string) => void;
+  onJumpToTask: () => void;
+}) {
+  const { t } = useI18n();
+  const [processOpen, setProcessOpen] = useState(false);
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const running = state === 'running';
+  const { process, conclusion } = splitReply(round.segments, state);
+  const receipt = running ? null : handoff;
+  const prose = conclusion || receipt?.handoff.salientSummary || '';
+  const files = running ? [] : round.producedFiles;
+
+  if (!running && state === 'completed' && process.length === 0 && !prose && !receipt && files.length === 0) {
+    return null;
+  }
+
+  const hasVerification =
+    receipt != null &&
+    (receipt.handoff.verification.commandsRun.length > 0 || receipt.handoff.discoveredIssues.length > 0);
+  const pill = receipt ? receiptStatusPill(receipt, t) : null;
+  const leftUndone = receipt && !conclusion ? receipt.handoff.whatWasLeftUndone?.trim() || '' : '';
+
+  const durationMs = running ? null : roundDurationMs(round, state, isLast, worker, Date.now());
+  const operations = countOperations(process);
+  const summaryParts: string[] = [];
+  if (state === 'interrupted') summaryParts.push(t('session.status.interrupted'));
+  if (state === 'failed') summaryParts.push(t('session.status.failed'));
+  if (durationMs != null) summaryParts.push(t('session.processed', { duration: formatDuration(durationMs) }));
+  if (state === 'completed' && operations > 0) {
+    summaryParts.push(
+      t(operations === 1 ? 'session.operations_one' : 'session.operations', { count: operations })
+    );
+  }
+  if (summaryParts.length === 0 && process.length > 0) summaryParts.push(t('session.processLog'));
+
+  const errorSegment = [...process].reverse().find((s) => s.kind === 'error');
+  const failureText =
+    state === 'failed' && isLast && !prose
+      ? (errorSegment?.kind === 'error' ? errorSegment.text : '') || worker.failureReason || ''
+      : '';
+
+  return (
+    <div className="ws-reply">
+      <div className="ws-reply-head">
+        <span className="ws-msg-icon">
+          <AgentBrandIcon provider={worker.provider} running={running} size={14} />
+        </span>
+        <span className="ws-msg-name">{workerRoleIdentity(worker.role, t)}</span>
+        {pill && (
+          <button
+            type="button"
+            className={`ws-badge ${pill.cls} ws-receipt-pill`}
+            onClick={() => hasVerification && setVerifyOpen((s) => !s)}
+            aria-expanded={hasVerification ? verifyOpen : undefined}
+          >
+            {pill.label}
+            {hasVerification && (
+              <span className="ws-receipt-pill-chevron">
+                <IconChevron open={verifyOpen} />
+              </span>
+            )}
+          </button>
+        )}
+      </div>
+      {receipt && hasVerification && verifyOpen && <VerificationDetails handoff={receipt} />}
+
+      {running ? (
+        <Timeline segments={process} onOpenExternal={onOpenExternal} onJumpToTask={onJumpToTask} />
+      ) : (
+        summaryParts.length > 0 && (
+          <div className="ws-reply-summary">
+            <DisclosureRow
+              icon={null}
+              label={null}
+              summary={summaryParts.join(' · ')}
+              expandable={process.length > 0}
+              expanded={processOpen}
+              onToggle={() => setProcessOpen((s) => !s)}
+            >
+              <Timeline segments={process} onOpenExternal={onOpenExternal} onJumpToTask={onJumpToTask} />
+            </DisclosureRow>
+          </div>
+        )
+      )}
+
+      {prose && (
+        <div className="ws-conclusion">
+          <MarkdownView text={prose} onTaskClick={onJumpToTask} onLinkClick={onOpenExternal} />
+        </div>
+      )}
+      {leftUndone && (
+        <div className="ws-receipt-undone">
+          <span className="ws-receipt-undone-label">{t('session.leftUndone')}</span>
+          <span className="ws-receipt-undone-text">{leftUndone}</span>
+        </div>
+      )}
+      {failureText && <ErrorRow text={failureText} kindKey="session.status.failed" />}
+      {files.length > 0 && <ProducedFiles files={files} onOpenFile={onOpenFile} />}
+    </div>
+  );
+}
+
+export function SessionConversation({
+  rounds,
+  worker,
+  handoff,
+  onOpenFile,
+  onOpenExternal,
+  onJumpToTask,
+}: {
+  rounds: TranscriptRound[];
+  worker: WorkerRunMeta;
+  handoff: HandoffRecord | null;
+  onOpenFile: (absPath: string) => void;
+  onOpenExternal: (url: string) => void;
+  onJumpToTask: () => void;
+}) {
+  const handoffAt = handoffRoundAt(rounds, handoff);
+  return (
+    <div className="ws-flow">
+      {rounds.map((round, i) => {
+        const isLast = i === rounds.length - 1;
+        return (
+          <React.Fragment key={round.index}>
+            <PromptMessage prompt={round.prompt} />
+            <WorkerReply
+              round={round}
+              state={replyState(round, isLast, worker.status)}
+              isLast={isLast}
+              worker={worker}
+              handoff={i === handoffAt ? handoff : null}
+              onOpenFile={onOpenFile}
+              onOpenExternal={onOpenExternal}
+              onJumpToTask={onJumpToTask}
+            />
+          </React.Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+function ProcessingPill({ since }: { since: string }) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const elapsed = now - Date.parse(since);
+  return (
+    <div className="ws-processing" role="status">
+      <span className="ws-processing-pill">
+        <span className="ws-processing-dot" aria-hidden="true" />
+        {t('session.processing', { duration: formatDuration(Number.isFinite(elapsed) ? elapsed : 0) })}
+      </span>
+    </div>
   );
 }
 
@@ -659,7 +572,7 @@ function ProducedFiles({
   files,
   onOpenFile,
 }: {
-  files: NonNullable<TranscriptRound['receipt']['producedFiles']>;
+  files: TranscriptRound['producedFiles'];
   onOpenFile: (absPath: string) => void;
 }) {
   const { t } = useI18n();
@@ -684,7 +597,7 @@ function ProducedFiles({
               >
                 {file.name}
               </div>
-              <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+              <div className="ws-file-path">
                 {file.kind === 'created' ? t('session.producedCreated') : t('session.producedEdited')} · {file.relativePath}
               </div>
             </div>
@@ -704,71 +617,6 @@ function ProducedFiles({
         </button>
       )}
     </div>
-  );
-}
-
-function RoundBubbles({
-  round,
-  isLast,
-  isRunning,
-  worker,
-  handoff,
-  scrollContainerRef,
-  dockHostRef,
-  onOpenFile,
-  onOpenExternal,
-  onJumpToTask,
-}: {
-  round: TranscriptRound;
-  isLast: boolean;
-  isRunning: boolean;
-  worker: WorkerRunMeta;
-  handoff: HandoffRecord | null;
-  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
-  dockHostRef?: React.RefObject<HTMLDivElement | null>;
-  onOpenFile: (absPath: string) => void;
-  onOpenExternal: (url: string) => void;
-  onJumpToTask: () => void;
-}) {
-  const failed = worker.status === 'failed' || worker.status === 'interrupted';
-  const hasReceiptContent =
-    (round.receipt.finalText != null && cleanAssistantText(round.receipt.finalText).length > 0) ||
-    (isLast && handoff != null);
-
-  return (
-    <>
-      <PromptRow round={round} />
-      <WorkRow
-        round={round}
-        isLast={isLast}
-        isRunning={isRunning}
-        provider={worker.provider}
-      />
-      {hasReceiptContent ? (
-        <ReceiptBlock
-          round={round}
-          isLast={isLast}
-          provider={worker.provider}
-          role={worker.role}
-          handoff={handoff}
-          scrollContainerRef={scrollContainerRef}
-          dockHostRef={dockHostRef}
-          onOpenFile={onOpenFile}
-          onOpenExternal={onOpenExternal}
-          onJumpToTask={onJumpToTask}
-        />
-      ) : failed && isLast ? (
-        <ErrorRow
-          text={worker.failureReason || `Worker ${worker.status}`}
-          kindKey={worker.status === 'interrupted' ? 'session.status.interrupted' : 'session.status.failed'}
-        />
-      ) : null}
-      {/* Produced files render inside ReceiptBlock when a receipt exists so
-          the pinned header covers them; without a receipt they stay standalone. */}
-      {!(hasReceiptContent) && round.receipt.producedFiles.length > 0 && (
-        <ProducedFiles files={round.receipt.producedFiles} onOpenFile={onOpenFile} />
-      )}
-    </>
   );
 }
 
@@ -797,7 +645,6 @@ export function AgentSessionTab({
   const [effort, setEffort] = useState<ReasoningEffort>(initialWorker?.reasoningEffort || 'high');
   const [sendError, setSendError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const dockHostRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
     const res = await loadTranscript(workerId);
@@ -862,12 +709,14 @@ export function AgentSessionTab({
   }
 
   const durationLabel = transcript?.metrics.durationMs
-    ? `${Math.round(transcript.metrics.durationMs / 1000)}s`
+    ? formatDuration(transcript.metrics.durationMs)
     : null;
 
   const rounds = transcript?.rounds || [];
-  const hasRounds = rounds.length > 0;
-  const isRunning = worker.status === 'running';
+  const processingSince =
+    worker.status === 'running' || worker.status === 'pending'
+      ? rounds[rounds.length - 1]?.prompt.ts ?? worker.createdAt
+      : null;
 
   return (
     <div className="ws-session-wrap">
@@ -921,117 +770,22 @@ export function AgentSessionTab({
         </div>
       )}
 
-      <div className="ws-session-body">
-        <div ref={dockHostRef} className="ws-receipt-dock-host" />
-        <div className="ws-session-scroll" ref={scrollRef}>
-          {(!transcript || (transcript.entries.length === 0 && rounds.length === 0)) && (
-            <div className="ws-empty">{t('session.noEvents')}</div>
-          )}
-
-          {hasRounds ? (
-            rounds.map((round, idx) => {
-              const isLast = idx === rounds.length - 1;
-              return (
-                <div key={round.index} className="ws-round">
-                  {rounds.length >= 2 && (
-                    <div className="ws-round-divider">
-                      <span className="ws-round-divider-line" />
-                      <span className="ws-round-divider-label">{t('session.round', { index: round.index })}</span>
-                      <span className="ws-round-divider-line" />
-                    </div>
-                  )}
-                  <RoundBubbles
-                    round={round}
-                    isLast={isLast}
-                    isRunning={isRunning}
-                    worker={worker}
-                    handoff={handoff}
-                    scrollContainerRef={scrollRef}
-                    dockHostRef={dockHostRef}
-                    onOpenFile={onOpenFile}
-                    onOpenExternal={onOpenExternal}
-                    onJumpToTask={onJumpToTask}
-                  />
-                </div>
-              );
-            })
-          ) : (
-            // Fallback: render legacy entries if no rounds were built
-            transcript?.entries.map((entry, idx) => {
-            if (entry.type === 'orchestrator_brief') {
-              return (
-                <PromptRow
-                  key={idx}
-                  round={{
-                    index: idx + 1,
-                    prompt: { kind: 'orchestrator', text: entry.text, ts: entry.ts },
-                    execution: { summary: '', counts: { created: 0, edited: 0, commands: 0, other: 0 }, actions: [], intermediateNotes: [] },
-                    receipt: { finalText: null, producedFiles: [] },
-                  }}
-                />
-              );
-            }
-            if (entry.type === 'user_followup') {
-              return (
-                <PromptRow
-                  key={idx}
-                  round={{
-                    index: idx + 1,
-                    prompt: { kind: 'user', text: entry.text, ts: entry.ts },
-                    execution: { summary: '', counts: { created: 0, edited: 0, commands: 0, other: 0 }, actions: [], intermediateNotes: [] },
-                    receipt: { finalText: null, producedFiles: [] },
-                  }}
-                />
-              );
-            }
-            if (entry.type === 'action_group') {
-              return (
-                <WorkRow
-                  key={idx}
-                  round={{
-                    index: idx + 1,
-                    prompt: { kind: 'orchestrator', text: '' },
-                    execution: {
-                      summary: entry.summary,
-                      counts: entry.counts,
-                      actions: entry.actions,
-                      intermediateNotes: [],
-                    },
-                    receipt: { finalText: null, producedFiles: [] },
-                  }}
-                  isLast={false}
-                  isRunning={false}
-                  provider={worker.provider}
-                />
-              );
-            }
-            if (entry.type === 'assistant_message') {
-              return (
-                <ReceiptFallbackBlock
-                  key={idx}
-                  text={entry.text}
-                  provider={worker.provider}
-                  role={worker.role}
-                  onOpenExternal={onOpenExternal}
-                  onJumpToTask={onJumpToTask}
-                />
-              );
-            }
-            return (
-              <ErrorRow key={idx} text={entry.text} kindKey="session.status.error" />
-            );
-          })
+      <div className="ws-session-scroll" ref={scrollRef}>
+        {rounds.length === 0 ? (
+          <div className="ws-empty">{t('session.noEvents')}</div>
+        ) : (
+          <SessionConversation
+            rounds={rounds}
+            worker={worker}
+            handoff={handoff}
+            onOpenFile={onOpenFile}
+            onOpenExternal={onOpenExternal}
+            onJumpToTask={onJumpToTask}
+          />
         )}
-
-        {/* Legacy fallback for producedFiles not attached to any round */}
-        {transcript && transcript.producedFiles.length > 0 && rounds.length === 0 && (
-          <div style={{ marginTop: 12 }}>
-            <ProducedFiles files={transcript.producedFiles} onOpenFile={onOpenFile} />
-          </div>
-        )}
-        </div>
       </div>
 
+      {processingSince && <ProcessingPill key={processingSince} since={processingSince} />}
       {sendError && (
         <div className="ws-send-error" role="alert">
           {sendError}

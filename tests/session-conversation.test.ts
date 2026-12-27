@@ -1,0 +1,393 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { register } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { parseWorkerTranscript } from '../server/workers/transcript.js';
+import type { TranscriptRound, TranscriptSegment, WorkerProvider } from '../server/types.js';
+import { I18nProvider, translate, type SupportedLocale } from '../ui/i18n/index.js';
+import type { HandoffRecord, WorkerRunMeta } from '../ui/types.js';
+import {
+  formatDuration,
+  handoffRoundAt,
+  replyState,
+  splitReply,
+} from '../ui/utils/session-view.js';
+
+// The conversation component pulls in SVG brand icons, which only Vite can load.
+register(
+  'data:text/javascript,' +
+    encodeURIComponent(`export async function load(url, context, next) {
+      if (url.endsWith('.svg')) return { format: 'module', shortCircuit: true, source: 'export default "icon.svg"' };
+      return next(url, context);
+    }`)
+);
+const { SessionConversation } = await import('../ui/components/AgentSessionTab.js');
+
+let tmp: string;
+before(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-conv-'));
+});
+after(() => {
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const at = (seconds: number) => new Date(Date.UTC(2026, 11, 27, 8, 0, seconds)).toISOString();
+const event = (seconds: number, body: Record<string, unknown>) => JSON.stringify({ ts: at(seconds), ...body });
+const out = (seconds: number, raw: unknown, stream: 'stdout' | 'stderr' = 'stdout') =>
+  event(seconds, { stream, raw: typeof raw === 'string' ? raw : JSON.stringify(raw) });
+const brief = (seconds: number, text = 'Ship it') => event(seconds, { type: 'orchestrator_brief', text });
+
+let fileNo = 0;
+function parse(lines: string[], provider: WorkerProvider) {
+  const file = path.join(tmp, `events-${++fileNo}.jsonl`);
+  fs.writeFileSync(file, lines.join('\n') + '\n', 'utf8');
+  // Produced files under os.tmpdir() are ignored, so the worktree lives elsewhere.
+  return parseWorkerTranscript('wrk_conv', file, '/srv/agy/wrk_conv', null, provider);
+}
+
+/** Compact view of a reply: `activity(thinking,Read) | commentary:… | conclusion:…`. */
+function shape(segments: TranscriptSegment[]): string {
+  return segments
+    .map((s) =>
+      s.kind === 'activity'
+        ? `activity(${s.steps.map((x) => (x.kind === 'thinking' ? 'thinking' : x.action.toolName)).join(',')})`
+        : `${s.kind}:${s.text}`
+    )
+    .join(' | ');
+}
+
+const EXPECTED =
+  'activity(thinking,Read) | commentary:Found the cause. | activity(Edit,Execute) | conclusion:All fixed.';
+
+// Each CLI narrates the same turn in its own wire format.
+const TRANSCRIPTS: Record<'droid' | 'codex' | 'claude' | 'pi', string[]> = {
+  droid: [
+    brief(0),
+    out(1, { type: 'reasoning', text: 'Look first.' }),
+    out(2, { type: 'tool_call', id: 't1', toolName: 'Read', parameters: { file_path: '/srv/agy/wrk_conv/a.ts' } }),
+    out(3, { type: 'tool_result', id: 't1', isError: false, value: 'ok' }),
+    out(4, { type: 'message', role: 'assistant', text: 'Found the cause.' }),
+    out(5, { type: 'tool_call', id: 't2', toolName: 'Edit', parameters: { file_path: '/srv/agy/wrk_conv/a.ts' } }),
+    out(6, { type: 'tool_call', id: 't3', toolName: 'Execute', parameters: { command: 'pnpm test' } }),
+    out(7, { type: 'message', role: 'assistant', text: 'All fixed.' }),
+    out(8, { type: 'completion', finalText: 'All fixed.', durationMs: 9000 }),
+  ],
+  codex: [
+    brief(0),
+    out(1, { type: 'thread.started', thread_id: 'th_1' }),
+    out(1, { type: 'item.completed', item: { id: 'item_0', type: 'reasoning', text: 'Look first.' } }),
+    out(2, { type: 'item.completed', item: { id: 'item_1', type: 'mcp_tool_call', tool: 'Read', arguments: {} } }),
+    out(4, { type: 'item.completed', item: { id: 'item_2', type: 'agent_message', text: 'Found the cause.' } }),
+    out(5, {
+      type: 'item.completed',
+      item: { id: 'item_3', type: 'file_change', changes: [{ path: '/srv/agy/wrk_conv/a.ts', kind: 'update' }] },
+    }),
+    out(6, { type: 'item.started', item: { id: 'item_4', type: 'command_execution', command: 'pnpm test' } }),
+    out(7, {
+      type: 'item.completed',
+      item: { id: 'item_4', type: 'command_execution', command: 'pnpm test', exit_code: 1, aggregated_output: 'red' },
+    }),
+    out(8, { type: 'item.completed', item: { id: 'item_5', type: 'agent_message', text: 'All fixed.' } }),
+    out(9, { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }),
+  ],
+  claude: [
+    brief(0),
+    out(1, { type: 'system', subtype: 'init', session_id: 's1' }),
+    out(2, {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'thinking', thinking: 'Look first.' },
+          { type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: '/srv/agy/wrk_conv/a.ts' } },
+        ],
+      },
+    }),
+    out(3, { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } }),
+    out(4, { type: 'assistant', message: { content: [{ type: 'text', text: 'Found the cause.' }] } }),
+    out(5, {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'tool_use', id: 'tu2', name: 'Edit', input: { file_path: '/srv/agy/wrk_conv/a.ts' } },
+          { type: 'tool_use', id: 'tu3', name: 'Bash', input: { command: 'pnpm test' } },
+        ],
+      },
+    }),
+    out(7, { type: 'assistant', message: { content: [{ type: 'text', text: 'All fixed.' }] } }),
+    out(8, { type: 'result', subtype: 'success', result: 'All fixed.', duration_ms: 9000, num_turns: 3 }),
+  ],
+  pi: [
+    brief(0),
+    out(1, { type: 'message_end', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'Look.' }] } }),
+    out(2, { type: 'tool_execution_start', toolCallId: 'p1', toolName: 'read', args: { path: 'a.ts' } }),
+    out(3, { type: 'tool_execution_end', toolCallId: 'p1', result: { content: [{ type: 'text', text: 'ok' }] } }),
+    out(4, { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Found the cause.' }] } }),
+    out(5, { type: 'tool_execution_start', toolCallId: 'p2', toolName: 'edit', args: { path: 'a.ts' } }),
+    out(6, { type: 'tool_execution_start', toolCallId: 'p3', toolName: 'bash', args: { command: 'pnpm test' } }),
+    out(7, { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'All fixed.' }] } }),
+    out(8, { type: 'agent_settled', aborted: false }),
+  ],
+};
+
+describe('transcript segments per CLI', () => {
+  for (const [provider, lines] of Object.entries(TRANSCRIPTS)) {
+    it(`orders thinking, tools, commentary and conclusion for ${provider}`, () => {
+      const { rounds } = parse(lines, provider as WorkerProvider);
+      assert.equal(rounds.length, 1);
+      const normalized = shape(rounds[0].segments)
+        .replace(/\b(read)\b/g, 'Read')
+        .replace(/\b(edit)\b/g, 'Edit')
+        .replace(/\b(bash|Bash)\b/g, 'Execute');
+      assert.equal(normalized, EXPECTED);
+      assert.equal(rounds[0].status, 'completed');
+      assert.ok((rounds[0].durationMs ?? 0) >= 8000);
+    });
+  }
+
+  it('keeps one codex action per item and records its failure output', () => {
+    const { rounds } = parse(TRANSCRIPTS.codex, 'codex');
+    const actions = rounds[0].segments.flatMap((s) =>
+      s.kind === 'activity' ? s.steps.flatMap((x) => (x.kind === 'action' ? [x.action] : [])) : []
+    );
+    assert.equal(actions.length, 3);
+    assert.equal(actions[2].isError, true);
+    assert.equal(actions[2].outputPreview, 'red');
+    assert.deepEqual(rounds[0].producedFiles.map((f) => f.relativePath), ['a.ts']);
+  });
+
+  it('reads pi --print plain text as the reply and ignores stderr noise', () => {
+    const { rounds } = parse(
+      [brief(0), out(1, 'Fixed the bug.'), out(1, 'debug: retrying', 'stderr'), out(2, '- tests pass')],
+      'pi'
+    );
+    assert.equal(shape(rounds[0].segments), 'commentary:Fixed the bug.\n- tests pass');
+    assert.equal(splitReply(rounds[0].segments, 'completed').conclusion, 'Fixed the bug.\n- tests pass');
+    assert.equal(splitReply(rounds[0].segments, 'running').conclusion, '');
+
+    const later = parse(
+      [brief(0), out(1, 'Done.'), event(2, { type: 'error', message: 'CLI not found' })],
+      'pi'
+    );
+    assert.equal(splitReply(later.rounds[0].segments, 'completed').conclusion, 'Done.');
+  });
+
+  it('gives a native antigravity run its brief and leaves the reply to the Handoff', () => {
+    const { rounds } = parse(
+      [brief(0, 'Native task'), event(1, { type: 'native_brief_ready', provider: 'antigravity' })],
+      'antigravity'
+    );
+    assert.equal(rounds.length, 1);
+    assert.equal(rounds[0].prompt.text, 'Native task');
+    assert.deepEqual(rounds[0].segments, []);
+
+    const old = parse([event(1, { type: 'native_brief_ready', provider: 'antigravity' })], 'antigravity');
+    assert.equal(old.rounds.length, 1);
+    assert.equal(old.rounds[0].prompt.text, '');
+  });
+});
+
+const STEERED = [
+  brief(0, 'Original task'),
+  out(5, { type: 'tool_call', id: 'a', toolName: 'Execute', parameters: { command: 'sleep 60' } }),
+  event(30, { type: 'user_steer', text: 'Stop, do the other thing' }),
+  out(31, { type: 'message', role: 'assistant', text: 'Switching.' }),
+  out(40, { type: 'completion', finalText: 'Did the other thing.' }),
+  event(50, { type: 'orchestrator_rework', text: 'Add tests' }),
+  out(51, { type: 'tool_call', id: 'b', toolName: 'Execute', parameters: { command: 'pnpm test' } }),
+  event(60, { type: 'auto_retry', attempt: 1, limit: 2, reason: 'process_error' }),
+  event(61, { type: 'orchestrator_rework', text: 'The previous attempt failed. Retry.' }),
+  out(62, { type: 'message', role: 'user', text: 'The previous attempt failed. Retry.' }),
+  out(63, { type: 'message', role: 'assistant', text: 'Retrying now.' }),
+  event(70, { type: 'interrupted' }),
+];
+
+describe('multi-round conversations', () => {
+  it('separates steering, rework and automatic retries', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    assert.deepEqual(
+      rounds.map((r) => [r.prompt.kind, r.status, r.durationMs]),
+      [
+        ['orchestrator', 'interrupted', 5000],
+        ['user', 'completed', 10000],
+        ['orchestrator', 'failed', 1000],
+        ['auto_retry', 'interrupted', 10000],
+      ]
+    );
+    assert.equal(rounds[0].prompt.isSteer, undefined);
+    assert.equal(rounds[1].prompt.isSteer, true);
+    assert.deepEqual([rounds[3].prompt.attempt, rounds[3].prompt.limit], [1, 2]);
+    assert.equal(shape(rounds[3].segments), 'commentary:Retrying now.');
+  });
+
+  it('keeps the unfinished text of an interrupted turn out of the conclusion', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    const split = splitReply(rounds[3].segments, 'interrupted');
+    assert.equal(split.conclusion, '');
+    assert.equal(split.process.length, 1);
+  });
+
+  it('lets the worker status decide only the last round', () => {
+    const rounds = parse(STEERED, 'droid').rounds as TranscriptRound[];
+    assert.equal(replyState(rounds[0], false, 'running'), 'interrupted');
+    assert.equal(replyState(rounds[1], false, 'running'), 'completed');
+    assert.equal(replyState(rounds[3], true, 'running'), 'running');
+    assert.equal(replyState(rounds[3], true, 'failed'), 'failed');
+  });
+
+  it('attaches the Handoff to the round that wrote it', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    assert.equal(handoffRoundAt(rounds, handoff(at(45))), 1);
+    assert.equal(handoffRoundAt(rounds, handoff(at(90))), 3);
+    assert.equal(handoffRoundAt(rounds, null), -1);
+  });
+
+  it('formats durations', () => {
+    assert.deepEqual([4_200, 65_000, 3_720_000].map(formatDuration), ['4s', '1m 5s', '1h 2m']);
+  });
+});
+
+function handoff(timestamp: string): HandoffRecord {
+  return {
+    workerId: 'wrk_conv',
+    taskId: 'TASK-1',
+    timestamp,
+    successState: 'success',
+    returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'x',
+      whatWasLeftUndone: '',
+      verification: { commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'green' }] },
+      discoveredIssues: [],
+      salientSummary: 'Handoff summary.',
+    },
+  };
+}
+
+function worker(status: WorkerRunMeta['status'], provider: WorkerProvider = 'droid'): WorkerRunMeta {
+  return {
+    workerId: 'wrk_conv',
+    taskId: 'TASK-1',
+    title: 'Conversation',
+    role: 'implementation',
+    provider,
+    model: 'm',
+    reasoningEffort: 'high',
+    status,
+    orchestratorNotified: false,
+    createdAt: at(0),
+  };
+}
+
+function render(
+  rounds: TranscriptRound[],
+  meta: WorkerRunMeta,
+  record: HandoffRecord | null = null,
+  locale: SupportedLocale = 'zh-CN'
+): string {
+  const noop = () => {};
+  return renderToStaticMarkup(
+    createElement(I18nProvider, {
+      rawLocale: locale,
+      children: createElement(SessionConversation, {
+        rounds,
+        worker: meta,
+        handoff: record,
+        onOpenFile: noop,
+        onOpenExternal: noop,
+        onJumpToTask: noop,
+      }),
+    })
+  );
+}
+
+describe('conversation view', () => {
+  it('interleaves folded tool rows with commentary while running', () => {
+    const { rounds } = parse(TRANSCRIPTS.droid.slice(0, -2), 'droid');
+    const html = render(rounds, worker('running'), handoff(at(20)));
+    const thinkingRead = html.indexOf('思考 · 读取 1 个文件');
+    const commentary = html.indexOf('Found the cause.');
+    const editRun = html.indexOf('运行 1 条命令 · 编辑 1 处');
+    assert.ok(thinkingRead >= 0 && commentary > thinkingRead && editRun > commentary, html);
+    assert.ok(!html.includes('用时'));
+    assert.ok(!html.includes('Handoff summary.'));
+    assert.ok(!html.includes('ws-file-card'));
+  });
+
+  it('folds the whole process into one line once the worker finishes', () => {
+    const { rounds } = parse(TRANSCRIPTS.droid, 'droid');
+    const html = render(rounds, worker('completed'), handoff(at(20)));
+    assert.ok(html.includes('用时 9s · 3 项操作'), html);
+    assert.ok(html.includes('All fixed.'));
+    assert.ok(html.includes('成功 · 1 项检查'));
+    assert.ok(html.includes('ws-file-card'));
+    assert.ok(!html.includes('Found the cause.'));
+    assert.ok(!html.includes('读取 1 个文件'));
+  });
+
+  it('shows interrupted turns as a single line', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    const html = render(rounds, worker('interrupted'));
+    assert.ok(html.includes('已中断 · 用时 5s'), html);
+    assert.ok(html.includes('已中断 · 用时 10s'));
+    assert.ok(!html.includes('Retrying now.'));
+  });
+
+  it('tells the Orchestrator, the user and automatic retries apart', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    const html = render(rounds, worker('running'));
+    assert.equal(html.split('class="ws-msg ws-msg-orchestrator"').length - 1, 2);
+    assert.equal(html.split('class="ws-msg ws-msg-user"').length - 1, 1);
+    assert.ok(html.includes('>Orchestrator<'));
+    assert.ok(html.includes(`>${translate('zh-CN', 'session.you')}<`));
+    assert.match(html, /<div class="ws-system-line">自动重试 1\/2 · /);
+    assert.ok(!html.includes('The previous attempt failed'));
+    assert.ok(!/第 \d+ 轮|收到自|ws-receipt-docked/.test(html));
+  });
+
+  it('falls back to the Handoff summary when the CLI streamed no answer', () => {
+    const { rounds } = parse([brief(0)], 'antigravity');
+    const html = render(rounds, worker('completed', 'antigravity'), handoff(at(20)), 'en');
+    assert.ok(html.includes('Handoff summary.'));
+    assert.ok(html.includes('Success · 1 check'));
+  });
+
+  it('surfaces the failure reason when a failed turn has no answer', () => {
+    const { rounds } = parse([brief(0)], 'codex');
+    const html = render(rounds, { ...worker('failed', 'codex'), failureReason: 'process_error' });
+    assert.ok(html.includes('process_error'));
+  });
+
+  it('records the brief and the interruption of a native run', async () => {
+    const { WorkstreamStore } = await import('../server/storage.js');
+    const { WorkerRunner } = await import('../server/workers/runner.js');
+    const store = new WorkstreamStore({
+      workspaceRoot: path.join(tmp, 'ws'),
+      pluginDataDir: path.join(tmp, 'data'),
+    });
+    store.initializeProject('conversation');
+    const task = store.createTask({ title: 'native', status: 'todo' });
+    const runner = new WorkerRunner(store);
+    const meta = await runner.spawnWorker({
+      taskId: task.id,
+      title: 'native',
+      prompt: 'Native brief',
+      provider: 'antigravity',
+      role: 'research',
+    });
+    runner.interruptWorker(meta.workerId);
+    const { rounds } = parseWorkerTranscript(
+      meta.workerId,
+      path.join(store.workerRunDir(meta.workerId), 'events.jsonl'),
+      null,
+      null,
+      'antigravity'
+    );
+    assert.equal(rounds.length, 1);
+    assert.ok(rounds[0].prompt.text.includes('Native brief'));
+    assert.equal(rounds[0].status, 'interrupted');
+  });
+});

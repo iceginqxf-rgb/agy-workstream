@@ -24,6 +24,7 @@ import { HandoffSubmissionSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS, buildWorkerBrief } from '../server/workers/adapters.js';
 import { parseWorkerTranscript } from '../server/workers/transcript.js';
+import type { TranscriptRound } from '../server/types.js';
 import { stripRawHandoffJson } from '../ui/utils/handoff-display.js';
 import { MarkdownView } from '../ui/components/MarkdownView.js';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -1065,6 +1066,13 @@ describe('Lifecycle hooks', () => {
   });
 });
 
+const actionsOf = (round: TranscriptRound) =>
+  round.segments.flatMap((s) =>
+    s.kind === 'activity' ? s.steps.flatMap((step) => (step.kind === 'action' ? [step.action] : [])) : []
+  );
+const textsOf = (round: TranscriptRound, kind: 'commentary' | 'conclusion') =>
+  round.segments.flatMap((s) => (s.kind === kind ? [s.text] : []));
+
 describe('Worker transcript parser', () => {
   it('groups tool actions, extracts produced files, metrics, and user follow-ups', () => {
     const tmp = makeTempDir('ws-tr-');
@@ -1188,34 +1196,24 @@ describe('Worker transcript parser', () => {
       assert.equal(r1.index, 1);
       assert.equal(r1.prompt.kind, 'orchestrator');
       assert.equal(r1.prompt.text, 'Initial brief');
-      assert.equal(r1.execution.actions.length, 3);
-      assert.equal(r1.execution.counts.created, 1);
-      assert.equal(r1.execution.counts.edited, 1);
-      assert.equal(r1.execution.counts.commands, 1);
-      assert.equal(r1.execution.intermediateNotes.length, 1);
-      assert.equal(r1.execution.intermediateNotes[0], 'Now let me look at the codebase...');
-      assert.equal(r1.execution.durationMs, 12000);
-      assert.ok(r1.execution.summary.includes('Created 1 file'));
-      assert.ok(r1.execution.summary.includes('ran 1 command'));
-      assert.ok(r1.execution.summary.includes('12s'));
-      assert.equal(r1.receipt.finalText, 'Done! Created `scripts/doctor.mjs`.');
-      assert.equal(r1.receipt.producedFiles.length, 2);
+      assert.deepEqual(actionsOf(r1).map((a) => a.kind), ['create', 'edit', 'command']);
+      assert.deepEqual(textsOf(r1, 'commentary'), ['Now let me look at the codebase...']);
+      assert.equal(r1.durationMs, 12000);
+      assert.equal(r1.status, 'completed');
+      assert.deepEqual(textsOf(r1, 'conclusion'), ['Done! Created `scripts/doctor.mjs`.']);
+      assert.equal(r1.producedFiles.length, 2);
 
       // Round 2: user follow-up
       const r2 = tr.rounds[1];
       assert.equal(r2.index, 2);
       assert.equal(r2.prompt.kind, 'user');
       assert.equal(r2.prompt.text, 'Please also add --json flag.');
-      assert.equal(r2.execution.actions.length, 1);
-      assert.equal(r2.execution.counts.edited, 1);
-      assert.equal(r2.execution.intermediateNotes.length, 1);
-      assert.equal(r2.execution.intermediateNotes[0], 'Let me add the flag now.');
-      assert.equal(r2.execution.durationMs, 5000);
-      assert.ok(r2.execution.summary.toLowerCase().includes('made 1 edit'));
-      assert.ok(r2.execution.summary.includes('5s'));
-      assert.equal(r2.receipt.finalText, 'Added --json flag support.');
+      assert.deepEqual(actionsOf(r2).map((a) => a.kind), ['edit']);
+      assert.deepEqual(textsOf(r2, 'commentary'), ['Let me add the flag now.']);
+      assert.equal(r2.durationMs, 5000);
+      assert.deepEqual(textsOf(r2, 'conclusion'), ['Added --json flag support.']);
       // doctor.mjs was edited in round 2, so it should appear in round 2's producedFiles
-      assert.ok(r2.receipt.producedFiles.some((f) => f.name === 'doctor.mjs'));
+      assert.ok(r2.producedFiles.some((f) => f.name === 'doctor.mjs'));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1287,13 +1285,10 @@ describe('Worker transcript parser', () => {
       assert.equal(r1.prompt.kind, 'orchestrator');
       assert.ok(r1.prompt.text.length > 0);
       // All tool calls + intermediate note consolidated into one execution
-      assert.equal(r1.execution.actions.length, 2);
-      assert.equal(r1.execution.counts.commands, 1);
-      assert.equal(r1.execution.counts.edited, 1);
-      assert.equal(r1.execution.intermediateNotes.length, 1);
-      assert.equal(r1.execution.intermediateNotes[0], 'Working on it now.');
-      // Final receipt is the completion finalText
-      assert.equal(r1.receipt.finalText, 'All done, tests pass.');
+      assert.deepEqual(actionsOf(r1).map((a) => a.kind), ['command', 'edit']);
+      assert.deepEqual(textsOf(r1, 'commentary'), ['Working on it now.']);
+      // Final answer is the completion finalText
+      assert.deepEqual(textsOf(r1, 'conclusion'), ['All done, tests pass.']);
       // One orchestrator_brief entry was pushed for the recovered message
       const briefs = tr.entries.filter((e) => e.type === 'orchestrator_brief');
       assert.equal(briefs.length, 1);
@@ -1433,14 +1428,14 @@ describe('Worker transcript parser', () => {
       assert.equal(tr.rounds.length, 1);
       assert.equal(tr.rounds[0].prompt.kind, 'orchestrator');
       assert.equal(tr.rounds[0].prompt.text, 'Task brief');
-      assert.equal(tr.rounds[0].execution.actions.length, 1);
-      assert.equal(tr.rounds[0].receipt.finalText, 'Finished.');
+      assert.equal(actionsOf(tr.rounds[0]).length, 1);
+      assert.deepEqual(textsOf(tr.rounds[0], 'conclusion'), ['Finished.']);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it('builds a chronological timeline that interleaves notes, explore groups, and actions', () => {
+  it('builds chronological segments that group consecutive tools between commentary', () => {
     const tmp = makeTempDir('ws-tr-timeline-');
     try {
       const eventsFile = path.join(tmp, 'events.jsonl');
@@ -1458,7 +1453,7 @@ describe('Worker transcript parser', () => {
             text: 'Let me inspect the repo first.',
           }),
         }),
-        // Two consecutive reads + one search -> single explore step
+        // Consecutive tool calls share one activity group
         JSON.stringify({
           ts: '2026-12-25T09:00:05Z',
           raw: JSON.stringify({
@@ -1486,7 +1481,6 @@ describe('Worker transcript parser', () => {
             parameters: { pattern: 'foo' },
           }),
         }),
-        // An edit breaks the explore run
         JSON.stringify({
           ts: '2026-12-25T09:00:20Z',
           raw: JSON.stringify({
@@ -1496,7 +1490,6 @@ describe('Worker transcript parser', () => {
             parameters: { file_path: path.join(tmp, 'a.ts') },
           }),
         }),
-        // Another read after the edit -> separate explore step
         JSON.stringify({
           ts: '2026-12-25T09:00:25Z',
           raw: JSON.stringify({
@@ -1526,63 +1519,17 @@ describe('Worker transcript parser', () => {
 
       const tr = parseWorkerTranscript('wrk_tl', eventsFile, tmp, tmp);
       assert.equal(tr.rounds.length, 1);
-      const timeline = tr.rounds[0].execution.timeline;
-      assert.ok(timeline, 'timeline should be present');
-      assert.equal(timeline!.length, 5);
-
-      // note (intermediate assistant message)
-      assert.equal(timeline![0].kind, 'note');
-      if (timeline![0].kind === 'note') {
-        assert.equal(timeline![0].text, 'Let me inspect the repo first.');
-        // 4s delta from prompt? No prior step ts — first note has no durationSec
-        assert.equal(timeline![0].durationSec, undefined);
-      }
-
-      // explore: 2 reads + 1 search coalesced
-      assert.equal(timeline![1].kind, 'explore');
-      if (timeline![1].kind === 'explore') {
-        assert.equal(timeline![1].reads, 2);
-        assert.equal(timeline![1].searches, 1);
-        assert.equal(timeline![1].actions.length, 3);
-        assert.equal(timeline![1].summary, 'Explored 2 files, 1 search');
-      }
-
-      // action: edit
-      assert.equal(timeline![2].kind, 'action');
-      if (timeline![2].kind === 'action') {
-        assert.equal(timeline![2].action.kind, 'edit');
-        assert.equal(timeline![2].action.id, 'e1');
-      }
-
-      // explore: single read (non-consecutive stays separate)
-      assert.equal(timeline![3].kind, 'explore');
-      if (timeline![3].kind === 'explore') {
-        assert.equal(timeline![3].reads, 1);
-        assert.equal(timeline![3].searches, 0);
-        assert.equal(timeline![3].actions.length, 1);
-        assert.equal(timeline![3].summary, 'Explored 1 file');
-      }
-
-      // note: second intermediate assistant message, durationSec computed
-      // from previous step ts (09:00:25 -> 09:00:30 = 5s)
-      assert.equal(timeline![4].kind, 'note');
-      if (timeline![4].kind === 'note') {
-        assert.equal(timeline![4].text, 'Almost there.');
-        assert.equal(timeline![4].durationSec, 5);
-      }
-
-      // The final receipt message must NOT appear as a note step
-      const noteTexts = timeline!.filter((s) => s.kind === 'note').map((s) =>
-        s.kind === 'note' ? s.text : ''
+      const segments = tr.rounds[0].segments;
+      assert.deepEqual(
+        segments.map((seg) => seg.kind),
+        ['commentary', 'activity', 'commentary', 'conclusion']
       );
-      assert.ok(!noteTexts.includes('Done — feature shipped.'));
-
-      // Legacy fields still populated
-      assert.equal(tr.rounds[0].receipt.finalText, 'Done — feature shipped.');
-      assert.deepEqual(tr.rounds[0].execution.intermediateNotes, [
+      assert.deepEqual(actionsOf(tr.rounds[0]).map((a) => a.id), ['r1', 'r2', 's1', 'e1', 'r3']);
+      assert.deepEqual(textsOf(tr.rounds[0], 'commentary'), [
         'Let me inspect the repo first.',
         'Almost there.',
       ]);
+      assert.deepEqual(textsOf(tr.rounds[0], 'conclusion'), ['Done — feature shipped.']);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

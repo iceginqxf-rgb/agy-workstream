@@ -1405,7 +1405,8 @@ server.registerTool(
       workerId,
       eventsPath,
       worker.worktreePath,
-      store.workspaceRoot
+      store.workspaceRoot,
+      worker.provider
     );
     const handoff = store.readHandoff(workerId);
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
