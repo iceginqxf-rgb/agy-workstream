@@ -1091,10 +1091,13 @@ html, body, #root {
 .ws-switch-track.on .ws-switch-thumb { transform: translateX(14px); }
 
 /* === Amp-inspired Clean Agent Rows === */
+.ws-task-session,
+.ws-agent-row {
+  gap: 9px;
+}
 .ws-agent-row {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
   padding: 7px 10px;
   margin: 1px 6px;
   border-radius: 8px;
@@ -1168,10 +1171,15 @@ html, body, #root {
 }
 
 /* === Unified left-aligned conversation === */
-.ws-flow {
+.ws-flow,
+.ws-round {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+}
+.ws-round { gap: 12px; }
+.ws-round:empty { display: none; }
+.ws-flow {
+  gap: 20px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -1180,11 +1188,6 @@ html, body, #root {
 .ws-msg {
   padding: 1px 2px;
   min-width: 0;
-}
-.ws-msg + .ws-reply,
-.ws-reply + .ws-msg {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 10px;
 }
 .ws-msg-head,
 .ws-reply-head {
@@ -1264,10 +1267,6 @@ html, body, #root {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-}
-.ws-reply-summary {
-  border-bottom: 1px solid var(--border-subtle);
-  padding-bottom: 4px;
 }
 .ws-reply-summary > .ws-session-row > .ws-session-row-head > .ws-session-row-icon {
   display: none;
@@ -2977,6 +2976,19 @@ html, body, #root {
   border-color: var(--text-secondary);
   color: var(--text-primary);
 }
+/* Keep longer mode names legible on narrow sidebars. */
+@media (max-width: 350px) {
+  .ws-mode-seg:not(:lang(zh), :lang(ja), :lang(ko)) .ws-mode-option {
+    flex: 1;
+    flex-direction: column;
+    padding: 0 0 4px;
+  }
+  .ws-mode-seg:not(:lang(zh), :lang(ja), :lang(ko)) .ws-mode-select {
+    width: 100%;
+    padding: 4px 1px;
+    font-size: 11px;
+  }
+}
 .ws-mode-popover {
   position: absolute;
   left: 0;
@@ -2984,7 +2996,7 @@ html, body, #root {
   top: calc(100% + 6px);
   z-index: 70;
   padding: 9px 11px;
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--bg-elevated);
   box-shadow: var(--shadow-popover);
 }
@@ -3029,14 +3041,15 @@ html, body, #root {
   font-weight: 600;
   color: var(--text-primary);
 }
-.ws-mode-role {
-  padding: 0 6px;
-  border: 1px solid var(--border-secondary);
-  border-radius: 999px;
+.ws-mode-roles {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.ws-role-orchestrator {
+  color: var(--text-secondary);
   background: var(--bg-hover);
-  font-size: 10px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 .ws-modal {
   width: min(420px, calc(100vw - 24px));
@@ -3130,11 +3143,6 @@ html, body, #root {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.ws-role-name {
-  flex-shrink: 0;
-  font-size: 12px;
-  font-weight: 500;
 }
 .ws-role-detail {
   margin-left: -5px;

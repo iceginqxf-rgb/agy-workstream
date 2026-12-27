@@ -29,7 +29,6 @@ export const zhTW: Messages = {
   'app.githubSyncDone': 'GitHub Project 同步完成。',
   'app.clisRescanned': '已重新掃描本機 CLI。',
   'app.cliStatusRefreshed': '已重新整理 CLI 登入狀態。',
-  'app.clisRescanning': '正在掃描本機 CLI...',
   'app.cliInstalling': '正在安裝 {{cli}}...',
   'app.cliInstallFailed': '無法啟動 {{cli}} 安裝',
   'app.projectConnected': '已連線 Project #{{number}}',
@@ -58,7 +57,6 @@ export const zhTW: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': '搜尋任務...',
   'tasks.filter': '篩選',
-  'tasks.allStatuses': '全部狀態',
   'tasks.list': '清單',
   'tasks.board': '看板',
   'tasks.empty': '暫無任務',

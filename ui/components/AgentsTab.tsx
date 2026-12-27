@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
-import { canonicalWorkerRole, stripDuplicatedRolePrefix, workerRoleLabelKey } from '../utils/worker-roles';
+import { WorkerTitle } from './WorkerIdentity';
 
 interface AgentsTabProps {
   snapshot: WorkstreamSnapshot;
@@ -427,13 +427,7 @@ export function AgentsTab({
 
                         <div className="ws-agent-body">
                           <div className="ws-agent-line1">
-                            <span
-                              className={`ws-role-chip ws-role-${canonicalWorkerRole(w.role)}`}
-                              title={t(workerRoleLabelKey(w.role))}
-                            >
-                              {t(workerRoleLabelKey(w.role))}
-                            </span>
-                            <span className="ws-agent-title">{stripDuplicatedRolePrefix(w.title)}</span>
+                            <WorkerTitle worker={w} />
                             {prs.length > 0 && (
                               <span className="ws-agent-pr">
                                 <IconPr state="MERGED" />

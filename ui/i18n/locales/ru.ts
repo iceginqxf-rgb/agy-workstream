@@ -28,7 +28,6 @@ export const ru: Messages = {
   'app.githubSyncDone': 'Синхронизация GitHub Project завершена.',
   'app.clisRescanned': 'Локальные CLI пересканированы.',
   'app.cliStatusRefreshed': 'Статус входа CLI обновлён.',
-  'app.clisRescanning': 'Сканирование локальных CLI...',
   'app.cliInstalling': 'Установка {{cli}}...',
   'app.cliInstallFailed': 'Не удалось запустить установку {{cli}}',
   'app.projectConnected': 'Project #{{number}} подключён',
@@ -54,7 +53,6 @@ export const ru: Messages = {
 
   'tasks.searchPlaceholder': 'Поиск задач...',
   'tasks.filter': 'Фильтр',
-  'tasks.allStatuses': 'Все статусы',
   'tasks.list': 'Список',
   'tasks.board': 'Доска',
   'tasks.empty': 'Нет задач',

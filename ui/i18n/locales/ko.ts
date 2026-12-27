@@ -29,7 +29,6 @@ export const ko: Messages = {
   'app.githubSyncDone': 'GitHub Project 동기화가 완료되었습니다.',
   'app.clisRescanned': '로컬 CLI를 다시 검색했습니다.',
   'app.cliStatusRefreshed': 'CLI 로그인 상태를 새로고침했습니다.',
-  'app.clisRescanning': '로컬 CLI를 검색하는 중...',
   'app.cliInstalling': '{{cli}} 설치 중...',
   'app.cliInstallFailed': '{{cli}} 설치를 시작할 수 없습니다',
   'app.projectConnected': 'Project #{{number}}에 연결되었습니다',
@@ -58,7 +57,6 @@ export const ko: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': '태스크 검색...',
   'tasks.filter': '필터',
-  'tasks.allStatuses': '모든 상태',
   'tasks.list': '목록',
   'tasks.board': '보드',
   'tasks.empty': '태스크 없음',

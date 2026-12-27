@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
+import { WorkerTitle } from './WorkerIdentity';
 import { useI18n, type MessageKey } from '../i18n';
 import {
   AgentBrandIcon,
@@ -89,6 +90,28 @@ function Checkbox({ checked }: { checked: boolean }) {
   );
 }
 
+export function TaskSessionRow({
+  worker,
+  onOpen,
+}: {
+  worker: WorkerRunMeta;
+  onOpen: (worker: WorkerRunMeta) => void;
+}) {
+  return (
+    <button type="button" className="ws-entity-item ws-task-session" onClick={() => onOpen(worker)}>
+      <AgentBrandIcon
+        provider={worker.provider}
+        running={worker.status === 'running'}
+        statusDot={worker.status === 'waiting' ? 'waiting' : worker.status === 'failed' ? 'failed' : null}
+        size={19}
+      />
+      <span className="ws-agent-line1">
+        <WorkerTitle worker={worker} />
+      </span>
+    </button>
+  );
+}
+
 export function TasksTab({
   snapshot,
   onOpenFile,
@@ -124,6 +147,10 @@ export function TasksTab({
     return map;
   }, [snapshot.tasks]);
 
+  const workersById = useMemo(
+    () => new Map(snapshot.workers.map((w) => [w.workerId, w])),
+    [snapshot.workers]
+  );
   const workersByTask = useMemo(() => {
     const map = new Map<string, WorkerRunMeta[]>();
     for (const w of snapshot.workers) {
@@ -543,7 +570,6 @@ export function TasksTab({
   );
 
   const renderEntityTree = (task: TaskRecord) => {
-    const taskWorkers = workersByTask.get(task.id) || [];
     const docLinks = task.links.filter(
       (l): l is { document: { path: string; label?: string } } => 'document' in l
     );
@@ -597,29 +623,13 @@ export function TasksTab({
       );
     });
 
-    taskWorkers.forEach((w) => {
+    for (const id of getTaskAgentIds(task, workersByTask)) {
+      const worker = workersById.get(id);
+      if (!worker) continue;
       entityItems.push(
-        <button
-          key={`worker-${w.workerId}`}
-          className="ws-entity-item"
-          onClick={() => onOpenAgentSession(w)}
-        >
-          <AgentBrandIcon
-            provider={w.provider}
-            running={w.status === 'running'}
-            statusDot={
-              w.status === 'waiting'
-                ? 'waiting'
-                : w.status === 'failed'
-                  ? 'failed'
-                  : null
-            }
-            size={14}
-          />
-          <span className="ws-entity-label">{w.title}</span>
-        </button>
+        <TaskSessionRow key={`worker-${id}`} worker={worker} onOpen={onOpenAgentSession} />
       );
-    });
+    }
 
     subTasks.forEach((st) => {
       entityItems.push(

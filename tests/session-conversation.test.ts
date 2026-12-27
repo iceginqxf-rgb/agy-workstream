@@ -8,7 +8,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { parseWorkerTranscript } from '../server/workers/transcript.js';
 import type { TranscriptRound, TranscriptSegment, WorkerProvider } from '../server/types.js';
-import { I18nProvider, translate, type SupportedLocale } from '../ui/i18n/index.js';
+import { I18nProvider, SUPPORTED_LOCALES, translate, type SupportedLocale } from '../ui/i18n/index.js';
 import type { HandoffRecord, WorkerRunMeta } from '../ui/types.js';
 import {
   formatDuration,
@@ -31,6 +31,7 @@ register(
     }`)
 );
 const { SessionConversation } = await import('../ui/components/AgentSessionTab.js');
+const { TaskSessionRow } = await import('../ui/components/TasksTab.js');
 
 let tmp: string;
 before(() => {
@@ -379,6 +380,19 @@ describe('conversation view', () => {
     assert.ok(!/\.ws-msg-user\s*\{/.test(styles), 'user bubble rule should be gone');
   });
 
+  it('spaces each prompt and reply as a round, including retries, without dividing lines', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    const html = render(rounds, worker('running'));
+    assert.equal(html.match(/class="ws-round"/g)?.length, rounds.length);
+    assert.match(html, /class="ws-round"><div class="ws-system-line">[^<]+<\/div><div class="ws-reply">/);
+    assert.match(html, /class="ws-role-chip ws-role-orchestrator"/);
+    assert.match(html, /class="ws-role-chip ws-role-implementation"/);
+    const styles = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
+    assert.match(styles, /\.ws-flow\s*\{[^}]*gap:\s*(18|19|20)px/);
+    assert.match(styles, /\.ws-round\s*\{[^}]*gap:\s*1[234]px/);
+    assert.doesNotMatch(styles, /\.ws-(?:flow|round|msg|reply|reply-summary|system-line)\s*\{[^}]*border(?:-top|-bottom)?:/);
+  });
+
   it('keeps the clamped five-line collapse for long orchestrator briefs', () => {
     const longBrief = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`).join('\n');
     const { rounds } = parse([brief(0, longBrief)], 'droid');
@@ -449,5 +463,29 @@ describe('conversation view', () => {
     assert.equal(rounds.length, 1);
     assert.ok(rounds[0].prompt.text.includes('Native brief'));
     assert.equal(rounds[0].status, 'interrupted');
+  });
+});
+
+describe('expanded task sessions', () => {
+  it('renders the CLI, localized role chip and deduplicated title in order', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      for (const role of ['default', 'implementation', 'research', 'review', 'verification'] as const) {
+        const meta = { ...worker('waiting', 'codex'), role, title: role === 'review' ? '審查 TASK-67' : 'TASK-67' };
+        const html = renderToStaticMarkup(
+          createElement(I18nProvider, {
+            rawLocale: locale,
+            children: createElement(TaskSessionRow, { worker: meta, onOpen: () => {} }),
+          })
+        );
+        const kind = role === 'default' ? 'implementation' : role;
+        const logo = html.indexOf('ws-brand-outer');
+        const chip = html.indexOf(`class="ws-role-chip ws-role-${kind}"`);
+        const title = html.indexOf('class="ws-agent-title"');
+        assert.ok(logo >= 0 && logo < chip && chip < title, html);
+        assert.ok(html.includes(`>${translate(locale, `settings.roles.${kind}`)}<`), html);
+        assert.ok(html.includes('>TASK-67</span>'), html);
+        assert.ok(html.includes('ws-corner-dot waiting'), html);
+      }
+    }
   });
 });

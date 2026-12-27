@@ -14,7 +14,7 @@ import type {
 import { formatTimeShort, useI18n, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
-import { workerRoleLabelKey } from '../utils/worker-roles';
+import { RoleChip } from './WorkerIdentity';
 import { MarkdownView } from './MarkdownView';
 import {
   countOperations,
@@ -50,10 +50,6 @@ interface AgentSessionTabProps {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 const PRODUCED_FILES_COLLAPSE_AT = 4;
-
-function workerRoleIdentity(role: WorkerRunMeta['role'] | undefined, t: (key: MessageKey) => string): string {
-  return t(workerRoleLabelKey(role));
-}
 
 function firstNonEmptyLine(text: string): string {
   const line = text
@@ -172,7 +168,7 @@ function PromptMessage({ prompt }: { prompt: TranscriptRound['prompt'] }) {
         <span className="ws-msg-icon" aria-hidden="true">
           {isUser ? <IconUser /> : <AgentBrandIcon provider="antigravity" size={14} />}
         </span>
-        <span className="ws-msg-name">{isUser ? t('session.you') : 'Orchestrator'}</span>
+        {isUser ? <span className="ws-msg-name">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
         {time && <time className="ws-msg-time">{time}</time>}
       </div>
       {isUser ? <div className="ws-msg-body">{prompt.text}</div> : <ClampedText text={prompt.text} />}
@@ -407,7 +403,7 @@ function WorkerReply({
         <span className="ws-msg-icon">
           <AgentBrandIcon provider={worker.provider} running={running} size={14} />
         </span>
-        <span className="ws-msg-name">{workerRoleIdentity(worker.role, t)}</span>
+        <RoleChip role={worker.role} />
         {pill && (
           <button
             type="button"
@@ -483,7 +479,7 @@ export function SessionConversation({
       {rounds.map((round, i) => {
         const isLast = i === rounds.length - 1;
         return (
-          <React.Fragment key={round.index}>
+          <div className="ws-round" key={round.index}>
             <PromptMessage prompt={round.prompt} />
             <WorkerReply
               round={round}
@@ -495,7 +491,7 @@ export function SessionConversation({
               onOpenExternal={onOpenExternal}
               onJumpToTask={onJumpToTask}
             />
-          </React.Fragment>
+          </div>
         );
       })}
     </div>

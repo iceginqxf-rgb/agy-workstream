@@ -18,9 +18,11 @@ import {
   type MessageKey,
 } from '../i18n';
 import { MODES, resolvePendingMode } from '../utils/delegation-mode';
+import { WORKER_ROLES } from '../utils/worker-roles';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconChevronDown, IconRefresh } from './Icons';
 import { KnownProjectList } from './KnownProjectList';
+import { RoleChip } from './WorkerIdentity';
 import { ModeBreakdown } from './ModeBreakdown';
 import { ModeConfirmDialog } from './ModeConfirmDialog';
 import { TaskSourceConfirmDialog } from './TaskSourceConfirmDialog';
@@ -119,13 +121,6 @@ export function resolveEffortChoices(
 type OverridableRole = Exclude<WorkerRole, 'default'>;
 type RoleDrafts = Partial<Record<OverridableRole, WorkerProfileSelection>>;
 
-const ROLES: Array<{ role: OverridableRole; labelKey: MessageKey }> = [
-  { role: 'research', labelKey: 'settings.roles.research' },
-  { role: 'implementation', labelKey: 'settings.roles.implementation' },
-  { role: 'review', labelKey: 'settings.roles.review' },
-  { role: 'verification', labelKey: 'settings.roles.verification' },
-];
-
 function firstModel(cli: DetectedCliInfo | undefined): string | undefined {
   return cli?.modelOptions?.[0]?.id ?? cli?.suggestedModels[0];
 }
@@ -190,7 +185,7 @@ function ModeSelector({
   }, [openMode]);
 
   return (
-    <div className="ws-mode-wrap" ref={wrapRef}>
+    <div className="ws-card ws-mode-wrap" ref={wrapRef}>
       <div className="ws-mode-seg" role="group" aria-label={t('settings.mode.title')}>
         {MODES.map(({ mode, labelKey }) => (
           <div key={mode} className={`ws-mode-option${value === mode ? ' active' : ''}`}>
@@ -278,9 +273,7 @@ export function SettingsTab({
   const savedRoles = JSON.stringify(snapshot.profiles.roleOverrides ?? {});
   const [roleDrafts, setRoleDrafts] = useState<RoleDrafts>(() => JSON.parse(savedRoles));
   const [rolesOpen, setRolesOpen] = useState(false);
-  const configuredRoleCount = ROLES.filter(
-    ({ role }) => snapshot.profiles.roleOverrides?.[role]
-  ).length;
+  const configuredRoleCount = WORKER_ROLES.filter((role) => snapshot.profiles.roleOverrides?.[role]).length;
 
   // Keyed on the serialized value so the 3s snapshot poll does not discard
   // unsaved edits.
@@ -437,7 +430,7 @@ export function SettingsTab({
 
   const handleSave = () => {
     const roleOverrides: Partial<Record<OverridableRole, WorkerProfileSelection | null>> = {};
-    for (const { role } of ROLES) {
+    for (const role of WORKER_ROLES) {
       const draft = roleDrafts[role];
       roleOverrides[role] = draft ? { ...draft, model: draft.model.trim() || 'inherit' } : null;
     }
@@ -655,12 +648,12 @@ export function SettingsTab({
 
           {rolesOpen && (
             <div className="ws-roles-body">
-              {ROLES.map(({ role, labelKey }) => {
+              {WORKER_ROLES.map((role) => {
                 const draft = roleDrafts[role];
                 return (
                   <div key={role} className="ws-role-card">
                     <div className="ws-role-head">
-                      <span className="ws-role-name">{t(labelKey)}</span>
+                      <RoleChip role={role} />
                       <SelectMenu
                         compact
                         align="right"

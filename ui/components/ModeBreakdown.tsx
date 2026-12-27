@@ -1,4 +1,5 @@
 import React from 'react';
+import { RoleChip } from './WorkerIdentity';
 import { useI18n } from '../i18n';
 import type { DelegationMode } from '../types';
 import { MODES } from '../utils/delegation-mode';
@@ -16,7 +17,9 @@ export function ModeBreakdown({ mode, id }: { mode: DelegationMode; id?: string 
           <li key={stage.labelKey} className="ws-mode-stage">
             <div className="ws-mode-stage-head">
               <span className="ws-mode-stage-name">{t(stage.labelKey)}</span>
-              <span className="ws-mode-role">{stage.roles.join(' + ')}</span>
+              <span className="ws-mode-roles">
+                {stage.roles.map((role) => <RoleChip key={role} role={role} />)}
+              </span>
             </div>
             <div className="ws-mode-stage-note">{t(stage.noteKey, { count: info.autoRetries })}</div>
           </li>

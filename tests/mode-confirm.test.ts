@@ -68,26 +68,26 @@ describe('ModeBreakdown', () => {
       rows: [
         '调研 | Orchestrator | 直接阅读源码与排查上下文',
         '计划 | Orchestrator | 编写完整详细的实施计划',
-        '执行 | Worker | 独立编码与提 PR，不自动重试',
+        '执行 | 实现 | 独立编码与提 PR，不自动重试',
         '审查 | Orchestrator | 亲自核对 Handoff 与代码改动',
       ],
     },
     balanced: {
       summary: '预计节省 ~65–75% Orchestrator Token（Worker 调用适中）',
       rows: [
-        '调研 | Orchestrator + Worker | 简单定位由 Orchestrator 查看，跨模块排查交给调研 Worker',
+        '调研 | Orchestrator | 调研 | 简单定位由 Orchestrator 查看，跨模块排查交给调研 Worker',
         '计划 | Orchestrator | 只写目标、约束与验收标准',
-        '执行 | Worker | 独立编码与提 PR，机械失败自动重试 1 次',
-        '审查 | Orchestrator + Worker | 小改动由 Orchestrator 核对，大改动/多文件走独立审查 Worker',
+        '执行 | 实现 | 独立编码与提 PR，机械失败自动重试 1 次',
+        '审查 | Orchestrator | 审查 | 小改动由 Orchestrator 核对，大改动/多文件走独立审查 Worker',
       ],
     },
     extreme: {
       summary: '预计节省 ~80–90% Orchestrator Token（Worker 调用最多）',
       rows: [
-        '调研 | Worker | 源码阅读与排查全部外包给调研 Worker',
+        '调研 | 调研 | 源码阅读与排查全部外包给调研 Worker',
         '计划 | Orchestrator | 仅写 5–8 行极简验收契约',
-        '执行 | Worker | 独立编码与提 PR，机械失败自动重试 2 次',
-        '审查 | Worker | 所有 PR 走独立审查 Worker，Orchestrator 只看通过/打回结论',
+        '执行 | 实现 | 独立编码与提 PR，机械失败自动重试 2 次',
+        '审查 | 审查 | 所有 PR 走独立审查 Worker，Orchestrator 只看通过/打回结论',
       ],
     },
   };
@@ -114,9 +114,25 @@ describe('ModeBreakdown', () => {
             escaped(locale, `settings.mode.stage.${stage}`)
           )
         );
+        const research = escaped(locale, 'settings.roles.research');
+        const review = escaped(locale, 'settings.roles.review');
+        const implementation = escaped(locale, 'settings.roles.implementation');
+        const orchestrator = 'Orchestrator';
+        const expected = {
+          default: [[orchestrator], [orchestrator], [implementation], [orchestrator]],
+          balanced: [[orchestrator, research], [orchestrator], [implementation], [orchestrator, review]],
+          extreme: [[research], [orchestrator], [implementation], [review]],
+        }[mode];
+        assert.deepEqual(cells.map((row) => row.slice(1, -1)), expected);
+        const colors = new Map([
+          [orchestrator, 'orchestrator'],
+          [research, 'research'],
+          [implementation, 'implementation'],
+          [review, 'review'],
+        ]);
         assert.deepEqual(
-          cells.map(([, role]) => role),
-          ZH_CN[mode].rows.map((row) => row.split(' | ')[1])
+          [...html.matchAll(/class="ws-role-chip ws-role-(\w+)"/g)].map((match) => match[1]),
+          expected.flat().map((label) => colors.get(label))
         );
         const retries = getAutoRetryLimit(mode);
         if (retries > 0) assert.ok(cells[2][2].includes(String(retries)), `${locale} ${mode}`);

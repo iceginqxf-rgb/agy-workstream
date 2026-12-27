@@ -1,11 +1,11 @@
 import type { MessageKey } from '../i18n';
 import type { DelegationMode } from '../types';
+import type { CanonicalWorkerRole } from './worker-roles';
 
-export type ModeRole = 'Orchestrator' | 'Worker';
+export type ModeRole = 'orchestrator' | CanonicalWorkerRole;
 
 export interface ModeStage {
   labelKey: MessageKey;
-  /** Shown untranslated in every locale. */
   roles: ModeRole[];
   noteKey: MessageKey;
 }
@@ -21,45 +21,40 @@ export interface ModeMeta {
   autoRetries: number;
 }
 
-function stages(
-  mode: DelegationMode,
-  research: ModeRole[],
-  plan: ModeRole[],
-  execute: ModeRole[],
-  review: ModeRole[]
-): ModeMeta['stages'] {
+function stages(mode: DelegationMode): ModeMeta['stages'] {
+  function delegated(role: 'research' | 'review'): ModeRole[] {
+    if (mode === 'default') return ['orchestrator'];
+    if (mode === 'balanced') return ['orchestrator', role];
+    return [role];
+  }
   return [
-    { labelKey: 'settings.mode.stage.research', roles: research, noteKey: `settings.mode.${mode}.research` },
-    { labelKey: 'settings.mode.stage.plan', roles: plan, noteKey: `settings.mode.${mode}.plan` },
-    { labelKey: 'settings.mode.stage.execute', roles: execute, noteKey: `settings.mode.${mode}.execute` },
-    { labelKey: 'settings.mode.stage.review', roles: review, noteKey: `settings.mode.${mode}.review` },
+    { labelKey: 'settings.mode.stage.research', roles: delegated('research'), noteKey: `settings.mode.${mode}.research` },
+    { labelKey: 'settings.mode.stage.plan', roles: ['orchestrator'], noteKey: `settings.mode.${mode}.plan` },
+    { labelKey: 'settings.mode.stage.execute', roles: ['implementation'], noteKey: `settings.mode.${mode}.execute` },
+    { labelKey: 'settings.mode.stage.review', roles: delegated('review'), noteKey: `settings.mode.${mode}.review` },
   ];
 }
-
-const O: ModeRole[] = ['Orchestrator'];
-const W: ModeRole[] = ['Worker'];
-const BOTH: ModeRole[] = ['Orchestrator', 'Worker'];
 
 export const MODES: ModeMeta[] = [
   {
     mode: 'default',
     labelKey: 'settings.mode.default',
     summaryKey: 'settings.mode.default.summary',
-    stages: stages('default', O, O, W, O),
+    stages: stages('default'),
     autoRetries: 0,
   },
   {
     mode: 'balanced',
     labelKey: 'settings.mode.balanced',
     summaryKey: 'settings.mode.balanced.summary',
-    stages: stages('balanced', BOTH, O, W, BOTH),
+    stages: stages('balanced'),
     autoRetries: 1,
   },
   {
     mode: 'extreme',
     labelKey: 'settings.mode.extreme',
     summaryKey: 'settings.mode.extreme.summary',
-    stages: stages('extreme', W, O, W, W),
+    stages: stages('extreme'),
     autoRetries: 2,
   },
 ];

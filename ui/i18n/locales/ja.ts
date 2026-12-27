@@ -29,7 +29,6 @@ export const ja: Messages = {
   'app.githubSyncDone': 'GitHub Project の同期が完了しました。',
   'app.clisRescanned': 'ローカル CLI を再スキャンしました。',
   'app.cliStatusRefreshed': 'CLI のサインイン状態を更新しました。',
-  'app.clisRescanning': 'ローカル CLI をスキャン中...',
   'app.cliInstalling': '{{cli}} をインストール中...',
   'app.cliInstallFailed': '{{cli}} のインストールを開始できませんでした',
   'app.projectConnected': 'Project #{{number}} に接続しました',
@@ -58,7 +57,6 @@ export const ja: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': 'タスクを検索...',
   'tasks.filter': 'フィルター',
-  'tasks.allStatuses': 'すべてのステータス',
   'tasks.list': 'リスト',
   'tasks.board': 'ボード',
   'tasks.empty': 'タスクはありません',
