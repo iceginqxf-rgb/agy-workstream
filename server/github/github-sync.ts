@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { parseGitHubRemote, type SshHostResolver } from './remote-url.js';
 import type { WorkstreamStore } from '../storage.js';
 import type {
   GitHubIssueRef,
@@ -120,12 +121,7 @@ export function classifyGitHubError(raw: unknown): GitHubErrorClassification {
   };
 }
 
-export function parseGitHubRemote(remoteUrl: string): { owner: string; repo: string } | null {
-  const trimmed = remoteUrl.trim();
-  const httpsMatch = /github\.com[/:]([^/]+)\/([^/.]+?)(?:\.git)?$/i.exec(trimmed);
-  if (!httpsMatch) return null;
-  return { owner: httpsMatch[1], repo: httpsMatch[2] };
-}
+export { parseGitHubRemote };
 
 /** A GitHub Projects v2 item fetched from the remote board. */
 export interface RemoteProjectItem {
@@ -716,14 +712,14 @@ export class GitHubProjectSync {
     throw lastErr;
   }
 
-  async detectRepo(): Promise<{ owner: string; repo: string } | null> {
+  async detectRepo(resolveSshHost?: SshHostResolver): Promise<{ owner: string; repo: string } | null> {
     try {
       const { stdout } = await execFileAsync(
         'git',
         ['-C', this.store.workspaceRoot, 'remote', 'get-url', 'origin'],
         { timeout: 5000 }
       );
-      return parseGitHubRemote(stdout);
+      return parseGitHubRemote(stdout, resolveSshHost);
     } catch {
       return null;
     }

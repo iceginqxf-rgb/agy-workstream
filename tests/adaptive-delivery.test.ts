@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { GitHubProjectSync } from '../server/github/github-sync';
+import { createSshHostResolver } from '../server/github/remote-url';
 import { WorkstreamStore } from '../server/storage';
 import type { WorkerRunMeta as ServerWorkerRunMeta, WorkerRole } from '../server/types';
 import { WORKER_ADAPTERS } from '../server/workers/adapters';
@@ -87,6 +89,56 @@ describe('detectWorkspaceCapabilities', () => {
     }
     git(dir, 'remote', 'set-url', 'gh', 'https://example.com/github.com/r.git');
     assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, false);
+  });
+
+  it('uses the same GitHub rules for capability scans and origin inference', async () => {
+    const dir = tmpDir('ws-remotes-');
+    initRepo(dir, 'main');
+    const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: tmpDir('ws-data-') });
+    const sync = new GitHubProjectSync(store);
+    const resolveHost = createSshHostResolver(() => `
+      Host github-work
+        HostName github.com
+      Host via-443
+        HostName ssh.github.com
+      Host github-lab
+        HostName gitlab.com
+      Host conflict
+        HostName github.com
+      Host conflict
+        HostName example.com
+    `);
+    const repo = { owner: 'Org', repo: 'project.v2' };
+    git(dir, 'remote', 'add', 'origin', 'https://gitlab.com/o/r.git');
+    for (const [url, expected] of [
+      ['git@github.com:Org/project.v2.git', repo],
+      ['ssh://git@ssh.github.com:443/Org/project.v2.git', repo],
+      ['https://github.com/Org/project.v2', repo],
+      ['git@github-work:Org/project.v2.git', repo],
+      ['ssh://git@github-work:22/Org/project.v2.git', repo],
+      ['ssh://via-443:443/Org/project.v2', repo],
+      ['https://github-work/Org/project.v2.git', null],
+      ['git@github-unknown:Org/project.v2.git', null],
+      ['git@github-lab:Org/project.v2.git', null],
+      ['git@conflict:Org/project.v2.git', null],
+      ['git@gitlab.com:Org/project.v2.git', null],
+      ['https://example.com/github.com/Org/project.v2.git', null],
+      ['https://example.com/@github.com/Org/project.v2.git', null],
+      ['https://github.com.example.com/Org/project.v2.git', null],
+      ['https://gitlab.com/Org/project.v2.git', null],
+    ] as const) {
+      git(dir, 'remote', 'set-url', 'origin', url);
+      assert.equal(detectWorkspaceCapabilities(dir, resolveHost).hasGitHubRemote, expected !== null, url);
+      assert.deepEqual(await sync.detectRepo(resolveHost), expected, url);
+    }
+
+    // A GitHub remote other than origin enables delivery but cannot supply a default repo.
+    git(dir, 'remote', 'add', 'upstream', 'git@github-work:Org/project.v2.git');
+    assert.equal(detectWorkspaceCapabilities(dir, resolveHost).hasGitHubRemote, true);
+    assert.equal(await sync.detectRepo(resolveHost), null);
+    git(dir, 'remote', 'remove', 'origin');
+    assert.equal(detectWorkspaceCapabilities(dir, resolveHost).hasGitHubRemote, true);
+    assert.equal(await sync.detectRepo(resolveHost), null);
   });
 
   it('prefers origin/HEAD, then local main, then master, then the current branch', () => {
