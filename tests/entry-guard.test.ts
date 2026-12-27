@@ -40,6 +40,7 @@ async function withServer(
     fx: Fixture;
     snapshot: (name: string, args?: Record<string, unknown>) => Promise<WorkstreamSnapshot>;
     call: Client['callTool'];
+    listTools: Client['listTools'];
     stderr: () => string;
   }) => Promise<void>
 ): Promise<void> {
@@ -89,6 +90,7 @@ async function withServer(
     await run({
       fx,
       call: client.callTool.bind(client),
+      listTools: client.listTools.bind(client),
       snapshot: async (name, args = {}) => {
         const res = await client.callTool({ name, arguments: args });
         assert.notEqual(res.isError, true, JSON.stringify(res.content));
@@ -103,6 +105,18 @@ async function withServer(
 }
 
 const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null);
+
+it('open_workstream hides the floating composer in the auxiliary pane', async () => {
+  await withServer({}, async ({ listTools }) => {
+    const { tools } = await listTools();
+    const entry = tools.find((tool) => tool.name === 'open_workstream');
+    const ui = entry?._meta?.['com.google.antigravity/ui'] as {
+      entrypoints?: { type: string; hideFloatingComposer?: boolean }[];
+    } | undefined;
+    const pane = ui?.entrypoints?.find((item) => item.type === 'aux_pane');
+    assert.equal(pane?.hideFloatingComposer, true);
+  });
+});
 
 describe('sidebar entry workspace resolution', () => {
   it('stays unbound when a roots-capable host reports no roots', async () => {

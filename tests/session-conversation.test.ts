@@ -402,6 +402,12 @@ describe('conversation view', () => {
     assert.doesNotMatch(styles, /\.ws-(?:flow|round|msg|reply|reply-summary|system-line)\s*\{[^}]*border(?:-top|-bottom)?:/);
   });
 
+  it('preserves single line breaks and separates prompt paragraphs without parsing markup', () => {
+    const { rounds } = parse([brief(0, 'First\n**literal**\n\nSecond')], 'droid');
+    const html = render(rounds, worker('running'));
+    assert.ok(html.includes('<p>First\n**literal**</p><p>Second</p>'), html);
+  });
+
   it('keeps the clamped five-line collapse for long orchestrator briefs', () => {
     const longBrief = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`).join('\n');
     const { rounds } = parse([brief(0, longBrief)], 'droid');
@@ -496,5 +502,74 @@ describe('expanded task sessions', () => {
         assert.ok(html.includes('ws-corner-dot waiting'), html);
       }
     }
+  });
+});
+
+describe('session typography and reading width', () => {
+  const css = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
+
+  // Collect declarations for an exact selector, including grouped rules.
+  function declarations(selector: string) {
+    const values = new Map<string, string>();
+    for (const [, selectors, body] of css.replace(/\/\*[^]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!selectors.trim().split(/\s*,\s*/).includes(selector)) continue;
+      for (const [, key, value] of body.matchAll(/([\w-]+):\s*([^;]+);/g)) values.set(key, value.trim());
+    }
+    return values;
+  }
+
+  it('uses system text and monospace stacks independent of host font variables', () => {
+    const root = declarations(':root');
+    assert.equal(root.get('--ws-sans'),
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif');
+    assert.equal(root.get('--ws-mono'), 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace');
+    const body = declarations('body');
+    assert.equal(body.get('font-family'), 'var(--ws-sans)');
+    assert.equal(body.get('-webkit-font-smoothing'), 'antialiased');
+    assert.equal(body.get('text-rendering'), 'optimizeLegibility');
+    assert.equal(declarations('code').get('font-family'), 'var(--ws-mono)');
+  });
+
+  it('shares prose metrics across prompts, commentary and conclusions with quieter disclosures', () => {
+    for (const selector of ['.ws-msg-body', '.ws-md']) {
+      const prose = declarations(selector);
+      assert.equal(prose.get('font-size'), '13.5px');
+      assert.equal(prose.get('line-height'), '1.65');
+    }
+    assert.equal(declarations('.ws-commentary .ws-md').has('font-size'), false);
+    assert.equal(declarations('.ws-msg-body p').get('margin'), '10px 0');
+    assert.equal(declarations('.ws-md-p').get('margin'), '10px 0');
+    const head = declarations('.ws-session-row-head');
+    assert.equal(head.get('font-size'), '12.5px');
+    assert.equal(head.get('color'), 'var(--text-secondary)');
+  });
+
+  it('distinguishes inline code from wrapping code blocks', () => {
+    const code = declarations('.ws-inline-code');
+    assert.equal(code.get('font-family'), 'var(--ws-mono)');
+    assert.equal(code.get('font-size'), '12.5px');
+    assert.equal(code.get('padding'), '1px 5px');
+    assert.equal(code.get('background'), 'var(--bg-hover)');
+    assert.equal(code.get('border-radius'), '5px');
+    assert.equal(declarations('.ws-pre').get('white-space'), 'pre-wrap');
+  });
+
+  it('centers the conversation and composer while using the available sidebar width', () => {
+    for (const selector of ['.ws-flow', '.ws-composer-box']) {
+      const box = declarations(selector);
+      assert.equal(box.get('width'), '100%');
+      assert.equal(box.get('max-width'), '760px');
+      assert.equal(box.get('margin-inline'), 'auto');
+    }
+  });
+
+  it('lets the effort anchor grow to the menu width next to short model names', () => {
+    const anchor = declarations('.ws-composer-foot .ws-select-wrap:last-child');
+    const menu = declarations('.ws-composer-foot .ws-select-menu.right');
+    assert.equal(anchor.get('flex'), '1 0 auto');
+    assert.equal(anchor.get('--effort-menu-width'), '110px');
+    assert.equal(anchor.get('max-width'), 'var(--effort-menu-width)');
+    assert.equal(menu.get('width'), anchor.get('max-width'));
+    assert.equal(declarations('.ws-select-menu.right').get('right'), '0');
   });
 });

@@ -63,7 +63,7 @@ const PANE_META = {
   ui: { resourceUri: APP_URI },
   'com.google.antigravity/ui': {
     entrypoints: [
-      { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: false },
+      { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true },
     ],
   },
 };
