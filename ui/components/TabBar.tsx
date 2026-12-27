@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import type { BuiltinTabKey, DynamicTab, WorkerProvider } from '../types';
 import { useI18n } from '../i18n';
 import {
@@ -61,8 +62,18 @@ export function TabBar({
         setMenuOpen(false);
       }
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+        menuRef.current?.querySelector('button')?.focus();
+      }
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [menuOpen]);
 
   const openIds = new Set(tabs.map((t) => t.id));
@@ -146,7 +157,7 @@ export function TabBar({
         </button>
 
         {menuOpen && (
-          <div className="ws-popover">
+          <div ref={(menu) => positionMenu(menu, () => setMenuOpen(false))} className="ws-popover">
             {MENU_ITEMS.map((item) => {
               const isOpen = openIds.has(item.key);
               const itemTitle = t(item.titleKey as Parameters<typeof t>[0]);
@@ -165,7 +176,7 @@ export function TabBar({
                     <span className="ws-popover-title">
                       {itemTitle}
                       {item.key === 'inbox' && inboxCount > 0 && (
-                        <span className="ws-badge warn" style={{ marginLeft: 5 }}>{inboxCount}</span>
+                        <span className="ws-badge warn">{inboxCount}</span>
                       )}
                     </span>
                     <span className="ws-popover-desc">{itemDesc}</span>

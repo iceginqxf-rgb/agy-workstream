@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import type {
   DelegationMode,
   DetectedCliInfo,
@@ -225,7 +226,7 @@ function ModeSelector({
         ))}
       </div>
       {openInfo && (
-        <div className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
+        <div ref={(menu) => positionMenu(menu, close)} className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
           <div className="ws-mode-popover-title">{t(openInfo.labelKey)}</div>
           <ModeBreakdown mode={openInfo.mode} />
         </div>
@@ -482,8 +483,8 @@ export function SettingsTab({
           <span>{t('settings.project')}</span>
         </div>
         <div className="ws-card">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+          <div className="ws-card-head">
+            <div className="ws-card-title">
               {snapshot.state.title || 'Workstream'}
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -500,7 +501,7 @@ export function SettingsTab({
               )}
             </div>
           </div>
-          <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
+          <div className="ws-mono ws-card-path">
             {workspaceRoot ||
               t(snapshot.workspaceBlockedReason ? 'app.nonProjectTitle' : 'settings.waitingContext')}
           </div>
@@ -544,14 +545,7 @@ export function SettingsTab({
               onChange={(val) => onChangeLanguage(val as UiLanguagePreference)}
             />
           </div>
-          <div
-            style={{
-              fontSize: 11,
-              color: 'var(--text-tertiary)',
-              marginTop: 6,
-              lineHeight: 1.4,
-            }}
-          >
+          <div className="ws-field-help">
             {t('settings.languageHint')}
           </div>
         </div>
@@ -859,7 +853,7 @@ export function SettingsTab({
               <span className="ws-badge info">
                 {t(bound ? 'settings.githubProject' : 'settings.taskSource.native')}
               </span>
-              <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 6, lineHeight: 1.4 }}>
+              <div className="ws-field-help">
                 {t(bound ? 'settings.taskSource.githubDesc' : 'settings.taskSource.nativeDesc')}
               </div>
               {busyCount > 0 && (
@@ -871,13 +865,13 @@ export function SettingsTab({
           )}
           {bound ? (
             <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+              <div className="ws-card-head">
+                <div className="ws-card-title">
                   {snapshot.state.githubProject.projectTitle || `Project #${snapshot.state.githubProject.projectNumber}`}
                 </div>
                 <span className="ws-badge ok">{t('settings.connected')}</span>
               </div>
-              <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4 }}>
+              <div className="ws-mono ws-card-path">
                 {snapshot.state.githubProject.owner}/{snapshot.state.githubProject.repo} #{snapshot.state.githubProject.projectNumber}
               </div>
               {snapshot.state.githubProject.lastError && (
@@ -907,16 +901,7 @@ export function SettingsTab({
                   </span>
                 </div>
               )}
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  marginTop: 10,
-                  fontSize: 11,
-                  color: 'var(--text-tertiary)',
-                }}
-              >
+              <div className="ws-card-status">
                 {snapshot.state.githubProject.syncing ? (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <IconRefresh spin />
@@ -942,11 +927,11 @@ export function SettingsTab({
               </div>
             </>
           ) : !initialized ? (
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <div className="ws-description">
               {t(hasWorkspace ? 'settings.taskSource.initFirst' : 'settings.waitingContext')}
             </div>
           ) : projects.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <div className="ws-description">
               {projectsLoading ? (
                 t('settings.loadingProjects')
               ) : (

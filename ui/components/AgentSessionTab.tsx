@@ -89,9 +89,7 @@ function DisclosureRow({
         disabled={!hasBody}
         aria-expanded={hasBody ? expanded : undefined}
       >
-        <span className="ws-session-row-icon" aria-hidden="true">
-          {icon}
-        </span>
+        {icon && <span className="ws-session-row-icon" aria-hidden="true">{icon}</span>}
         {label ? (
           <span className="ws-session-row-label">{label}</span>
         ) : null}
@@ -100,9 +98,11 @@ function DisclosureRow({
             {summary}
           </span>
         )}
-        <span className={`ws-session-row-chevron${hasBody ? '' : ' static'}`}>
-          <IconChevron open={expanded && hasBody} />
-        </span>
+        {hasBody && (
+          <span className="ws-session-row-chevron">
+            <IconChevron open={expanded} />
+          </span>
+        )}
       </button>
       {hasBody && expanded && <div className="ws-session-row-body">{children}</div>}
     </div>
@@ -113,8 +113,59 @@ function DisclosureRow({
 
 const CLAMP_LINES = 5;
 
+// Only isolated ticks delimit code. Backslashes can escape an opener,
+// but inside a code span they are literal, even just before its closer.
+function* inlineCodeSpans(line: string): Generator<[number, number]> {
+  let opening = -1;
+  let escapedAt = -1;
+  for (const match of line.matchAll(/\\+|`+/g)) {
+    const run = match[0];
+    const at = match.index;
+    if (run[0] === '\\') {
+      if (opening < 0 && run.length % 2 === 1) escapedAt = at + run.length;
+      continue;
+    }
+    if (run.length !== 1 || at === escapedAt) continue;
+    if (opening < 0) {
+      opening = at;
+    } else {
+      yield [opening, at];
+      opening = -1;
+    }
+  }
+}
+
+// Prompts are literal text except for paired single backticks on one line.
+// Keep fence state across paragraph breaks, including unclosed fences.
+function promptParagraphs(text: string) {
+  let fence = '';
+  return text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph) =>
+    paragraph.split(/(\r?\n)/).map((line, index) => {
+      // Backtick fence info strings cannot contain backticks.
+      const marker = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
+      if (fence) {
+        if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
+        return line;
+      }
+      if (marker) {
+        fence = marker;
+        return line;
+      }
+      const parts: React.ReactNode[] = [];
+      let start = 0;
+      for (const [from, to] of inlineCodeSpans(line)) {
+        parts.push(line.slice(start, from));
+        parts.push(<code className="ws-inline-code" key={from}>{line.slice(from + 1, to)}</code>);
+        start = to + 1;
+      }
+      if (!start) return line;
+      return <React.Fragment key={index}>{parts}{line.slice(start)}</React.Fragment>;
+    })
+  );
+}
+
 function PromptText({ text }: { text: string }) {
-  return text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph, i) => <p key={i}>{paragraph}</p>);
+  return promptParagraphs(text).map((paragraph, i) => <p key={i}>{paragraph}</p>);
 }
 
 function ClampedText({ text }: { text: string }) {
@@ -252,7 +303,7 @@ function ActivityRow({ steps }: { steps: TranscriptWorkStep[] }) {
 
   return (
     <DisclosureRow
-      icon={failed ? <span className="ws-activity-dot error" /> : <span className="ws-activity-dot" />}
+      icon={failed ? <IconAlert /> : null}
       label={null}
       summary={summary}
       expandable
@@ -459,7 +510,7 @@ function WorkerReply({
       {leftUndone && (
         <div className="ws-receipt-undone">
           <span className="ws-receipt-undone-label">{t('session.leftUndone')}</span>
-          <span className="ws-receipt-undone-text">{leftUndone}</span>
+          <div className="ws-receipt-undone-text"><PromptText text={leftUndone} /></div>
         </div>
       )}
       {failureText && <ErrorRow text={failureText} kindKey="session.status.failed" />}
@@ -581,22 +632,12 @@ function ProducedFiles({
     <div className="ws-round-files">
       {visible.map((file) => (
         <div key={file.absPath} className="ws-file-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+          <div className="ws-file-row" title={file.absPath}>
             <span className="ws-file-badge">{file.ext.slice(0, 3)}</span>
-            <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  fontWeight: 500,
-                  fontSize: 12,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {file.name}
-              </div>
+            <div className="ws-file-info">
+              <div className="ws-file-name">{file.name}</div>
               <div className="ws-file-path">
-                {file.kind === 'created' ? t('session.producedCreated') : t('session.producedEdited')} · {file.relativePath}
+                {file.kind === 'created' ? t('session.producedCreated') : t('session.producedEdited')} · <span className="ws-mono">{file.relativePath}</span>
               </div>
             </div>
           </div>
@@ -726,6 +767,8 @@ export function AgentSessionTab({
     ? formatDuration(transcript.metrics.durationMs)
     : null;
 
+  const turns = transcript?.metrics.numTurns;
+  const metadata = [durationLabel, turns ? t('session.turns', { count: turns }) : null].filter(Boolean).join(' · ');
   const rounds = transcript?.rounds || [];
   const interruptible = worker.status === 'running' || worker.status === 'pending';
   const processingSince = interruptible
@@ -737,7 +780,7 @@ export function AgentSessionTab({
   return (
     <div className="ws-session-wrap">
       <div className="ws-session-head">
-        <div style={{ minWidth: 0 }}>
+        <div className="ws-session-info">
           <div className="ws-session-title-row">
             <span className="ws-session-brand" title={worker.provider}>
               <AgentBrandIcon
@@ -747,27 +790,19 @@ export function AgentSessionTab({
                 size={16}
               />
             </span>
-            <span className="ws-session-title">{worker.title}</span>
+            <span className="ws-session-title" title={worker.title}>{worker.title}</span>
+            <button className="ws-chip" title={worker.taskId} onClick={onJumpToTask}>{worker.taskId}</button>
           </div>
-          <div className="ws-session-meta-row">
-            <button className="ws-chip" onClick={onJumpToTask}>{worker.taskId}</button>
-            {durationLabel && <span className="ws-session-meta-sep">· {durationLabel}</span>}
-            {transcript?.metrics.numTurns && (
-              <span className="ws-session-meta-sep">· {t('session.turns', { count: transcript.metrics.numTurns })}</span>
-            )}
-          </div>
+          {metadata && <div className="ws-session-meta-row">{metadata}</div>}
         </div>
-        <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
-          {(worker.status === 'completed' || worker.status === 'failed') &&
-            !worker.orchestratorNotified && (
-              <button
-                className="ws-btn ws-btn-sm primary"
-                onClick={() => onNotifyOrchestrator(worker)}
-              >
-                {t('session.report')}
-              </button>
-            )}
-        </div>
+        {(worker.status === 'completed' || worker.status === 'failed') && !worker.orchestratorNotified && (
+          <button
+            className="ws-btn ws-btn-sm primary ws-session-report"
+            onClick={() => onNotifyOrchestrator(worker)}
+          >
+            {t('session.report')}
+          </button>
+        )}
       </div>
 
       {worker.failureReason === 'cli_not_found' && (

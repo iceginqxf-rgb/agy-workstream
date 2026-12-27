@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { WorkerTitle } from './WorkerIdentity';
 import { useI18n, type MessageKey } from '../i18n';
@@ -245,6 +246,15 @@ export function TasksTab({
     };
   }, [showFilter, filterView]);
 
+  useEffect(() => {
+    if (!pickerTaskId) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPickerTaskId(null);
+    };
+    document.addEventListener('keydown', dismiss);
+    return () => document.removeEventListener('keydown', dismiss);
+  }, [pickerTaskId]);
+
   const toggleStatus = (st: TaskStatus) => {
     setSelectedStatuses((prev) =>
       prev.includes(st) ? prev.filter((s) => s !== st) : [...prev, st]
@@ -309,6 +319,7 @@ export function TasksTab({
     if (!showFilter) return null;
     return (
       <div
+        ref={(menu) => positionMenu(menu, closeFilter)}
         className="ws-filter-popover"
         onClick={(e) => e.stopPropagation()}
       >
@@ -545,22 +556,21 @@ export function TasksTab({
 
   const renderStatusPopover = (task: TaskRecord) => (
     <div
-      className="ws-popover"
-      style={{ left: 0, right: 'auto', top: 22, width: 154 }}
+      ref={(menu) => positionMenu(menu, () => setPickerTaskId(null))}
+      className="ws-popover ws-status-menu"
       onClick={(e) => e.stopPropagation()}
     >
       {(['todo', 'in_progress', 'in_review', 'done', 'canceled'] as TaskStatus[]).map((opt) => (
         <button
           key={opt}
           className="ws-popover-item"
-          style={{ padding: '5px 7px' }}
           onClick={() => {
             onUpdateTaskStatus(task.id, opt);
             setPickerTaskId(null);
           }}
         >
           <IconStatus status={opt} size={13} />
-          <span className="ws-popover-title" style={{ flex: 1 }}>
+          <span className="ws-popover-title">
             {t(`tasks.status.${opt}` as MessageKey)}
           </span>
           {task.status === opt && <span className="ws-popover-open">✓</span>}
@@ -677,7 +687,7 @@ export function TasksTab({
 
   return (
     <div
-      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
+      className="ws-list-page"
       onClick={() => setPickerTaskId(null)}
     >
       <div className="ws-toolbar">
@@ -745,7 +755,7 @@ export function TasksTab({
           )}
         </div>
       ) : view === 'list' ? (
-        <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
+        <div className="ws-list-scroll ws-task-list">
           {getGroups(t).map((group) => {
             const items = filteredTasks.filter((t) => group.match(t, waitingSet));
             if (items.length === 0) return null;
@@ -777,7 +787,7 @@ export function TasksTab({
                           onClick={() => setExpanded((p) => ({ ...p, [task.id]: !p[task.id] }))}
                         >
                           <IconPriorityBars priority={task.priority} />
-                          <span className="ws-task-id">{task.id}</span>
+                          <span className="ws-task-id" title={task.id}>{task.id}</span>
                           <div style={{ position: 'relative', display: 'inline-flex' }}>
                             <button
                               className="ws-status-btn"
@@ -790,12 +800,14 @@ export function TasksTab({
                             </button>
                             {pickerTaskId === task.id && renderStatusPopover(task)}
                           </div>
-                          <span className={`ws-task-title ${isClosed ? 'closed' : ''}`}>
+                          <span title={task.title} className={`ws-task-title ${isClosed ? 'closed' : ''}`}>
                             {task.title}
                           </span>
                           {latestWorker && (
                             <button
                               className="ws-agent-pill-mini"
+                              aria-label={latestWorker.provider}
+                              title={latestWorker.provider}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onOpenAgentSession(latestWorker);
@@ -807,13 +819,10 @@ export function TasksTab({
                                 statusDot={latestWorker.status === 'waiting' ? 'waiting' : null}
                                 size={12}
                               />
-                              <span>{latestWorker.provider}</span>
+                              <span className="ws-provider-name">{latestWorker.provider}</span>
                             </button>
                           )}
-                          {task.githubIssue && (
-                            <span className="ws-row-date">#{task.githubIssue.number}</span>
-                          )}
-                          <span className="ws-row-date">
+                          <span className="ws-task-date">
                             {formatShortDate(task[dateField] || task.updatedAt, rawLocale)}
                           </span>
                         </div>
@@ -897,25 +906,14 @@ export function TasksTab({
                             </button>
                             {pickerTaskId === task.id && renderStatusPopover(task)}
                           </div>
-                          <div
-                            style={{
-                              fontSize: 13,
-                              fontWeight: 500,
-                              lineHeight: 1.38,
-                              color: 'var(--text-primary)',
-                              flex: 1,
-                              minWidth: 0,
-                            }}
-                          >
+                          <div className="ws-board-title">
                             {task.title}
                           </div>
                         </div>
 
                         <div className="ws-board-card-chips">
                           <IconPriorityBars priority={task.priority} />
-                          <span className="ws-task-id">
-                            {task.githubIssue ? `#${task.githubIssue.number}` : task.id}
-                          </span>
+                          <span className="ws-task-id" title={task.id}>{task.id}</span>
                           {latestWorker && (
                             <button
                               className="ws-agent-pill-mini"

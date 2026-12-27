@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import { useI18n } from '../i18n';
 import { IconCheck, IconChevronDown, IconSearch } from './Icons';
 
@@ -104,6 +105,7 @@ export function SelectMenu({
 
       {open && (
         <div
+          ref={(menu) => positionMenu(menu, () => setOpen(false))}
           className={`ws-select-menu ${placement === 'up' ? 'up' : 'down'} ${align === 'right' ? 'right' : 'left'}`}
           style={menuWidth ? { width: menuWidth } : undefined}
         >

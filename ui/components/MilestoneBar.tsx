@@ -1,14 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
-  snapshot: WorkstreamSnapshot;
+  wave: ReturnType<typeof getWaveState>;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
 }
 
-function computeActiveWaveWorkers(snapshot: WorkstreamSnapshot): WorkerRunMeta[] {
+export function getWaveState(snapshot: WorkstreamSnapshot) {
   const taskStatusMap = new Map<string, string>();
   for (const t of snapshot.tasks) {
     taskStatusMap.set(t.id, t.status);
@@ -38,7 +38,10 @@ function computeActiveWaveWorkers(snapshot: WorkstreamSnapshot): WorkerRunMeta[]
     }
   }
 
-  return Array.from(activeSet.values());
+  const activeWorkers = Array.from(activeSet.values());
+  const hasRunning = activeWorkers.some((w) => w.status === 'running');
+  const hasFailed = activeWorkers.some((w) => w.status === 'failed' && !w.orchestratorNotified);
+  return { activeWorkers, hasFailed, visible: hasRunning || hasFailed };
 }
 
 function statusPillLabel(status: WorkerRunMeta['status'], t: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
@@ -71,15 +74,12 @@ function statusPillClass(status: WorkerRunMeta['status']): string {
   }
 }
 
-export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps) {
+export function MilestoneBar({ wave, onOpenAgentSession }: MilestoneBarProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
-  const activeWorkers = useMemo(() => computeActiveWaveWorkers(snapshot), [snapshot]);
-
-  const hasRunning = activeWorkers.some((w) => w.status === 'running');
-  const hasFailed = activeWorkers.some((w) => w.status === 'failed' && !w.orchestratorNotified);
+  const { activeWorkers, hasFailed } = wave;
 
   useEffect(() => {
     if (!open) return;
@@ -103,10 +103,6 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
-
-  if (!hasRunning && !hasFailed) {
-    return null;
-  }
 
   const total = activeWorkers.length;
   const completedCount = activeWorkers.filter((w) => w.status === 'completed').length;
@@ -141,7 +137,7 @@ export function MilestoneBar({ snapshot, onOpenAgentSession }: MilestoneBarProps
               title={w.title}
             >
               <AgentBrandIcon provider={w.provider} running={w.status === 'running'} size={13} />
-              <span className="ws-wave-popover-row-task">{w.taskId}</span>
+              <span className="ws-wave-popover-row-task" title={w.taskId}>{w.taskId}</span>
               <span className="ws-wave-popover-row-title">{w.title}</span>
               <span className={statusPillClass(w.status)}>{statusPillLabel(w.status, t)}</span>
             </button>

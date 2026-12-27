@@ -436,6 +436,17 @@ describe('conversation view', () => {
     assert.ok(html.includes('<p>First\n**literal**</p><p>Second</p>'), html);
   });
 
+  it('limits inline code to one line and keeps backslashes literal in prompts and unfinished items', () => {
+    const text = '*保留* \\`TASK-74\\` 和 `未闭合\n路径 `C:\\dir\\` 后接 `ok`';
+    const { rounds } = parse([brief(0, text)], 'droid');
+    const receipt = handoff(at(20));
+    receipt.handoff.whatWasLeftUndone = text;
+    const html = render(rounds, worker('completed'), receipt);
+    const expected = '<p>*保留* \\`TASK-74\\` 和 `未闭合\n路径 ' +
+      '<code class="ws-inline-code">C:\\dir\\</code> 后接 <code class="ws-inline-code">ok</code></p>';
+    assert.equal(html.split(expected).length - 1, 2, html);
+  });
+
   it('keeps the clamped five-line collapse for long orchestrator briefs', () => {
     const longBrief = Array.from({ length: 9 }, (_, i) => `Line ${i + 1}`).join('\n');
     const { rounds } = parse([brief(0, longBrief)], 'droid');
