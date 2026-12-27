@@ -1,3 +1,4 @@
+import { isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -542,6 +543,7 @@ export interface CreateTaskInput {
   fields?: Record<string, string | number | boolean | string[]>;
   links?: TaskLink[];
   createdBySessionId?: string | null;
+  importedIssue?: NonNullable<TaskRecord['githubIssue']>;
   /** Defaults to the active source; GitHub pulls name theirs explicitly. */
   taskSource?: TaskSource;
 }
@@ -557,6 +559,7 @@ export interface UpdateTaskInput {
   addLinks?: TaskLink[];
   removeLinks?: TaskLink[];
   githubIssue?: TaskRecord['githubIssue'];
+  githubStatusPending?: boolean;
   /** For sync bookkeeping writes, which must not reorder "recently updated" views. */
   preserveUpdatedAt?: boolean;
 }
@@ -805,6 +808,43 @@ export class WorkstreamStore {
     return `TASK-${maxNum + 1}`;
   }
 
+  getStatusColumns() {
+    const { taskSource, githubProject } = this.getState();
+    return taskSource === 'native' ? statusColumns(null, []) :
+      statusColumns(githubProject.enabled ? githubProject : {}, this.listTasks().tasks);
+  }
+
+  // MCP writes require a current destination. Internal lifecycle transitions
+  // may retain a missing standard status locally until the board supports it.
+  assertWritableStatus(status?: TaskStatus): void {
+    if (status === undefined) return;
+    const { taskSource, githubProject } = this.getState();
+    if (taskSource === 'native' ? isStandardStatus(status) :
+      githubProject.enabled && statusIndex(githubProject).byKey.get(status)?.writable) return;
+    throw new Error(`Status "${status}" is unavailable or read-only for this task source. Check list_tasks.`);
+  }
+
+  private statusChange(source: TaskSource, status: TaskStatus, pending: boolean) {
+    if (source === 'native') {
+      if (!isStandardStatus(status)) throw new Error('Invalid native task status');
+      return {};
+    }
+    const { githubProject: gh } = this.getState();
+    const target = statusIndex(gh).byKey.get(status);
+    const unset = !pending && gh.projectId && status === projectStatus(gh.projectId);
+    if (!isStandardStatus(status) && (!gh.enabled || (!target?.writable && !unset))) {
+      throw new Error('Invalid GitHub Project status');
+    }
+    return { githubStatusPending: pending, githubStatusOptionId: pending ? target?.optionId : undefined };
+  }
+
+  requestTaskReview(taskId: string): void {
+    const task = this.readTask(taskId);
+    if (task && (task.status === 'todo' || task.status === 'in_progress')) {
+      this.updateTask(taskId, { status: 'in_review' });
+    }
+  }
+
   createTask(input: CreateTaskInput): TaskRecord {
     const id = input.id || this.nextTaskId();
     const tDir = this.taskDir(id);
@@ -812,6 +852,8 @@ export class WorkstreamStore {
       throw new Error(`Task ${id} already exists`);
     }
     const taskSource = input.taskSource ?? this.getTaskSource();
+    const status = input.status ?? 'todo';
+    const change = this.statusChange(taskSource, status, !input.importedIssue);
     this.assertParentSource(input.parentTaskId, taskSource);
     ensureDir(tDir);
     const planFile = this.taskPlanPath(id);
@@ -849,13 +891,14 @@ export class WorkstreamStore {
       taskSource,
       title: input.title,
       notes: input.notes || '',
-      status: input.status || 'todo',
+      status,
+      ...change,
       stage: input.stage ?? null,
       priority: input.priority || 'Medium',
       parentTaskId: input.parentTaskId ?? null,
       fields: input.fields ? { ...input.fields } : {},
       links: this.dedupeLinks(initialLinks),
-      githubIssue: null,
+      githubIssue: input.importedIssue ?? null,
       createdBySessionId: input.createdBySessionId ?? null,
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -956,11 +999,19 @@ export class WorkstreamStore {
 
     if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
+    const status = input.status ?? existing.status;
+    const retry = input.status !== undefined && existing.githubStatusPending && input.githubStatusPending === undefined;
+    const change = status !== existing.status || input.githubStatusPending === true || retry
+      ? this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true)
+      : input.githubStatusPending === false
+        ? { githubStatusPending: false, githubStatusOptionId: undefined }
+        : {};
     const updated: TaskRecord = {
       ...existing,
+      ...change,
       title: input.title !== undefined ? input.title : existing.title,
       notes: input.notes !== undefined ? input.notes : existing.notes,
-      status: input.status !== undefined ? input.status : existing.status,
+      status,
       stage: input.stage !== undefined ? input.stage : existing.stage,
       priority: input.priority !== undefined ? input.priority : existing.priority,
       parentTaskId: input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,

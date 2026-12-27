@@ -1,3 +1,4 @@
+import { isTerminalStatus } from '../../server/task-status';
 import React, { useEffect, useMemo, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
@@ -100,7 +101,7 @@ export function computeAgentGroups(
       w.status !== 'running' &&
       w.status !== 'pending' &&
       !isWaitingRaw(w) &&
-      (taskStatus === 'done' || taskStatus === 'canceled')
+      isTerminalStatus(taskStatus)
     );
   };
 
@@ -325,7 +326,7 @@ export function AgentsTab({
       w.status !== 'running' &&
       w.status !== 'pending' &&
       !isWaitingRaw(w) &&
-      (taskStatus === 'done' || taskStatus === 'canceled')
+      isTerminalStatus(taskStatus)
     );
   };
 

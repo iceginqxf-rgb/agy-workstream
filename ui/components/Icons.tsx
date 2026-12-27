@@ -233,7 +233,7 @@ export function IconStatus({
   waiting,
   size = 14,
 }: {
-  status: TaskStatus | 'backlog';
+  status: TaskStatus;
   waiting?: boolean;
   size?: number;
 }) {
@@ -285,6 +285,18 @@ export function IconStatus({
       <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}>
         <circle cx="7" cy="7" r="5.5" stroke="var(--status-review)" strokeWidth="1.45" />
         <path d="M7 3.8A3.2 3.2 0 1 1 3.8 7H7V3.8Z" fill="var(--status-review)" />
+      </svg>
+    );
+  }
+  if (status === 'staging' || status.startsWith('gh:')) {
+    const staging = status === 'staging';
+    return (
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" style={{ flexShrink: 0 }}
+        stroke={staging ? 'var(--status-review)' : 'var(--text-secondary)'} strokeWidth="1.4" strokeLinejoin="round">
+        {staging ? <>
+          <circle cx="7" cy="7" r="5.5" />
+          <path d="M4 7l2 2 4-4" />
+        </> : <path d="M7 1.5 12.5 7 7 12.5 1.5 7Z" />}
       </svg>
     );
   }

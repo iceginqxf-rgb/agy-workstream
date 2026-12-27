@@ -22,7 +22,7 @@ export function getWaveState(snapshot: WorkstreamSnapshot) {
     const taskStatus = taskStatusMap.get(w.taskId);
     const isRunning = w.status === 'running';
     const isUnackedFailed = w.status === 'failed' && !w.orchestratorNotified;
-    const isTaskActive = taskStatus === 'in_progress' || taskStatus === 'in_review';
+    const isTaskActive = taskStatus === 'in_progress' || taskStatus === 'in_review' || taskStatus === 'staging';
 
     if (isRunning || isUnackedFailed || isTaskActive) {
       const existing = activeSet.get(w.taskId);

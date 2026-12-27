@@ -55,7 +55,10 @@ function fakeGitHub(store: WorkstreamStore, projectId = () => 'PVT_1') {
     if (args.some((a) => a.includes('projectV2(number'))) {
       const status = { id: 'F_status', name: 'Status', options: [{ id: 'o_todo', name: 'Todo' }] };
       return JSON.stringify({
-        data: { user: { projectV2: { id: projectId(), title: 'Board', fields: { nodes: [status] } } } },
+        data: { user: { projectV2: {
+          id: projectId(), title: 'Board', statusField: status,
+          items: args.some(a => a.includes('items(first:')) ? { nodes: [], pageInfo: { hasNextPage: false } } : undefined,
+        } } },
       });
     }
     if (command === 'api graphql') {
@@ -357,6 +360,44 @@ describe('task source over MCP', () => {
       await client.close();
     }
   }
+
+  it('checks source, membership and read-only status keys at all four task endpoints', async () => {
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    const native = store.createTask({ title: 'native' });
+    await withServer(async call => {
+      const invoke = (name: string, args: Record<string, unknown>) =>
+        call({ name, arguments: { workspaceRoot, ...args } });
+      const reject = async (taskId: string, status: string, visible = false) => {
+        for (const name of ['create_task', 'update_task', 'app_update_task_status', 'list_tasks']) {
+          const res = await invoke(name, name === 'create_task' ? { title: 'invalid', status }
+            : name === 'list_tasks' ? { statuses: [status] } : { taskId, status });
+          assert.equal(Boolean(res.isError), !(visible && name === 'list_tasks'), name + ' ' + status);
+        }
+      };
+      await reject(native.id, 'gh:P:Q');
+      store.saveState({ githubProject: {
+        enabled: true, autoSyncOnTaskUpdate: false, projectId: 'P', statusFieldId: 'F',
+        statusColumns: [{ name: 'QA', id: 'Q' }, { name: 'Staging', id: 'S' }],
+      } });
+      const unset = store.createTask({ title: 'unset', status: 'gh:P:',
+        importedIssue: { owner: 'org', repo: 'r', number: 1, url: 'https://github.com/org/r/issues/1' } });
+      await reject(unset.id, 'gh:P:', true);
+      for (const status of ['QA', 'gh:other:Q', 'gh:P:unknown', 'done']) await reject(unset.id, status);
+      const created = await invoke('create_task', { title: 'QA task', status: 'gh:P:Q', stage: 'test' });
+      assert.notEqual(created.isError, true);
+      const taskId = (created.structuredContent as { task: TaskRecord }).task.id;
+      const update = await invoke('app_update_task_status', { taskId, status: 'staging' });
+      assert.notEqual(update.isError, true);
+      assert.equal(store.readTask(taskId)?.githubStatusPending, true);
+      assert.equal(store.readTask(taskId)?.stage, 'test');
+      await invoke('update_task', { taskId, status: 'gh:P:Q' });
+      const listed = await invoke('list_tasks', { statuses: ['gh:P:Q'] });
+      const { tasks, columns } = listed.structuredContent as { tasks: TaskRecord[]; columns: { key: string }[] };
+      assert.deepEqual(ids(tasks), [taskId]);
+      assert.deepEqual(columns.map(c => c.key), ['gh:P:Q', 'staging', 'gh:P:']);
+    });
+  });
 
   it('lists no boards and writes nothing for an uninitialized project', async () => {
     const workspaceRoot = tmpDir();

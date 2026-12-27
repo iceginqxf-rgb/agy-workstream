@@ -579,7 +579,7 @@ export class WorkerRunner {
 
     // Link worker to task and mark task in_progress if currently todo
     this.store.updateTask(opts.taskId, {
-      status: task.status === 'todo' ? 'in_progress' : task.status,
+      status: task.status === 'todo' ? 'in_progress' : undefined,
       addLinks: [{ session_id: workerId }],
     });
 
@@ -998,7 +998,7 @@ export class WorkerRunner {
         // Move task to in_review when returning control to orchestrator/human
         const task = this.store.readTask(meta.taskId);
         if (task && (handoff.returnToOrchestrator || handoff.successState !== 'success')) {
-          this.store.updateTask(meta.taskId, { status: 'in_review' });
+          this.store.requestTaskReview(meta.taskId);
         }
         void onStatusChange?.(meta, handoff);
       } else if (code === 0 && meta.directUserTurn) {

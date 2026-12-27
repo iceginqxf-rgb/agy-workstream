@@ -499,11 +499,15 @@ export function App() {
   const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({
-      name: 'app_update_task_status',
-      arguments: { taskId, status, ...wsArg() },
-    });
-    await refreshSnapshot();
+    try {
+      const response = await app.callServerTool({
+        name: 'app_update_task_status',
+        arguments: { taskId, status, ...wsArg() },
+      });
+      if (response.isError || response.structuredContent?.syncError) throw new Error(t('tasks.status.failed'));
+    } finally {
+      await refreshSnapshot();
+    }
   };
 
   const flushBufferedAnswers = useCallback(
@@ -771,6 +775,20 @@ export function App() {
     if (!opts?.silent) flashNotice(t('app.githubSyncDone'));
     await refreshSnapshot();
   };
+
+  useEffect(() => {
+    const { taskSource, githubProject } = snapshot.state;
+    if (activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        void appRef.current?.callServerTool({
+          name: 'app_trigger_github_sync',
+          arguments: { ...wsArg(), ifStaleMs: 60_000 },
+        }).catch(() => undefined);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
 
   const handleListGitHubProjects = useCallback(async () => {
     const app = appRef.current;
@@ -1060,6 +1078,7 @@ export function App() {
           />
         ) : activeTab.id === 'tasks' ? (
           <TasksTab
+            key={JSON.stringify([snapshot.state.workspaceRoot, snapshot.state.taskSource, snapshot.state.githubProject.projectId])}
             snapshot={snapshot}
             onOpenFile={handleOpenFile}
             onOpenExternal={handleOpenExternal}

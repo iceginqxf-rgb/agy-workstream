@@ -48,6 +48,24 @@ it('shows the task number and date without the linked issue in collapsed list ro
   assert.doesNotMatch(html, /#151/);
 });
 
+it('renders all project tasks once including waiting, missing and unset groups', () => {
+  const snap = snapshot(worker);
+  snap.state.taskSource = 'github_project';
+  snap.state.githubProject = { enabled: true, autoSyncOnTaskUpdate: false, projectId: 'P', statusFieldId: 'F',
+    statusColumns: [{ id: 'Q', name: 'QA' }] };
+  snap.tasks = (['staging', 'gh:P:Q', 'gh:P:', 'gh:P:old', 'canceled'] as const)
+    .map((status, i) => ({ ...task, status, id: i ? 'TASK-' + i : task.id }));
+  snap.waitingTaskIds = [task.id];
+  const html = renderToStaticMarkup(createElement(TasksTab, {
+    snapshot: snap, onOpenAgentSession: noop, onOpenExternal: noop, onOpenFile: noop, onUpdateTaskStatus: noop,
+  }));
+  for (const t of snap.tasks) assert.equal(html.split('>' + t.id + '<').length, 2);
+  assert.match(html, />QA</);
+  assert.match(html, />Unset</);
+  assert.equal(getWaveState(snap).activeWorkers.length, 1);
+  assert.equal(getWaveState(snap).visible, false);
+});
+
 it('derives Wave visibility from the latest eligible non-archived run per task', () => {
   const running = { ...worker, status: 'running' as const };
   const failed = { ...worker, status: 'failed' as const };

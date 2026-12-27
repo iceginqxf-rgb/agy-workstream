@@ -5,7 +5,7 @@ import type { WorkstreamStore } from '../storage.js';
 import type {
   GitHubIssueRef,
   GitHubProjectConfig,
-  GitHubProjectStatusOption,
+  StatusOption,
   PullRequestSummary,
   TaskLink,
   TaskPriority,
@@ -15,23 +15,8 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-export const STATUS_TO_GITHUB: Record<TaskStatus, GitHubProjectStatusOption> = {
-  todo: 'Todo',
-  in_progress: 'In Progress',
-  in_review: 'In Review',
-  done: 'Done',
-  canceled: 'Canceled',
-};
-
-export const GITHUB_TO_STATUS: Record<string, TaskStatus> = {
-  backlog: 'todo',
-  todo: 'todo',
-  'in progress': 'in_progress',
-  'in review': 'in_review',
-  done: 'done',
-  canceled: 'canceled',
-  cancelled: 'canceled',
-};
+export { STATUS_TO_GITHUB, GITHUB_TO_STATUS } from '../task-status.js';
+import { GITHUB_TO_STATUS, projectStatus, statusIndex, type StatusCatalog } from '../task-status.js';
 
 export type GitHubErrorCode = 'network' | 'auth' | 'not_found' | 'unknown';
 
@@ -139,11 +124,13 @@ export interface RemoteProjectItem {
   repo?: string;
   /** Raw Status field option name, e.g. 'In Progress'. */
   statusName?: string;
+  statusOptionId?: string | null;
   /** Raw Priority field option name, e.g. 'High'. */
   priorityName?: string;
 }
 
 export interface RemoteProjectItemPatch {
+  githubStatusPending?: boolean;
   title?: string;
   notes?: string;
   status?: TaskStatus;
@@ -162,15 +149,54 @@ export interface ReconcileResult {
   }>;
 }
 
+const STATUS_FIELD = `id statusField: field(name: "Status") {
+  ... on ProjectV2SingleSelectField { id name options { id name } }
+}`;
+
+function readCatalog(project: GraphProject) {
+  const field = project.statusField;
+  if (!project.id || !field?.id || !Array.isArray(field.options) ||
+      field.options.some(o => !o?.id || typeof o.name !== 'string') ||
+      new Set(field.options.map(o => o.id)).size !== field.options.length) {
+    throw new Error('Missing or incomplete GitHub Status field');
+  }
+  return {
+    statusFieldId: field.id,
+    statusColumns: field.options,
+    statusOptions: Object.fromEntries(field.options.map(o => [o.name, o.id])),
+  };
+}
+
+type Board = StatusCatalog & { owner?: string; repo?: string };
+
+class UnresolvedStatus extends Error {}
+
+function statusReader(board: Board = {}) {
+  const index = statusIndex(board);
+  return (item: RemoteProjectItem): TaskStatus => {
+    if (item.statusOptionId === null && board.projectId) return projectStatus(board.projectId);
+    const status = item.statusOptionId !== undefined
+      ? index.byId.get(item.statusOptionId ?? '')
+      : item.statusName && (board.statusColumns || board.statusOptions
+        ? index.byName.get(item.statusName) : GITHUB_TO_STATUS.get(item.statusName.trim().toLowerCase()));
+    if (!status) throw new UnresolvedStatus(`Unresolved GitHub Status for item ${item.itemId}`);
+    return status;
+  };
+}
+
 export function buildPullProjectItemsQuery(rootType: 'user' | 'organization'): string {
   return `
     query($owner: String!, $number: Int!, $cursor: String) {
       ${rootType}(login: $owner) {
         projectV2(number: $number) {
+          ${STATUS_FIELD}
           items(first: 100, after: $cursor) {
             pageInfo { hasNextPage endCursor }
             nodes {
               id
+              statusValue: fieldValueByName(name: "Status") {
+                ... on ProjectV2ItemFieldSingleSelectValue { optionId name }
+              }
               fieldValues(first: 20) {
                 nodes {
                   ... on ProjectV2ItemFieldSingleSelectValue {
@@ -198,6 +224,8 @@ export function buildPullProjectItemsQuery(rootType: 'user' | 'organization'): s
     }
   `;
 }
+
+type StatusOptionValue = { optionId?: string | null; name?: string };
 
 export function parseRemoteProjectNodes(nodes: Array<Record<string, unknown>>): RemoteProjectItem[] {
   const items: RemoteProjectItem[] = [];
@@ -231,7 +259,11 @@ export function parseRemoteProjectNodes(nodes: Array<Record<string, unknown>>): 
       url: typeof content.url === 'string' ? content.url : undefined,
       state: typeof content.state === 'string' ? content.state : undefined,
       repo: (content.repository as { nameWithOwner?: string } | undefined)?.nameWithOwner,
-      statusName,
+      ...('statusValue' in node
+        ? node.statusValue === null ? { statusOptionId: null }
+          : { statusOptionId: (node.statusValue as StatusOptionValue).optionId ?? undefined,
+              statusName: (node.statusValue as StatusOptionValue).name }
+        : { statusName }),
       priorityName,
     });
   }
@@ -411,67 +443,67 @@ export function findTaskForPullRequest(
  *  1. `githubIssue.number` on a local task when the item repo matches (same repo).
  *  2. `[TASK-N]` prefix in the remote title (stripped before storing/patching).
  *
- * Remote `Status` is mapped via `GITHUB_TO_STATUS`; remote `Priority` is applied when it
- * is one of `Urgent|High|Medium|Low`. Local links (plan.md, session_id, pr_url, docs,
- * etc.) are never touched by this helper — `patch` only carries scalar fields and a
- * `githubIssue` ref for newly-linked or refreshed links.
+ * Resolve both import and update through the same option ID index.
  */
 export function reconcileRemoteProjectItems(
   localTasks: TaskRecord[],
   remoteItems: RemoteProjectItem[],
-  context?: { owner?: string; repo?: string }
+  context?: Board
 ): ReconcileResult {
   const result: ReconcileResult = { updates: [], creates: [] };
-  if (remoteItems.length === 0) return result;
-
+  const readStatus = statusReader(context);
+  const byItem = new Map<string, TaskRecord>();
   const byIssueNumber = new Map<string, TaskRecord>();
   const byTaskId = new Map<string, TaskRecord>();
   for (const t of localTasks) {
     byTaskId.set(t.id.toUpperCase(), t);
-    if (t.githubIssue && t.githubIssue.number) {
-      const key = `${t.githubIssue.owner.toLowerCase()}/${t.githubIssue.repo.toLowerCase()}#${t.githubIssue.number}`;
-      byIssueNumber.set(key, t);
-    }
+    const gi = t.githubIssue;
+    if (gi?.projectItemId) byItem.set(gi.projectItemId, t);
+    if (gi) byIssueNumber.set(`${gi.owner}/${gi.repo}#${gi.number}`.toLowerCase(), t);
   }
 
   const claimed = new Set<string>();
-  const onBoard = new Set(remoteItems.map((i) => `${i.repo?.toLowerCase()}#${i.number}`));
-
+  const seen = new Set<string>();
   for (const item of remoteItems) {
-    if (!item.number) continue; // PRs/drafts have no issue number; skip
-
-    let matched: TaskRecord | undefined;
-    if (item.repo && context?.owner && context?.repo) {
-      matched = byIssueNumber.get(`${context.owner.toLowerCase()}/${context.repo.toLowerCase()}#${item.number}`);
-    }
-    if (!matched && item.repo) {
-      const [owner, repo] = item.repo.split('/');
-      if (owner && repo) {
-        matched = byIssueNumber.get(`${owner.toLowerCase()}/${repo.toLowerCase()}#${item.number}`);
-      }
-    }
+    if (!item.number) continue;
+    const repoName = item.repo || `${context?.owner || ''}/${context?.repo || ''}`;
+    const issueKey = `${repoName.toLowerCase()}#${item.number}`;
+    if (seen.has(issueKey)) continue;
+    seen.add(issueKey);
+    const [owner, repo] = repoName.split('/');
+    const mappedStatus = readStatus(item);
+    const cleanTitle = stripTaskPrefix(item.title);
+    const tid = taskIdFromTitle(item.title);
+    const linked = byItem.get(item.itemId) ?? byIssueNumber.get(issueKey);
+    const matched = linked ?? (tid ? byTaskId.get(tid.toUpperCase()) : undefined);
+    // A duplicate [TASK-N] must never retarget an existing link.
+    if (matched && (claimed.has(matched.id) || (!linked && matched.githubIssue))) continue;
     if (!matched) {
-      const tid = taskIdFromTitle(item.title);
-      const candidate = tid ? byTaskId.get(tid.toUpperCase()) : undefined;
-      const gi = candidate?.githubIssue;
-      // A duplicate issue with the same [TASK-N] prefix must not override the task's own linked item.
-      if (!gi || !onBoard.has(`${gi.owner}/${gi.repo}#${gi.number}`.toLowerCase())) matched = candidate;
+      if (!owner || !repo || !item.url) continue;
+      result.creates.push({
+        title: cleanTitle, notes: item.body || '', status: mappedStatus,
+        priority: item.priorityName && ['Urgent', 'High', 'Medium', 'Low'].includes(item.priorityName)
+          ? item.priorityName as TaskPriority : undefined,
+        githubIssue: { owner, repo, number: item.number, url: item.url, nodeId: item.issueNodeId,
+          projectItemId: item.itemId, lastSyncedAt: new Date().toISOString() },
+      });
+      continue;
     }
-    if (!matched || claimed.has(matched.id)) continue;
     claimed.add(matched.id);
 
     const patch: RemoteProjectItemPatch = {};
-    const cleanTitle = stripTaskPrefix(item.title);
     if (cleanTitle && cleanTitle !== matched.title) patch.title = cleanTitle;
-
-    const mappedStatus = item.statusName ? GITHUB_TO_STATUS[item.statusName.toLowerCase()] : undefined;
-    // Worker spawn and handoff change status without calling syncTask. Such a change is newer
-    // than the last sync, so the board is the stale side and the push phase must win.
     const syncedAt = matched.githubIssue?.lastSyncedAt;
-    const unpushedStatus = Boolean(
-      mappedStatus && mappedStatus !== matched.status && syncedAt && matched.updatedAt > syncedAt
-    );
-    if (mappedStatus && mappedStatus !== matched.status && !unpushedStatus) patch.status = mappedStatus;
+    // Only the old five-state format used task timestamps to infer pending writes.
+    const legacy = ['todo', 'in_progress', 'in_review', 'done', 'canceled'];
+    const pending = matched.githubStatusPending ?? Boolean(syncedAt && matched.updatedAt > syncedAt &&
+      legacy.includes(mappedStatus) && legacy.includes(matched.status));
+    const unpushedStatus = pending && (mappedStatus !== matched.status ||
+      Boolean(matched.githubStatusOptionId && item.statusOptionId !== matched.githubStatusOptionId));
+    if (!unpushedStatus && mappedStatus !== matched.status) patch.status = mappedStatus;
+    if (patch.status !== undefined || matched.githubStatusPending !== unpushedStatus) {
+      patch.githubStatusPending = unpushedStatus;
+    }
 
     const prio = item.priorityName as TaskPriority | undefined;
     if (prio && ['Urgent', 'High', 'Medium', 'Low'].includes(prio) && prio !== matched.priority) {
@@ -496,6 +528,10 @@ export function reconcileRemoteProjectItems(
       const gi = matched.githubIssue;
       const nextGi: GitHubIssueRef = { ...gi };
       let changed = false;
+      if (owner && repo && (gi.owner !== owner || gi.repo !== repo || gi.number !== item.number)) {
+        Object.assign(nextGi, { owner, repo, number: item.number });
+        changed = true;
+      }
       if (item.issueNodeId && item.issueNodeId !== gi.nodeId) {
         nextGi.nodeId = item.issueNodeId;
         changed = true;
@@ -519,77 +555,20 @@ export function reconcileRemoteProjectItems(
     }
   }
 
-  // Create new tasks for remote items not claimed by any local task.
-  for (const item of remoteItems) {
-    if (!item.number) continue;
-    // Determine if this item was already matched (or skipped because dup).
-    let matched: TaskRecord | undefined;
-    if (item.repo && context?.owner && context?.repo) {
-      matched = byIssueNumber.get(`${context.owner.toLowerCase()}/${context.repo.toLowerCase()}#${item.number}`);
-    }
-    if (!matched && item.repo) {
-      const [owner, repo] = item.repo.split('/');
-      if (owner && repo) {
-        matched = byIssueNumber.get(`${owner.toLowerCase()}/${repo.toLowerCase()}#${item.number}`);
-      }
-    }
-    if (!matched) {
-      const tid = taskIdFromTitle(item.title);
-      if (tid) matched = byTaskId.get(tid.toUpperCase());
-    }
-    if (matched) continue; // already handled above
-
-    const tidFromTitle = taskIdFromTitle(item.title);
-    if (tidFromTitle && byTaskId.has(tidFromTitle.toUpperCase())) continue; // local task exists but wasn't matched by issue
-
-    const [owner, repo] = (item.repo || `${context?.owner || ''}/${context?.repo || ''}`).split('/');
-    if (!owner || !repo || !item.url) continue;
-
-    const status = item.statusName ? (GITHUB_TO_STATUS[item.statusName.toLowerCase()] ?? 'todo') : 'todo';
-    const priority = item.priorityName && ['Urgent', 'High', 'Medium', 'Low'].includes(item.priorityName)
-      ? (item.priorityName as TaskPriority)
-      : undefined;
-
-    result.creates.push({
-      title: stripTaskPrefix(item.title),
-      notes: item.body || '',
-      status,
-      priority,
-      githubIssue: {
-        owner,
-        repo,
-        number: item.number,
-        url: item.url,
-        nodeId: item.issueNodeId,
-        projectItemId: item.itemId,
-        lastSyncedAt: new Date().toISOString(),
-      },
-    });
-  }
-
   return result;
 }
 
 /**
- * Pure helper: given the local task list and the freshly fetched remote board
- * items, return only the tasks that actually need a push to GitHub. A task is
- * skipped (unchanged) when it already has a `githubIssue` ref whose matching
- * remote item exists, has the same mapped `statusName`, and carries both
- * `projectItemId` and `nodeId`. Unlinked tasks and tasks whose remote state
- * drifted are included.
- *
- * `context` carries the bound project's owner/repo so issue numbers can be
- * matched against remote items.
+ * Match only the actual issue repository. Reconciliation already repairs IDs
+ * and timestamps, neither of which is evidence of a local status change.
  */
 export function selectTasksNeedingPush(
   localTasks: TaskRecord[],
   remoteItems: RemoteProjectItem[],
-  context?: { owner?: string; repo?: string }
+  context?: Board
 ): TaskRecord[] {
-  const owner = context?.owner?.toLowerCase();
-  const repo = context?.repo?.toLowerCase();
-
-  // Index remote items by owner/repo#number for issue-backed lookup.
+  const readStatus = statusReader(context);
+  const remoteByItem = new Map(remoteItems.map(item => [item.itemId, item]));
   const remoteByIssue = new Map<string, RemoteProjectItem>();
   for (const item of remoteItems) {
     if (!item.number || !item.repo) continue;
@@ -607,26 +586,15 @@ export function selectTasksNeedingPush(
       continue;
     }
 
-    const remote =
-      remoteByIssue.get(`${gi.owner.toLowerCase()}/${gi.repo.toLowerCase()}#${gi.number}`) ??
-      (owner && repo ? remoteByIssue.get(`${owner}/${repo}#${gi.number}`) : undefined);
-
+    const remote = remoteByItem.get(gi.projectItemId ?? '') ?? remoteByIssue.get(`${gi.owner}/${gi.repo}#${gi.number}`.toLowerCase());
     if (!remote) {
-      // Linked locally but missing from the fetched board — needs re-push.
       needing.push(task);
       continue;
     }
-
-    const remoteStatus = remote.statusName
-      ? GITHUB_TO_STATUS[remote.statusName.toLowerCase()]
-      : undefined;
-    const statusMatches = remoteStatus === task.status;
-    const hasIds = Boolean(remote.itemId) && Boolean(remote.issueNodeId);
-
-    if (!statusMatches || !hasIds || !gi.projectItemId || !gi.nodeId) {
+    if (task.githubStatusPending && (readStatus(remote) !== task.status ||
+        (task.githubStatusOptionId && remote.statusOptionId !== task.githubStatusOptionId))) {
       needing.push(task);
     }
-    // Otherwise unchanged — skip.
   }
   return needing;
 }
@@ -639,7 +607,15 @@ export class GitHubProjectSync {
     pushed: number;
     errors: Array<{ taskId: string; error: string }>;
   }> | null = null;
-  private lastAutoSyncAt = 0;
+  // Serialize full pulls and immediate pushes so stale completions cannot
+  // overtake a newer drop or race the creation of an Issue.
+  private syncQueue = Promise.resolve();
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.syncQueue.then(work);
+    this.syncQueue = result.then(() => {}, () => {});
+    return result;
+  }
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -800,76 +776,102 @@ export class GitHubProjectSync {
    * for `organization`, and combining both in one query fails).
    */
   async pullFromProject(): Promise<RemoteProjectItem[]> {
+    try {
+      return await this.pullSnapshot();
+    } catch (error) {
+      if (!(error instanceof UnresolvedStatus)) throw error;
+      return this.pullSnapshot();
+    }
+  }
+
+  private async pullSnapshot(): Promise<RemoteProjectItem[]> {
     const gh = this.store.getState().githubProject;
     if (!this.isProjectSource() || !gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return [];
     }
     const owner = gh.owner;
-    const repo = gh.repo;
-    let lastError: unknown;
+    const allItems: RemoteProjectItem[] = [];
+    let catalog: ReturnType<typeof readCatalog> | undefined;
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    do {
+      const page = await this.fetchProject(owner, gh.projectNumber, buildPullProjectItemsQuery, cursor);
+      const next = readCatalog(page);
+      const items = page.items;
+      if (page.id !== gh.projectId || !Array.isArray(items?.nodes) ||
+          typeof items.pageInfo?.hasNextPage !== 'boolean' ||
+          items.nodes.some(n => !n?.id || !('statusValue' in n) || !('content' in n)) ||
+          (catalog && JSON.stringify(next) !== JSON.stringify(catalog))) {
+        throw new Error('Incomplete or inconsistent GitHub Project page');
+      }
+      catalog = next;
+      const parsed = parseRemoteProjectNodes(items.nodes);
+      if (parsed.length !== items.nodes.length || parsed.some((item, i) => {
+        const content = items.nodes![i].content as { __typename: string };
+        return content.__typename !== 'DraftIssue' && (!item.number || !item.repo || !item.url);
+      })) throw new Error('Incomplete GitHub Project item identity');
+      allItems.push(...parsed);
+      if (!items.pageInfo.hasNextPage) break;
+      cursor = items.pageInfo.endCursor;
+      if (!cursor || seen.has(cursor)) throw new Error('Incomplete GitHub Project pagination');
+      seen.add(cursor);
+    } while (cursor);
 
-    const fetchPageFields = async (
-      rootType: 'user' | 'organization',
-      cursor?: string
-    ): Promise<{ items: RemoteProjectItem[]; endCursor?: string; hasNextPage: boolean } | null> => {
-      const args = [
-        'api',
-        'graphql',
-        '-f',
-        `query=${buildPullProjectItemsQuery(rootType)}`,
-        '-f',
-        `owner=${owner}`,
-        '-F',
-        `number=${gh.projectNumber}`,
-      ];
+    // Publish a new directory only after validating the entire snapshot.
+    const validate = statusReader({ ...gh, ...catalog });
+    for (const item of allItems) if (item.number) validate(item);
+    this.assertBinding(gh);
+    this.store.saveState({ githubProject: { ...this.store.getState().githubProject, ...catalog } });
+    return allItems;
+  }
+
+  private assertBinding(gh: GitHubProjectConfig) {
+    const current = this.store.getState().githubProject;
+    if (!this.isProjectSource() || !current.enabled || current.projectId !== gh.projectId ||
+        current.statusFieldId !== gh.statusFieldId) throw new Error('GitHub Project binding changed');
+  }
+
+  private async fetchProject(
+    owner: string, number: number, query: (root: 'user' | 'organization') => string, cursor?: string
+  ): Promise<GraphProject> {
+    let lastError: unknown;
+    for (const root of ['user', 'organization'] as const) {
+      const args = ['api', 'graphql', '-f', `query=${query(root)}`, '-f', `owner=${owner}`, '-F', `number=${number}`];
       if (cursor) args.push('-f', `cursor=${cursor}`);
       let raw: string;
       try {
         raw = await this.runGh(args, owner);
       } catch (err) {
-        // Keep real failures only, so the other root type's NOT_FOUND cannot mask them.
         if (!isGraphQLNotFound(err)) lastError = err;
-        return null;
+        continue;
       }
       const parsed = JSON.parse(raw) as {
-        data?: {
-          user?: { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; nodes?: unknown[] } } | null };
-          organization?: { projectV2?: { items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; nodes?: unknown[] } } | null };
-        };
-        errors?: Array<{ message?: string }>;
+        data?: Record<string, { projectV2?: GraphProject } | null>;
+        errors?: Array<{ message: string; type?: string }>;
       };
-      const project = parsed.data?.[rootType]?.projectV2;
-      if (!project?.items) return null;
-      const nodes = (project.items.nodes || []) as Array<Record<string, unknown>>;
-      return {
-        items: parseRemoteProjectNodes(nodes),
-        endCursor: project.items.pageInfo?.endCursor,
-        hasNextPage: Boolean(project.items.pageInfo?.hasNextPage),
-      };
-    };
-
-    // Try user first, then organization. Each is a separate GraphQL query because
-    // a login that is not an organization returns NOT_FOUND for `organization`.
-    for (const rootType of ['user', 'organization'] as const) {
-      const allItems: RemoteProjectItem[] = [];
-      let cursor: string | undefined;
-      let ok = true;
-      let guard = 0;
-      while (guard < 20) {
-        guard += 1;
-        const page = await fetchPageFields(rootType, cursor);
-        if (!page) {
-          ok = false;
-          break;
-        }
-        allItems.push(...page.items);
-        if (!page.hasNextPage || !page.endCursor) break;
-        cursor = page.endCursor;
+      const project = parsed.data?.[root]?.projectV2;
+      if (parsed.errors?.length) {
+        if (!project && parsed.errors.every(e => e.type === 'NOT_FOUND')) continue;
+        throw new Error(parsed.errors.map(e => e.message).join(', '));
       }
-      if (ok) return allItems;
+      if (project) return project;
     }
-    if (lastError) throw lastError;
-    return [];
+    throw lastError ?? new Error(`Project v2 #${number} not found under ${owner}`);
+  }
+
+  private projectMetadata(owner: string, number: number) {
+    return this.fetchProject(owner, number, root => `
+      query($owner: String!, $number: Int!) {
+        ${root}(login: $owner) {
+          projectV2(number: $number) {
+            ${STATUS_FIELD}
+            title
+            fields(first: 50) {
+              nodes { ... on ProjectV2SingleSelectField { id name options { id name } } }
+            }
+          }
+        }
+      }`);
   }
 
   async bindProject(input: {
@@ -887,74 +889,14 @@ export class GitHubProjectSync {
       throw new Error('Could not infer GitHub owner/repo from git remote origin. Pass owner and repo explicitly.');
     }
 
-    const fieldSelection = `
-      id
-      title
-      fields(first: 50) {
-        nodes {
-          ... on ProjectV2SingleSelectField {
-            id
-            name
-            options { id name }
-          }
-        }
-      }
-    `;
-
-    let project: GraphProject | null | undefined;
-    for (const rootType of ['user', 'organization'] as const) {
-      const query = `
-        query($owner: String!, $number: Int!) {
-          ${rootType}(login: $owner) {
-            projectV2(number: $number) {
-              ${fieldSelection}
-            }
-          }
-        }
-      `;
-      try {
-        const raw = await this.runGh(
-          [
-            'api',
-            'graphql',
-            '-f',
-            `query=${query}`,
-            '-f',
-            `owner=${owner}`,
-            '-F',
-            `number=${input.projectNumber}`,
-          ],
-          owner
-        );
-        const parsed = JSON.parse(raw) as {
-          data?: {
-            user?: { projectV2?: GraphProject | null };
-            organization?: { projectV2?: GraphProject | null };
-          };
-        };
-        project = parsed.data?.[rootType]?.projectV2;
-        if (project) break;
-      } catch {
-        // Try next owner type (user -> organization)
-      }
-    }
-    if (!project) {
-      throw new Error(`Project v2 #${input.projectNumber} not found under ${owner}`);
-    }
-
-    const statusOptions: Partial<Record<GitHubProjectStatusOption, string>> = {};
+    const project = await this.projectMetadata(owner, input.projectNumber);
+    const catalog = readCatalog(project);
     const priorityOptions: Partial<Record<TaskPriority, string>> = {};
-    let statusFieldId: string | undefined;
     let priorityFieldId: string | undefined;
 
     for (const node of project.fields?.nodes || []) {
       if (!node || !node.name) continue;
-      if (node.name.toLowerCase() === 'status') {
-        statusFieldId = node.id;
-        for (const opt of node.options || []) {
-          statusOptions[opt.name as GitHubProjectStatusOption] = opt.id;
-        }
-      } else if (node.name.toLowerCase() === 'priority') {
+      if (node.name.toLowerCase() === 'priority') {
         priorityFieldId = node.id;
         for (const opt of node.options || []) {
           priorityOptions[opt.name as TaskPriority] = opt.id;
@@ -969,8 +911,7 @@ export class GitHubProjectSync {
       projectNumber: input.projectNumber,
       projectId: project.id,
       projectTitle: project.title,
-      statusFieldId,
-      statusOptions,
+      ...catalog,
       priorityFieldId,
       priorityOptions,
       autoSyncOnTaskUpdate: input.autoSyncOnTaskUpdate ?? true,
@@ -980,21 +921,23 @@ export class GitHubProjectSync {
       lastErrorDetail: null,
     };
 
-    await this.syncInFlight?.catch(() => undefined);
-    this.store.assertTaskSourceSwitchable();
-    const previousProjectId = this.store.getState().githubProject.projectId;
-    this.store.saveState({ taskSource: 'github_project', githubProject: ghConfig });
-    if (previousProjectId && previousProjectId !== ghConfig.projectId) this.forgetProjectItems();
-    this.prCache = null;
-    return ghConfig;
+    return this.enqueue(async () => {
+      this.store.assertTaskSourceSwitchable();
+      const previousProjectId = this.store.getState().githubProject.projectId;
+      this.store.saveState({ taskSource: 'github_project', githubProject: ghConfig });
+      if (previousProjectId && previousProjectId !== ghConfig.projectId) this.forgetProjectItems();
+      this.prCache = null;
+      return ghConfig;
+    });
   }
 
   /** Item IDs belong to one board. Dropping them makes the next push add each issue to the new one. */
   private forgetProjectItems(): void {
     for (const task of this.store.listTasks().tasks) {
-      if (!task.githubIssue?.projectItemId) continue;
-      const { projectItemId: _old, ...githubIssue } = task.githubIssue;
-      this.store.updateTask(task.id, { githubIssue, preserveUpdatedAt: true });
+      const githubIssue = task.githubIssue ? {
+        ...task.githubIssue, projectItemId: undefined, lastSyncedAt: undefined,
+      } : null;
+      this.store.updateTask(task.id, { githubIssue, githubStatusPending: false, preserveUpdatedAt: true });
     }
   }
 
@@ -1004,24 +947,37 @@ export class GitHubProjectSync {
    */
   async unbindProject(): Promise<GitHubProjectConfig> {
     this.store.assertTaskSourceSwitchable();
-    await this.syncInFlight?.catch(() => undefined);
-    const next = this.store.saveState({
-      taskSource: 'native',
-      githubProject: {
-        ...this.store.getState().githubProject,
-        enabled: false,
-        owner: undefined,
-        repo: undefined,
-        lastError: null,
-        lastErrorCode: null,
-        lastErrorDetail: null,
-      },
+    return this.enqueue(async () => {
+      this.store.assertTaskSourceSwitchable();
+      const next = this.store.saveState({
+        taskSource: 'native',
+        githubProject: {
+          ...this.store.getState().githubProject,
+          enabled: false,
+          owner: undefined,
+          repo: undefined,
+          lastError: null,
+          lastErrorCode: null,
+          lastErrorDetail: null,
+        },
+      });
+      this.prCache = null;
+      return next.githubProject;
     });
-    this.prCache = null;
-    return next.githubProject;
   }
 
   async syncTask(task: TaskRecord): Promise<TaskRecord> {
+    const projectId = this.store.getState().githubProject.projectId;
+    return this.enqueue(async () => {
+      if (!this.isProjectSource() || task.taskSource === 'native' ||
+          projectId !== this.store.getState().githubProject.projectId) return task;
+      const latest = this.store.requireActiveTask(task.id);
+      if (!latest.githubStatusPending && latest.githubIssue?.projectItemId) return latest;
+      return this.pushTask(latest, false);
+    });
+  }
+
+  private async pushTask(task: TaskRecord, afterPull: boolean): Promise<TaskRecord> {
     const gh = this.store.getState().githubProject;
     // A native task must never become a remote Issue.
     if (!this.isProjectSource() || task.taskSource === 'native') return task;
@@ -1030,8 +986,29 @@ export class GitHubProjectSync {
     }
 
     let ref = task.githubIssue ? { ...task.githubIssue } : null;
+    const saveRef = (githubIssue: GitHubIssueRef) => {
+      this.assertBinding(gh);
+      this.store.updateTask(task.id, { githubIssue, preserveUpdatedAt: true });
+    };
 
     try {
+      const expected = task.githubStatusOptionId ?? statusIndex(gh).byKey.get(task.status)?.optionId;
+      if (!afterPull) {
+        const project = await this.projectMetadata(gh.owner, gh.projectNumber);
+        this.assertBinding(gh);
+        const catalog = readCatalog(project);
+        if (project.id !== gh.projectId || gh.statusFieldId !== catalog.statusFieldId) {
+          throw new Error('GitHub Project Status field changed. Refresh the board.');
+        }
+        Object.assign(gh, catalog);
+        this.store.saveState({ githubProject: { ...this.store.getState().githubProject, ...catalog } });
+      }
+      const optionId = statusIndex(gh).byKey.get(task.status)?.optionId;
+      if (!optionId || !gh.statusFieldId || (expected && expected !== optionId)) {
+        throw new Error(`Unavailable GitHub Status: ${task.status}. Select a current option.`);
+      }
+      const beforeCreate = this.store.requireActiveTask(task.id);
+      if (beforeCreate.status !== task.status) return beforeCreate;
       if (!ref) {
         const body = [
           task.notes || 'Managed by agy-workstream.',
@@ -1045,18 +1022,15 @@ export class GitHubProjectSync {
         const numMatch = /\/issues\/(\d+)/.exec(createdUrl);
         if (!numMatch) throw new Error(`Unexpected gh issue create output: ${createdUrl}`);
         const number = Number(numMatch[1]);
-        const nodeId = await this.runGh(
-          ['issue', 'view', String(number), '-R', `${gh.owner}/${gh.repo}`, '--json', 'id', '--jq', '.id'],
+        ref = { owner: gh.owner, repo: gh.repo, number, url: createdUrl };
+        saveRef(ref);
+      }
+      if (!ref.nodeId) {
+        ref.nodeId = await this.runGh(
+          ['issue', 'view', String(ref.number), '-R', `${ref.owner}/${ref.repo}`, '--json', 'id', '--jq', '.id'],
           gh.owner
         );
-        ref = {
-          owner: gh.owner,
-          repo: gh.repo,
-          number,
-          url: createdUrl,
-          nodeId,
-          lastSyncedAt: new Date().toISOString(),
-        };
+        saveRef(ref);
       }
 
       if (!ref.projectItemId) {
@@ -1065,12 +1039,14 @@ export class GitHubProjectSync {
           gh.owner
         );
         ref.projectItemId = (JSON.parse(itemJson) as { id?: string }).id;
+        if (!ref.projectItemId) throw new Error('Missing GitHub Project item ID');
+        saveRef(ref);
       }
 
-      // Sync Project v2 Status
-      const ghStatus = STATUS_TO_GITHUB[task.status];
-      const optionId = gh.statusOptions?.[ghStatus];
-      if (ref.projectItemId && gh.statusFieldId && optionId) {
+      this.assertBinding(gh);
+      const latest = this.store.requireActiveTask(task.id);
+      if (latest.status !== task.status) return latest;
+      if (task.githubStatusPending) {
         await this.runGh(
           [
             'project',
@@ -1112,14 +1088,18 @@ export class GitHubProjectSync {
         }
       }
 
+      this.assertBinding(gh);
+      const current = this.store.requireActiveTask(task.id);
+      if (current.status !== task.status) return current;
+      if (!task.githubStatusPending) return current;
       ref.lastSyncedAt = new Date().toISOString();
       const updated = this.store.updateTask(task.id, {
         githubIssue: ref,
+        githubStatusPending: false,
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
         preserveUpdatedAt: true,
       });
       this.saveSyncStatus({
-        lastSyncedAt: ref.lastSyncedAt,
         lastError: null,
         lastErrorCode: null,
         lastErrorDetail: null,
@@ -1154,7 +1134,7 @@ export class GitHubProjectSync {
     errors: Array<{ taskId: string; error: string }>;
   }> {
     if (this.syncInFlight) return this.syncInFlight;
-    this.syncInFlight = this.runSyncAllTasks().finally(() => {
+    this.syncInFlight = this.enqueue(() => this.runSyncAllTasks()).finally(() => {
       this.syncInFlight = null;
     });
     return this.syncInFlight;
@@ -1182,15 +1162,13 @@ export class GitHubProjectSync {
       try {
         remoteItems = await this.pullFromProject();
         const { tasks } = this.store.listTasks();
-        const { updates, creates } = reconcileRemoteProjectItems(tasks, remoteItems, {
-          owner: gh.owner,
-          repo: gh.repo,
-        });
+        const { updates, creates } = reconcileRemoteProjectItems(tasks, remoteItems, this.store.getState().githubProject);
 
         for (const u of updates) {
           try {
             const patch = u.patch;
             const input: Parameters<WorkstreamStore['updateTask']>[1] = {};
+            input.githubStatusPending = patch.githubStatusPending;
             if (patch.title !== undefined) input.title = patch.title;
             if (patch.status !== undefined) input.status = patch.status;
             if (patch.priority !== undefined) input.priority = patch.priority;
@@ -1207,7 +1185,8 @@ export class GitHubProjectSync {
 
         for (const c of creates) {
           try {
-            const created = this.store.createTask({
+            this.store.createTask({
+              importedIssue: c.githubIssue,
               title: c.title,
               notes: c.notes,
               status: c.status,
@@ -1217,7 +1196,6 @@ export class GitHubProjectSync {
                 ? [{ url: { url: c.githubIssue.url, label: `#${c.githubIssue.number}` } }]
                 : [],
             });
-            this.store.updateTask(created.id, { githubIssue: c.githubIssue, preserveUpdatedAt: true });
             pulledCreated += 1;
           } catch (err) {
             errors.push({ taskId: 'remote', error: err instanceof Error ? err.message : String(err) });
@@ -1239,10 +1217,9 @@ export class GitHubProjectSync {
 
     // --- Push: local -> remote, incremental subset only ---
     const { tasks } = this.store.listTasks();
-    const needingPush = selectTasksNeedingPush(tasks, remoteItems, {
-      owner: gh.owner,
-      repo: gh.repo,
-    });
+    if (!bound || errors.length) return { synced: pulledCreated + pulledUpdated, pulledCreated, pulledUpdated, pushed, errors };
+    const needingPush = selectTasksNeedingPush(tasks, remoteItems, this.store.getState().githubProject);
+    const itemIds = new Set(remoteItems.map(item => item.itemId));
     // The rest match the board. Stamp them so a later board edit is not mistaken for stale.
     const pushing = new Set(needingPush.map((t) => t.id));
     for (const task of tasks) {
@@ -1256,9 +1233,15 @@ export class GitHubProjectSync {
     let synced = 0;
     for (const task of needingPush) {
       try {
-        await this.syncTask(task);
+        // A vanished item ID is never a valid edit target. Re-add the Issue
+        // first, keeping a pending change until the edit actually succeeds.
+        const ref = task.githubIssue;
+        if (ref?.projectItemId && !itemIds.has(ref.projectItemId)) {
+          task.githubIssue = { ...ref, projectItemId: undefined, lastSyncedAt: undefined };
+        }
+        await this.pushTask(task, true);
         synced += 1;
-        if (!task.githubIssue) pushed += 1;
+        if (!task.githubIssue || task.githubStatusPending) pushed += 1;
       } catch (err) {
         errors.push({ taskId: task.id, error: err instanceof Error ? err.message : String(err) });
       }
@@ -1382,7 +1365,9 @@ export class GitHubProjectSync {
         const updated = this.store.updateTask(linked.id, { status: 'done' });
         this.store.archiveTerminalWorkersForTask(linked.id);
         // Sync the GitHub Project v2 status to Done (and close the issue below).
-        await this.syncTask(updated).catch(() => undefined);
+        if (this.store.getState().githubProject.autoSyncOnTaskUpdate) {
+          await this.syncTask(updated).catch(() => undefined);
+        }
       } catch {
         // Task update failure is non-fatal; merge already succeeded.
       }
@@ -1540,6 +1525,8 @@ export class GitHubProjectSync {
 }
 
 interface GraphProject {
+  statusField?: { id: string; options: StatusOption[] };
+  items?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string }; nodes?: Record<string, unknown>[] };
   id: string;
   title: string;
   fields?: {

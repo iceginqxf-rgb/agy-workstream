@@ -36,7 +36,7 @@ import {
   writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
-import type { HandoffRecord, WorkstreamSnapshot } from './types.js';
+import type { HandoffRecord, TaskRecord, WorkstreamSnapshot } from './types.js';
 import {
   detectAllClis,
   invalidateCliCache,
@@ -86,6 +86,17 @@ interface WorkstreamRuntime {
   store: WorkstreamStore;
   runner: WorkerRunner;
   github: GitHubProjectSync;
+}
+
+async function syncLocalChange({ store, github }: WorkstreamRuntime, task: TaskRecord) {
+  const config = store.getState().githubProject;
+  if (!config.enabled || !config.autoSyncOnTaskUpdate) return { task };
+  try {
+    return { task: await github.syncTask(task) };
+  } catch (error) {
+    // Issue creation may have succeeded before the project edit failed.
+    return { task: store.readTask(task.id) ?? task, syncError: String(error) };
+  }
 }
 
 const runtimes = new Map<string, WorkstreamRuntime>();
@@ -568,7 +579,8 @@ server.registerTool(
   async (args) => {
     const runtime = await resolveRuntime(args.workspaceRoot);
     const { store } = runtime;
-    let task = store.createTask({
+    store.assertWritableStatus(args.status);
+    const created = store.createTask({
       title: args.title,
       notes: args.notes,
       status: args.status,
@@ -578,15 +590,10 @@ server.registerTool(
       fields: args.fields,
       links: args.links,
     });
-    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
-      try {
-        task = await runtime.github.syncTask(task);
-      } catch {
-        // Sync failure recorded in state.githubProject.lastError
-      }
-    }
+    const { task, syncError } = await syncLocalChange(runtime, created);
     return jsonResult(`Created ${task.id}: ${task.title} (${task.status})`, {
       task,
+      syncError,
       planPath: store.taskPlanPath(task.id),
     });
   }
@@ -623,7 +630,11 @@ server.registerTool(
   },
   async ({ statuses, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const result = store.listTasks(statuses);
+    const columns = store.getStatusColumns();
+    for (const key of statuses ?? []) {
+      if (!columns.some(column => column.key === key)) throw new Error(`Unknown task status: ${key}`);
+    }
+    const result = { ...store.listTasks(statuses), columns };
     const summary = result.tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
     return jsonResult(summary, result);
   }
@@ -652,9 +663,10 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     store.requireActiveTask(taskId);
-    let task = store.updateTask(taskId, patch);
+    store.assertWritableStatus(patch.status);
+    const updated = store.updateTask(taskId, patch);
     if (
-      patch.status === 'in_review' ||
+      patch.status === 'in_review' || patch.status === 'staging' ||
       patch.status === 'done' ||
       patch.status === 'canceled'
     ) {
@@ -663,14 +675,8 @@ server.registerTool(
     if (patch.status === 'done' || patch.status === 'canceled') {
       store.archiveTerminalWorkersForTask(taskId);
     }
-    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
-      try {
-        task = await runtime.github.syncTask(task);
-      } catch {
-        // Sync failure recorded in state.githubProject.lastError
-      }
-    }
-    return jsonResult(`Updated ${task.id}: ${task.status}`, { task });
+    const { task, syncError } = await syncLocalChange(runtime, updated);
+    return jsonResult(`Updated ${task.id}: ${task.status}`, { task, syncError });
   }
 );
 
@@ -938,7 +944,7 @@ server.registerTool(
     }
     store.saveWorkerMeta(meta);
     if (!deferFailure && (args.returnToOrchestrator || args.successState !== 'success')) {
-      store.updateTask(args.taskId, { status: 'in_review' });
+      store.requestTaskReview(args.taskId);
     }
     return jsonResult(
       deferFailure
@@ -1070,7 +1076,7 @@ server.registerTool(
     if (taskId && store.readTask(taskId)) store.requireActiveTask(taskId);
     const set = store.queueQuestions({ questions, threadId, taskId, owner });
     if (taskId && store.readTask(taskId)) {
-      store.updateTask(taskId, { status: 'in_review' });
+      store.requestTaskReview(taskId);
     }
     return jsonResult(`Queued question set ${set.id} (${set.questions.length} question(s)).`, { questionSet: set });
   }
@@ -1622,18 +1628,13 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     store.requireActiveTask(taskId);
-    let task = store.updateTask(taskId, { status });
+    store.assertWritableStatus(status);
+    const updated = store.updateTask(taskId, { status });
     if (status === 'done' || status === 'canceled') {
       store.archiveTerminalWorkersForTask(taskId);
     }
-    if (store.getState().githubProject.enabled && store.getState().githubProject.autoSyncOnTaskUpdate) {
-      try {
-        task = await runtime.github.syncTask(task);
-      } catch {
-        // Non-fatal; recorded in state.githubProject.lastError
-      }
-    }
-    return jsonResult(`Updated ${task.id} -> ${task.status}`, { task });
+    const { task, syncError } = await syncLocalChange(runtime, updated);
+    return jsonResult(`Updated ${task.id} -> ${task.status}`, { task, syncError });
   }
 );
 

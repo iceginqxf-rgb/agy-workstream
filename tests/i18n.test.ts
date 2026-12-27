@@ -75,6 +75,16 @@ describe('dictionaries', () => {
     }
   });
 
+  it('includes all status and sync messages', () => {
+    for (const locale of ALL_LOCALES) {
+      for (const key of ['backlog', 'staging', 'pending', 'unset', 'failed', 'unavailable'] as const) {
+        assert.ok(DICTIONARIES[locale][`tasks.status.${key}`].trim());
+      }
+    }
+    assert.equal(DICTIONARIES['zh-CN']['tasks.status.backlog'], '待规划');
+    assert.equal(DICTIONARIES['zh-CN']['tasks.status.staging'], '待验收');
+  });
+
   it('no dictionary has empty strings', () => {
     for (const loc of ALL_LOCALES) {
       const dict = DICTIONARIES[loc];
