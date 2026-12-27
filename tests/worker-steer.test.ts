@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, type TestContext } from 'node:test';
+import type { WorkerRunMeta } from '../server/types.js';
 import type { WorkerStartParams } from '../server/workers/types.js';
 
 // The runner resolves worker CLIs from PATH at module load time and the real
@@ -134,66 +136,137 @@ async function interruptAndWait(runner: InstanceType<typeof WorkerRunner>, worke
 }
 
 describe('WorkerRunner mid-run steering', () => {
+  async function bufferedSession(t: TestContext) {
+    const task = store.createTask({ title: 'buffered session header' });
+    const runner = new WorkerRunner(store);
+    const ready = path.join(tmpRoot, `header-written-${task.id}`);
+    const launches: string[][] = [];
+    const idle = { command: process.execPath, cwd: tmpRoot, args: ['-e', 'setTimeout(() => {}, 30000)'] };
+    t.mock.method(piAdapter, 'buildStartCommand', () => {
+      launches.push(['start']);
+      return {
+        ...idle,
+        args: ['-e', `
+          const fs = require('node:fs');
+          fs.writeSync(1, JSON.stringify({ type: 'session', id: 'sess-pending' }) + '\\n');
+          fs.writeSync(1, JSON.stringify({ text: 'stale activity' }) + '\\n');
+          fs.writeFileSync(process.argv[1], 'ready');
+          setTimeout(() => {}, 30000);
+        `, ready],
+      };
+    });
+    t.mock.method(piAdapter, 'buildResumeCommand', (_params: unknown, session: string, message: string) => {
+      launches.push(['resume', session, message]);
+      return idle;
+    });
+
+    const { workerId } = await spawnPiWorker(runner, task.id);
+    t.after(() => interruptAndWait(runner, workerId));
+    // Keep the header in the pipe until the test explicitly releases it.
+    const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
+    const child = processes.get(workerId)!;
+    child.stdout.pause();
+    await waitFor(() => fs.existsSync(ready));
+    assert.equal(store.requireActiveWorker(workerId).sessionId, null);
+    return { runner, child, workerId, launches };
+  }
+
   for (const phase of ['running', 'exited']) {
     it(`resumes the original session when its header is still buffered at steer time (${phase})`, async (t) => {
-      const task = store.createTask({ title: 'steer before header consumption' });
-      const runner = new WorkerRunner(store);
-      const ready = path.join(tmpRoot, `header-written-${phase}`);
-      const launches: string[][] = [];
-      const idle = { command: process.execPath, cwd: tmpRoot, args: ['-e', 'setTimeout(() => {}, 30000)'] };
-      t.mock.method(piAdapter, 'buildStartCommand', () => {
-        launches.push(['start']);
-        return {
-          ...idle,
-          args: ['-e', `
-            const fs = require('node:fs');
-            fs.writeSync(1, JSON.stringify({ type: 'session', id: 'sess-pending' }) + '\\n');
-            fs.writeSync(1, JSON.stringify({ text: 'stale activity' }) + '\\n');
-            fs.writeFileSync(process.argv[1], 'ready');
-            setTimeout(() => {}, 30000);
-          `, ready],
-        };
-      });
-      t.mock.method(piAdapter, 'buildResumeCommand', (_params: unknown, session: string, message: string) => {
-        launches.push(['resume', session, message]);
-        return idle;
-      });
+      const { runner, child, workerId, launches } = await bufferedSession(t);
+      const steer = () => {
+        const steering = runner.resumeWorker(workerId, 'redirect');
+        child.stdout.resume();
+        return steering;
+      };
+      const resumed = phase === 'running'
+        ? await steer()
+        : await new Promise<WorkerRunMeta>((resolve) => {
+            // Run synchronously in 'exit', before Node flushes the paused stream.
+            child.once('exit', () => resolve(steer()));
+            child.kill('SIGTERM');
+          });
 
-      const meta = await spawnPiWorker(runner, task.id);
-      const { workerId } = meta;
-      try {
-        // Hold consumption until the child confirms both writes, then release
-        // the pipe only after resumeWorker has started stopping this child.
-        const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
-        const child = processes.get(workerId)!;
-        child.stdout.pause();
-        await waitFor(() => fs.existsSync(ready));
-        assert.equal(store.requireActiveWorker(workerId).sessionId, null);
-        const steer = () => {
-          const steering = runner.resumeWorker(workerId, 'redirect');
-          child.stdout.resume();
-          return steering;
-        };
-        const resumed = phase === 'running'
-          ? await steer()
-          : await new Promise<typeof meta>((resolve) => {
-              // Run synchronously in 'exit', before Node flushes the paused stream.
-              child.once('exit', () => resolve(steer()));
-              child.kill('SIGTERM');
-            });
-
-        assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'redirect']]);
-        assert.equal(resumed.sessionId, 'sess-pending');
-        assert.equal(store.requireActiveWorker(workerId).sessionId, 'sess-pending');
-        assert.equal(resumed.latestActivity, 'Steering agent with updated direction...');
-        assert.equal(resumed.status, 'running');
-        assert.equal(store.readHandoff(workerId), null);
-        assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
-      } finally {
-        await interruptAndWait(runner, workerId);
-      }
+      assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'redirect']]);
+      assert.equal(resumed.sessionId, 'sess-pending');
+      assert.equal(store.requireActiveWorker(workerId).sessionId, 'sess-pending');
+      assert.equal(resumed.latestActivity, 'Steering agent with updated direction...');
+      assert.equal(resumed.status, 'running');
+      assert.equal(store.readHandoff(workerId), null);
+      assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
     });
   }
+
+  it('persists a buffered session after interrupt and close before a later resume', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    // Changes made after the interrupt must survive the old child's close.
+    const handoffPath = path.join(store.handoffsDir, workerId + '.json');
+    fs.writeFileSync(handoffPath, '{"saved":true}');
+    store.saveWorkerMeta({ ...interrupted, handoffPath, orchestratorNotified: true, archived: true });
+    const before = store.requireActiveWorker(workerId);
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    await closed;
+
+    const after = store.requireActiveWorker(workerId);
+    assert.equal(after.status, 'interrupted');
+    assert.deepEqual(after, { ...before, sessionId: 'sess-pending', updatedAt: after.updatedAt });
+    assert.equal(fs.readFileSync(handoffPath, 'utf8'), '{"saved":true}');
+    assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
+    const resumed = await runner.resumeWorker(workerId, 'continue');
+    assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'continue']]);
+    assert.equal(resumed.sessionId, 'sess-pending');
+  });
+
+  it('ignores a buffered session after interrupt when a different PID owns the worker', async (t) => {
+    const { runner, child, workerId } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    store.saveWorkerMeta({ ...interrupted, pid: process.pid, sessionId: 'new-owner' });
+    const before = store.requireActiveWorker(workerId);
+    const closed = once(child, 'close');
+    child.stdout.resume();
+    await closed;
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+  });
+
+  it('keeps the buffered session without relaunching if interrupted during steer', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const steering = runner.resumeWorker(workerId, 'redirect');
+    runner.interruptWorker(workerId);
+    child.stdout.resume();
+    await assert.rejects(steering, /interrupted/);
+    const saved = store.requireActiveWorker(workerId);
+    assert.equal(saved.status, 'interrupted');
+    assert.equal(saved.sessionId, 'sess-pending');
+    assert.deepEqual(launches, [['start']]);
+  });
+
+  it('honors a stop during the resume notification before launching the replacement', async (t) => {
+    const { runner, child, workerId } = await bufferedSession(t);
+    runner.interruptWorker(workerId);
+    const resume = runner.resumeWorker(workerId, 'continue', () => {
+      runner.interruptWorker(workerId);
+    });
+    child.stdout.resume();
+    const current = await resume;
+    assert.equal(current.sessionId, 'sess-pending');
+    assert.equal(current.status, 'interrupted');
+    assert.equal(store.requireActiveWorker(workerId).status, 'interrupted');
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+  });
+
+  it('does not overwrite a replacement PID or its session while awaiting close', async (t) => {
+    const { runner, child, workerId, launches } = await bufferedSession(t);
+    const interrupted = runner.interruptWorker(workerId);
+    const resume = runner.resumeWorker(workerId, 'continue');
+    store.saveWorkerMeta({ ...interrupted, pid: process.pid, sessionId: 'new-owner' });
+    const before = store.requireActiveWorker(workerId);
+    child.stdout.resume();
+    await assert.rejects(resume, /changed/);
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+    assert.deepEqual(launches, [['start']]);
+  });
 
   it('steers a live running child: old child exits, meta stays running with new pid, orchestrator_steer recorded', async () => {
     const task = store.createTask({ title: 'steer live worker' });

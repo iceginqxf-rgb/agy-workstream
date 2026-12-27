@@ -672,14 +672,21 @@ export class WorkerRunner {
       throw new Error(meta.latestActivity);
     }
 
-    // The session header may still be in the pipe. Merge only its ID into
-    // fresh metadata, never the stopping child's activity or terminal state.
-    if (stopping || this.processes.has(workerId)) {
-      const sessionId = await this.waitForPreviousChild(workerId);
-      meta = this.store.requireActiveWorker(workerId);
+    const previous = stopping?.child ?? this.processes.get(workerId);
+    if (previous) {
+      await this.waitForPreviousChild(workerId);
+      // The close handler has committed the session header. Honor a newer
+      // interrupt or a different process owner before touching the outputs.
+      const current = this.store.requireActiveWorker(workerId);
+      if (current.pid !== previous.pid || this.processes.has(workerId)) {
+        throw new Error(`Worker ${workerId} changed while waiting for its previous process to close.`);
+      }
+      if (current.status !== meta.status) {
+        throw new Error(`Worker ${workerId} became ${current.status} while waiting to resume.`);
+      }
+      meta = current;
       // An interrupted worker releases its write slot while the old CLI drains.
       if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
-      if (sessionId) meta.sessionId = sessionId;
     }
 
     if (overrideModel) meta.model = overrideModel;
@@ -756,7 +763,13 @@ export class WorkerRunner {
       meta.status = 'running';
       meta.archived = false;
       this.store.saveWorkerMeta(meta);
-      await onStatusChange?.(meta);
+      if (onStatusChange) {
+        await onStatusChange(meta);
+        // A stop during the notification must not be undone by a late launch.
+        const current = this.store.requireActiveWorker(workerId);
+        if (current.status !== 'running' || current.pid !== meta.pid) return current;
+        meta = current;
+      }
       if (spec) {
         this.launchChildProcess(
           meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange, rollback
@@ -776,12 +789,24 @@ export class WorkerRunner {
     }
   }
 
+  private persistDrainedSession(workerId: string, { child, sessionId }: StoppingChild): void {
+    if (!sessionId || !child.pid || this.processes.has(workerId)) return;
+    const current = this.store.readWorkerMeta(workerId);
+    if (current?.workerId !== workerId || current.pid !== child.pid || current.sessionId === sessionId) return;
+    this.store.saveWorkerMeta({ ...current, sessionId });
+  }
+
   // Detach terminal handlers immediately, but keep ownership of the fixed
   // output paths until 'close'. Both SIGTERM and 'exit' can precede late writes.
   private detachChild(workerId: string, child: ChildProcess): StoppingChild {
     const closed = new Promise<boolean>((resolve) => {
       child.once('close', () => {
-        if (this.stoppingWorkers.get(workerId)?.child === child) this.stoppingWorkers.delete(workerId);
+        // A resume may not be waiting yet. Persist only the drained session
+        // header while this exact child still owns the on-disk record.
+        if (this.stoppingWorkers.get(workerId) === stopping) {
+          this.persistDrainedSession(workerId, stopping);
+          this.stoppingWorkers.delete(workerId);
+        }
         resolve(true);
       });
     });
@@ -791,7 +816,7 @@ export class WorkerRunner {
     return stopping;
   }
 
-  private async waitForPreviousChild(workerId: string, timeoutMs = 2500): Promise<string | undefined> {
+  private async waitForPreviousChild(workerId: string, timeoutMs = 2500): Promise<void> {
     const pending = this.stoppingWorkers.get(workerId);
     const child = pending?.child ?? this.processes.get(workerId);
     if (!child) return;
@@ -811,12 +836,12 @@ export class WorkerRunner {
       // Explicit interrupt already sent SIGTERM. Do not signal twice or
       // discard the pending close on timeout: later resumes must also wait.
       if (!pending) signal('SIGTERM');
-      if (await waitForClose(timeoutMs)) return stopping.sessionId;
+      if (await waitForClose(timeoutMs)) return;
       if (pending) {
         throw new Error(`Timed out waiting for worker ${workerId} to close. Cannot safely replace its output files.`);
       }
       signal('SIGKILL');
-      if (await waitForClose(500)) return stopping.sessionId;
+      if (await waitForClose(500)) return;
 
       // A descendant can keep a pipe open after the worker exits. Abort the
       // steer instead of restarting with incomplete session information.
@@ -831,7 +856,8 @@ export class WorkerRunner {
       if (current?.status === 'running' && current.pid === child.pid) {
         if (stopping.sessionId) current.sessionId = stopping.sessionId;
         if (!stillRunning) {
-          current.pid = null;
+          // Keep the PID until the pipes close so a late session header
+          // can still be attributed to this failed turn.
           current.status = 'failed';
           current.failureReason = 'process_error';
           current.latestActivity = error.message;
