@@ -29,7 +29,6 @@ export const ptBR: Messages = {
   'app.githubSyncDone': 'Sincronização do GitHub Project concluída.',
   'app.clisRescanned': 'CLIs locais reescaneados.',
   'app.cliStatusRefreshed': 'Status de login das CLIs atualizado.',
-  'app.clisRescanning': 'Escaneando CLIs locais...',
   'app.cliInstalling': 'Instalando {{cli}}...',
   'app.cliInstallFailed': 'Não foi possível iniciar a instalação do {{cli}}',
   'app.projectConnected': 'Project #{{number}} conectado',
@@ -58,7 +57,6 @@ export const ptBR: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': 'Buscar tarefas...',
   'tasks.filter': 'Filtrar',
-  'tasks.allStatuses': 'Todos os status',
   'tasks.list': 'Lista',
   'tasks.board': 'Quadro',
   'tasks.empty': 'Nenhuma tarefa',

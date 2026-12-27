@@ -29,7 +29,6 @@ export const de: Messages = {
   'app.githubSyncDone': 'GitHub-Project-Synchronisierung abgeschlossen.',
   'app.clisRescanned': 'Lokale CLIs erneut gescannt.',
   'app.cliStatusRefreshed': 'CLI-Anmeldestatus aktualisiert.',
-  'app.clisRescanning': 'Lokale CLIs werden gescannt...',
   'app.cliInstalling': '{{cli}} wird installiert...',
   'app.cliInstallFailed': '{{cli}}-Installation konnte nicht gestartet werden',
   'app.projectConnected': 'Project #{{number}} verbunden',
@@ -58,7 +57,6 @@ export const de: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': 'Aufgaben suchen...',
   'tasks.filter': 'Filter',
-  'tasks.allStatuses': 'Alle Status',
   'tasks.list': 'Liste',
   'tasks.board': 'Board',
   'tasks.empty': 'Keine Aufgaben',

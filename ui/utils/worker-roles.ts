@@ -6,7 +6,8 @@ import type { MessageKey } from '../i18n';
  * Historical `role: 'default'` (and missing/unknown values) display as
  * `implementation` so old runs blend in without a migration.
  */
-export type CanonicalWorkerRole = 'research' | 'implementation' | 'review' | 'verification';
+export const WORKER_ROLES = ['research', 'implementation', 'review', 'verification'] as const;
+export type CanonicalWorkerRole = (typeof WORKER_ROLES)[number];
 
 export function canonicalWorkerRole(role: WorkerRole | undefined | null): CanonicalWorkerRole {
   switch (role) {

@@ -29,7 +29,6 @@ export const zhCN: Messages = {
   'app.githubSyncDone': 'GitHub Project 同步完成。',
   'app.clisRescanned': '已重新扫描本地 CLI。',
   'app.cliStatusRefreshed': '已刷新 CLI 登录状态。',
-  'app.clisRescanning': '正在扫描本地 CLI...',
   'app.cliInstalling': '正在安装 {{cli}}...',
   'app.cliInstallFailed': '无法启动 {{cli}} 安装',
   'app.projectConnected': '已连接 Project #{{number}}',
@@ -58,7 +57,6 @@ export const zhCN: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': '搜索任务...',
   'tasks.filter': '筛选',
-  'tasks.allStatuses': '全部状态',
   'tasks.list': '列表',
   'tasks.board': '看板',
   'tasks.empty': '暂无任务',

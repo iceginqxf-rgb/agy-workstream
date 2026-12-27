@@ -27,7 +27,6 @@ export const en = {
   'app.githubSyncDone': 'GitHub Project sync completed.',
   'app.clisRescanned': 'Re-scanned local CLIs.',
   'app.cliStatusRefreshed': 'Refreshed CLI sign-in status.',
-  'app.clisRescanning': 'Scanning local CLIs...',
   'app.cliInstalling': 'Installing {{cli}}...',
   'app.cliInstallFailed': 'Could not start {{cli}} install',
   'app.projectConnected': 'Connected Project #{{number}}',
@@ -56,7 +55,6 @@ export const en = {
   // TasksTab
   'tasks.searchPlaceholder': 'Search tasks...',
   'tasks.filter': 'Filter',
-  'tasks.allStatuses': 'All statuses',
   'tasks.list': 'List',
   'tasks.board': 'Board',
   'tasks.empty': 'No tasks',

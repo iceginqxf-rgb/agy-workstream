@@ -29,7 +29,6 @@ export const es: Messages = {
   'app.githubSyncDone': 'Sincronización de GitHub Project completada.',
   'app.clisRescanned': 'CLIs locales reescaneados.',
   'app.cliStatusRefreshed': 'Estado de inicio de sesión de CLI actualizado.',
-  'app.clisRescanning': 'Escaneando CLIs locales...',
   'app.cliInstalling': 'Instalando {{cli}}...',
   'app.cliInstallFailed': 'No se pudo iniciar la instalación de {{cli}}',
   'app.projectConnected': 'Project #{{number}} conectado',
@@ -58,7 +57,6 @@ export const es: Messages = {
   // TasksTab
   'tasks.searchPlaceholder': 'Buscar tareas...',
   'tasks.filter': 'Filtrar',
-  'tasks.allStatuses': 'Todos los estados',
   'tasks.list': 'Lista',
   'tasks.board': 'Tablero',
   'tasks.empty': 'Sin tareas',
