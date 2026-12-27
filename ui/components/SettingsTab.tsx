@@ -185,8 +185,8 @@ function ModeSelector({
   }, [openMode]);
 
   return (
-    <div className="ws-card ws-mode-wrap" ref={wrapRef}>
-      <div className="ws-mode-seg" role="group" aria-label={t('settings.mode.title')}>
+    <div className="ws-mode-wrap" ref={wrapRef}>
+      <div className="ws-card ws-mode-seg" role="group" aria-label={t('settings.mode.title')}>
         {MODES.map(({ mode, labelKey }) => (
           <div key={mode} className={`ws-mode-option${value === mode ? ' active' : ''}`}>
             <button
@@ -863,10 +863,8 @@ export function SettingsTab({
                 {t(bound ? 'settings.taskSource.githubDesc' : 'settings.taskSource.nativeDesc')}
               </div>
               {busyCount > 0 && (
-                <div className="ws-inline-callout ws-inline-callout-warn" role="status">
-                  <span className="ws-inline-callout-text">
-                    {t('settings.taskSource.busy', { count: busyCount })}
-                  </span>
+                <div className="ws-source-busy" role="status">
+                  {t('settings.taskSource.busy', { count: busyCount })}
                 </div>
               )}
             </div>

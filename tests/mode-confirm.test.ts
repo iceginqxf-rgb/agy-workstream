@@ -64,30 +64,30 @@ function readBreakdown(html: string) {
 describe('ModeBreakdown', () => {
   const ZH_CN: Record<string, { summary: string; rows: string[] }> = {
     default: {
-      summary: '预计节省 ~50–60% Orchestrator Token（Worker 调用最少）',
+      summary: '预计节省 ~50–60% 协调者 Token（Worker 调用最少）',
       rows: [
-        '调研 | Orchestrator | 直接阅读源码与排查上下文',
-        '计划 | Orchestrator | 编写完整详细的实施计划',
+        '调研 | 协调者 | 直接阅读源码与排查上下文',
+        '计划 | 协调者 | 编写完整详细的实施计划',
         '执行 | 实现 | 独立编码与提 PR，不自动重试',
-        '审查 | Orchestrator | 亲自核对 Handoff 与代码改动',
+        '审查 | 协调者 | 亲自核对 Handoff 与代码改动',
       ],
     },
     balanced: {
-      summary: '预计节省 ~65–75% Orchestrator Token（Worker 调用适中）',
+      summary: '预计节省 ~65–75% 协调者 Token（Worker 调用适中）',
       rows: [
-        '调研 | Orchestrator | 调研 | 简单定位由 Orchestrator 查看，跨模块排查交给调研 Worker',
-        '计划 | Orchestrator | 只写目标、约束与验收标准',
+        '调研 | 协调者 | 调研 | 简单定位由协调者查看，跨模块排查交给调研 Worker',
+        '计划 | 协调者 | 只写目标、约束与验收标准',
         '执行 | 实现 | 独立编码与提 PR，机械失败自动重试 1 次',
-        '审查 | Orchestrator | 审查 | 小改动由 Orchestrator 核对，大改动/多文件走独立审查 Worker',
+        '审查 | 协调者 | 审查 | 小改动由协调者核对，大改动/多文件走独立审查 Worker',
       ],
     },
     extreme: {
-      summary: '预计节省 ~80–90% Orchestrator Token（Worker 调用最多）',
+      summary: '预计节省 ~80–90% 协调者 Token（Worker 调用最多）',
       rows: [
         '调研 | 调研 | 源码阅读与排查全部外包给调研 Worker',
-        '计划 | Orchestrator | 仅写 5–8 行极简验收契约',
+        '计划 | 协调者 | 仅写 5–8 行极简验收契约',
         '执行 | 实现 | 独立编码与提 PR，机械失败自动重试 2 次',
-        '审查 | 审查 | 所有 PR 走独立审查 Worker，Orchestrator 只看通过/打回结论',
+        '审查 | 审查 | 所有 PR 走独立审查 Worker，协调者只看通过/打回结论',
       ],
     },
   };
@@ -107,7 +107,7 @@ describe('ModeBreakdown', () => {
         const { summary, rows } = readBreakdown(html);
         const cells = rows.map((row) => row.split(' | '));
 
-        assert.ok(summary?.includes(savings[mode]) && summary.includes('Orchestrator'));
+        assert.ok(summary?.includes(savings[mode]));
         assert.deepEqual(
           cells.map(([name]) => name),
           (['research', 'plan', 'execute', 'review'] as const).map((stage) =>
@@ -117,7 +117,7 @@ describe('ModeBreakdown', () => {
         const research = escaped(locale, 'settings.roles.research');
         const review = escaped(locale, 'settings.roles.review');
         const implementation = escaped(locale, 'settings.roles.implementation');
-        const orchestrator = 'Orchestrator';
+        const orchestrator = escaped(locale, 'settings.roles.orchestrator');
         const expected = {
           default: [[orchestrator], [orchestrator], [implementation], [orchestrator]],
           balanced: [[orchestrator, research], [orchestrator], [implementation], [orchestrator, review]],

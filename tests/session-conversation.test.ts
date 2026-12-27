@@ -342,12 +342,21 @@ describe('conversation view', () => {
     assert.ok(!html.includes('Retrying now.'));
   });
 
+  it('localizes the orchestrator chip and tooltip in every session header', () => {
+    const { rounds } = parse([brief(0)], 'codex');
+    for (const locale of SUPPORTED_LOCALES) {
+      const html = render(rounds, worker('running', 'codex'), null, locale);
+      const name = translate(locale, 'settings.roles.orchestrator');
+      assert.ok(html.includes(`class="ws-role-chip ws-role-orchestrator" title="${name}">${name}</span>`));
+    }
+  });
+
   it('tells the Orchestrator, the user and automatic retries apart', () => {
     const { rounds } = parse(STEERED, 'droid');
     const html = render(rounds, worker('running'));
     assert.equal(html.split('class="ws-msg ws-msg-orchestrator"').length - 1, 2);
     assert.equal(html.split('class="ws-msg ws-msg-user"').length - 1, 1);
-    assert.ok(html.includes('>Orchestrator<'));
+    assert.ok(html.includes('>协调者<'));
     assert.ok(html.includes(`>${translate('zh-CN', 'session.you')}<`));
     assert.match(html, /<div class="ws-system-line">自动重试 1\/2 · /);
     assert.ok(!html.includes('The previous attempt failed'));

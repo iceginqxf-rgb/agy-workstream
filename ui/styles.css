@@ -1731,7 +1731,7 @@ html, body, #root {
 .ws-send-btn.ws-stop-btn:hover { filter: brightness(1.06); }
 .ws-send-btn.ws-stop-btn:active { filter: brightness(0.94); }
 
-/* === Muted semantic role chips (research/implementation/review/verification) === */
+/* === Muted semantic role chips === */
 .ws-role-chip {
   display: inline-flex;
   align-items: center;
@@ -1743,6 +1743,10 @@ html, body, #root {
   line-height: 1.5;
   white-space: nowrap;
   user-select: none;
+}
+.ws-role-orchestrator {
+  color: #994268;
+  background: rgba(184, 80, 126, 0.12);
 }
 .ws-role-research {
   color: #3a5fa8;
@@ -1759,6 +1763,10 @@ html, body, #root {
 .ws-role-verification {
   color: #2c7a4f;
   background: rgba(60, 155, 106, 0.13);
+}
+[data-theme="dark"] .ws-role-orchestrator {
+  color: #e79abb;
+  background: rgba(213, 119, 162, 0.16);
 }
 [data-theme="dark"] .ws-role-research {
   color: #8ca8d8;
@@ -1777,6 +1785,10 @@ html, body, #root {
   background: rgba(106, 186, 138, 0.15);
 }
 @media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ws-role-orchestrator {
+    color: #e79abb;
+    background: rgba(213, 119, 162, 0.16);
+  }
   :root:not([data-theme="light"]) .ws-role-research {
     color: #8ca8d8;
     background: rgba(116, 152, 214, 0.16);
@@ -2557,6 +2569,35 @@ html, body, #root {
 }
 .ws-cli-copy:hover { color: var(--danger); text-decoration: underline; }
 
+.ws-source-busy {
+  margin-top: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: light-dark(#925f0a, #e8b65c);
+  font-size: clamp(10.5px, 4vw, 11px);
+  line-height: 1.5;
+}
+.ws-source-busy::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 7px 0 4px;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 2px var(--warning-bg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ws-source-busy::before {
+    animation: ws-source-pulse 2.4s ease-in-out infinite;
+  }
+}
+@keyframes ws-source-pulse {
+  50% { box-shadow: 0 0 2px 4px var(--warning-bg); }
+}
+
 /* === Inline callouts (missing CLI, sync warnings) === */
 .ws-inline-callout {
   display: flex;
@@ -2916,22 +2957,22 @@ html, body, #root {
 .ws-mode-seg {
   display: flex;
   gap: 1px;
-  padding: 2px;
-  border-radius: 8px;
+  padding: 3px;
   background: var(--bg-group);
 }
 .ws-mode-option {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding-right: 6px;
+  gap: 4px;
   border-radius: 6px;
   color: var(--text-secondary);
 }
 .ws-mode-option.active {
-  background: var(--bg-elevated);
+  background: light-dark(var(--bg-elevated), var(--border-secondary));
   color: var(--text-primary);
   box-shadow: var(--shadow-card);
 }
@@ -2939,9 +2980,8 @@ html, body, #root {
   appearance: none;
   border: none;
   background: transparent;
-  flex: 1;
   min-width: 0;
-  padding: 5px 4px 5px 6px;
+  padding: 5px 0;
   color: inherit;
   font-family: inherit;
   font-size: 12px;
@@ -2951,7 +2991,14 @@ html, body, #root {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+/* Keep the entire segment clickable except for the independent help button. */
+.ws-mode-select::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
 .ws-mode-help-btn {
+  position: relative;
   appearance: none;
   box-sizing: border-box;
   width: 14px;
@@ -2978,14 +3025,7 @@ html, body, #root {
 }
 /* Keep longer mode names legible on narrow sidebars. */
 @media (max-width: 350px) {
-  .ws-mode-seg:not(:lang(zh), :lang(ja), :lang(ko)) .ws-mode-option {
-    flex: 1;
-    flex-direction: column;
-    padding: 0 0 4px;
-  }
   .ws-mode-seg:not(:lang(zh), :lang(ja), :lang(ko)) .ws-mode-select {
-    width: 100%;
-    padding: 4px 1px;
     font-size: 11px;
   }
 }
@@ -3046,10 +3086,6 @@ html, body, #root {
   align-items: center;
   gap: 4px;
   margin-left: auto;
-}
-.ws-role-orchestrator {
-  color: var(--text-secondary);
-  background: var(--bg-hover);
 }
 .ws-modal {
   width: min(420px, calc(100vw - 24px));

@@ -450,7 +450,11 @@ describe('task source Settings UI', () => {
     }
   });
 
-  function settings(state: Partial<UiSnapshot['state']>, running: boolean): string {
+  function settings(
+    state: Partial<UiSnapshot['state']>,
+    running: boolean,
+    locale: SupportedLocale = 'en'
+  ): string {
     const snapshot = {
       state: {
         workspaceRoot: '/w',
@@ -465,7 +469,7 @@ describe('task source Settings UI', () => {
     } as unknown as UiSnapshot;
     const props = {
       snapshot,
-      hostLocale: 'en',
+      hostLocale: locale,
       uiLanguage: 'auto' as const,
       onChangeLanguage: noop,
       delegationMode: 'default' as const,
@@ -479,7 +483,7 @@ describe('task source Settings UI', () => {
       onBindGitHubProject: async () => {},
       onUnbindGitHubProject: async () => {},
     };
-    return render('en', createElement(SettingsTab, props));
+    return render(locale, createElement(SettingsTab, props));
   }
 
   const boundState = {
@@ -496,10 +500,21 @@ describe('task source Settings UI', () => {
     const idle = settings(boundState, false);
     assert.ok(idle.includes(escaped('en', 'settings.taskSource.githubDesc')));
     assert.ok(!unbindButton(idle)!.includes('disabled'));
+    assert.ok(!idle.includes('ws-source-busy'));
 
     const busy = settings(boundState, true);
     assert.ok(unbindButton(busy)!.includes('disabled'));
-    assert.ok(busy.includes(escaped('en', 'settings.taskSource.busy', { count: 1 })));
+  });
+
+  it('renders the running count as a localized status for either source', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const message = escaped(locale, 'settings.taskSource.busy', { count: 1 });
+      if (locale === 'zh-CN') assert.equal(message, '1 个 Worker 运行中，暂不可切换任务源');
+      for (const source of [{}, boundState]) {
+        const html = settings(source, true, locale);
+        assert.ok(html.includes(`<div class="ws-source-busy" role="status">${message}</div>`));
+      }
+    }
   });
 
   it('asks an uninitialized project to initialize first', () => {

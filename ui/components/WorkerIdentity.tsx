@@ -6,7 +6,7 @@ import { canonicalWorkerRole, stripDuplicatedRolePrefix, workerRoleLabelKey } fr
 export function RoleChip({ role }: { role: WorkerRole | 'orchestrator' }) {
   const { t } = useI18n();
   const kind = role === 'orchestrator' ? role : canonicalWorkerRole(role);
-  const label = kind === 'orchestrator' ? 'Orchestrator' : t(workerRoleLabelKey(kind));
+  const label = t(kind === 'orchestrator' ? 'settings.roles.orchestrator' : workerRoleLabelKey(kind));
   return (
     <span className={`ws-role-chip ws-role-${kind}`} title={label}>
       {label}

@@ -119,16 +119,32 @@ describe('orchestration mode copy', () => {
     );
   });
 
-  it('keeps the Orchestrator and Worker role names in English in every locale', () => {
+  it('uses the localized orchestrator name and retains Worker terminology', () => {
+    const names: Record<SupportedLocale, string> = {
+      en: 'Orchestrator',
+      'zh-CN': '协调者',
+      'zh-TW': '協調者',
+      ja: 'オーケストレーター',
+      ko: '오케스트레이터',
+      de: 'Koordinator',
+      fr: 'Orchestrateur',
+      es: 'Orquestador',
+      'pt-BR': 'Orquestrador',
+      ru: 'Оркестратор',
+    };
     for (const locale of SUPPORTED_LOCALES) {
+      const dict = DICTIONARIES[locale];
+      assert.equal(dict['settings.roles.orchestrator'], names[locale]);
+      assert.equal(dict['inbox.orchestrator'], names[locale]);
       for (const key of modeKeys) {
-        for (const role of ['Orchestrator', 'Worker']) {
-          assert.equal(
-            DICTIONARIES[locale][key].includes(role),
-            DICTIONARIES.en[key].includes(role),
-            `${locale} ${key}: ${role}`
-          );
-        }
+        // Allow capitalization and grammatical endings in running text.
+        assert.equal(
+          dict[key].toLowerCase().includes(names[locale].toLowerCase()),
+          DICTIONARIES.en[key].includes('Orchestrator'),
+          `${locale} ${key}`
+        );
+        assert.equal(dict[key].includes('Worker'), DICTIONARIES.en[key].includes('Worker'));
+        if (locale !== 'en') assert.doesNotMatch(dict[key], /Orchestrator/i);
       }
     }
   });
