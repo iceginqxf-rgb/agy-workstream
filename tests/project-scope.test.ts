@@ -56,6 +56,7 @@ describe('Project-scoped WorkstreamStore', () => {
       storeA.saveWorkerMeta({
         workerId: 'wrk_a1',
         taskId: 'TASK-1',
+        taskSource: 'native',
         title: 'Worker A1',
         role: 'implementation',
         provider: 'droid',

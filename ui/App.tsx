@@ -57,6 +57,7 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
       title: 'Workstream',
       workspaceRoot: '',
       workstreamDir: '',
+      taskSource: 'native',
       githubProject: { enabled: false, autoSyncOnTaskUpdate: true },
     },
     tasks: [],
@@ -102,6 +103,7 @@ const DEFAULT_TABS: DynamicTab[] = [
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  const taskSourceRef = useRef<WorkstreamSnapshot['state']['taskSource'] | null>(null);
   const blockedReasonRef = useRef<WorkstreamSnapshot['workspaceBlockedReason']>(undefined);
   const hydratedRef = useRef(false);
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -165,6 +167,12 @@ export function App() {
       }
       if (nextRoot) {
         boundWorkspaceRef.current = nextRoot;
+        // Open sessions belong to workers that the new task source hides.
+        const nextSource = snap.state.taskSource;
+        if (nextRoot === prevRoot && taskSourceRef.current && taskSourceRef.current !== nextSource) {
+          setTabs((prev) => prev.filter((tab) => tab.kind !== 'agent_session'));
+        }
+        taskSourceRef.current = nextSource;
       }
       // A bound project's snapshot arriving with no root means this response
       // belongs to a different/unbound project (e.g. an empty
@@ -750,16 +758,34 @@ export function App() {
     return { owner: null, repo: null, projects: [] };
   }, []);
 
-  const handleBindGitHubProject = useCallback(async (projectNumber: number) => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({
-      name: 'app_bind_github_project',
-      arguments: { projectNumber, ...wsArg() },
-    });
-    flashNotice(t('app.projectConnected', { number: projectNumber }));
-    await refreshSnapshot();
-  }, [flashNotice, refreshSnapshot, t]);
+  const switchTaskSource = useCallback(
+    async (name: string, args: Record<string, unknown>, done: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      const res = await app.callServerTool({ name, arguments: { ...args, ...wsArg() } });
+      // Tool errors resolve normally, e.g. a worker started after the dialog opened.
+      flashNotice(
+        res.isError ? (res.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' ') ?? '') : done
+      );
+      await refreshSnapshot();
+    },
+    [flashNotice, refreshSnapshot, wsArg]
+  );
+
+  const handleBindGitHubProject = useCallback(
+    (projectNumber: number) =>
+      switchTaskSource(
+        'app_bind_github_project',
+        { projectNumber },
+        t('app.projectConnected', { number: projectNumber })
+      ),
+    [switchTaskSource, t]
+  );
+
+  const handleUnbindGitHubProject = useCallback(
+    () => switchTaskSource('app_unbind_github_project', {}, t('app.projectDisconnected')),
+    [switchTaskSource, t]
+  );
 
   const handleInitWorkstream = async (workspaceRoot: string) => {
     const app = appRef.current;
@@ -1015,6 +1041,7 @@ export function App() {
               onInstallCli={handleInstallCli}
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
+              onUnbindGitHubProject={handleUnbindGitHubProject}
               saving={saving}
             />
           </div>

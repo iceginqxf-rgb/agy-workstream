@@ -367,6 +367,7 @@ describe('reconcileRemoteProjectItems', () => {
   function makeTask(overrides: Partial<import('../server/types.js').TaskRecord> = {}) {
     return {
       id: 'TASK-1',
+      taskSource: 'github_project' as const,
       title: 'Local title',
       notes: 'local notes',
       status: 'todo' as const,
@@ -502,6 +503,7 @@ describe('selectTasksNeedingPush', () => {
   function makeTask(overrides: Partial<import('../server/types.js').TaskRecord> = {}) {
     return {
       id: 'TASK-1',
+      taskSource: 'github_project' as const,
       title: 'Local title',
       notes: '',
       status: 'todo' as const,
@@ -702,6 +704,7 @@ describe('GitHub Project pull query & parser', () => {
   it('leaves an already-synced task out of the push set after parsing', () => {
     const task: import('../server/types.js').TaskRecord = {
       id: 'TASK-1',
+      taskSource: 'github_project' as const,
       title: 'Local title',
       notes: '',
       status: 'in_progress',
@@ -849,6 +852,7 @@ describe('findTaskForPullRequest', () => {
   function task(overrides: Record<string, unknown> = {}) {
     return {
       id: 'TASK-1',
+      taskSource: 'github_project' as const,
       title: 'Task',
       notes: '',
       status: 'in_review' as const,

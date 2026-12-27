@@ -415,7 +415,7 @@ export class WorkerRunner {
     if (capabilities.hasGitWorktree || !isWritingRole(role)) return;
     // An auto-retrying worker stays 'running' on disk, so it keeps the slot between attempts.
     const holder = this.store
-      .listWorkers()
+      .listAllWorkers()
       .find(
         (w) =>
           w.workerId !== workerId &&
@@ -446,6 +446,7 @@ export class WorkerRunner {
     if (!task) {
       throw new Error(`Task ${opts.taskId} not found. Create the task with create_task before spawning a worker.`);
     }
+    this.store.requireActiveTask(opts.taskId);
 
     const role: WorkerRole = opts.role || 'default';
     const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
@@ -474,6 +475,7 @@ export class WorkerRunner {
     const meta: WorkerRunMeta = {
       workerId,
       taskId: opts.taskId,
+      taskSource: task.taskSource,
       title: opts.title,
       role,
       provider,
@@ -574,8 +576,11 @@ export class WorkerRunner {
     const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
     const autoRetry = typeof opts === 'object' ? Boolean(opts?.autoRetry) : false;
 
-    let meta = this.store.readWorkerMeta(workerId);
-    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    let meta = this.store.requireActiveWorker(workerId);
+    const task = this.store.readTask(meta.taskId);
+    if (task && task.taskSource !== meta.taskSource) {
+      throw new Error(`Worker ${workerId} and its task ${task.id} belong to different task sources.`);
+    }
     // An auto-retried worker stays 'running' on disk although its turn has ended.
     const wasRunning = !autoRetry && (this.processes.has(workerId) || meta.status === 'running');
     if (!autoRetry && meta.status !== 'running' && meta.status !== 'pending') {

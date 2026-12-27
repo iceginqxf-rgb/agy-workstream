@@ -285,6 +285,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
       title: 'Workstream',
       workspaceRoot: '',
       workstreamDir: '',
+      taskSource: 'native',
       githubProject: defaultGitHubProjectConfig(),
       createdAt: now,
       updatedAt: now,
@@ -322,12 +323,8 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     ...state.githubProject,
     syncing: runtime.github.isSyncing(),
   };
-  const { tasks } = store.listTasks();
-  const workers = store.listWorkers();
-  const handoffs = store.listHandoffs();
-  const pendingQuestions = store.listQuestionSets();
-  const attentionItems = store.listAttentionItems();
-  const threads = store.listThreadPosts(200);
+  const { tasks, workers, handoffs, pendingQuestions, attentionItems, threads } =
+    store.readActiveSourceView();
   const sharedFiles = store.listSharedFiles();
   const profiles = store.getProfiles();
   const detectedClis = detectAllClis();
@@ -567,8 +564,7 @@ server.registerTool(
   },
   async ({ taskId, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const task = store.readTask(taskId);
-    if (!task) throw new Error(`Task ${taskId} not found`);
+    const task = store.requireActiveTask(taskId);
     const planPath = store.taskPlanPath(taskId);
     const plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     return jsonResult(`${task.id} (${task.status}): ${task.title}`, { task, planPath, plan });
@@ -579,7 +575,7 @@ server.registerTool(
   'list_tasks',
   {
     title: 'List Workstream Tasks',
-    description: 'List all tasks in the current workstream, optionally filtered by status.',
+    description: 'List the tasks of the active task source (native or GitHub Project), optionally filtered by status.',
     inputSchema: {
       statuses: z.array(TaskStatusSchema).optional(),
       workspaceRoot: z.string().optional(),
@@ -615,6 +611,7 @@ server.registerTool(
   async ({ taskId, workspaceRoot, ...patch }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
+    store.requireActiveTask(taskId);
     let task = store.updateTask(taskId, patch);
     if (
       patch.status === 'in_review' ||
@@ -649,6 +646,8 @@ server.registerTool(
   },
   async ({ taskId, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
+    // An unreadable or missing task.json has no source to protect.
+    if (store.readTask(taskId)) store.requireActiveTask(taskId);
     const res = store.deleteTask(taskId);
     return jsonResult(res.deleted ? `Deleted ${taskId} (${res.files.length} files).` : `${taskId} not found.`, res);
   }
@@ -712,10 +711,9 @@ server.registerTool(
   async ({ taskId, workerId, prUrl, branchName, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
-    const task = store.readTask(taskId);
-    if (!task) throw new Error(`Task ${taskId} not found.`);
+    const task = store.requireActiveTask(taskId);
 
-    let implementer = workerId ? store.readWorkerMeta(workerId) : null;
+    let implementer = workerId ? store.requireActiveWorker(workerId) : null;
     if (workerId && implementer?.taskId !== taskId) {
       throw new Error(`Worker ${workerId} not found on ${taskId}.`);
     }
@@ -779,6 +777,7 @@ server.registerTool(
   },
   async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
+    if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
     const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
     for (const w of selected) {
@@ -852,6 +851,7 @@ server.registerTool(
   },
   async ({ workerId, tail, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
+    if (store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     ackTerminalWorker(store, workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
     const handoff = store.readHandoff(workerId);
@@ -877,8 +877,12 @@ server.registerTool(
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    const file = store.saveHandoff(handoffRecord);
     const meta = store.readWorkerMeta(args.workerId);
+    const handoffTask = store.readTask(args.taskId);
+    if (meta && handoffTask && handoffTask.taskSource !== meta.taskSource) {
+      throw new Error(`Worker ${args.workerId} and task ${args.taskId} belong to different task sources.`);
+    }
+    const file = store.saveHandoff(handoffRecord);
     const deferFailure = shouldDeferFailureInSubmitHandoff(
       meta,
       args.successState,
@@ -929,6 +933,7 @@ server.registerTool(
   async ({ taskId, prUrl, summary, ledgerCurrent, ledgerHistoryEntry, progressEstimate, question, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
+    store.requireActiveTask(taskId);
     const task = store.updateTask(taskId, {
       status: 'in_review',
       addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
@@ -1004,6 +1009,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, note, target, threadId, taskId }) => {
     const { store } = await resolveRuntime(workspaceRoot);
+    if (taskId && store.readTask(taskId)) store.requireActiveTask(taskId);
     const item = store.addAttentionItem({ note, target, threadId, taskId });
     return jsonResult(`Requested attention on ${item.target}`, { item });
   }
@@ -1025,6 +1031,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, questions, threadId, taskId, owner }) => {
     const { store } = await resolveRuntime(workspaceRoot);
+    if (taskId && store.readTask(taskId)) store.requireActiveTask(taskId);
     const set = store.queueQuestions({ questions, threadId, taskId, owner });
     if (taskId && store.readTask(taskId)) {
       store.updateTask(taskId, { status: 'in_review' });
@@ -1046,7 +1053,7 @@ server.registerTool(
   async ({ questionSetId, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
     if (!questionSetId) {
-      const pending = store.listQuestionSets().filter((s) => s.status === 'pending');
+      const pending = store.readActiveSourceView().pendingQuestions.filter((s) => s.status === 'pending');
       return jsonResult(`${pending.length} pending question set(s).`, { pending });
     }
     const withdrawn = store.withdrawQuestionSet(questionSetId);
@@ -1059,7 +1066,8 @@ server.registerTool(
   'github_bind_project',
   {
     title: 'Bind GitHub Project v2',
-    description: 'Bind this workstream to a GitHub Projects v2 board for standalone Kanban sync.',
+    description:
+      'Switch the task source to a GitHub Projects v2 board. Native tasks stay on disk, hidden, and are never pushed as Issues. Refused while any worker is running or pending.',
     inputSchema: {
       owner: z.string().optional(),
       repo: z.string().optional(),
@@ -1082,7 +1090,8 @@ server.registerTool(
   'github_sync_tasks',
   {
     title: 'Sync Tasks to GitHub Project',
-    description: 'Push all local Workstream tasks, statuses, and Fishbone sub-issue relations to the bound GitHub Project v2.',
+    description:
+      'Sync the GitHub Project task source (statuses and Fishbone sub-issue relations) with the bound GitHub Project v2. Does nothing while the task source is native.',
     inputSchema: {
       workspaceRoot: z.string().optional(),
     },
@@ -1185,7 +1194,7 @@ server.registerTool(
     const resolved = await resolveSidebarWorkspace(patch.workspaceRoot);
     let profiles;
     if (resolved && !isDisallowedWorkspaceRoot(resolved)) {
-      const runtime = getOrCreateRuntime(resolved);
+      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
       profiles = runtime.store.updateProfiles({
         defaultProfile: profilePatch.defaultProfile,
         roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
@@ -1245,6 +1254,15 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot }) => {
+    // Opening Settings must not create .workstream/ in a project the user has not initialized.
+    const resolved = await resolveTargetWorkspace(workspaceRoot);
+    if (
+      resolved &&
+      !isDisallowedWorkspaceRoot(resolved) &&
+      !fs.existsSync(path.join(resolved, '.workstream', 'state.json'))
+    ) {
+      return jsonResult('Workspace is not initialized yet.', { owner: null, repo: null, projects: [] });
+    }
     const runtime = await resolveRuntime(workspaceRoot);
     const result = await runtime.github.listRepoProjects();
     return jsonResult(
@@ -1279,6 +1297,22 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_unbind_github_project',
+  {
+    title: 'Unbind GitHub Project v2',
+    description:
+      'Switch the task source back to native tasks. GitHub Project tasks stay on disk, hidden; Issues and the board are not changed. Refused while any worker is running or pending.',
+    inputSchema: { workspaceRoot: z.string().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ workspaceRoot }) => {
+    const runtime = await resolveRuntime(workspaceRoot);
+    const ghProject = await runtime.github.unbindProject();
+    return jsonResult('Switched to native tasks.', { githubProject: ghProject });
+  }
+);
+
+server.registerTool(
   'app_interrupt_worker',
   {
     title: 'Interrupt Worker (UI)',
@@ -1303,8 +1337,7 @@ server.registerTool(
   },
   async ({ workerId, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const meta = store.readWorkerMeta(workerId);
-    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    const meta = store.requireActiveWorker(workerId);
     meta.orchestratorNotified = true;
     store.saveWorkerMeta(meta);
     return jsonResult(`Acknowledged ${workerId}.`, { worker: meta });
@@ -1360,8 +1393,7 @@ server.registerTool(
   async ({ workerId, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
-    const worker = store.readWorkerMeta(workerId);
-    if (!worker) throw new Error(`Worker ${workerId} not found`);
+    const worker = store.requireActiveWorker(workerId);
     const eventsPath = path.join(store.workerRunDir(workerId), 'events.jsonl');
     const transcript = parseWorkerTranscript(
       workerId,
@@ -1418,8 +1450,7 @@ server.registerTool(
   },
   async ({ workerId, archived, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const meta = store.readWorkerMeta(workerId);
-    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    const meta = store.requireActiveWorker(workerId);
     meta.archived = archived;
     store.saveWorkerMeta(meta);
     return jsonResult(`${archived ? 'Archived' : 'Unarchived'} ${workerId}.`, { worker: meta });
@@ -1536,6 +1567,7 @@ server.registerTool(
   async ({ taskId, status, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
+    store.requireActiveTask(taskId);
     let task = store.updateTask(taskId, { status });
     if (status === 'done' || status === 'canceled') {
       store.archiveTerminalWorkersForTask(taskId);

@@ -49,6 +49,7 @@ function workerMeta(patch: Partial<WorkerRunMeta> = {}): WorkerRunMeta {
   return {
     workerId: 'wrk_test',
     taskId: 'TASK-1',
+    taskSource: 'native',
     title: 't',
     role: 'implementation',
     provider: 'codex',

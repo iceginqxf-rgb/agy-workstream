@@ -2,6 +2,9 @@ export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancel
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
 
+/** Where tasks come from. Only one source is active; records of the other stay on disk, hidden. */
+export type TaskSource = 'native' | 'github_project';
+
 export type GitHubProjectStatusOption =
   | 'Backlog'
   | 'Todo'
@@ -29,6 +32,7 @@ export interface GitHubIssueRef {
 
 export interface TaskRecord {
   id: string; // e.g. TASK-1
+  taskSource: TaskSource;
   title: string;
   notes: string;
   status: TaskStatus;
@@ -166,6 +170,7 @@ export type WorkerFailureReason =
 export interface WorkerRunMeta {
   workerId: string;
   taskId: string;
+  taskSource: TaskSource;
   title: string;
   role: WorkerRole;
   provider: WorkerProvider;
@@ -266,6 +271,7 @@ export interface WorkstreamState {
   orchestratorConversationId?: string | null;
   /** true when .workstream/state.json exists on disk; false when inspecting an uninitialized project. */
   initialized?: boolean;
+  taskSource: TaskSource;
   githubProject: GitHubProjectConfig;
   createdAt: string;
   updatedAt: string;

@@ -15,6 +15,7 @@ import type {
   TaskLink,
   TaskPriority,
   TaskRecord,
+  TaskSource,
   TaskStatus,
   ThreadPost,
   UiLanguagePreference,
@@ -82,6 +83,31 @@ export function defaultGitHubProjectConfig(): GitHubProjectConfig {
   };
 }
 
+function isTaskSource(value: unknown): value is TaskSource {
+  return value === 'native' || value === 'github_project';
+}
+
+/** Projects written before task sources existed follow their GitHub Project binding. */
+export function inferStateTaskSource(state: {
+  taskSource?: unknown;
+  githubProject?: { enabled?: boolean } | null;
+}): TaskSource {
+  if (isTaskSource(state.taskSource)) return state.taskSource;
+  return state.githubProject?.enabled ? 'github_project' : 'native';
+}
+
+/**
+ * A record without a source predates the field. Every switch stamps such records first,
+ * so `fallback` (the source they were written under) stays accurate.
+ */
+export function inferRecordTaskSource(record: { taskSource?: unknown }, fallback: TaskSource): TaskSource {
+  return isTaskSource(record.taskSource) ? record.taskSource : fallback;
+}
+
+function taskSourceLabel(source: TaskSource): string {
+  return source === 'native' ? 'native tasks' : 'the GitHub Project';
+}
+
 /** Legacy `state.rail` shape written before the GitHub Project decoupling. */
 interface LegacyRailState {
   rail?: Partial<GitHubProjectConfig>;
@@ -107,6 +133,7 @@ function normalizeState(raw: unknown): WorkstreamState {
   return {
     ...rest,
     githubProject,
+    taskSource: inferStateTaskSource({ taskSource: base.taskSource, githubProject }),
   } as WorkstreamState;
 }
 
@@ -171,12 +198,17 @@ function projectTitleFor(workspaceRoot: string): string {
 
 function countTaskDirs(workspaceRoot: string): number {
   try {
+    const active = inferStateTaskSource(
+      readJsonSafe(path.join(workspaceRoot, '.workstream', 'state.json'), {})
+    );
     const tasksDir = path.join(workspaceRoot, '.workstream', 'tasks');
     if (!fs.existsSync(tasksDir)) return 0;
     return fs.readdirSync(tasksDir).filter((entry) => {
       const p = path.join(tasksDir, entry);
       try {
-        return fs.statSync(p).isDirectory();
+        if (!fs.statSync(p).isDirectory()) return false;
+        const task = readJsonSafe<Partial<TaskRecord>>(path.join(p, 'task.json'), {});
+        return inferRecordTaskSource(task, active) === active;
       } catch {
         return false;
       }
@@ -509,6 +541,8 @@ export interface CreateTaskInput {
   fields?: Record<string, string | number | boolean | string[]>;
   links?: TaskLink[];
   createdBySessionId?: string | null;
+  /** Defaults to the active source; GitHub pulls name theirs explicitly. */
+  taskSource?: TaskSource;
 }
 
 export interface UpdateTaskInput {
@@ -655,6 +689,7 @@ export class WorkstreamStore {
       workspaceRoot: this.workspaceRoot,
       workstreamDir: this.workstreamDir,
       orchestratorConversationId: null,
+      taskSource: 'native',
       githubProject: defaultGitHubProjectConfig(),
       createdAt: nowIso(),
       updatedAt: nowIso(),
@@ -663,12 +698,23 @@ export class WorkstreamStore {
 
   saveState(partial: Partial<WorkstreamState>): WorkstreamState {
     const current = this.getState();
+    const githubProject = partial.githubProject
+      ? { ...current.githubProject, ...partial.githubProject }
+      : current.githubProject;
+    // Toggling the binding is a source switch even when the caller does not name one.
+    let taskSource = partial.taskSource ?? current.taskSource;
+    if (!partial.taskSource && githubProject.enabled !== current.githubProject.enabled) {
+      taskSource = githubProject.enabled ? 'github_project' : 'native';
+    }
+    if (taskSource !== current.taskSource) {
+      this.assertTaskSourceSwitchable();
+      this.stampTaskSources();
+    }
     const next: WorkstreamState = {
       ...current,
       ...partial,
-      githubProject: partial.githubProject
-        ? { ...current.githubProject, ...partial.githubProject }
-        : current.githubProject,
+      taskSource,
+      githubProject,
       workspaceRoot: this.workspaceRoot,
       workstreamDir: this.workstreamDir,
       updatedAt: nowIso(),
@@ -697,6 +743,31 @@ export class WorkstreamStore {
       }
     }
     return next;
+  }
+
+  getTaskSource(): TaskSource {
+    return this.getState().taskSource;
+  }
+
+  /** Workers of both sources count: none may be in flight while the source changes. */
+  assertTaskSourceSwitchable(): void {
+    const busy = this.listAllWorkers().filter((w) => w.status === 'running' || w.status === 'pending');
+    if (busy.length === 0) return;
+    const names = busy.map((w) => `${w.workerId} (${w.taskId}, ${w.status})`).join(', ');
+    throw new Error(
+      `Cannot bind or unbind the task source while workers are running or pending: ${names}. ` +
+        'Wait for them to finish or stop them with interrupt_worker, then retry.'
+    );
+  }
+
+  /** Writes the inferred source into older records, before the inference fallback changes. */
+  private stampTaskSources(): void {
+    for (const task of this.listAllTasks().tasks) {
+      writeJsonAtomicIfChanged(this.taskJsonPath(task.id), task);
+    }
+    for (const meta of this.listAllWorkers()) {
+      writeJsonAtomicIfChanged(path.join(this.workerRunDir(meta.workerId), 'meta.json'), meta);
+    }
   }
 
   private registerOrchestratorConversation(conversationId: string): void {
@@ -739,6 +810,8 @@ export class WorkstreamStore {
     if (fs.existsSync(this.taskJsonPath(id))) {
       throw new Error(`Task ${id} already exists`);
     }
+    const taskSource = input.taskSource ?? this.getTaskSource();
+    this.assertParentSource(input.parentTaskId, taskSource);
     ensureDir(tDir);
     const planFile = this.taskPlanPath(id);
     if (!fs.existsSync(planFile)) {
@@ -772,6 +845,7 @@ export class WorkstreamStore {
     const timestamp = nowIso();
     const task: TaskRecord = {
       id,
+      taskSource,
       title: input.title,
       notes: input.notes || '',
       status: input.status || 'todo',
@@ -789,13 +863,45 @@ export class WorkstreamStore {
     return task;
   }
 
+  /** Reads a task of either source; use `requireActiveTask` for user and orchestrator actions. */
   readTask(taskId: string): TaskRecord | null {
     const file = this.taskJsonPath(taskId);
     if (!fs.existsSync(file)) return null;
-    return readJsonSafe<TaskRecord | null>(file, null);
+    const task = readJsonSafe<TaskRecord | null>(file, null);
+    if (!task) return null;
+    return { ...task, taskSource: inferRecordTaskSource(task, this.getTaskSource()) };
   }
 
+  requireActiveTask(taskId: string): TaskRecord {
+    const task = this.readTask(taskId);
+    if (!task) throw new Error(`Task ${taskId} not found`);
+    const active = this.getTaskSource();
+    if (task.taskSource !== active) {
+      throw new Error(
+        `Task ${taskId} belongs to ${taskSourceLabel(task.taskSource)}, but the active task source is ${taskSourceLabel(active)}.`
+      );
+    }
+    return task;
+  }
+
+  private assertParentSource(parentTaskId: string | null | undefined, source: TaskSource): void {
+    const parent = parentTaskId ? this.readTask(parentTaskId) : null;
+    if (parent && parent.taskSource !== source) {
+      throw new Error(
+        `Parent task ${parent.id} belongs to ${taskSourceLabel(parent.taskSource)}; a task and its parent must share one task source.`
+      );
+    }
+  }
+
+  /** Tasks of the active source only. */
   listTasks(statuses?: TaskStatus[]): { tasks: TaskRecord[]; unreadable: Array<{ id: string; reason: string }> } {
+    const active = this.getTaskSource();
+    const all = this.listAllTasks(statuses);
+    return { tasks: all.tasks.filter((t) => t.taskSource === active), unreadable: all.unreadable };
+  }
+
+  listAllTasks(statuses?: TaskStatus[]): { tasks: TaskRecord[]; unreadable: Array<{ id: string; reason: string }> } {
+    const active = this.getTaskSource();
     const tasks: TaskRecord[] = [];
     const unreadable: Array<{ id: string; reason: string }> = [];
     if (!fs.existsSync(this.tasksDir)) return { tasks, unreadable };
@@ -807,7 +913,7 @@ export class WorkstreamStore {
       try {
         const parsed = JSON.parse(fs.readFileSync(jsonFile, 'utf8')) as TaskRecord;
         if (!statuses || statuses.length === 0 || statuses.includes(parsed.status)) {
-          tasks.push(parsed);
+          tasks.push({ ...parsed, taskSource: inferRecordTaskSource(parsed, active) });
         }
       } catch (err) {
         unreadable.push({
@@ -846,6 +952,8 @@ export class WorkstreamStore {
     if (input.addLinks && input.addLinks.length > 0) {
       links = this.dedupeLinks([...links, ...input.addLinks]);
     }
+
+    if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
     const updated: TaskRecord = {
       ...existing,
@@ -949,14 +1057,40 @@ export class WorkstreamStore {
     writeJsonAtomic(path.join(this.workerRunDir(meta.workerId), 'meta.json'), next);
   }
 
+  /** Reads a worker of either source; use `requireActiveWorker` for user and orchestrator actions. */
   readWorkerMeta(workerId: string): WorkerRunMeta | null {
-    return readJsonSafe<WorkerRunMeta | null>(
+    const meta = readJsonSafe<WorkerRunMeta | null>(
       path.join(this.workerRunDir(workerId), 'meta.json'),
       null
     );
+    return meta ? this.withTaskSource(meta, this.getTaskSource()) : null;
   }
 
+  private withTaskSource(meta: WorkerRunMeta, active: TaskSource): WorkerRunMeta {
+    if (isTaskSource(meta.taskSource)) return meta;
+    return { ...meta, taskSource: this.readTask(meta.taskId)?.taskSource ?? active };
+  }
+
+  requireActiveWorker(workerId: string): WorkerRunMeta {
+    const meta = this.readWorkerMeta(workerId);
+    if (!meta) throw new Error(`Worker ${workerId} not found`);
+    const active = this.getTaskSource();
+    if (meta.taskSource !== active) {
+      throw new Error(
+        `Worker ${workerId} belongs to ${taskSourceLabel(meta.taskSource)}, but the active task source is ${taskSourceLabel(active)}.`
+      );
+    }
+    return meta;
+  }
+
+  /** Workers of the active source only. */
   listWorkers(): WorkerRunMeta[] {
+    const active = this.getTaskSource();
+    return this.listAllWorkers().filter((w) => w.taskSource === active);
+  }
+
+  listAllWorkers(): WorkerRunMeta[] {
+    const active = this.getTaskSource();
     const workers: WorkerRunMeta[] = [];
     if (!fs.existsSync(this.runsDir)) return workers;
     for (const entry of fs.readdirSync(this.runsDir)) {
@@ -964,7 +1098,7 @@ export class WorkstreamStore {
         path.join(this.runsDir, entry, 'meta.json'),
         null
       );
-      if (meta) workers.push(meta);
+      if (meta) workers.push(this.withTaskSource(meta, active));
     }
     workers.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return workers;
@@ -1272,6 +1406,32 @@ export class WorkstreamStore {
     walk(this.sharedDir);
     files.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return files;
+  }
+
+  /**
+   * Snapshot lists scoped to the active task source. Entries that name no task
+   * (or a deleted one) are kept.
+   */
+  readActiveSourceView() {
+    const active = this.getTaskSource();
+    const allTasks = this.listAllTasks().tasks;
+    const allWorkers = this.listAllWorkers();
+    const hiddenTasks = new Set(allTasks.filter((t) => t.taskSource !== active).map((t) => t.id));
+    const hiddenWorkers = new Set(allWorkers.filter((w) => w.taskSource !== active).map((w) => w.workerId));
+    const shows = (taskId?: string | null) => !taskId || !hiddenTasks.has(taskId);
+    return {
+      tasks: allTasks.filter((t) => !hiddenTasks.has(t.id)),
+      workers: allWorkers.filter((w) => !hiddenWorkers.has(w.workerId)),
+      handoffs: Object.fromEntries(
+        Object.entries(this.listHandoffs()).filter(
+          ([workerId, record]) => !hiddenWorkers.has(workerId) && shows(record.taskId)
+        )
+      ),
+      pendingQuestions: this.listQuestionSets().filter((q) => shows(q.taskId) && !hiddenWorkers.has(q.owner)),
+      attentionItems: this.listAttentionItems().filter((a) => shows(a.taskId)),
+      // A post about both sources stays visible.
+      threads: this.listThreadPosts(200).filter((p) => !p.taskIds?.length || p.taskIds.some(shows)),
+    };
   }
 
   computeWaitingTaskIds(workers: WorkerRunMeta[], questions: PendingQuestionSet[]): string[] {

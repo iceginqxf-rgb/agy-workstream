@@ -1,0 +1,509 @@
+import { after, describe, it } from 'node:test';
+import { registerHooks } from 'node:module';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createElement, type ReactElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { GitHubProjectSync } from '../server/github/github-sync.js';
+import { inferRecordTaskSource, inferStateTaskSource, WorkstreamStore } from '../server/storage.js';
+import type { TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
+import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from '../server/workers/merge-pipeline.js';
+import { WorkerRunner } from '../server/workers/runner.js';
+import { TaskSourceConfirmDialog } from '../ui/components/TaskSourceConfirmDialog.js';
+import { I18nProvider, SUPPORTED_LOCALES, translate, type MessageKey, type SupportedLocale } from '../ui/i18n/index.js';
+import type { WorkstreamSnapshot as UiSnapshot } from '../ui/types.js';
+
+// SettingsTab imports icon files, which only Vite can load.
+registerHooks({
+  load: (url, context, next) =>
+    url.endsWith('.svg') ? { format: 'module', source: 'export default ""', shortCircuit: true } : next(url, context),
+});
+const { SettingsTab } = await import('../ui/components/SettingsTab.js');
+
+const repoRoot = path.resolve(import.meta.dirname, '..');
+const tmpDirs: string[] = [];
+after(() => {
+  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function tmpDir(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-source-')));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+function newStore(root = tmpDir()): WorkstreamStore {
+  const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: path.join(tmpDir(), 'data') });
+  store.ensureLayout();
+  return store;
+}
+
+/** A GitHub engine whose only way out (`gh`) is recorded and answered in memory. */
+function fakeGitHub(store: WorkstreamStore, projectId = () => 'PVT_1') {
+  const sync = new GitHubProjectSync(store);
+  const calls: string[][] = [];
+  let issues = 100;
+  sync.detectRepo = async () => ({ owner: 'acme', repo: 'widgets' });
+  (sync as unknown as { runGh: (args: string[]) => Promise<string> }).runGh = async (args) => {
+    calls.push(args);
+    const command = `${args[0]} ${args[1]}`;
+    if (args.some((a) => a.includes('projectV2(number'))) {
+      const status = { id: 'F_status', name: 'Status', options: [{ id: 'o_todo', name: 'Todo' }] };
+      return JSON.stringify({
+        data: { user: { projectV2: { id: projectId(), title: 'Board', fields: { nodes: [status] } } } },
+      });
+    }
+    if (command === 'api graphql') {
+      return JSON.stringify({ data: { user: { projectV2: { items: { nodes: [] } } } } });
+    }
+    if (command === 'issue create') return `https://github.com/acme/widgets/issues/${++issues}`;
+    if (command === 'project item-add') return JSON.stringify({ id: `PVTI_${projectId()}_${args.at(-3)?.split('/').pop()}` });
+    if (command === 'pr view') return JSON.stringify({ url: 'https://github.com/acme/widgets/pull/7', state: 'MERGED' });
+    return '';
+  };
+  return { sync, calls };
+}
+
+function meta(task: TaskRecord, patch: Partial<WorkerRunMeta> = {}): WorkerRunMeta {
+  return {
+    workerId: `wrk_${task.id}`,
+    taskId: task.id,
+    taskSource: task.taskSource,
+    title: task.title,
+    role: 'implementation',
+    provider: 'codex',
+    model: 'm',
+    reasoningEffort: 'low',
+    status: 'completed',
+    orchestratorNotified: true,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    ...patch,
+  };
+}
+
+const readJson = <T = Record<string, unknown>>(file: string) => JSON.parse(fs.readFileSync(file, 'utf8')) as T;
+const writeJson = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
+const metaFile = (store: WorkstreamStore, id: string) => path.join(store.workerRunDir(id), 'meta.json');
+const ids = (items: Array<{ id?: string; workerId?: string }>) => items.map((i) => i.workerId ?? i.id).sort();
+
+/** One native task and one GitHub Project task, each with a finished worker; native is active. */
+async function bothSources() {
+  const store = newStore();
+  const { sync, calls } = fakeGitHub(store);
+  const native = store.createTask({ title: 'native one' });
+  store.saveWorkerMeta(meta(native));
+  await sync.bindProject({ projectNumber: 1 });
+  const created = store.createTask({ title: 'board one' });
+  await sync.syncTask(created);
+  const board = store.readTask(created.id)!;
+  store.saveWorkerMeta(meta(board));
+  await sync.unbindProject();
+  calls.length = 0;
+  return { store, sync, calls, native, board };
+}
+
+describe('task source inference', () => {
+  it('prefers the explicit value, then the binding', () => {
+    assert.equal(inferStateTaskSource({}), 'native');
+    assert.equal(inferStateTaskSource({ githubProject: { enabled: false } }), 'native');
+    assert.equal(inferStateTaskSource({ githubProject: { enabled: true } }), 'github_project');
+    assert.equal(inferStateTaskSource({ taskSource: 'native', githubProject: { enabled: true } }), 'native');
+    assert.equal(inferRecordTaskSource({}, 'github_project'), 'github_project');
+    assert.equal(inferRecordTaskSource({ taskSource: 'native' }, 'github_project'), 'native');
+  });
+
+  it('makes new projects and their records native', () => {
+    const store = newStore();
+    assert.equal(store.getState().taskSource, 'native');
+    assert.equal(store.createTask({ title: 'a' }).taskSource, 'native');
+  });
+
+  it('keeps a pre-existing GitHub Project workspace, its tasks and worker ownership', async () => {
+    const store = newStore();
+    store.saveState({});
+    const task = store.createTask({ title: 'legacy' });
+    store.saveWorkerMeta(meta(task, { status: 'running' }));
+    const state = readJson(path.join(store.workstreamDir, 'state.json'));
+    delete state.taskSource;
+    state.githubProject = { enabled: true, owner: 'acme', repo: 'widgets', projectNumber: 1, projectId: 'PVT_1' };
+    writeJson(path.join(store.workstreamDir, 'state.json'), state);
+    for (const file of [store.taskJsonPath(task.id), metaFile(store, `wrk_${task.id}`)]) {
+      const record = readJson(file);
+      delete record.taskSource;
+      writeJson(file, record);
+    }
+    const onDisk = fs.readFileSync(store.taskJsonPath(task.id), 'utf8');
+
+    assert.equal(store.getState().taskSource, 'github_project');
+    assert.deepEqual(store.listTasks().tasks.map((t) => [t.id, t.taskSource]), [[task.id, 'github_project']]);
+    assert.deepEqual(
+      store.listWorkers().map((w) => [w.workerId, w.taskId, w.taskSource]),
+      [[`wrk_${task.id}`, task.id, 'github_project']]
+    );
+    assert.equal(fs.readFileSync(store.taskJsonPath(task.id), 'utf8'), onDisk, 'reading rewrites nothing');
+
+    // Once the running worker ends, unbinding pins the old source onto the old records.
+    store.saveWorkerMeta({ ...store.readWorkerMeta(`wrk_${task.id}`)!, status: 'completed' });
+    await fakeGitHub(store).sync.unbindProject();
+    assert.equal(readJson(store.taskJsonPath(task.id)).taskSource, 'github_project');
+    assert.equal(readJson(metaFile(store, `wrk_${task.id}`)).taskSource, 'github_project');
+    assert.deepEqual(store.listTasks().tasks, []);
+    assert.deepEqual(store.listWorkers(), []);
+  });
+});
+
+describe('task source isolation', () => {
+  it('lists, snapshots and counts only the active source', async () => {
+    const { store, sync, native, board } = await bothSources();
+    for (const task of [native, board]) {
+      store.postThreadUpdate({ text: `about \`${task.id}\`` });
+      store.queueQuestions({
+        questions: [{ header: 'h', question: task.title, context: 'c', options: [] }],
+        taskId: task.id,
+      });
+      store.addAttentionItem({ note: task.title, target: 'user', taskId: task.id });
+      store.saveHandoff({
+        workerId: `wrk_${task.id}`,
+        taskId: task.id,
+        successState: 'success',
+        returnToOrchestrator: true,
+        handoff: {
+          salientSummary: 'x',
+          whatWasImplemented: 'x',
+          whatWasLeftUndone: '',
+          verification: { commandsRun: [] },
+          discoveredIssues: [],
+        },
+        timestamp: '2026-01-01T00:00:00Z',
+      });
+    }
+    const check = (task: TaskRecord) => {
+      const view = store.readActiveSourceView();
+      assert.deepEqual(ids(view.tasks), [task.id]);
+      assert.deepEqual(ids(view.workers), [`wrk_${task.id}`]);
+      assert.deepEqual(Object.keys(view.handoffs), [`wrk_${task.id}`]);
+      assert.deepEqual(view.pendingQuestions.map((q) => q.taskId), [task.id]);
+      assert.deepEqual(view.attentionItems.map((a) => a.taskId), [task.id]);
+      assert.deepEqual(view.threads.flatMap((p) => p.taskIds), [task.id]);
+      assert.deepEqual(ids(store.listTasks().tasks), [task.id]);
+      assert.deepEqual(ids(store.listWorkers()), [`wrk_${task.id}`]);
+    };
+    check(native);
+    await sync.bindProject({ projectNumber: 1 });
+    check(board);
+  });
+
+  it('refuses to dispatch, resume or deliver across sources', async () => {
+    const { store, sync, native, board } = await bothSources();
+    const runner = new WorkerRunner(store);
+    const rejected = async (task: TaskRecord) => {
+      assert.throws(() => store.requireActiveTask(task.id), /active task source/);
+      assert.throws(() => store.requireActiveWorker(`wrk_${task.id}`), /active task source/);
+      await assert.rejects(
+        runner.spawnWorker({ taskId: task.id, title: 't', prompt: 'p' }),
+        /active task source/
+      );
+      await assert.rejects(runner.resumeWorker(`wrk_${task.id}`, 'go'), /active task source/);
+      const merged = await runMergeAndVerifyPipeline(
+        createDefaultMergePipelineDeps({ store, runner, github: sync }),
+        { taskId: task.id, action: 'accept' }
+      );
+      assert.equal(merged.ok, false);
+      assert.match(JSON.stringify(merged), /active task source/);
+      assert.equal(store.readTask(task.id)!.status, 'todo');
+    };
+    await rejected(board);
+    await sync.bindProject({ projectNumber: 1 });
+    await rejected(native);
+  });
+
+  it('rejects a worker whose source differs from its task, and a cross-source parent', async () => {
+    const { store, native, board } = await bothSources();
+    store.saveWorkerMeta(meta(board, { workerId: 'wrk_mixed', taskSource: 'native' }));
+    await assert.rejects(new WorkerRunner(store).resumeWorker('wrk_mixed', 'go'), /different task sources/);
+    assert.throws(() => store.createTask({ title: 'child', parentTaskId: board.id }), /share one task source/);
+    assert.throws(() => store.updateTask(native.id, { parentTaskId: board.id }), /share one task source/);
+  });
+
+  it('forbids switching while any worker is running or pending', async () => {
+    const { store, sync, calls, native, board } = await bothSources();
+    const state = () => fs.readFileSync(path.join(store.workstreamDir, 'state.json'), 'utf8');
+    for (const [task, status] of [
+      [native, 'running'],
+      [native, 'pending'],
+      // A hidden worker blocks too, e.g. one left over from an interrupted switch.
+      [board, 'running'],
+    ] as const) {
+      store.saveWorkerMeta(meta(task, { status }));
+      const before = state();
+      await assert.rejects(sync.bindProject({ projectNumber: 1 }), /running or pending/);
+      await assert.rejects(sync.unbindProject(), /running or pending/);
+      assert.throws(() => store.saveState({ taskSource: 'github_project' }), /running or pending/);
+      assert.equal(state(), before);
+      store.saveWorkerMeta(meta(task));
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  it('refuses a bind when a worker starts while the board is being looked up', async () => {
+    const { store, sync, native } = await bothSources();
+    sync.detectRepo = async () => {
+      store.saveWorkerMeta(meta(native, { status: 'running' }));
+      return { owner: 'acme', repo: 'widgets' };
+    };
+    await assert.rejects(sync.bindProject({ projectNumber: 1 }), /running or pending/);
+    assert.equal(store.getState().taskSource, 'native');
+    assert.equal(store.getState().githubProject.enabled, false);
+  });
+});
+
+describe('GitHub sync and task source', () => {
+  it('makes zero Issue or Project calls in native mode, even for board tasks left on disk', async () => {
+    const { store, sync, calls, native, board } = await bothSources();
+    await sync.syncTask(native);
+    await sync.syncTask(store.readTask(board.id)!);
+    await sync.pullFromProject();
+    await sync.syncAllTasks();
+    assert.equal(sync.maybeAutoSync(0), false);
+    assert.deepEqual(calls, []);
+  });
+
+  it('never turns a native task into an Issue after binding', async () => {
+    const { store, sync, calls, native } = await bothSources();
+    await sync.bindProject({ projectNumber: 1 });
+    await sync.syncTask(store.readTask(native.id)!);
+    await sync.syncAllTasks();
+    assert.deepEqual(calls.filter((c) => c[0] === 'issue' && c[1] === 'create'), []);
+    assert.equal(store.readTask(native.id)!.githubIssue ?? null, null);
+  });
+
+  it('keeps both sides intact across unbind and rebind of the same board', async () => {
+    const { store, sync, calls, native, board } = await bothSources();
+    const files = [native, board].flatMap((t) => [
+      store.taskJsonPath(t.id),
+      store.taskPlanPath(t.id),
+      metaFile(store, `wrk_${t.id}`),
+    ]);
+    const snapshot = () => files.map((f) => fs.readFileSync(f, 'utf8'));
+    const before = snapshot();
+
+    await sync.bindProject({ projectNumber: 1 });
+    assert.equal(store.getState().taskSource, 'github_project');
+    await sync.unbindProject();
+    const config = store.getState().githubProject;
+    assert.equal(store.getState().taskSource, 'native');
+    assert.deepEqual([config.enabled, config.owner, config.repo], [false, undefined, undefined]);
+    await sync.bindProject({ projectNumber: 1 });
+
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(calls.filter((c) => c.includes('item-add') || c.includes('create')), []);
+  });
+
+  it('adds existing issues to a different board on rebind', async () => {
+    let projectId = 'PVT_1';
+    const store = newStore();
+    const { sync, calls } = fakeGitHub(store, () => projectId);
+    await sync.bindProject({ projectNumber: 1 });
+    const task = await sync.syncTask(store.createTask({ title: 'board one' }));
+    await sync.unbindProject();
+    projectId = 'PVT_2';
+    await sync.bindProject({ projectNumber: 2 });
+    assert.equal(store.readTask(task.id)!.githubIssue!.projectItemId, undefined);
+    calls.length = 0;
+    await sync.syncTask(store.readTask(task.id)!);
+    assert.equal(calls.some((c) => c[1] === 'create'), false);
+    assert.equal(store.readTask(task.id)!.githubIssue!.projectItemId, 'PVTI_PVT_2_101');
+  });
+
+  it('still merges and links pull requests in native mode without touching Issues', async () => {
+    const { store, sync, calls, native } = await bothSources();
+    store.updateTask(native.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
+    const res = await sync.mergePullRequest({ prNumber: 7 });
+    assert.equal(res.taskId, native.id);
+    assert.equal(store.readTask(native.id)!.status, 'done');
+    assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
+  });
+
+  it('does not move a hidden task when its pull request is merged', async () => {
+    const { store, sync, calls, board } = await bothSources();
+    store.updateTask(board.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
+    const res = await sync.mergePullRequest({ prNumber: 7 });
+    assert.equal(res.taskId, null);
+    assert.equal(store.readTask(board.id)!.status, 'todo');
+    assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
+  });
+});
+
+describe('task source over MCP', () => {
+  async function withServer(run: (call: Client['callTool']) => Promise<void>) {
+    const home = tmpDir();
+    const client = new Client({ name: 'task-source-test', version: '0.0.0' });
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: ['--import', import.meta.resolve('tsx'), path.join(repoRoot, 'server', 'index.ts')],
+        cwd: home,
+        env: { ...(process.env as Record<string, string>), HOME: home, PLUGIN_DATA: tmpDir(), WORKSTREAM_DATA_DIR: tmpDir() },
+      })
+    );
+    try {
+      await run(client.callTool.bind(client));
+    } finally {
+      await client.close();
+    }
+  }
+
+  it('lists no boards and writes nothing for an uninitialized project', async () => {
+    const workspaceRoot = tmpDir();
+    await withServer(async (call) => {
+      for (const name of ['app_get_snapshot', 'app_list_github_projects']) {
+        const res = await call({ name, arguments: { workspaceRoot } });
+        assert.notEqual(res.isError, true, name);
+      }
+    });
+    assert.deepEqual(fs.readdirSync(workspaceRoot), []);
+  });
+
+  it('hides and rejects the other source on every tool', async () => {
+    const { store, native, board } = await bothSources();
+    const workspaceRoot = store.workspaceRoot;
+    await withServer(async (call) => {
+      const data = async <T>(name: string, args: Record<string, unknown> = {}) => {
+        const res = await call({ name, arguments: { workspaceRoot, ...args } });
+        assert.notEqual(res.isError, true, `${name} ${JSON.stringify(res.content)}`);
+        return res.structuredContent as unknown as T;
+      };
+      const snap = await data<WorkstreamSnapshot>('app_get_snapshot');
+      assert.equal(snap.state.taskSource, 'native');
+      assert.deepEqual(ids(snap.tasks), [native.id]);
+      assert.deepEqual(ids(snap.workers), [`wrk_${native.id}`]);
+      assert.deepEqual(ids((await data<{ tasks: TaskRecord[] }>('list_tasks')).tasks), [native.id]);
+      assert.deepEqual(ids((await data<{ workers: WorkerRunMeta[] }>('list_workers')).workers), [`wrk_${native.id}`]);
+
+      const taskId = board.id;
+      const workerId = `wrk_${board.id}`;
+      const rejected: Array<[string, Record<string, unknown>]> = [
+        ['read_task', { taskId }],
+        ['finalize_task_review', { taskId, summary: 's' }],
+        ['app_send_worker_message', { workerId, message: 'a follow-up that is long enough' }],
+        ['app_archive_worker', { workerId, archived: true }],
+        ['app_ack_worker_event', { workerId }],
+        ['update_task', { taskId, status: 'done' }],
+        ['delete_task', { taskId }],
+        ['spawn_worker', { taskId, title: 'task', prompt: 'a brief that is long enough' }],
+        ['spawn_validator', { taskId }],
+        ['send_worker_message', { workerId, message: 'a follow-up that is long enough' }],
+        ['get_worker_logs', { workerId }],
+        ['app_get_worker_transcript', { workerId }],
+        ['app_update_task_status', { taskId, status: 'done' }],
+        ['app_merge_and_verify', { taskId, action: 'accept' }],
+      ];
+      for (const [name, args] of rejected) {
+        const res = await call({ name, arguments: { workspaceRoot, ...args } });
+        assert.match(JSON.stringify(res), /active task source/, name);
+      }
+      assert.equal(store.readTask(taskId)!.status, 'todo');
+
+      store.saveWorkerMeta(meta(native, { status: 'pending' }));
+      for (const [name, args] of [
+        ['app_bind_github_project', { projectNumber: 1 }],
+        ['github_bind_project', { projectNumber: 1 }],
+        ['app_unbind_github_project', {}],
+      ] as const) {
+        const res = await call({ name, arguments: { workspaceRoot, ...args } });
+        assert.equal(res.isError, true, name);
+        assert.match(JSON.stringify(res.content), /running or pending/, name);
+      }
+    });
+  });
+});
+
+describe('task source Settings UI', () => {
+  const render = (locale: SupportedLocale, child: ReactElement) =>
+    renderToStaticMarkup(createElement(I18nProvider, { rawLocale: locale, children: child }));
+  const escaped = (locale: SupportedLocale, key: MessageKey, vars?: Record<string, string | number>) =>
+    renderToStaticMarkup(createElement('i', null, translate(locale, key, vars))).slice(3, -4);
+  const noop = () => {};
+
+  it('confirms bind and unbind with isolation and sync terms in every locale', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      for (const action of ['bind', 'unbind'] as const) {
+        const props = { action, project: 'Board', onConfirm: noop, onCancel: noop };
+        const html = render(locale, createElement(TaskSourceConfirmDialog, { ...props, busyCount: 0 }));
+        assert.match(html, /^<dialog [^>]*class="ws-modal"/);
+        for (const part of ['Isolation', 'Sync'] as const) {
+          assert.ok(html.includes(escaped(locale, `settings.taskSource.confirm.${action}${part}`)));
+        }
+        assert.equal(html.match(/<button /g)?.length, 2);
+        assert.ok(!html.includes('disabled=""'));
+        assert.ok(!html.includes('{{'));
+
+        const busy = render(locale, createElement(TaskSourceConfirmDialog, { ...props, busyCount: 2 }));
+        assert.ok(busy.includes(escaped(locale, 'settings.taskSource.busy', { count: 2 })));
+        assert.match(busy, /<button [^>]*class="ws-btn primary"[^>]*disabled=""/);
+      }
+    }
+  });
+
+  function settings(state: Partial<UiSnapshot['state']>, running: boolean): string {
+    const snapshot = {
+      state: {
+        workspaceRoot: '/w',
+        initialized: true,
+        taskSource: 'native',
+        githubProject: { enabled: false, autoSyncOnTaskUpdate: true },
+        ...state,
+      },
+      workers: running ? [{ status: 'running' }] : [],
+      profiles: { defaultProfile: { provider: 'codex', model: 'm', reasoningEffort: 'low' } },
+      detectedClis: [],
+    } as unknown as UiSnapshot;
+    const props = {
+      snapshot,
+      hostLocale: 'en',
+      uiLanguage: 'auto' as const,
+      onChangeLanguage: noop,
+      delegationMode: 'default' as const,
+      onChangeDelegationMode: noop,
+      onSaveProfile: noop,
+      onTriggerGitHubSync: noop,
+      onRefreshClis: noop,
+      onInstallCli: noop,
+      onListGitHubProjects: async () => ({ owner: null, repo: null, projects: [] }),
+      onBindGitHubProject: async () => {},
+      onUnbindGitHubProject: async () => {},
+    };
+    return render('en', createElement(SettingsTab, props));
+  }
+
+  const boundState = {
+    taskSource: 'github_project' as const,
+    githubProject: { enabled: true, autoSyncOnTaskUpdate: true, projectNumber: 1 },
+  };
+  const unbindButton = (html: string) =>
+    html.match(/<button[^>]*>Unbind, use native tasks<\/button>/)?.[0];
+
+  it('shows the current source and disables unbinding while a worker runs', () => {
+    assert.ok(settings({}, false).includes(escaped('en', 'settings.taskSource.nativeDesc')));
+    assert.equal(unbindButton(settings({}, false)), undefined);
+
+    const idle = settings(boundState, false);
+    assert.ok(idle.includes(escaped('en', 'settings.taskSource.githubDesc')));
+    assert.ok(!unbindButton(idle)!.includes('disabled'));
+
+    const busy = settings(boundState, true);
+    assert.ok(unbindButton(busy)!.includes('disabled'));
+    assert.ok(busy.includes(escaped('en', 'settings.taskSource.busy', { count: 1 })));
+  });
+
+  it('asks an uninitialized project to initialize first', () => {
+    const html = settings({ initialized: false }, false);
+    assert.ok(html.includes(escaped('en', 'settings.taskSource.initFirst')));
+    assert.ok(!html.includes(escaped('en', 'settings.noProjects')));
+  });
+});
