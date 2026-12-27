@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { I18nProvider } from '../ui/i18n/index.js';
+import type { HandoffRecord, TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../ui/types.js';
+
+registerHooks({
+  load: (url, context, next) =>
+    url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context),
+});
+const { SessionConversation } = await import('../ui/components/AgentSessionTab.js');
+const { getWaveState } = await import('../ui/components/MilestoneBar.js');
+const { TasksTab } = await import('../ui/components/TasksTab.js');
+
+const timestamp = '2026-12-28T12:00:00Z';
+const task: TaskRecord = {
+  id: 'TASK-74', title: 'Layout', notes: '', stage: null, status: 'in_progress', links: [], updatedAt: timestamp,
+  githubIssue: { owner: 'demo', repo: 'demo', number: 151, url: 'https://example.invalid/issues/151' },
+};
+const worker: WorkerRunMeta = {
+  taskId: task.id, workerId: 'a', title: task.title, role: 'implementation', provider: 'codex',
+  model: 'model', reasoningEffort: 'high', status: 'completed', orchestratorNotified: false, createdAt: timestamp,
+};
+const noop = () => {};
+const snapshot = (...workers: WorkerRunMeta[]): WorkstreamSnapshot => ({
+  state: {
+    active: true, title: 'Demo', workspaceRoot: '/demo', workstreamDir: '/demo/.workstream',
+    taskSource: 'native', githubProject: { enabled: false, autoSyncOnTaskUpdate: false },
+  },
+  tasks: [task], workers, waitingTaskIds: [], handoffs: {}, pendingQuestions: [], attentionItems: [],
+  threads: [], sharedFiles: [], detectedClis: [],
+  ledger: { progressEstimate: 0, current: '', history: [], updatedAt: timestamp },
+  profiles: { defaultProfile: worker, roleOverrides: {}, autoNotifyOrchestrator: true, updatedAt: timestamp },
+});
+
+it('shows the task number and date without the linked issue in collapsed list rows', () => {
+  const html = renderToStaticMarkup(createElement(I18nProvider, {
+    rawLocale: 'zh-CN',
+    children: createElement(TasksTab, {
+      snapshot: snapshot(worker), onOpenAgentSession: noop, onOpenExternal: noop,
+      onOpenFile: noop, onUpdateTaskStatus: noop,
+    }),
+  }));
+  assert.match(html, />TASK-74<\/span>/);
+  assert.match(html, /class="ws-task-date">[^<]+/);
+  assert.doesNotMatch(html, /#151/);
+});
+
+it('derives Wave visibility from the latest eligible non-archived run per task', () => {
+  const running = { ...worker, status: 'running' as const };
+  const failed = { ...worker, status: 'failed' as const };
+  assert.equal(getWaveState(snapshot()).visible, false);
+  for (const status of ['pending', 'waiting', 'completed', 'interrupted'] as const) {
+    assert.equal(getWaveState(snapshot({ ...worker, status })).visible, false);
+  }
+  assert.equal(getWaveState(snapshot({ ...running, archived: true })).visible, false);
+  assert.equal(getWaveState(snapshot({ ...failed, orchestratorNotified: true })).visible, false);
+  assert.equal(getWaveState(snapshot(failed)).visible, true);
+  const newer = { ...worker, workerId: 'b', updatedAt: '2026-12-28T12:01:00Z' };
+  assert.equal(getWaveState(snapshot(running, newer)).visible, false);
+  const wave = getWaveState(snapshot(newer, failed, { ...running, workerId: 'c', taskId: 'TASK-75' }));
+  assert.equal(wave.visible, true);
+  assert.equal(wave.hasFailed, false);
+  assert.deepEqual(wave.activeWorkers.map(w => w.workerId), ['b', 'c']);
+});
+
+it('renders only paired single backticks in both prompts and unfinished items', () => {
+  const text = [
+    '检查 `resumeWorker` **literal** <b> https://example.invalid',
+    '``literal `nested` text``',
+    '\\`literal` then `code`',
+    'unclosed `',
+    '```ts', '', '`fenced`', '```',
+  ].join('\r\n');
+  const handoff: HandoffRecord = {
+    workerId: worker.workerId, taskId: task.id, timestamp, successState: 'partial', returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'Done', whatWasLeftUndone: '待验证 `ui/App.tsx`', salientSummary: 'Summary',
+      verification: { commandsRun: [] }, discoveredIssues: [],
+    },
+  };
+  const html = renderToStaticMarkup(createElement(I18nProvider, {
+    rawLocale: 'zh-CN',
+    children: createElement(SessionConversation, {
+      worker, handoff, onOpenFile: noop, onOpenExternal: noop, onJumpToTask: noop,
+      rounds: (['orchestrator', 'user'] as const).map((kind, index) => ({
+        index, prompt: { kind, text, ts: timestamp }, segments: [], producedFiles: [],
+      })),
+    }),
+  }));
+  assert.deepEqual([...html.matchAll(/<code class="ws-inline-code">([^<]+)<\/code>/g)].map(m => m[1]),
+    ['resumeWorker', 'code', 'resumeWorker', 'code', 'ui/App.tsx']);
+  assert.ok(html.includes('**literal** &lt;b&gt; https://example.invalid'));
+  assert.ok(html.includes('``literal `nested` text``'));
+  assert.ok(html.includes('`fenced`'));
+  assert.doesNotMatch(html, /<a |<strong>|<b>/);
+});

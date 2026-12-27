@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
@@ -190,6 +191,7 @@ export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindow
       </button>
       {open && (
         <div
+          ref={positionMenu}
           className="ws-popover ws-idle-filter-menu"
           role="menu"
           onClick={(e) => e.stopPropagation()}
@@ -243,13 +245,16 @@ export function AgentsTab({
   const [openFilterGroup, setOpenFilterGroup] = useState<FilterGroup | null>(null);
 
   useEffect(() => {
-    if (!openFilterGroup) return;
+    if (!openFilterGroup && !menuId) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenFilterGroup(null);
+      if (e.key === 'Escape') {
+        setOpenFilterGroup(null);
+        setMenuId(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openFilterGroup]);
+  }, [openFilterGroup, menuId]);
 
   const taskStatusMap = useMemo(
     () => new Map(snapshot.tasks.map((t) => [t.id, t.status])),
@@ -341,7 +346,7 @@ export function AgentsTab({
 
   return (
     <div
-      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
+      className="ws-list-page"
       onClick={() => {
         setMenuId(null);
         setOpenFilterGroup(null);
@@ -361,7 +366,7 @@ export function AgentsTab({
       {groups.length === 0 ? (
         <div className="ws-empty">{t('agents.empty')}</div>
       ) : (
-        <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
+        <div className="ws-list-scroll">
           {groups.map((group) => {
             const isCollapsed = Boolean(collapsed[group.key]);
             return (
@@ -445,14 +450,13 @@ export function AgentsTab({
                           )}
                         </div>
 
-                        <span className="ws-row-date" style={{ marginTop: 2 }}>
+                        <span className="ws-row-date">
                           {relativeTime(w.updatedAt || w.createdAt)}
                         </span>
 
                         <div style={{ position: 'relative', marginTop: -2 }}>
                           <button
                             className="ws-icon-btn"
-                            style={{ width: 22, height: 22, fontSize: 13 }}
                             onClick={(e) => {
                               e.stopPropagation();
                               setMenuId((cur) => (cur === w.workerId ? null : w.workerId));
@@ -462,13 +466,12 @@ export function AgentsTab({
                           </button>
                           {menuId === w.workerId && (
                             <div
-                              className="ws-popover"
-                              style={{ width: 168, top: 24 }}
+                              ref={positionMenu}
+                              className="ws-popover ws-agent-menu"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <button
                                 className="ws-popover-item"
-                                style={{ padding: '6px 8px' }}
                                 onClick={() => {
                                   setMenuId(null);
                                   onOpenSession(w);
@@ -478,8 +481,7 @@ export function AgentsTab({
                               </button>
                               {w.status === 'running' && (
                                 <button
-                                  className="ws-popover-item"
-                                  style={{ padding: '6px 8px', color: 'var(--danger)' }}
+                                  className="ws-popover-item danger"
                                   onClick={() => {
                                     setMenuId(null);
                                     onInterrupt(w.workerId);
@@ -492,7 +494,6 @@ export function AgentsTab({
                                 !w.orchestratorNotified && (
                                   <button
                                     className="ws-popover-item"
-                                    style={{ padding: '6px 8px' }}
                                     onClick={() => {
                                       setMenuId(null);
                                       onNotifyOrchestrator(w);
@@ -504,7 +505,6 @@ export function AgentsTab({
                               {w.failureReason === 'cli_not_found' && onOpenSettings && (
                                 <button
                                   className="ws-popover-item"
-                                  style={{ padding: '6px 8px' }}
                                   onClick={() => {
                                     setMenuId(null);
                                     onOpenSettings();
@@ -515,7 +515,6 @@ export function AgentsTab({
                               )}
                               <button
                                 className="ws-popover-item"
-                                style={{ padding: '6px 8px' }}
                                 onClick={() => {
                                   setMenuId(null);
                                   onArchiveWorker(w.workerId, !isEffectivelyArchived(w));

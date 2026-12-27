@@ -24,13 +24,13 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
           <span>{planFiles.length}</span>
         </div>
         {planFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>{t('files.noPlans')}</div>
+          <div className="ws-empty compact">{t('files.noPlans')}</div>
         ) : (
           planFiles.map((p) => (
             <div key={p.id} className="ws-file-card">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <div className="ws-file-row">
                 <IconFile />
-                <span className="ws-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span className="ws-file-name" title={p.label}>
                   {p.label}
                 </span>
               </div>
@@ -48,13 +48,13 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
           <span>{snapshot.sharedFiles.length}</span>
         </div>
         {snapshot.sharedFiles.length === 0 ? (
-          <div className="ws-empty" style={{ padding: '14px 0' }}>{t('files.empty')}</div>
+          <div className="ws-empty compact">{t('files.empty')}</div>
         ) : (
           snapshot.sharedFiles.map((f) => (
             <div key={f.relativePath} className="ws-file-card">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <div className="ws-file-row">
                 <IconFile />
-                <span className="ws-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <span className="ws-mono ws-truncate" title={f.relativePath}>
                   {f.relativePath}
                 </span>
               </div>

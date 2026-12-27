@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -12,7 +12,7 @@ import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { IconCheck } from './components/Icons';
 import { KnownProjectList } from './components/KnownProjectList';
-import { MilestoneBar } from './components/MilestoneBar';
+import { getWaveState, MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
@@ -102,6 +102,29 @@ const DEFAULT_TABS: DynamicTab[] = [
 ];
 
 export function App() {
+  useEffect(() => {
+    const timers = new Map<HTMLElement, number>();
+    const onScroll = ({ target }: Event) => {
+      const el = target === document ? document.scrollingElement : target;
+      if (!(el instanceof HTMLElement)) return;
+      if (!timers.has(el)) el.dataset.scrolling = '';
+      window.clearTimeout(timers.get(el));
+      timers.set(el, window.setTimeout(() => {
+        delete el.dataset.scrolling;
+        timers.delete(el);
+      }, 800));
+    };
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener('scroll', onScroll, true);
+      for (const [el, timer] of timers) {
+        window.clearTimeout(timer);
+        delete el.dataset.scrolling;
+      }
+      timers.clear();
+    };
+  }, []);
+
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
   // Timestamp gate for the server-side active-context.json fallback: only a
@@ -921,15 +944,9 @@ export function App() {
     snapshot.workers.map((w) => [w.workerId, { provider: w.provider, running: w.status === 'running' }])
   );
 
-  const hasWaveDock = snapshot.workers.some(
-    (w) =>
-      w.status === 'running' ||
-      w.status === 'pending' ||
-      w.status === 'waiting' ||
-      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
-  );
-
+  const wave = useMemo(() => getWaveState(snapshot), [snapshot]);
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const showWave = activeTab.kind !== 'agent_session' && wave.visible;
   const showProjectGate =
     hydrated &&
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
@@ -937,7 +954,7 @@ export function App() {
 
   return (
     <I18nProvider rawLocale={effectiveRawLocale}>
-    <div className="ws-shell">
+    <div className="ws-shell" data-wave={showWave ? 'on' : undefined}>
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -951,7 +968,7 @@ export function App() {
       />
 
       {notice && (
-        <div className={`ws-toast-layer${hasWaveDock ? ' above-dock' : ''}`}>
+        <div className={`ws-toast-layer${showWave ? ' above-dock' : ''}`}>
           <div className="ws-toast" role="status" aria-live="polite">
             <span className="ws-toast-icon">
               <IconCheck />
@@ -961,24 +978,17 @@ export function App() {
         </div>
       )}
 
-      <main className="ws-content">
+      <main key={activeTab.id} className="ws-content">
         {!hydrated && activeTab.kind !== 'agent_session' ? (
           <div className="ws-empty">{t('app.loading')}</div>
         ) : showProjectGate ? (
           <div className="ws-pane-pad">
             {snapshot.workspaceBlockedReason ? (
-              <div className="ws-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+              <div className="ws-card ws-gate-center">
+                <div className="ws-card-title">
                   {t('app.nonProjectTitle')}
                 </div>
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: 'var(--text-secondary)',
-                    marginBottom: 14,
-                    lineHeight: 1.5,
-                  }}
-                >
+                <div className="ws-description">
                   {t('app.nonProjectDesc')}
                 </div>
                 <button
@@ -992,17 +1002,10 @@ export function App() {
             ) : !snapshot.state.workspaceRoot ? (
               <>
                 <div className="ws-card">
-                  <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                  <div className="ws-card-title">
                     {t('app.connectTitle')}
                   </div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--text-secondary)',
-                      marginBottom: 12,
-                      lineHeight: 1.45,
-                    }}
-                  >
+                  <div className="ws-description">
                     {t('app.connectDesc')}
                   </div>
                   <button
@@ -1022,13 +1025,13 @@ export function App() {
               </>
             ) : (
               <div className="ws-card">
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                <div className="ws-card-title">
                   {t('app.initTitle')}
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                <div className="ws-description">
                   {snapshot.state.title}
                 </div>
-                <div className="ws-mono" style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 10 }}>
+                <div className="ws-mono ws-gate-path">
                   {snapshot.state.workspaceRoot}
                 </div>
                 <button
@@ -1112,7 +1115,7 @@ export function App() {
         )}
       </main>
 
-      <MilestoneBar snapshot={snapshot} onOpenAgentSession={openAgentSession} />
+      {showWave && <MilestoneBar wave={wave} onOpenAgentSession={openAgentSession} />}
     </div>
     </I18nProvider>
   );

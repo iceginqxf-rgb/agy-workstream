@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { positionMenu } from './positionMenu';
 import type { MergeMethodUi, PullRequestSummary } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import { IconCheck, IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
@@ -71,7 +72,6 @@ export function MergeSplitButton({ state = DEFAULT_MERGE, onSelect, onMerge }: M
   const { t } = useI18n();
   const { method, busy } = state;
   const [open, setOpen] = useState(false);
-  const [placement, setPlacement] = useState<'down' | 'up'>('down');
   const split = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -79,10 +79,8 @@ export function MergeSplitButton({ state = DEFAULT_MERGE, onSelect, onMerge }: M
   const chooseMethod = t('prs.chooseMethod', { method: current });
 
   useLayoutEffect(() => {
-    if (!open || !menu.current || !split.current) return;
-    const { top, bottom } = split.current.getBoundingClientRect();
-    const below = window.innerHeight - bottom;
-    setPlacement(below < menu.current.offsetHeight + 4 && top > below ? 'up' : 'down');
+    if (!open) return;
+    return positionMenu(menu.current);
   }, [open]);
 
   useEffect(() => {
@@ -137,7 +135,7 @@ export function MergeSplitButton({ state = DEFAULT_MERGE, onSelect, onMerge }: M
       </div>
       {open && (
         <div
-          className={`ws-select-menu ${placement}`}
+          className="ws-select-menu"
           ref={menu}
           role="group"
           aria-label={chooseMethod}
@@ -223,7 +221,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <div className="ws-list-page">
       <div className="ws-toolbar">
         <div className="ws-search-box">
           <IconSearch />
@@ -238,7 +236,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
         </button>
       </div>
 
-      {mergeError && <div className="ws-notice" style={{ color: 'var(--danger)', overflowWrap: 'anywhere' }}>{mergeError}</div>}
+      {mergeError && <div className="ws-notice">{mergeError}</div>}
 
       {loading && prs.length === 0 ? (
         <div className="ws-empty">{t('prs.loading')}</div>
@@ -247,7 +245,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
           {repo ? t('prs.emptyRepo', { repo }) : t('prs.empty')}
         </div>
       ) : (
-        <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 20 }}>
+        <div className="ws-list-scroll">
           {groups.map((group) => {
             const isCollapsed = Boolean(collapsed[group.key]);
             return (
