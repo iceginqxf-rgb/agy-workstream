@@ -1,6 +1,6 @@
 # agy-workstream
 
-Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，原生内置 **GitHub Projects v2 增量自动同步**（无需 Rail）并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
+Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，默认使用本地原生任务，也可绑定 **GitHub Projects v2 增量自动同步**（无需 Rail），并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
 
 ## 核心特性
 
@@ -11,9 +11,13 @@ Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏
    - **Agents**：实时查看后台 Worker 状态、所用 CLI / 模型 / 思考强度、耗时、最新日志活动、Handoff 校验结果及 Interrupt 操作。
    - **Inbox**：非阻塞排队式 `AskUser` 决策卡片 + `RequestAttention` 文档待审列表；作答后自动回传消息唤醒主会话。
    - **Threads & Ledger**：多主题线程流（`` `TASK-N` `` 渲染为可点击标签）、进度账本与共享文件夹浏览器。
-   - **Settings（Workers & GitHub）**：直接选择 **Coding Agent CLI / 模型 / 思考强度** 以及 **GitHub Projects v2 绑定与同步**。所有工作目录、Git Worktree、共享文件夹与 Schema 路径由后端全自动托管，不打扰用户决策。
-3. **原生 GitHub Projects v2 增量自动同步**
-   - 本地 `.workstream/` 提供毫秒级文件状态机，同时通过本机 `gh` CLI 与 GitHub Issues + Projects v2 双向增量同步：
+   - **Settings（Workers & GitHub）**：直接选择 **Coding Agent CLI / 模型 / 思考强度** 以及 **任务源（原生本地任务 / GitHub Projects v2 绑定与解绑）**。所有工作目录、Git Worktree、共享文件夹与 Schema 路径由后端全自动托管，不打扰用户决策。
+3. **任务源严格隔离与 GitHub Projects v2 增量自动同步**
+   - 新项目默认 `taskSource = native`：任务只存本地，零 GitHub Issue / Project 同步；PR 关联与合并照常可用。
+   - 绑定看板后切换为 `github_project`。任务与 Worker 列表、派发 / 续跑 / 审查只作用于当前任务源；另一侧数据原样保留（解绑后再绑定即恢复），原生任务永远不会被推送为 Issue。
+   - 有任何 `running` / `pending` Worker 时禁止绑定或解绑（服务端拒绝，界面按钮禁用）。
+   - 旧项目没有 `taskSource` 字段时：已启用 `githubProject` 的按 `github_project` 处理，任务与 Worker 归属不变。
+   - 本地 `.workstream/` 提供毫秒级文件状态机；任务源为 `github_project` 时通过本机 `gh` CLI 与 GitHub Issues + Projects v2 双向增量同步：
      - 状态映射：`todo ↔ Todo`、`in_progress ↔ In Progress`、`in_review ↔ In Review`、`done ↔ Done`、`canceled ↔ Canceled`
      - 原生 Fishbone 子 Issue 关联（`addSubIssue` GraphQL mutation）
      - 增量单飞（single-flight）推送：仅同步新增/漂移任务，跳过未变化的历史任务

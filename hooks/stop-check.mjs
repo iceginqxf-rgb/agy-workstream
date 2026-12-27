@@ -56,15 +56,27 @@ function findWorkstreamDir(conversationId, workspacePaths = []) {
   return null;
 }
 
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function inspectWorkers(workstreamDir) {
   const runsDir = path.join(workstreamDir, 'runs');
   const result = { runningCount: 0, unackedCompleted: [], unackedFailed: [] };
   if (!fs.existsSync(runsDir)) return result;
+  const state = readJson(path.join(workstreamDir, 'state.json'));
+  const activeSource = state?.taskSource || (state?.githubProject?.enabled ? 'github_project' : 'native');
   for (const entry of fs.readdirSync(runsDir)) {
     const metaPath = path.join(runsDir, entry, 'meta.json');
     if (!fs.existsSync(metaPath)) continue;
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      // Workers of the hidden task source are not listable, so the Orchestrator could never acknowledge them.
+      if (meta.taskSource && meta.taskSource !== activeSource) continue;
       if (meta.status === 'running') {
         result.runningCount += 1;
       } else if (meta.status === 'failed' && !meta.orchestratorNotified) {

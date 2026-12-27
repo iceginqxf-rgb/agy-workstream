@@ -391,7 +391,12 @@ async function deliverTask(
   input: { action?: TaskDeliveryAction; workerId?: string; verify?: boolean }
 ): Promise<MergeAndVerifyResult> {
   const { deps, result, fail, run } = ctx;
-  const task = deps.readTask(taskId);
+  let task: TaskRecord | null;
+  try {
+    task = deps.readTask(taskId);
+  } catch (err) {
+    return fail(errorMessage(err));
+  }
   if (!task) return fail(`Task ${taskId} not found.`);
 
   const capabilities = deps.capabilities();
@@ -517,7 +522,8 @@ export function createDefaultMergePipelineDeps(runtime: {
       runner.cleanupWorktreesForTask(taskId, keepUnmerged);
     },
     capabilities: () => detectWorkspaceCapabilities(store.workspaceRoot),
-    readTask: (taskId) => store.readTask(taskId),
+    // Delivery only acts on the active task source; a hidden task is refused.
+    readTask: (taskId) => (store.readTask(taskId) ? store.requireActiveTask(taskId) : null),
     listWorkers: () => store.listWorkers(),
     completeTask: async (taskId) => {
       const task = store.updateTask(taskId, { status: 'done' });

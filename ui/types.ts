@@ -5,6 +5,8 @@ export type WorkerRole = 'default' | 'implementation' | 'review' | 'research' | 
 
 export type DelegationMode = 'default' | 'balanced' | 'extreme';
 
+export type TaskSource = 'native' | 'github_project';
+
 export type UiLanguagePreference =
   | 'auto'
   | 'en'
@@ -304,6 +306,7 @@ export interface WorkstreamSnapshot {
     workstreamDir: string;
     orchestratorConversationId?: string | null;
     initialized?: boolean;
+    taskSource: TaskSource;
     githubProject: {
       enabled: boolean;
       owner?: string;

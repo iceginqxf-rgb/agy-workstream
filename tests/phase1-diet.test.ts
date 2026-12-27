@@ -25,6 +25,7 @@ function makeMeta(workerId: string, patch: Partial<WorkerRunMeta> = {}): WorkerR
   return {
     workerId,
     taskId: 'TASK-1',
+    taskSource: 'native',
     title: workerId,
     role: 'default',
     provider: 'codex',

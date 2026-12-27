@@ -349,6 +349,7 @@ describe('task delivery without pull requests', () => {
       store.saveWorkerMeta({
         workerId: id,
         taskId: task.id,
+        taskSource: task.taskSource,
         title: id,
         role: 'implementation',
         provider: 'codex',

@@ -612,6 +612,19 @@ export class GitHubProjectSync {
     return this.syncInFlight !== null;
   }
 
+  /** True when Issues and Projects v2 may be touched at all. Native mode never syncs. */
+  private isProjectSource(): boolean {
+    return this.store.getTaskSource() === 'github_project';
+  }
+
+  /** Patches only the given fields, so a slow call cannot restore a binding that was removed meanwhile. */
+  private saveSyncStatus(
+    status: Partial<Pick<GitHubProjectConfig, 'lastSyncedAt' | 'lastError' | 'lastErrorCode' | 'lastErrorDetail'>>
+  ): void {
+    const current = this.store.getState().githubProject;
+    this.store.saveState({ githubProject: { ...current, ...status } });
+  }
+
   private async resolveScopedToken(owner?: string): Promise<string | null> {
     const argsList = owner ? [['auth', 'token', '-u', owner], ['auth', 'token']] : [['auth', 'token']];
     for (const args of argsList) {
@@ -726,7 +739,7 @@ export class GitHubProjectSync {
    */
   async pullFromProject(): Promise<RemoteProjectItem[]> {
     const gh = this.store.getState().githubProject;
-    if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
+    if (!this.isProjectSource() || !gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return [];
     }
     const owner = gh.owner;
@@ -803,6 +816,8 @@ export class GitHubProjectSync {
     projectNumber: number;
     autoSyncOnTaskUpdate?: boolean;
   }): Promise<GitHubProjectConfig> {
+    // Fail before any network call; saveState checks again when the source actually changes.
+    this.store.assertTaskSourceSwitchable();
     const detected = await this.detectRepo();
     const owner = input.owner || detected?.owner;
     const repo = input.repo || detected?.repo;
@@ -903,12 +918,51 @@ export class GitHubProjectSync {
       lastErrorDetail: null,
     };
 
-    this.store.saveState({ githubProject: ghConfig });
+    await this.syncInFlight?.catch(() => undefined);
+    this.store.assertTaskSourceSwitchable();
+    const previousProjectId = this.store.getState().githubProject.projectId;
+    this.store.saveState({ taskSource: 'github_project', githubProject: ghConfig });
+    if (previousProjectId && previousProjectId !== ghConfig.projectId) this.forgetProjectItems();
+    this.prCache = null;
     return ghConfig;
+  }
+
+  /** Item IDs belong to one board. Dropping them makes the next push add each issue to the new one. */
+  private forgetProjectItems(): void {
+    for (const task of this.store.listTasks().tasks) {
+      if (!task.githubIssue?.projectItemId) continue;
+      const { projectItemId: _old, ...githubIssue } = task.githubIssue;
+      this.store.updateTask(task.id, { githubIssue, preserveUpdatedAt: true });
+    }
+  }
+
+  /**
+   * Switch back to native tasks. Local records and remote Issues/board stay untouched.
+   * `projectId` is kept so a later bind can tell whether it is the same board.
+   */
+  async unbindProject(): Promise<GitHubProjectConfig> {
+    this.store.assertTaskSourceSwitchable();
+    await this.syncInFlight?.catch(() => undefined);
+    const next = this.store.saveState({
+      taskSource: 'native',
+      githubProject: {
+        ...this.store.getState().githubProject,
+        enabled: false,
+        owner: undefined,
+        repo: undefined,
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorDetail: null,
+      },
+    });
+    this.prCache = null;
+    return next.githubProject;
   }
 
   async syncTask(task: TaskRecord): Promise<TaskRecord> {
     const gh = this.store.getState().githubProject;
+    // A native task must never become a remote Issue.
+    if (!this.isProjectSource() || task.taskSource === 'native') return task;
     if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return task;
     }
@@ -933,20 +987,22 @@ export class GitHubProjectSync {
           ['issue', 'view', String(number), '-R', `${gh.owner}/${gh.repo}`, '--json', 'id', '--jq', '.id'],
           gh.owner
         );
-        const itemJson = await this.runGh(
-          ['project', 'item-add', String(gh.projectNumber), '--owner', gh.owner, '--url', createdUrl, '--format', 'json'],
-          gh.owner
-        );
-        const itemParsed = JSON.parse(itemJson) as { id?: string };
         ref = {
           owner: gh.owner,
           repo: gh.repo,
           number,
           url: createdUrl,
           nodeId,
-          projectItemId: itemParsed.id,
           lastSyncedAt: new Date().toISOString(),
         };
+      }
+
+      if (!ref.projectItemId) {
+        const itemJson = await this.runGh(
+          ['project', 'item-add', String(gh.projectNumber), '--owner', gh.owner, '--url', ref.url, '--format', 'json'],
+          gh.owner
+        );
+        ref.projectItemId = (JSON.parse(itemJson) as { id?: string }).id;
       }
 
       // Sync Project v2 Status
@@ -1000,25 +1056,19 @@ export class GitHubProjectSync {
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
         preserveUpdatedAt: true,
       });
-      this.store.saveState({
-        githubProject: {
-          ...gh,
-          lastSyncedAt: ref.lastSyncedAt,
-          lastError: null,
-          lastErrorCode: null,
-          lastErrorDetail: null,
-        },
+      this.saveSyncStatus({
+        lastSyncedAt: ref.lastSyncedAt,
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorDetail: null,
       });
       return updated;
     } catch (err) {
       const classified = classifyGitHubError(err);
-      this.store.saveState({
-        githubProject: {
-          ...gh,
-          lastError: classified.message,
-          lastErrorCode: classified.code,
-          lastErrorDetail: classified.detail,
-        },
+      this.saveSyncStatus({
+        lastError: classified.message,
+        lastErrorCode: classified.code,
+        lastErrorDetail: classified.detail,
       });
       throw err;
     }
@@ -1060,6 +1110,7 @@ export class GitHubProjectSync {
     let pulledCreated = 0;
     let pulledUpdated = 0;
     let pushed = 0;
+    if (!this.isProjectSource()) return { synced: 0, pulledCreated, pulledUpdated, pushed, errors };
 
     let remoteItems: RemoteProjectItem[] = [];
     const bound = Boolean(gh.enabled && gh.owner && gh.repo && gh.projectNumber && gh.projectId);
@@ -1099,6 +1150,7 @@ export class GitHubProjectSync {
               notes: c.notes,
               status: c.status,
               priority: c.priority,
+              taskSource: 'github_project',
               links: c.githubIssue?.url
                 ? [{ url: { url: c.githubIssue.url, label: `#${c.githubIssue.number}` } }]
                 : [],
@@ -1111,13 +1163,10 @@ export class GitHubProjectSync {
         }
       } catch (err) {
         const classified = classifyGitHubError(err);
-        this.store.saveState({
-          githubProject: {
-            ...gh,
-            lastError: classified.message,
-            lastErrorCode: classified.code,
-            lastErrorDetail: classified.detail,
-          },
+        this.saveSyncStatus({
+          lastError: classified.message,
+          lastErrorCode: classified.code,
+          lastErrorDetail: classified.detail,
         });
         errors.push({ taskId: 'pull', error: classified.message });
         // Pull failed — remoteItems is empty, so every linked task would look
@@ -1155,17 +1204,11 @@ export class GitHubProjectSync {
 
     const totalTouched = synced + pulledCreated + pulledUpdated;
     if (totalTouched > 0 || errors.length === 0) {
-      const current = this.store.getState().githubProject;
-      this.store.saveState({
-        githubProject: {
-          ...current,
-          lastSyncedAt: new Date().toISOString(),
-          // Only clear error fields when the whole run was clean; partial
-          // failures keep the last classified error visible.
-          ...(errors.length === 0
-            ? { lastError: null, lastErrorCode: null, lastErrorDetail: null }
-            : {}),
-        },
+      this.saveSyncStatus({
+        lastSyncedAt: new Date().toISOString(),
+        // Only clear error fields when the whole run was clean; partial
+        // failures keep the last classified error visible.
+        ...(errors.length === 0 ? { lastError: null, lastErrorCode: null, lastErrorDetail: null } : {}),
       });
     }
     return { synced: totalTouched, pulledCreated, pulledUpdated, pushed, errors };
@@ -1179,7 +1222,7 @@ export class GitHubProjectSync {
    */
   maybeAutoSync(minIntervalMs = 60_000): boolean {
     const gh = this.store.getState().githubProject;
-    if (!gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
+    if (!this.isProjectSource() || !gh.enabled || !gh.owner || !gh.repo || !gh.projectNumber || !gh.projectId) {
       return false;
     }
     if (this.syncInFlight) return false;
@@ -1258,12 +1301,15 @@ export class GitHubProjectSync {
       // Non-fatal; fall back to constructed URL.
     }
 
-    const { tasks } = this.store.listTasks();
-    const linked = findTaskForPullRequest(tasks, {
-      url: prUrl,
-      number: input.prNumber,
-      repo: fullRepo,
-    });
+    // Search both sources with the active one first, so a PR that belongs to a hidden task
+    // is not re-attributed to an active task by a weaker match.
+    const active = this.store.getTaskSource();
+    const all = this.store.listAllTasks().tasks;
+    const owning = findTaskForPullRequest(
+      [...all.filter((t) => t.taskSource === active), ...all.filter((t) => t.taskSource !== active)],
+      { url: prUrl, number: input.prNumber, repo: fullRepo }
+    );
+    const linked = owning?.taskSource === active ? owning : null;
 
     let taskId: string | null = null;
     let issueClosed = false;
@@ -1280,7 +1326,7 @@ export class GitHubProjectSync {
       }
 
       const gi = linked.githubIssue;
-      if (gi && gi.number) {
+      if (this.isProjectSource() && gi && gi.number) {
         try {
           const stateRaw = await this.runGh(
             ['issue', 'view', String(gi.number), '-R', `${gi.owner}/${gi.repo}`, '--json', 'state', '--jq', '.state'],

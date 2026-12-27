@@ -46,7 +46,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 ```text
 .workstream/
-├── state.json                  # Active orchestrator conversationId, workspaceRoot, GitHub Project config
+├── state.json                  # Active orchestrator conversationId, workspaceRoot, taskSource, GitHub Project config
 ├── worker-profiles.json        # Default & per-role CLI / model / reasoningEffort selections
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
@@ -80,6 +80,16 @@ The MCP server process outlives conversations, so the two kinds of caller resolv
 Both paths reject the home, filesystem root, temp and system directories themselves (`isDisallowedWorkspaceRoot`; projects underneath them stay valid). Entry points answer with `workspaceBlockedReason: 'non_project_dir'`, other tools fail with a readable message, and nothing is written there.
 
 ## 3. Task State Machine & GitHub Projects v2 Sync Contract
+
+### Task Source Isolation
+
+`state.taskSource` is `native` (default) or `github_project`. Every `TaskRecord` and `WorkerRunMeta` carries the source it was created under, and only the active one is visible and actionable.
+
+- **Legacy inference** (`inferStateTaskSource` / `inferRecordTaskSource`): a state without the field follows `githubProject.enabled`; a record without it follows the state. Reads never rewrite files. Before the source changes, the inferred value is written into every record, so old tasks keep their source.
+- **Scoping**: snapshot, `list_tasks`, `list_workers`, Inbox, Threads and handoffs show the active source. Entries that name no task stay visible. `listAllTasks` / `listAllWorkers` are for bookkeeping only (ID allocation, the single-writer slot, the switch gate, PR matching).
+- **Enforcement**: task and worker tools go through `requireActiveTask` / `requireActiveWorker`; a worker must also share its task's source, and a parent its child's.
+- **Switching** (`github_bind_project` / `app_bind_github_project`, `app_unbind_github_project`): refused while any worker of either source is `running` or `pending`. Nothing is deleted. Unbinding changes neither Issues nor the board; it clears `owner` / `repo` and keeps `projectId`, so rebinding the same board reuses its item IDs and a different board gets the existing Issues added.
+- **Sync gate**: in `native` mode there are no Issue or Project calls (pull, push, auto-sync, issue close), and a native task is never pushed even while a board is bound. PR listing, linking and merging work in both modes.
 
 ### Canonical Mapping
 
