@@ -1482,11 +1482,12 @@ server.registerTool(
   {
     title: 'Merge and Verify (UI)',
     description:
-      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: merge them in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge the task worker branches into the local default branch (no GitHub remote) or, without a Git worktree, accept the result and mark the task done.',
+      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: merge them in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
     inputSchema: {
       prNumbers: z.array(z.number().int().positive()).optional(),
       taskId: TaskIdSchema.optional(),
       action: z.enum(['local_merge', 'accept']).optional(),
+      workerId: z.string().optional(),
       method: z.enum(['squash', 'merge', 'rebase']).optional(),
       deleteBranch: z.boolean().optional(),
       verify: z.boolean().optional(),

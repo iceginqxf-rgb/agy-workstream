@@ -18,7 +18,7 @@ import {
 import { buildValidatorPrompt, WorkerRunner } from '../server/workers/runner';
 import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../ui/types';
-import { isAcceptanceAnswer, resolveBackendAction } from '../ui/utils/inbox-actions';
+import { isAcceptanceAnswer, resolveBackendAction, unhandledAnswers } from '../ui/utils/inbox-actions';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cleanup: string[] = [];
@@ -370,12 +370,11 @@ describe('task delivery without pull requests', () => {
     return { root, store, task, deps, worker, status, branches, ghCalls };
   }
 
-  it('squash-merges local branches into a non-main default branch, verifies, and marks done', async () => {
+  it('squash-merges the local branch into a non-main default branch, verifies, and marks done', async () => {
     const f = fixture();
-    const first = f.worker('wrk_1', { 'one.txt': '1\n' }, { createdAt: '2026-01-01T00:00:00.000Z' });
-    f.worker('wrk_2', { 'two.txt': '2\n' }, { createdAt: '2026-01-02T00:00:00.000Z' });
+    f.worker('wrk_failed', { 'junk.txt': 'x\n' }, { status: 'failed', createdAt: '2026-01-01T00:00:00.000Z' });
+    const first = f.worker('wrk_1', { 'one.txt': '1\n' }, { createdAt: '2026-01-02T00:00:00.000Z' });
     f.worker('wrk_review', {}, { role: 'review' });
-    f.worker('wrk_failed', { 'junk.txt': 'x\n' }, { status: 'failed' });
     git(f.root, 'checkout', '-q', '-b', 'elsewhere');
 
     const result = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id, action: 'local_merge' });
@@ -383,14 +382,10 @@ describe('task delivery without pull requests', () => {
     assert.equal(result.ok, true);
     assert.equal(result.mode, 'local_merge');
     assert.equal(result.baseBranch, 'master');
-    assert.deepEqual(result.mergedBranches, ['ws/wrk_1', 'ws/wrk_2']);
+    assert.deepEqual(result.mergedBranches, ['ws/wrk_1']);
     assert.equal(git(f.root, 'symbolic-ref', '--short', 'HEAD'), 'master');
-    assert.deepEqual(git(f.root, 'log', '--format=%s', '-3').split('\n'), [
-      `整理报告 (${f.task.id})`,
-      `整理报告 (${f.task.id})`,
-      'init',
-    ]);
-    assert.ok(fs.existsSync(path.join(f.root, 'one.txt')) && fs.existsSync(path.join(f.root, 'two.txt')));
+    assert.deepEqual(git(f.root, 'log', '--format=%s', '-2').split('\n'), [`整理报告 (${f.task.id})`, 'init']);
+    assert.ok(fs.existsSync(path.join(f.root, 'one.txt')));
     assert.ok(!fs.existsSync(path.join(f.root, 'junk.txt')));
     assert.deepEqual(result.verifyResults, [{ command: 'npm run test', exitCode: 0, summary: 'suite ok' }]);
     assert.equal(f.status(), 'done');
@@ -400,6 +395,57 @@ describe('task delivery without pull requests', () => {
     assert.ok(fs.existsSync(path.join(f.store.worktreesDir, 'wrk_failed')));
     assert.deepEqual(f.ghCalls, []);
     assert.match(f.store.getLedger().current, /本地 squash 合并到 master/);
+  });
+
+  it('never merges a rejected attempt together with its redo', async () => {
+    const f = fixture();
+    f.worker('wrk_rejected', { 'bad.txt': 'rejected\n' }, { createdAt: '2026-01-01T00:00:00.000Z' });
+    f.worker('wrk_redo', { 'good.txt': 'redo\n' }, { createdAt: '2026-01-02T00:00:00.000Z' });
+    const head = git(f.root, 'rev-parse', 'master');
+
+    const unclear = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id, action: 'local_merge' });
+    assert.equal(unclear.ok, false);
+    assert.match(unclear.error!, /More than one worker branch.*ws\/wrk_redo.*ws\/wrk_rejected/);
+    assert.equal(git(f.root, 'rev-parse', 'master'), head);
+    assert.equal(f.status(), 'in_review');
+
+    const unknown = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id, workerId: 'wrk_nope' });
+    assert.match(unknown.error!, /wrk_nope is not a completed writing worker/);
+    assert.equal(git(f.root, 'rev-parse', 'master'), head);
+
+    const result = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id, workerId: 'wrk_redo' });
+    assert.equal(result.ok, true, result.error ?? '');
+    assert.deepEqual(result.mergedBranches, ['ws/wrk_redo']);
+    assert.ok(fs.existsSync(path.join(f.root, 'good.txt')));
+    assert.ok(!fs.existsSync(path.join(f.root, 'bad.txt')));
+    assert.deepEqual(f.branches(), ['master', 'ws/wrk_rejected']);
+    assert.equal(f.status(), 'done');
+  });
+
+  it('does not fall back to an older branch when a newer attempt produced nothing mergeable', async () => {
+    const older = { createdAt: '2026-01-01T00:00:00.000Z' };
+    const newer = { createdAt: '2026-01-02T00:00:00.000Z' };
+    const attempts: Array<[string, Record<string, string>, Partial<ServerWorkerRunMeta>, boolean, RegExp]> = [
+      ['redo failed', {}, { status: 'failed' }, true, /wrk_redo is a newer attempt/],
+      ['redo changed nothing', {}, {}, true, /wrk_redo is a newer attempt/],
+      ['redo left work uncommitted', { 'good.txt': 'redo\n' }, {}, false, /More than one worker branch/],
+    ];
+    for (const [name, files, patch, commit, reason] of attempts) {
+      const f = fixture();
+      f.worker('wrk_rejected', { 'bad.txt': 'rejected\n' }, older);
+      f.worker('wrk_redo', files, { ...newer, ...patch }, commit);
+      const result = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id });
+      assert.equal(result.ok, false, name);
+      assert.match(result.error!, reason, name);
+      assert.ok(!fs.existsSync(path.join(f.root, 'bad.txt')), name);
+    }
+
+    // A later verification pass that changes nothing does not supersede the implementation.
+    const f = fixture();
+    f.worker('wrk_1', { 'one.txt': '1\n' }, older);
+    f.worker('wrk_check', {}, { ...newer, role: 'verification' });
+    const result = await runMergeAndVerifyPipeline(f.deps, { taskId: f.task.id });
+    assert.deepEqual(result.mergedBranches, ['ws/wrk_1'], result.error ?? '');
   });
 
   it('does not mark the task done when verification fails', async () => {
@@ -529,19 +575,105 @@ describe('Inbox routing', () => {
   function route(
     answer: string,
     capabilities: WorkspaceCapabilities | undefined,
-    opts: { task?: Partial<TaskRecord>; workers?: WorkerRunMeta[]; taskId?: string | null } = {}
+    opts: { task?: Partial<TaskRecord>; workers?: WorkerRunMeta[]; taskId?: string | null; question?: string } = {}
   ) {
+    const question = opts.question ?? 'Ship it?';
     const set = {
       id: 'q',
       taskId: opts.taskId === undefined ? 'TASK-1' : opts.taskId,
-      questions: [{ header: 'h', question: 'Ship it?', context: 'c', options: [answer] }],
+      questions: [{ header: 'h', question, context: 'c', options: [answer] }],
     } as unknown as PendingQuestionSet;
-    return resolveBackendAction(set, [{ header: 'h', question: 'Ship it?', answer }], {
+    return resolveBackendAction(set, [{ header: 'h', question, answer }], {
       tasks: [task(opts.task)],
       workers: opts.workers ?? [worker()],
       capabilities,
     });
   }
+
+  it('local-merges only on wording that is about delivering the branch', () => {
+    const merge = { kind: 'local_merge', taskId: 'TASK-1' };
+    for (const yes of [
+      '合并',
+      'Merge (Recommended)',
+      '合并 (推荐)',
+      '同意合并',
+      '验收通过并合并',
+      '合并到 main (Recommended)',
+      '合并分支',
+      '合并 TASK-1',
+      'Merge it',
+      'Approve and merge',
+      'LGTM, squash merge into main',
+      'Merge the worker branch',
+    ]) {
+      assert.deepEqual(route(yes, LOCAL), merge, yes);
+    }
+    for (const no of [
+      '合并章节',
+      '合并成一个',
+      '合并到一起',
+      '合并这两节',
+      '合并任务',
+      'Merge them into one helper',
+      'Merge the two helpers',
+      'Fix the bug, then merge',
+      'Then merge',
+      '修完 bug 然后合并',
+      '先修 bug，合并',
+    ]) {
+      assert.equal(route(no, LOCAL), null, no);
+    }
+  });
+
+  it('takes a bare "merge" only from a question that asks about delivery', () => {
+    for (const question of ['是否接受这次交付？', '是否合并？', 'TASK-1 已完成，是否合并到 main？', 'Merge?']) {
+      assert.ok(route('合并', LOCAL, { question }), question);
+    }
+    for (const question of [
+      '这两个函数重复了，怎么处理？',
+      '第 2 节和第 3 节要合并吗？',
+      'Should we merge the two helpers?',
+      'These helpers are duplicated. Merge?',
+      '两个 if 分支重复，怎么处理？',
+    ]) {
+      assert.equal(route('合并', LOCAL, { question }), null, question);
+      assert.equal(route('Merge it', LOCAL, { question }), null, question);
+    }
+  });
+
+  it('carries the worker branch the card names', () => {
+    const workers = [
+      worker({ workerId: 'wrk_redo', branchName: 'ws/wrk_redo' }),
+      worker({ workerId: 'wrk_rejected', branchName: 'ws/wrk_rejected' }),
+    ];
+    const redo = { kind: 'local_merge', taskId: 'TASK-1', workerId: 'wrk_redo' };
+    assert.deepEqual(route('合并 ws/wrk_redo', LOCAL, { workers }), redo);
+    assert.deepEqual(route('Merge wrk_redo (Recommended)', LOCAL, { workers }), redo);
+    assert.deepEqual(route('合并', LOCAL, { workers, question: '是否合并 ws/wrk_redo？' }), redo);
+    const both = '交付：ws/wrk_rejected 已否决，是否合并 ws/wrk_redo？';
+    assert.equal(route('合并', LOCAL, { workers, question: both }), null);
+    assert.equal(route('合并 ws/wrk_other', LOCAL, { workers }), null);
+    // Without a named branch the server decides whether the target is unambiguous.
+    assert.deepEqual(route('合并', LOCAL, { workers }), { kind: 'local_merge', taskId: 'TASK-1' });
+  });
+
+  it('still forwards merge wording about other things to the Orchestrator', () => {
+    const questions = ['是否合并到 main？', '第 2 节和第 3 节怎么处理？'].map((question) => ({
+      header: 'h',
+      question,
+      context: 'c',
+      options: [],
+    }));
+    const set = { id: 'q', taskId: 'TASK-1', questions } as unknown as PendingQuestionSet;
+    const answers = [
+      { header: 'h', question: questions[0].question, answer: '合并' },
+      { header: 'h', question: questions[1].question, answer: '合并章节' },
+    ];
+    const context = { tasks: [task()], workers: [worker()], capabilities: LOCAL };
+    const action = resolveBackendAction(set, answers, context)!;
+    assert.equal(action.kind, 'local_merge');
+    assert.deepEqual(unhandledAnswers(action, set, answers, LOCAL), [answers[1]]);
+  });
 
   it('recognizes explicit acceptance only', () => {
     for (const yes of [
@@ -676,6 +808,13 @@ describe('MCP server wiring', () => {
       assert.equal((await call('app_get_snapshot')).data.capabilities.defaultBranch, 'develop');
       // The implementer ran before Git existed, so there is no branch to diff.
       assert.match(await validator(), /No branch or PR was recorded/);
+
+      const unnamed = await call('app_merge_and_verify', {
+        taskId: 'TASK-1',
+        action: 'local_merge',
+        workerId: 'wrk_nope',
+      });
+      assert.match(unnamed.data.error, /wrk_nope is not a completed writing worker/);
     } finally {
       await client.close();
     }

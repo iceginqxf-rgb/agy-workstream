@@ -188,6 +188,8 @@ export async function runMergeAndVerifyPipeline(
     taskId?: string;
     /** What the user was shown; the run is refused if the workspace no longer matches. */
     action?: TaskDeliveryAction;
+    /** The worker whose branch the user approved, when the decision named one. */
+    workerId?: string;
     method?: MergeMethod;
     deleteBranch?: boolean;
     verify?: boolean;
@@ -283,42 +285,80 @@ async function mergePullRequests(
   return report(ctx, { zh, current, taskIds: linkedTaskIds });
 }
 
-/** Squash-merges the task's local worker branches into `base`, one commit per branch. */
-async function squashLocalBranches(
-  ctx: PipelineContext,
+interface BranchCandidate {
+  worker: WorkerRunMeta;
+  branch: string;
+  uncommitted: boolean;
+}
+
+/**
+ * Picks the one worker branch to deliver. A task can hold rejected or superseded attempts, so
+ * unless `workerId` names the approved one, anything but a single unambiguous branch is refused.
+ */
+async function selectWorkerBranch(
+  { deps, run }: PipelineContext,
   task: TaskRecord,
   writers: WorkerRunMeta[],
-  base: string
-): Promise<{ error: string } | { mergedWorkerIds: string[]; preHead: string }> {
-  const { deps, result, run } = ctx;
-  const pending: Array<{ workerId: string; branch: string }> = [];
-  // listWorkers is newest first; replay the work in the order it was done.
-  for (const worker of [...writers].reverse()) {
+  base: string,
+  workerId: string | undefined
+): Promise<{ error: string } | BranchCandidate> {
+  const completed = writers.filter((w) => w.status === 'completed' && (!workerId || w.workerId === workerId));
+  if (workerId && completed.length === 0) {
+    return { error: `${workerId} is not a completed writing worker of ${task.id}.` };
+  }
+  const candidates: BranchCandidate[] = [];
+  for (const worker of completed) {
     const branch = worker.branchName;
-    if (worker.status !== 'completed' || !branch) continue;
+    if (!branch) continue;
     const exists = await run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
     if (exists.exitCode !== 0) continue;
+    let uncommitted = false;
     const wtPath = worker.worktreePath;
     if (wtPath && path.resolve(wtPath) !== path.resolve(deps.workspaceRoot) && deps.fileExists(wtPath)) {
       const status = await run('git', ['-C', wtPath, 'status', '--porcelain']);
-      if (status.exitCode !== 0 || status.stdout.trim()) {
-        return { error: `${worker.workerId} has uncommitted changes in its worktree; resume it to commit them first.` };
-      }
-    }
-    if (worker.baseCommit) {
-      const onBase = await run('git', ['merge-base', '--is-ancestor', worker.baseCommit, base]);
-      if (onBase.exitCode !== 0) {
-        return { error: `${branch} was forked from a commit that is not on ${base}; merging it would bring unrelated work along.` };
-      }
+      uncommitted = status.exitCode !== 0 || status.stdout.trim() !== '';
     }
     const ahead = await run('git', ['rev-list', '--count', `${base}..${branch}`]);
     if (ahead.exitCode !== 0) return { error: `Could not compare ${branch} with ${base}: ${summarize(ahead)}` };
-    if (Number(ahead.stdout.trim()) > 0) pending.push({ workerId: worker.workerId, branch });
-  }
-  if (pending.length === 0) {
-    return { error: `No committed changes on the worker branches of ${task.id} to merge into ${base}.` };
+    // Uncommitted work counts too, or a redo that forgot to commit would leave the old branch "unique".
+    if (uncommitted || Number(ahead.stdout.trim()) > 0) candidates.push({ worker, branch, uncommitted });
   }
 
+  const [pick] = candidates;
+  if (!pick) return { error: `No committed changes on the worker branches of ${task.id} to merge into ${base}.` };
+  if (candidates.length > 1) {
+    return {
+      error: `More than one worker branch of ${task.id} holds work (${candidates.map((c) => c.branch).join(', ')}); only the approved one may be merged. Name it (ws/<workerId>) in a new merge card.`,
+    };
+  }
+  if (!workerId) {
+    // `writers` is newest first; a verification pass checks an attempt rather than replacing it.
+    const newer = writers.slice(0, writers.indexOf(pick.worker)).find((w) => w.role !== 'verification');
+    if (newer) {
+      return {
+        error: `${newer.workerId} is a newer attempt than ${pick.branch} (${newer.status}); name the branch to merge (ws/<workerId>) in a new merge card.`,
+      };
+    }
+  }
+  if (pick.uncommitted) {
+    return { error: `${pick.worker.workerId} has uncommitted changes in its worktree; resume it to commit them first.` };
+  }
+  if (pick.worker.baseCommit) {
+    const onBase = await run('git', ['merge-base', '--is-ancestor', pick.worker.baseCommit, base]);
+    if (onBase.exitCode !== 0) {
+      return { error: `${pick.branch} was forked from a commit that is not on ${base}; merging it would bring unrelated work along.` };
+    }
+  }
+  return pick;
+}
+
+/** Squash-merges one worker branch into `base` as a single commit. */
+async function squashLocalBranch(
+  { result, run }: PipelineContext,
+  task: TaskRecord,
+  branch: string,
+  base: string
+): Promise<{ error: string } | { preHead: string }> {
   const dirty = await run('git', ['status', '--porcelain', '--untracked-files=no']);
   if (dirty.exitCode !== 0 || dirty.stdout.trim()) {
     return { error: 'The workspace has uncommitted changes; commit or stash them before merging.' };
@@ -327,30 +367,28 @@ async function squashLocalBranches(
   if (checkout.exitCode !== 0) return { error: `git checkout ${base} failed: ${summarize(checkout)}` };
   const preHead = await readHead(run);
 
-  for (const { branch } of pending) {
-    // `merge --squash` records no MERGE_HEAD, so `reset --merge` is the way to undo it.
-    const squash = await run('git', ['merge', '--squash', branch]);
-    if (squash.exitCode !== 0) {
-      await run('git', ['reset', '--merge']);
-      return { error: `git merge --squash ${branch} failed: ${summarize(squash)}` };
-    }
-    const staged = await run('git', ['diff', '--cached', '--quiet']);
-    if (staged.exitCode !== 0) {
-      const commit = await run('git', ['commit', '-m', `${task.title} (${task.id})`]);
-      if (commit.exitCode !== 0) {
-        await run('git', ['reset', '--merge']);
-        return { error: `git commit of ${branch} failed: ${summarize(commit)}` };
-      }
-    }
-    result.mergedBranches?.push(branch);
+  // `merge --squash` records no MERGE_HEAD, so `reset --merge` is the way to undo it.
+  const squash = await run('git', ['merge', '--squash', branch]);
+  if (squash.exitCode !== 0) {
+    await run('git', ['reset', '--merge']);
+    return { error: `git merge --squash ${branch} failed: ${summarize(squash)}` };
   }
-  return { mergedWorkerIds: pending.map((p) => p.workerId), preHead };
+  const staged = await run('git', ['diff', '--cached', '--quiet']);
+  if (staged.exitCode !== 0) {
+    const commit = await run('git', ['commit', '-m', `${task.title} (${task.id})`]);
+    if (commit.exitCode !== 0) {
+      await run('git', ['reset', '--merge']);
+      return { error: `git commit of ${branch} failed: ${summarize(commit)}` };
+    }
+  }
+  result.mergedBranches?.push(branch);
+  return { preHead };
 }
 
 async function deliverTask(
   ctx: PipelineContext,
   taskId: string,
-  input: { action?: TaskDeliveryAction; verify?: boolean }
+  input: { action?: TaskDeliveryAction; workerId?: string; verify?: boolean }
 ): Promise<MergeAndVerifyResult> {
   const { deps, result, fail, run } = ctx;
   const task = deps.readTask(taskId);
@@ -372,12 +410,14 @@ async function deliverTask(
     if (!base) return fail('The default branch could not be determined.');
     result.baseBranch = base;
     result.mergedBranches = [];
-    const merged = await squashLocalBranches(ctx, task, writers, base);
+    const picked = await selectWorkerBranch(ctx, task, writers, base, input.workerId);
+    if ('error' in picked) return fail(picked.error);
+    const merged = await squashLocalBranch(ctx, task, picked.branch, base);
     if ('error' in merged) return fail(merged.error);
     result.headCommit = await readShortHead(run);
     try {
       // Before verifying, so test runners do not pick up the copies under .workstream/worktrees.
-      deps.cleanupWorktreesForTask(taskId, { baseBranch: base, mergedWorkerIds: merged.mergedWorkerIds });
+      deps.cleanupWorktreesForTask(taskId, { baseBranch: base, mergedWorkerIds: [picked.worker.workerId] });
       result.cleanedTaskIds.push(taskId);
     } catch {
       // The merge already succeeded; leftover worktrees are harmless.

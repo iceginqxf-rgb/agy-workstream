@@ -34,12 +34,7 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
-import {
-  isAcceptanceAnswer,
-  isMergeApprovalAnswer,
-  resolveBackendAction,
-  type BackendAction,
-} from './utils/inbox-actions';
+import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 
 // Merging and then running typecheck/build/test outlasts the SDK's 60s default.
 const MERGE_AND_VERIFY_TIMEOUT_MS = 15 * 60_000;
@@ -539,10 +534,15 @@ export function App() {
     const ws = wsArg();
     const accept = action.kind === 'accept';
     const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
-    const target =
-      action.kind === 'pr'
-        ? { prNumbers: action.prNumbers }
-        : { taskId: action.taskId, action: action.kind };
+    let target: Record<string, unknown>;
+    if (action.kind === 'pr') {
+      target = { prNumbers: action.prNumbers };
+    } else {
+      const { kind, ...rest } = action;
+      target = { ...rest, action: kind };
+    }
+    // Computed before the pipeline runs, while the snapshot still matches the decision.
+    const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
     const tellOrchestrator = async (text: string) => {
       try {
         await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
@@ -578,9 +578,6 @@ export function App() {
         failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
       }
 
-      // Other answers in the same set still have to reach the Orchestrator.
-      const isApproval = accept ? isAcceptanceAnswer : isMergeApprovalAnswer;
-      const rest = answers.filter((a) => !isApproval(a.answer));
       if (rest.length > 0) {
         setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
       }

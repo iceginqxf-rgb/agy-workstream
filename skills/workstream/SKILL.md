@@ -78,10 +78,12 @@ Git capabilities are probed live and apply in every orchestration mode. The back
 | Workspace | Worker delivers | Inbox approval the sidebar can execute |
 | --- | --- | --- |
 | GitHub remote | Pushed `ws/<workerId>` branch and a PR | Name the PR, e.g. "Merge PR #12" |
-| Git, no GitHub remote | Commits on local `ws/<workerId>` | "Merge" / "合并": local squash merge into the default branch |
+| Git, no GitHub remote | Commits on local `ws/<workerId>` | "Merge into main" / "合并到 main": local squash merge of one branch into the default branch |
 | No Git, or no commit yet | Direct edits, listed in the Handoff | "Accept and mark done" / "验收通过": marks the task done |
 
-- For the last two rows, queue the card with the task's `taskId` while the task is `in_review`. The sidebar leaves anything conditional, partial, or unclear to you.
+- For the last two rows, queue the card with the task's `taskId` while the task is `in_review`. The sidebar leaves anything conditional, partial, sequential ("fix X, then merge"), or unclear to you.
+- A local merge option must contain only delivery words; name the default branch in it ("合并到 main"). "合并章节" or "merge the two helpers" is a design answer and comes back to you.
+- When a task has more than one worker branch (for example after a `REJECT` and a redo), name the approved one in the option ("Merge ws/wrk_1a2b into main"). Without it the sidebar refuses to merge and reports back to you.
 - Without a Git worktree only one writing worker may run at a time; `spawn_worker` and resumes are refused while another is running. Give read-only work `role: "research"` or `"review"`, which stay parallel.
 
 ## Orchestration Modes (`delegationMode`)

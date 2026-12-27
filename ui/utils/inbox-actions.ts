@@ -9,7 +9,7 @@ const NEGATED_MERGE_RE =
   /[暂先]不|(?<!分)[不别勿][^，。；,.;!?！？]{0,4}(?:合并|合入)|无需|禁止|don’t|\bdo\s+not\b|\b(?:not|never|without)\s+merg|\bnot\s+yet\b|^\s*no\b/i;
 // Conditional or partial approvals need judgment, so they are not for the backend.
 const CONDITIONAL_RE =
-  /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|conflict/i;
+  /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|\bthen\b[^.;!?]{0,30}\bmerg|conflict/i;
 // The lookbehind keeps "emergency" from counting as "merge".
 const APPROVE_RE = /合并|合入|(?<![a-z])merge/i;
 
@@ -94,9 +94,63 @@ export function isAcceptanceAnswer(answer: string | string[]): boolean {
   return !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
 }
 
+// A local merge has no pull request to name its target, and design answers also say "merge"
+// ("合并章节", "merge them into one helper"). So the text must be made of delivery words only.
+const MERGE_VERB_RE = /合并|合入|(?<![a-z])merge(?![a-z])/i;
+const WORKER_REF_RE = /ws\/[\w-]+|wrk_[\w-]+/g;
+const DELIVERY_FILLER_RE = new RegExp(
+  [
+    // Ahead of the word "task", which would otherwise consume it and leave the number.
+    'task-\\d+',
+    '默认分支|主分支|主干|分支|交付物|交付|成果|改动|变更|代码|结果|本次|这次|这个|该|此|本地',
+    '确认|同意|批准|通过|验收|审查|审核|评审|验证|可以|可|请|直接|现在|立即|立刻|马上|执行|进行',
+    '好的|好|是的|是否|能否|是|要|能|吗|么|呢|吧|了|啦|并且|并|且|已经|已|的|到|进|至|入|回|将|把|标记|完成|关闭|推荐|合并|合入',
+    `\\b(?:${[
+      'recommended|yes|yep|ok|okay|lgtm|sure|please|approved?|accept(?:ed)?|confirm(?:ed)?|verify|verified',
+      'and|go|ahead|proceed|squash|locally|local|now|it|this|the|worker|task|branch|changes|work',
+      'delivery|deliverables?|results?|into|to|default|main|master|mark(?:ed)?|as|done|close|ship',
+      'review(?:ed)?|passed|ready|should|shall|we|i|can|you|do|merge',
+    ].join('|')})\\b`,
+  ].join('|'),
+  'gi'
+);
+// Wording that names what gets delivered, so no other reading of "merge" is left.
+const DELIVERY_TARGET_RE =
+  /ws\/|wrk_|task-\d+|默认分支|主分支|主干|交付|成果|\b(?:main|master|delivery|deliverables?|default\s+branch)\b/i;
+const DELIVERY_TOPIC_RE = /交付|验收|成果|ws\/|wrk_|\b(?:delivery|deliverables?|deliver|ship)\b/i;
+const SEQUENCE_RE = /\bthen\b|然后|之后|(?<![优首原预事])先/i;
+
+function isDeliveryPhrase(text: string, baseBranch?: string | null): boolean {
+  if (!MERGE_VERB_RE.test(text)) return false;
+  let rest = text.replace(WORKER_REF_RE, ' ');
+  if (baseBranch) rest = rest.split(baseBranch).join(' ');
+  return /^[\s\p{P}\p{S}]*$/u.test(rest.replace(DELIVERY_FILLER_RE, ' '));
+}
+
+/** Whether a bare "merge" answering this question can only mean delivering the branch. */
+function asksAboutDelivery(q: Question, baseBranch?: string | null): boolean {
+  // Dots inside file names must not split a clause.
+  const clauses = q.question.split(/[，。；：,;:!?！？\n]|\.(?=\s|$)/);
+  if (clauses.some((c) => MERGE_VERB_RE.test(c) && !isDeliveryPhrase(c, baseBranch))) return false;
+  return DELIVERY_TOPIC_RE.test(q.question) || isDeliveryPhrase(q.question, baseBranch);
+}
+
+function isDeliveryMergeAnswer(
+  answer: string | string[],
+  question: Question | undefined,
+  baseBranch?: string | null
+): boolean {
+  const text = answerText(answer);
+  if (!isMergeApprovalAnswer(text) || !isDeliveryPhrase(text, baseBranch)) return false;
+  if (DELIVERY_TARGET_RE.test(text) || (baseBranch && text.includes(baseBranch))) return true;
+  return question !== undefined && asksAboutDelivery(question, baseBranch);
+}
+
 export type BackendAction =
   | { kind: 'pr'; prNumbers: number[] }
-  | { kind: 'local_merge' | 'accept'; taskId: string };
+  | { kind: 'accept'; taskId: string }
+  /** `workerId` is set when the card names the branch to merge. */
+  | { kind: 'local_merge'; taskId: string; workerId?: string };
 
 export interface BackendActionContext {
   tasks: TaskRecord[];
@@ -131,11 +185,41 @@ export function resolveBackendAction(
   const texts = answers.map((a) => answerText(a.answer));
   const unclear = (text: string) =>
     isHoldAnswer(text) ||
+    SEQUENCE_RE.test(text) ||
     /只|仅|僅|\bonly\b/i.test(text) ||
     (text.match(/TASK-\d+/gi) ?? []).some((id) => id.toUpperCase() !== task.id);
   if (texts.some(unclear)) return null;
-  const approves = kind === 'accept' ? isAcceptanceAnswer : isMergeApprovalAnswer;
-  return texts.some(approves) ? { kind, taskId: task.id } : null;
+  if (kind === 'accept') return texts.some(isAcceptanceAnswer) ? { kind, taskId: task.id } : null;
+
+  const approved = answers.flatMap((a, i) =>
+    isDeliveryMergeAnswer(a.answer, set.questions[i], capabilities.defaultBranch) ? [i] : []
+  );
+  if (approved.length === 0) return null;
+  const refsIn = (parts: string[]) => [...new Set(parts.join('\n').match(WORKER_REF_RE) ?? [])];
+  let refs = refsIn(approved.map((i) => texts[i]));
+  if (refs.length === 0) {
+    refs = refsIn(approved.flatMap((i) => [set.questions[i]?.header ?? '', set.questions[i]?.question ?? '']));
+  }
+  if (refs.length === 0) return { kind, taskId: task.id };
+  const named = new Set(
+    refs.map((ref) => writers.find((w) => w.workerId === ref || w.branchName === ref)?.workerId)
+  );
+  const [workerId] = named;
+  return named.size === 1 && workerId ? { kind, taskId: task.id, workerId } : null;
+}
+
+/** Answers the backend action does not cover, which still have to reach the Orchestrator. */
+export function unhandledAnswers<T extends Answer>(
+  action: BackendAction,
+  set: PendingQuestionSet,
+  answers: T[],
+  capabilities?: WorkspaceCapabilities
+): T[] {
+  return answers.filter((a, i) => {
+    if (action.kind === 'accept') return !isAcceptanceAnswer(a.answer);
+    if (action.kind === 'pr') return !isMergeApprovalAnswer(a.answer);
+    return !isDeliveryMergeAnswer(a.answer, set.questions[i], capabilities?.defaultBranch);
+  });
 }
 
 /**
