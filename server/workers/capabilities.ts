@@ -59,8 +59,8 @@ export function detectWorkspaceCapabilities(
     hasGitWorktree: hasRef(root, 'HEAD'),
     defaultBranch: detectDefaultBranch(root),
     hasGitHubRemote: remotes.split(/\r?\n/).some((line) => {
-      // Spaces and parentheses may be part of the URL. Only strip Git's final marker.
-      const url = /^\S+\s+(.+) \((?:fetch|push)\)$/.exec(line)?.[1];
+      // Keep spaces and parentheses in the URL. Git may append a partial clone filter after (fetch).
+      const url = /^\S+\s+(.+) \((?:fetch|push)\)(?:\s+\[[^\]]+\])?$/.exec(line)?.[1];
       return url && parseGitHubRemote(url, resolveSshHost);
     }),
   };

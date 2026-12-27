@@ -144,6 +144,25 @@ describe('detectWorkspaceCapabilities', () => {
     assert.equal(await sync.detectRepo(resolveHost), null);
   });
 
+  it('recognizes a partial clone on GitHub even when its push URL points to GitLab', async () => {
+    const dir = tmpDir('ws-partial-clone-');
+    initRepo(dir, 'main');
+    const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: tmpDir('ws-data-') });
+    const sync = new GitHubProjectSync(store);
+    git(dir, 'remote', 'add', 'origin', 'https://github.com/Org/project.v2.git');
+    git(dir, 'remote', 'set-url', '--push', 'origin', 'https://gitlab.com/o/r.git');
+    git(dir, 'config', 'remote.origin.promisor', 'true');
+    for (const filter of ['blob:none', 'tree:0']) {
+      git(dir, 'config', 'remote.origin.partialclonefilter', filter);
+      assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, true, filter);
+      assert.deepEqual(await sync.detectRepo(), { owner: 'Org', repo: 'project.v2' }, filter);
+    }
+
+    git(dir, 'remote', 'set-url', 'origin', 'git@github.com:Org/r (fetch) [blob:none]/extra.git');
+    assert.equal(detectWorkspaceCapabilities(dir).hasGitHubRemote, false);
+    assert.equal(await sync.detectRepo(), null);
+  });
+
   it('checks the full fetch and push URLs independently when their paths contain parentheses', async () => {
     const dir = tmpDir('ws-push-url-');
     initRepo(dir, 'main');
