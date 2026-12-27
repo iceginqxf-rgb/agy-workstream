@@ -1055,6 +1055,12 @@ export class GitHubProjectSync {
     };
 
     try {
+      // Legacy tasks had no pending flag. Pin the first write before creating
+      // the Issue so a retry cannot import the new item's temporary unset value.
+      // An explicit false after a board switch must stay read-only.
+      if (!ref && task.githubStatusPending === undefined) {
+        task = this.store.updateTask(task.id, { githubStatusPending: true, preserveUpdatedAt: true });
+      }
       let statuses = statusResolver(gh);
       const expected = task.githubStatusOptionId ?? statuses.byKey.get(task.status)?.optionId;
       let remoteStatus: TaskStatus | undefined;

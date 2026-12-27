@@ -51,6 +51,7 @@ async function fixture(t: TestContext) {
     nodes: [item('A', 'T')],
     incomplete: false,
     failView: false,
+    onCreate: () => {},
     onEdit: () => {},
   };
   const calls: string[][] = [];
@@ -71,7 +72,10 @@ async function fixture(t: TestContext) {
         items: pull ? { nodes: board.nodes, pageInfo: { hasNextPage: board.incomplete } } : undefined,
       } } } });
     }
-    if (command === 'issue create') return 'https://github.com/org/r/issues/8';
+    if (command === 'issue create') {
+      board.onCreate();
+      return 'https://github.com/org/r/issues/8';
+    }
     if (command === 'issue view') {
       if (board.failView) throw new Error('network');
       return 'I8';
@@ -226,6 +230,75 @@ it('sends addSubIssue on a parent-only update without writing Status, even for a
   assert.ok(calls[0].some(arg => arg.includes('addSubIssue(')));
   assert.ok(calls[0].includes('parentId=IA'));
   assert.ok(calls[0].includes('subId=Ichild'));
+});
+
+async function unlinkedLegacyDone(t: TestContext) {
+  const context = await fixture(t);
+  const { board, store } = context;
+  board.nodes = [];
+  const legacy = store.createTask({ title: 'Title', status: 'done' });
+  delete legacy.githubStatusPending;
+  delete legacy.githubStatusOptionId;
+  writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+  return { ...context, legacy };
+}
+
+it('pins legacy Done before Issue creation and keeps it through the next pull', async t => {
+  const { board, sync, task, legacy, edits } = await unlinkedLegacyDone(t);
+  const snapshots: typeof legacy[] = [];
+  board.onCreate = () => { snapshots.push(task()); };
+  const first = await sync.syncAllTasks();
+  assert.deepEqual(first.errors, []);
+  assert.equal(first.pushed, 1);
+  assert.deepEqual(snapshots, [{ ...legacy, githubStatusPending: true, githubStatusOptionId: 'D' }]);
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'added', '--field-id', 'F', '--single-select-option-id', 'D']]);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.equal(task().githubStatusPending, false);
+  const second = await sync.syncAllTasks();
+  assert.deepEqual(second.errors, []);
+  assert.equal(second.pushed, 0);
+  assert.equal(edits().length, 1);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusOptionId, 'D');
+});
+
+it('retries the first legacy Done edit on the existing item without importing unset', async t => {
+  const { board, sync, task, calls, edits } = await unlinkedLegacyDone(t);
+  board.onEdit = () => { throw new Error('network'); };
+  const first = await sync.syncAllTasks();
+  assert.equal(first.pushed, 0);
+  assert.deepEqual(first.errors, [{ taskId: 'TASK-1', error: 'network' }]);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'D');
+  assert.equal(task().status, 'done');
+  assert.equal(board.nodes.at(0)?.statusValue, null);
+  board.onEdit = () => {};
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'done');
+  assert.equal(calls.filter(c => c[1] === 'create').length, 1);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  assert.deepEqual(edits().map(c => c.at(-1)), ['D', 'D']);
+});
+
+it('never migrates unlinked Done to a replacement option or across boards', async t => {
+  const { board, sync, task, calls, edits } = await unlinkedLegacyDone(t);
+  board.options.find(o => o.id === 'D')!.id = 'D2';
+  for (let round = 0; round < 2; round++) {
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().githubStatusPending, true);
+    assert.equal(calls.some(c => c[1] === 'create'), false);
+  }
+  board.id = 'P2';
+  await sync.bindProject({ projectNumber: 2 });
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(board.nodes[0].statusValue, null);
+  assert.deepEqual(edits(), []);
 });
 
 it('restores Done once on the replacement item and keeps it on the next pull', async t => {

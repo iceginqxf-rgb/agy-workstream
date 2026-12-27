@@ -780,8 +780,10 @@ export class WorkstreamStore {
     if (!changed.size) return;
     for (const task of this.listAllTasks().tasks) {
       if (task.taskSource !== 'github_project' || task.githubStatusOptionId) continue;
-      // Legacy Issue links may not yet have an item ID. A board switch clears both.
-      if (!task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
+      // A legacy task awaiting its first Issue still targets the old catalog.
+      // A board switch explicitly sets pending to false, including unlinked tasks.
+      const awaitingFirstIssue = !task.githubIssue && task.githubStatusPending === undefined;
+      if (!awaitingFirstIssue && !task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
       const oldId = changed.get(task.status);
       if (oldId) writeJsonAtomic(this.taskJsonPath(task.id), { ...task, githubStatusOptionId: oldId });
     }
