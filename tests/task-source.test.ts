@@ -399,6 +399,42 @@ describe('task source over MCP', () => {
     });
   });
 
+  it('update_task links an existing child to its parent without editing the project status', async () => {
+    const home = tmpDir();
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+if [ "$1" = auth ]; then echo fake; exit 0; fi
+echo "$@" >> "$HOME/calls"
+echo '{}'
+`, { mode: 0o755 });
+    const store = newStore();
+    store.saveState({ githubProject: {
+      enabled: true, autoSyncOnTaskUpdate: true, projectId: 'P', projectNumber: 1, statusFieldId: 'F',
+      owner: 'org', repo: 'r', statusColumns: [{ name: 'QA', id: 'Q' }],
+    } });
+    const imported = (number: number) => store.createTask({
+      title: 'Issue ' + number, status: 'gh:P:Q',
+      importedIssue: {
+        owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}`,
+        projectItemId: 'item' + number, nodeId: 'issue' + number,
+      },
+    });
+    const parent = imported(1);
+    const child = imported(2);
+    await withServer(async call => {
+      const res = await call({ name: 'update_task', arguments: {
+        workspaceRoot: store.workspaceRoot, taskId: child.id, parentTaskId: parent.id,
+      } });
+      assert.notEqual(res.isError, true);
+    }, home);
+    const calls = fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n');
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /^api graphql .*addSubIssue\(.*parentId=issue1 .*subId=issue2$/);
+    const updated = store.requireActiveTask(child.id);
+    assert.equal(updated.parentTaskId, parent.id);
+    assert.equal(updated.status, 'gh:P:Q');
+    assert.equal(updated.githubStatusPending, false);
+  });
+
   it('lists no boards and writes nothing for an uninitialized project', async () => {
     const workspaceRoot = tmpDir();
     await withServer(async (call) => {

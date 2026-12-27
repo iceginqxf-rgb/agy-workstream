@@ -32,7 +32,7 @@ export interface TaskRecord {
   notes: string;
   status: TaskStatus;
   githubStatusPending?: boolean;
-  /** Pin a pending target across option deletion and same-name recreation. */
+  /** Last confirmed or pending option ID. A same-name replacement cannot inherit it. */
   githubStatusOptionId?: string;
   stage: string | null;
   priority?: TaskPriority;

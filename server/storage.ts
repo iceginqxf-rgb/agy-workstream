@@ -714,6 +714,10 @@ export class WorkstreamStore {
       this.assertTaskSourceSwitchable();
       this.stampTaskSources();
     }
+    if (partial.githubProject?.statusColumns && githubProject.projectId &&
+        githubProject.projectId === current.githubProject.projectId) {
+      this.pinPreviousStatusOptions(current.githubProject, githubProject);
+    }
     const next: WorkstreamState = {
       ...current,
       ...partial,
@@ -762,6 +766,23 @@ export class WorkstreamStore {
       `Cannot bind or unbind the task source while workers are running or pending: ${names}. ` +
         'Wait for them to finish or stop them with interrupt_worker, then retry.'
     );
+  }
+
+  // Older records discarded option IDs after a successful sync. Before replacing
+  // the catalog, preserve IDs that can no longer be recovered from the new one.
+  private pinPreviousStatusOptions(previous: GitHubProjectConfig, next: GitHubProjectConfig): void {
+    const before = statusIndex(previous).byKey;
+    const after = statusIndex(next).byKey;
+    const changed = new Map<TaskStatus, string>();
+    for (const [key, { optionId }] of before) {
+      if (optionId && optionId !== after.get(key)?.optionId) changed.set(key, optionId);
+    }
+    if (!changed.size) return;
+    for (const task of this.listAllTasks().tasks) {
+      if (task.taskSource !== 'github_project' || !task.githubIssue?.projectItemId || task.githubStatusOptionId) continue;
+      const oldId = changed.get(task.status);
+      if (oldId) writeJsonAtomic(this.taskJsonPath(task.id), { ...task, githubStatusOptionId: oldId });
+    }
   }
 
   /** Writes the inferred source into older records, before the inference fallback changes. */
@@ -835,7 +856,7 @@ export class WorkstreamStore {
     if (!isStandardStatus(status) && (!gh.enabled || (!target?.writable && !unset))) {
       throw new Error('Invalid GitHub Project status');
     }
-    return { githubStatusPending: pending, githubStatusOptionId: pending ? target?.optionId : undefined };
+    return { githubStatusPending: pending, githubStatusOptionId: target?.optionId };
   }
 
   requestTaskReview(taskId: string): void {
@@ -1001,10 +1022,11 @@ export class WorkstreamStore {
 
     const status = input.status ?? existing.status;
     const retry = input.status !== undefined && existing.githubStatusPending && input.githubStatusPending === undefined;
-    const change = status !== existing.status || input.githubStatusPending === true || retry
-      ? this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true)
-      : input.githubStatusPending === false
-        ? { githubStatusPending: false, githubStatusOptionId: undefined }
+    const issue = input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue;
+    const change = input.githubStatusPending === false && !issue?.projectItemId
+      ? { githubStatusPending: false, githubStatusOptionId: undefined }
+      : status !== existing.status || input.githubStatusPending !== undefined || retry
+        ? this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true)
         : {};
     const updated: TaskRecord = {
       ...existing,
@@ -1015,7 +1037,7 @@ export class WorkstreamStore {
       stage: input.stage !== undefined ? input.stage : existing.stage,
       priority: input.priority !== undefined ? input.priority : existing.priority,
       parentTaskId: input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,
-      githubIssue: input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue,
+      githubIssue: issue,
       fields,
       links,
       updatedAt: input.preserveUpdatedAt ? existing.updatedAt : nowIso(),
