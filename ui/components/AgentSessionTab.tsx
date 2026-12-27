@@ -112,6 +112,10 @@ function DisclosureRow({
 
 const CLAMP_LINES = 5;
 
+function PromptText({ text }: { text: string }) {
+  return text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph, i) => <p key={i}>{paragraph}</p>);
+}
+
 function ClampedText({ text }: { text: string }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement | null>(null);
@@ -134,9 +138,10 @@ function ClampedText({ text }: { text: string }) {
     <>
       <div
         ref={ref}
+        style={open ? undefined : { WebkitLineClamp: CLAMP_LINES }}
         className={`ws-msg-body${open ? '' : ' clamped'}${!open && overflows ? ' faded' : ''}`}
       >
-        {text}
+        <PromptText text={text} />
       </div>
       {overflows && (
         <button type="button" className="ws-msg-toggle" onClick={() => setOpen((s) => !s)} aria-expanded={open}>
@@ -171,7 +176,11 @@ function PromptMessage({ prompt }: { prompt: TranscriptRound['prompt'] }) {
         {isUser ? <span className="ws-msg-name">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
         {time && <time className="ws-msg-time">{time}</time>}
       </div>
-      {isUser ? <div className="ws-msg-body">{prompt.text}</div> : <ClampedText text={prompt.text} />}
+      {isUser ? (
+        <div className="ws-msg-body"><PromptText text={prompt.text} /></div>
+      ) : (
+        <ClampedText text={prompt.text} />
+      )}
     </div>
   );
 }
@@ -828,6 +837,7 @@ export function AgentSessionTab({
               <SelectMenu
                 compact
                 placement="up"
+                align="right"
                 menuWidth={110}
                 value={effort}
                 options={effortChoices}
