@@ -13,6 +13,8 @@ import type { HandoffRecord, WorkerRunMeta } from '../ui/types.js';
 import {
   formatDuration,
   handoffRoundAt,
+  processingStartedAt,
+  roundDurationMs,
   replyState,
   splitReply,
 } from '../ui/utils/session-view.js';
@@ -227,6 +229,32 @@ describe('multi-round conversations', () => {
     assert.equal(rounds[1].prompt.isSteer, true);
     assert.deepEqual([rounds[3].prompt.attempt, rounds[3].prompt.limit], [1, 2]);
     assert.equal(shape(rounds[3].segments), 'commentary:Retrying now.');
+  });
+
+  it('keeps the processing start across both steer types and resets it for a new run', () => {
+    const lines = [
+      brief(0),
+      event(30, { type: 'user_steer', text: 'redirect' }),
+      event(60, { type: 'orchestrator_steer', text: 'another direction' }),
+      event(80, { type: 'user_followup', text: 'new question' }),
+      event(90, { type: 'orchestrator_rework', text: 'fix this' }),
+      event(100, { type: 'auto_retry', attempt: 1, limit: 2, reason: 'process_error' }),
+      event(105, { type: 'user_steer', text: 'retry redirect' }),
+    ];
+    const createdAt = at(-10);
+    for (const [i, start] of [0, 0, 0, 80, 90, 100, 100].entries()) {
+      const { rounds } = parse(lines.slice(0, i + 1), 'droid');
+      assert.equal(processingStartedAt(rounds, createdAt), at(start));
+      assert.equal(processingStartedAt(structuredClone(rounds), createdAt), at(start));
+    }
+    const { rounds } = parse(STEERED, 'droid');
+    assert.equal(roundDurationMs(rounds[0], 'interrupted', false, { createdAt }, Date.now()), 5000);
+    assert.equal(processingStartedAt([], createdAt), createdAt);
+    assert.equal(processingStartedAt([rounds[1]], createdAt), createdAt);
+    for (const ts of [undefined, 'invalid']) {
+      const missing = { ...rounds[0], prompt: { ...rounds[0].prompt, ts } };
+      assert.equal(processingStartedAt([rounds[0], missing, rounds[1]], createdAt), createdAt);
+    }
   });
 
   it('keeps the unfinished text of an interrupted turn out of the conclusion', () => {

@@ -242,3 +242,124 @@ describe('WorkerRunner mid-run steering', () => {
     await interruptAndWait(runner, userMeta.workerId);
   });
 });
+
+describe('WorkerRunner output archives', () => {
+  async function previousTurn(provider: 'pi' | 'antigravity' = 'pi') {
+    const runner = new WorkerRunner(store);
+    const task = store.createTask({ title: 'resume with old output' });
+    const meta = await runner.spawnWorker({
+      taskId: task.id, title: task.title, prompt: 'initial', provider: 'antigravity',
+    });
+    const { workerId } = meta;
+    const output = (salientSummary: string) => ({
+      workerId, taskId: task.id, timestamp: new Date().toISOString(),
+      successState: 'success' as const, returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented: 'The previous attempt wrote a successful structured result to disk.',
+        whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary,
+      },
+    });
+    const handoffPath = store.saveHandoff(output('old handoff'));
+    const runDir = store.workerRunDir(workerId);
+    const last = path.join(runDir, 'last-message.txt');
+    fs.writeFileSync(last, JSON.stringify(output('old last message')));
+    store.saveWorkerMeta({ ...meta, provider, status: 'completed', handoffPath, sessionId: 'old-session' });
+    const read = () => store.requireActiveWorker(workerId);
+    return { runner, workerId, output, handoffPath, runDir, last, read, task };
+  }
+
+  it('clears both outputs before running and collects only the new last message', async (t) => {
+    const { runner, workerId, output, last, read } = await previousTurn();
+    t.mock.method(piAdapter, 'buildResumeCommand', () => ({
+      command: process.execPath, cwd: tmpRoot,
+      args: ['-e', "require('fs').writeFileSync(process.argv[1], process.argv[2])", last, JSON.stringify(output('new last message'))],
+    }));
+    await runner.resumeWorker(workerId, 'rework', (meta) => {
+      if (meta.status !== 'running') return;
+      assert.equal(read().handoffPath, null);
+      assert.equal(store.readHandoff(workerId), null);
+      assert.equal(fs.existsSync(last), false);
+    });
+    await waitFor(() => read().status !== 'running');
+    assert.equal(read().status, 'completed');
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'new last message');
+  });
+
+  it('preserves distinct paired outputs across consecutive replacements', async () => {
+    const { runner, workerId, output, last, runDir } = await previousTurn();
+    try {
+      await runner.resumeWorker(workerId, 'rework');
+      for (const turn of [1, 2]) {
+        store.saveHandoff(output('handoff ' + turn));
+        fs.writeFileSync(last, JSON.stringify(output('last ' + turn)));
+        await runner.resumeWorker(workerId, 'steer ' + turn, { directUserTurn: turn === 1 });
+        assert.equal(store.readHandoff(workerId), null);
+        assert.equal(fs.existsSync(last), false);
+      }
+      const summaries = (prefix: string) => fs.readdirSync(runDir)
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => JSON.parse(fs.readFileSync(path.join(runDir, name), 'utf8')).handoff.salientSummary).sort();
+      assert.deepEqual(summaries('handoff-resume-'), ['handoff 1', 'handoff 2', 'old handoff']);
+      assert.deepEqual(summaries('last-message-resume-'), ['last 1', 'last 2', 'old last message']);
+    } finally {
+      await interruptAndWait(runner, workerId);
+    }
+  });
+
+  it('does not collect stale last messages from silent restarts, including direct user turns', async (t) => {
+    t.mock.method(piAdapter, 'buildStartCommand', () => ({ command: process.execPath, cwd: tmpRoot, args: ['-e', ''] }));
+    for (const directUserTurn of [false, true]) {
+      const { runner, workerId, handoffPath, read, task } = await previousTurn();
+      fs.unlinkSync(handoffPath);
+      store.saveWorkerMeta({ ...read(), sessionId: null });
+      await runner.resumeWorker(workerId, 'restart', { directUserTurn });
+      await waitFor(() => read().status !== 'running');
+      assert.equal(read().status, directUserTurn ? 'completed' : 'failed');
+      assert.equal(read().failureReason, directUserTurn ? null : 'worker_exited_without_handoff');
+      assert.equal(read().handoffPath, null);
+      assert.equal(store.readHandoff(workerId), null);
+      assert.equal(store.readTask(task.id)?.status, 'in_progress');
+    }
+  });
+
+  it('leaves native steer files alone and archives them on reopening', async () => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn('antigravity');
+    store.saveWorkerMeta({ ...read(), status: 'running' });
+    await runner.resumeWorker(workerId, 'native steer');
+    assert.equal(read().handoffPath, handoffPath);
+    assert.ok(store.readHandoff(workerId));
+    assert.ok(fs.existsSync(last));
+    store.saveWorkerMeta({ ...read(), status: 'completed' });
+    await runner.resumeWorker(workerId, 'reopen');
+    assert.equal(read().handoffPath, null);
+    assert.equal(store.readHandoff(workerId), null);
+    assert.equal(fs.existsSync(last), false);
+    runner.interruptWorker(workerId);
+  });
+
+  it('restores the first file and aborts if moving the second fails', async (t) => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn();
+    const rename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (from === last) throw new Error('archive failed');
+      rename(from, to);
+    });
+    await assert.rejects(runner.resumeWorker(workerId, 'rework'), /archive failed/);
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+    assert.equal(read().handoffPath, handoffPath);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'old handoff');
+    assert.ok(fs.existsSync(last));
+  });
+
+  it('rolls back both files if the replacement fails to spawn', async (t) => {
+    const { runner, workerId, last, handoffPath, read } = await previousTurn();
+    t.mock.method(piAdapter, 'buildResumeCommand', () => ({
+      command: path.join(tmpRoot, 'missing-cli'), cwd: tmpRoot, args: [],
+    }));
+    await runner.resumeWorker(workerId, 'rework');
+    await waitFor(() => read().status === 'failed');
+    assert.equal(read().handoffPath, handoffPath);
+    assert.equal(store.readHandoff(workerId)?.handoff.salientSummary, 'old handoff');
+    assert.equal(JSON.parse(fs.readFileSync(last, 'utf8')).handoff.salientSummary, 'old last message');
+  });
+});

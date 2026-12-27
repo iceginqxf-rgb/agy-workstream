@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema } from '../server/schemas.js';
+import { HANDOFF_EXAMPLE, buildWorkerBrief } from '../server/workers/adapters.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { containsTemplatePlaceholder, WorkerRunner } from '../server/workers/runner.js';
 import type { WorkerRunMeta } from '../server/types.js';
@@ -52,6 +53,37 @@ describe('HANDOFF_JSON_SCHEMA OpenAI strict compliance', () => {
     const violations: string[] = [];
     walkObjects(HANDOFF_JSON_SCHEMA, 'root', violations);
     assert.deepEqual(violations, []);
+  });
+
+  it('embeds a strict but recognizable example for both delivery modes', () => {
+    function check(value: unknown, schema: unknown) {
+      const node = schema as JsonSchemaObject & { enum?: string[]; minLength?: number };
+      if (node.properties) {
+        const record = value as Record<string, unknown>;
+        assert.deepEqual(Object.keys(record).sort(), [...(node.required as string[])].sort());
+        for (const [key, child] of Object.entries(node.properties)) check(record[key], child);
+      }
+      if (Array.isArray(value)) value.forEach((item) => check(item, node.items));
+      if (node.enum) assert.ok(node.enum.includes(value as string));
+      if (node.minLength) assert.ok(typeof value === 'string' && value.length >= node.minLength);
+    }
+
+    for (const finalResponseAsJson of [true, false]) {
+      const brief = buildWorkerBrief({
+        workerId: 'wrk_test', taskId: 'TASK-1', sharedDir: '/tmp', handoffOutputPath: '/tmp/result',
+        prompt: 'test', finalResponseAsJson,
+      });
+      const example = JSON.parse(brief.slice(brief.indexOf('{'), brief.lastIndexOf('}') + 1));
+      assert.deepEqual(example, JSON.parse(HANDOFF_EXAMPLE));
+      check(example, HANDOFF_JSON_SCHEMA);
+      assert.equal(example.successState, 'success');
+      assert.equal(example.commitId, null);
+      assert.equal(example.validatorsPassed, null);
+      assert.equal(example.handoff.verification.interactiveChecks, null);
+      assert.ok(example.handoff.discoveredIssues.length);
+      assert.ok(containsTemplatePlaceholder(example.handoff.whatWasImplemented));
+      HandoffSubmissionSchema.parse({ workerId: 'wrk_test', taskId: 'TASK-1', ...example });
+    }
   });
 
   it('declares optional fields as null-union types so strict required keys can always be emitted', () => {
@@ -266,17 +298,7 @@ describe('tryCollectHandoff placeholder rejection', () => {
       const handoffOutputPath = path.join(dir, 'handoff.json');
       const lastMessagePath = path.join(dir, 'last.txt');
 
-      const templateJson = JSON.stringify({
-        successState: 'success',
-        returnToOrchestrator: true,
-        handoff: {
-          whatWasImplemented: '<at least 50 characters describing concrete work done>',
-          whatWasLeftUndone: '',
-          verification: { commandsRun: [{ command: '...', exitCode: 0, observation: '...' }] },
-          discoveredIssues: [{ severity: 'non_blocking', description: '...', suggestedFix: '...' }],
-          salientSummary: '<1-4 concise sentences>',
-        },
-      });
+      const templateJson = HANDOFF_EXAMPLE;
       fs.writeFileSync(handoffOutputPath, templateJson, 'utf8');
       assert.equal(
         collect(meta, handoffOutputPath, lastMessagePath, ''),

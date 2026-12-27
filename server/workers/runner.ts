@@ -15,7 +15,14 @@ import type {
   WorkerRunMeta,
   WorkspaceCapabilities,
 } from '../types.js';
-import { buildWorkerBrief, detectAllClis, invalidateCliCache, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
+import {
+  buildWorkerBrief,
+  detectAllClis,
+  HANDOFF_EXAMPLE,
+  invalidateCliCache,
+  pickBestAvailableProfile,
+  WORKER_ADAPTERS,
+} from './adapters.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 
 export interface SpawnWorkerOptions {
@@ -132,11 +139,14 @@ export function shouldDeferFailureInSubmitHandoff(
   );
 }
 
-function buildAutoRetryPrompt(input: {
+interface RetryAttempt {
   failureReason: WorkerFailureReason;
   exitCode: number | null;
   attempt: number;
   limit: number;
+}
+
+function buildAutoRetryPrompt(input: RetryAttempt & {
   handoffOutputPath: string;
   previousHandoffPath: string | null;
   originalBrief: string | null;
@@ -150,7 +160,8 @@ function buildAutoRetryPrompt(input: {
   }
   lines.push(
     `Then write a valid Handoff JSON object to ${input.handoffOutputPath} (if you cannot write there, return the raw JSON as your final response). Required shape:`,
-    '{"successState":"success|partial|failure","returnToOrchestrator":true,"handoff":{"whatWasImplemented":"<at least 50 characters>","whatWasLeftUndone":"","verification":{"commandsRun":[{"command":"...","exitCode":0,"observation":"..."}]},"discoveredIssues":[],"salientSummary":"<1-4 sentences>"}}',
+    HANDOFF_EXAMPLE,
+    'Replace all placeholders and set successState to success, partial or failure.',
     'Report the outcome honestly and keep the language of the original task brief.'
   );
   if (input.originalBrief) {
@@ -330,6 +341,39 @@ export function containsTemplatePlaceholder(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(containsTemplatePlaceholder);
   if (isPlainObject(value)) return Object.values(value).some(containsTemplatePlaceholder);
   return false;
+}
+
+// Plan the names before building the retry prompt, but only move files once
+// the replacement command is ready. Keep both files under the same suffix.
+function planOutputArchive(
+  { runDir, handoffOutputPath, lastMessagePath }: { runDir: string; handoffOutputPath: string; lastMessagePath: string },
+  attempt?: number
+) {
+  let suffix = attempt ? `attempt-${attempt}` : `resume-${crypto.randomUUID()}`;
+  while (
+    fs.existsSync(path.join(runDir, `handoff-${suffix}.json`)) ||
+    fs.existsSync(path.join(runDir, `last-message-${suffix}.txt`))
+  ) {
+    suffix = `${suffix}-${crypto.randomUUID()}`;
+  }
+  const handoff = path.join(runDir, `handoff-${suffix}.json`);
+  const lastMessage = path.join(runDir, `last-message-${suffix}.txt`);
+  const moved: [string, string][] = [];
+  return {
+    previousHandoffPath: fs.existsSync(handoffOutputPath) ? handoff : null,
+    move() {
+      for (const [from, to] of [[handoffOutputPath, handoff], [lastMessagePath, lastMessage]]) {
+        if (!fs.existsSync(from)) continue;
+        fs.renameSync(from, to);
+        moved.push([from, to]);
+      }
+    },
+    rollback() {
+      for (const [from, to] of moved) {
+        if (!fs.existsSync(from)) fs.renameSync(to, from);
+      }
+    },
+  };
 }
 
 export class WorkerRunner {
@@ -585,7 +629,7 @@ export class WorkerRunner {
           model?: string;
           reasoningEffort?: ReasoningEffort;
           directUserTurn?: boolean;
-          autoRetry?: boolean;
+          autoRetry?: RetryAttempt;
           onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
         }
   ): Promise<WorkerRunMeta> {
@@ -594,8 +638,9 @@ export class WorkerRunner {
     const overrideEffort =
       typeof opts === 'object' && opts?.reasoningEffort ? opts.reasoningEffort : undefined;
     const directUserTurn = typeof opts === 'object' ? Boolean(opts?.directUserTurn) : false;
-    const autoRetry = typeof opts === 'object' ? Boolean(opts?.autoRetry) : false;
+    const autoRetry = typeof opts === 'object' ? opts.autoRetry : undefined;
 
+    if (this.steeringWorkers.has(workerId)) throw new Error(`Worker ${workerId} is already being steered.`);
     let meta = this.store.requireActiveWorker(workerId);
     const task = this.store.readTask(meta.taskId);
     if (task && task.taskSource !== meta.taskSource) {
@@ -607,35 +652,9 @@ export class WorkerRunner {
       this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
-    if (meta.provider === 'antigravity') {
-      if (overrideModel) meta.model = overrideModel;
-      if (overrideEffort) meta.reasoningEffort = overrideEffort;
-      meta.directUserTurn = directUserTurn;
-
-      const eventType: 'orchestrator_steer' | 'user_steer' | 'orchestrator_rework' | 'user_followup' =
-        wasRunning
-          ? directUserTurn
-            ? 'user_steer'
-            : 'orchestrator_steer'
-          : directUserTurn
-            ? 'user_followup'
-            : 'orchestrator_rework';
-      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
-
-      meta.latestActivity =
-        wasRunning
-          ? 'Steering agent with updated direction...'
-          : 'Use send_message to continue the native Antigravity subagent conversation.';
-      meta.status = 'running';
-      meta.archived = false;
-      this.store.saveWorkerMeta(meta);
-      await onStatusChange?.(meta);
-      return meta;
-    }
-
+    const native = meta.provider === 'antigravity';
     const adapter = WORKER_ADAPTERS[meta.provider];
-    const detected = adapter.detect();
-    if (!detected.available) {
+    if (!native && !adapter.detect().available) {
       invalidateCliCache();
       meta.failureReason = 'cli_not_found';
       meta.latestActivity = `CLI "${adapter.binary}" is not installed on this machine. Install it or switch CLI in Settings.`;
@@ -665,9 +684,17 @@ export class WorkerRunner {
         : directUserTurn
           ? 'user_followup'
           : 'orchestrator_rework';
-    this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
-
     const paths = this.getStartPaths(workerId);
+    const ended = meta.status === 'completed' || meta.status === 'failed' || meta.status === 'interrupted';
+    const archive = native && !ended ? null : planOutputArchive(paths, autoRetry?.attempt);
+    if (autoRetry) {
+      message = buildAutoRetryPrompt({
+        ...autoRetry,
+        handoffOutputPath: paths.handoffOutputPath,
+        previousHandoffPath: archive?.previousHandoffPath ?? null,
+        originalBrief: meta.sessionId ? null : this.readOriginalBrief(workerId),
+      });
+    }
     const params = {
       workerId,
       taskId: meta.taskId,
@@ -681,27 +708,62 @@ export class WorkerRunner {
       handoffOutputPath: paths.handoffOutputPath,
     };
 
-    const spec = meta.sessionId
-      ? adapter.buildResumeCommand(params, meta.sessionId, message)
-      : adapter.buildStartCommand(params);
-
-    meta.status = 'running';
-    meta.failureReason = null;
-    meta.orchestratorNotified = false;
-    meta.archived = false;
-    meta.finishedAt = null;
-    if (!autoRetry) {
-      meta.latestActivity = wasRunning
-        ? 'Steering agent with updated direction...'
+    const rollback = () => {
+      archive?.rollback();
+      if (archive) meta.handoffPath = fs.existsSync(paths.handoffOutputPath) ? paths.handoffOutputPath : null;
+    };
+    try {
+      const spec = native
+        ? null
         : meta.sessionId
+          ? adapter.buildResumeCommand(params, meta.sessionId, message)
+          : adapter.buildStartCommand(params);
+
+      if (archive) {
+        archive.move();
+        meta.handoffPath = null;
+        meta.orchestratorNotified = false;
+        meta.finishedAt = null;
+        meta.failureReason = null;
+        meta.pid = null;
+      }
+      if (autoRetry) {
+        const { attempt, limit, failureReason } = autoRetry;
+        meta.autoRetryCount = attempt;
+        meta.exitCode = autoRetry.exitCode;
+        meta.latestActivity = `Auto-retrying (${attempt}/${limit})...`;
+        this.store.appendWorkerEvent(workerId, { type: 'auto_retry', attempt, limit, reason: failureReason });
+      } else if (wasRunning) {
+        meta.latestActivity = 'Steering agent with updated direction...';
+      } else if (native) {
+        meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
+      } else {
+        meta.latestActivity = meta.sessionId
           ? `Resuming session ${meta.sessionId}...`
           : 'Restarting worker with follow-up instructions...';
+      }
+      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
+      meta.status = 'running';
+      meta.archived = false;
+      this.store.saveWorkerMeta(meta);
+      await onStatusChange?.(meta);
+      if (spec) {
+        this.launchChildProcess(
+          meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange, rollback
+        );
+      }
+      return meta;
+    } catch (err) {
+      rollback();
+      if (archive && !autoRetry) {
+        meta.status = 'failed';
+        meta.failureReason = 'process_error';
+        meta.finishedAt = nowIso();
+        meta.latestActivity = `Resume failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 180);
+        this.store.saveWorkerMeta(meta);
+      }
+      throw err;
     }
-    this.store.saveWorkerMeta(meta);
-    await onStatusChange?.(meta);
-
-    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange);
-    return meta;
   }
 
   private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<void> {
@@ -743,8 +805,10 @@ export class WorkerRunner {
         });
         await Promise.race([closed, killTimeout]);
       }
-    } catch {
-      // Best-effort termination; the steer proceeds regardless.
+      if (child.exitCode === null && child.signalCode === null) {
+        this.processes.set(workerId, child);
+        throw new Error(`Worker ${workerId} is still running. Cannot safely replace its output files.`);
+      }
     } finally {
       this.steeringWorkers.delete(workerId);
     }
@@ -756,7 +820,8 @@ export class WorkerRunner {
     provider: WorkerProvider,
     lastMessagePath: string,
     handoffOutputPath: string,
-    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
+    onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>,
+    rollbackStart?: () => void
   ): void {
     const adapter = WORKER_ADAPTERS[provider];
     let candidateHandoffText = '';
@@ -776,7 +841,7 @@ export class WorkerRunner {
     child.stdin.end();
 
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
-      if (!line.trim()) return;
+      if (!line.trim() || this.processes.get(meta.workerId) !== child) return;
       const parsed = adapter.parseEventLine(line);
       this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
 
@@ -808,6 +873,7 @@ export class WorkerRunner {
         return;
       }
       this.processes.delete(meta.workerId);
+      if (!child.pid) rollbackStart?.();
       meta.status = 'failed';
       meta.failureReason = 'process_error';
       meta.latestActivity = `Process error: ${err.message}`;
@@ -841,7 +907,7 @@ export class WorkerRunner {
           : 'process_error';
       const mode = this.store.getProfiles().delegationMode;
       if (retryReason && shouldAutoRetryWorker(meta, retryReason, mode)) {
-        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), lastMessagePath, handoffOutputPath, onStatusChange);
+        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), onStatusChange);
         return;
       }
 
@@ -882,50 +948,18 @@ export class WorkerRunner {
     meta: WorkerRunMeta,
     failureReason: WorkerFailureReason,
     limit: number,
-    lastMessagePath: string,
-    handoffOutputPath: string,
     onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>
   ): void {
     const attempt = (meta.autoRetryCount ?? 0) + 1;
-    const runDir = this.store.workerRunDir(meta.workerId);
-    const archive = (from: string, name: string): string | null => {
-      if (!fs.existsSync(from)) return null;
-      const to = path.join(runDir, name);
-      fs.renameSync(from, to);
-      return to;
-    };
-    // Left in place, the failed attempt's output would be collected again as the retry's result.
-    const previousHandoffPath = archive(handoffOutputPath, `handoff-attempt-${attempt}.json`);
-    archive(lastMessagePath, `last-message-attempt-${attempt}.txt`);
-
-    meta.autoRetryCount = attempt;
-    meta.status = 'running';
-    meta.failureReason = null;
-    meta.handoffPath = null;
-    meta.finishedAt = null;
-    meta.latestActivity = `Auto-retrying (${attempt}/${limit})...`;
-    this.store.appendWorkerEvent(meta.workerId, { type: 'auto_retry', attempt, limit, reason: failureReason });
-    this.store.saveWorkerMeta(meta);
-
-    const retryPrompt = buildAutoRetryPrompt({
-      failureReason,
-      exitCode: meta.exitCode ?? null,
-      attempt,
-      limit,
-      handoffOutputPath,
-      previousHandoffPath,
-      // Without a session id the CLI starts fresh and would not know the task.
-      originalBrief: meta.sessionId ? null : this.readOriginalBrief(meta.workerId),
-    });
-
-    void this.resumeWorker(meta.workerId, retryPrompt, { autoRetry: true, onStatusChange }).catch(
+    const autoRetry = { attempt, limit, failureReason, exitCode: meta.exitCode ?? null };
+    void this.resumeWorker(meta.workerId, '', { autoRetry, onStatusChange }).catch(
       (err: unknown) => {
         const current = this.store.readWorkerMeta(meta.workerId) ?? meta;
         const message = err instanceof Error ? err.message : String(err);
-        if (previousHandoffPath && !fs.existsSync(handoffOutputPath)) {
-          fs.renameSync(previousHandoffPath, handoffOutputPath);
-          current.handoffPath = handoffOutputPath;
-        }
+        current.autoRetryCount = attempt;
+        current.exitCode = autoRetry.exitCode;
+        const handoffPath = path.join(this.store.handoffsDir, `${meta.workerId}.json`);
+        if (fs.existsSync(handoffPath)) current.handoffPath = handoffPath;
         current.status = 'failed';
         current.failureReason = current.failureReason ?? failureReason;
         current.latestActivity = `Auto-retry failed: ${message}`.slice(0, 180);

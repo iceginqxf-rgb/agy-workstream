@@ -271,7 +271,7 @@ function nonProjectMessage(dir: string): string {
   return `"${dir}" is a home, root, temp or system directory, not a project folder. Nothing was created. Pass the workspaceRoot of a specific project folder.`;
 }
 
-async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<WorkstreamRuntime> {
+async function requireWorkspaceRoot(explicitWorkspaceRoot?: string): Promise<string> {
   const resolved = await resolveTargetWorkspace(explicitWorkspaceRoot);
   if (!resolved) {
     throw new Error(
@@ -279,6 +279,21 @@ async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<Workstrea
     );
   }
   if (isDisallowedWorkspaceRoot(resolved)) throw new Error(nonProjectMessage(resolved));
+  return resolved;
+}
+
+async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<WorkstreamRuntime> {
+  return openRuntime(await requireWorkspaceRoot(explicitWorkspaceRoot), explicitWorkspaceRoot);
+}
+
+// Read-only lists must not initialize the store or invoke gh just by opening the sidebar.
+async function resolveInitializedRuntime(explicitWorkspaceRoot?: string): Promise<WorkstreamRuntime | null> {
+  const resolved = await requireWorkspaceRoot(explicitWorkspaceRoot);
+  if (!fs.existsSync(path.join(resolved, '.workstream', 'state.json'))) return null;
+  return openRuntime(resolved, explicitWorkspaceRoot);
+}
+
+function openRuntime(resolved: string, explicitWorkspaceRoot?: string): WorkstreamRuntime {
   const runtime = getOrCreateRuntime(resolved);
   if (explicitWorkspaceRoot) {
     try {
@@ -902,10 +917,10 @@ server.registerTool(
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    const meta = store.readWorkerMeta(args.workerId);
-    const handoffTask = store.readTask(args.taskId);
-    if (meta && handoffTask && handoffTask.taskSource !== meta.taskSource) {
-      throw new Error(`Worker ${args.workerId} and task ${args.taskId} belong to different task sources.`);
+    store.requireActiveTask(args.taskId);
+    const meta = store.requireActiveWorker(args.workerId);
+    if (meta.taskId !== args.taskId) {
+      throw new Error(`Worker ${args.workerId} is not assigned to task ${args.taskId}.`);
     }
     const file = store.saveHandoff(handoffRecord);
     const deferFailure = shouldDeferFailureInSubmitHandoff(
@@ -914,20 +929,16 @@ server.registerTool(
       runtime.runner.isWorkerProcessRunning(args.workerId),
       store.getProfiles().delegationMode
     );
-    if (meta) {
-      meta.handoffPath = file;
-      meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
-      if (!deferFailure) {
-        meta.status = args.successState === 'failure' ? 'failed' : 'completed';
-        meta.failureReason = null;
-        meta.finishedAt = new Date().toISOString();
-      }
-      store.saveWorkerMeta(meta);
+    meta.handoffPath = file;
+    meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
+    if (!deferFailure) {
+      meta.status = args.successState === 'failure' ? 'failed' : 'completed';
+      meta.failureReason = null;
+      meta.finishedAt = new Date().toISOString();
     }
+    store.saveWorkerMeta(meta);
     if (!deferFailure && (args.returnToOrchestrator || args.successState !== 'success')) {
-      if (store.readTask(args.taskId)) {
-        store.updateTask(args.taskId, { status: 'in_review' });
-      }
+      store.updateTask(args.taskId, { status: 'in_review' });
     }
     return jsonResult(
       deferFailure
@@ -1280,16 +1291,10 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot }) => {
-    // Opening Settings must not create .workstream/ in a project the user has not initialized.
-    const resolved = await resolveTargetWorkspace(workspaceRoot);
-    if (
-      resolved &&
-      !isDisallowedWorkspaceRoot(resolved) &&
-      !fs.existsSync(path.join(resolved, '.workstream', 'state.json'))
-    ) {
+    const runtime = await resolveInitializedRuntime(workspaceRoot);
+    if (!runtime) {
       return jsonResult('Workspace is not initialized yet.', { owner: null, repo: null, projects: [] });
     }
-    const runtime = await resolveRuntime(workspaceRoot);
     const result = await runtime.github.listRepoProjects();
     return jsonResult(
       `Found ${result.projects.length} project(s).`,
@@ -1514,7 +1519,8 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ forceRefresh, workspaceRoot }) => {
-    const runtime = await resolveRuntime(workspaceRoot);
+    const runtime = await resolveInitializedRuntime(workspaceRoot);
+    if (!runtime) return jsonResult('Workspace is not initialized yet.', { repo: null, prs: [] });
     const result = await runtime.github.listPullRequests(Boolean(forceRefresh));
     return jsonResult(`Loaded ${result.prs.length} PR(s).`, result);
   }

@@ -92,6 +92,16 @@ export function handoffRoundAt(rounds: TranscriptRound[], handoff: HandoffRecord
   return rounds.length - 1;
 }
 
+/** Steering opens a history round without starting a new stretch of processing. */
+export function processingStartedAt(rounds: readonly TranscriptRound[], createdAt: string): string {
+  for (let i = rounds.length - 1; i >= 0; i--) {
+    const { isSteer, ts } = rounds[i].prompt;
+    if (isSteer === true) continue;
+    return ts && Number.isFinite(Date.parse(ts)) ? ts : createdAt;
+  }
+  return createdAt;
+}
+
 export function roundDurationMs(
   round: TranscriptRound,
   state: ReplyState,
