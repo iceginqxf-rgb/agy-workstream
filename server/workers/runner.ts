@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema } from '../schemas.js';
 import type { WorkstreamStore } from '../storage.js';
 import type {
@@ -137,6 +138,11 @@ export function shouldDeferFailureInSubmitHandoff(
     isProcessRunning &&
     shouldAutoRetryWorker(meta, 'process_error', delegationMode)
   );
+}
+
+interface SteeringChild {
+  child: ChildProcess;
+  sessionId?: string;
 }
 
 interface RetryAttempt {
@@ -378,7 +384,7 @@ function planOutputArchive(
 
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
-  private readonly steeringWorkers = new Set<string>();
+  private readonly steeringWorkers = new Map<string, SteeringChild>();
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -663,13 +669,13 @@ export class WorkerRunner {
       throw new Error(meta.latestActivity);
     }
 
-    // Stop the live child first so its `close`/`error` events cannot clobber
-    // the replacement process or emit stale failure states, then re-read meta
-    // from disk so any sessionId captured just before the steer is preserved.
+    // The session header may still be in the pipe. Merge only its ID into
+    // fresh metadata, never the stopping child's activity or terminal state.
     if (this.processes.has(workerId)) {
-      await this.stopRunningChildForSteer(workerId);
+      const sessionId = await this.stopRunningChildForSteer(workerId);
       const fresh = this.store.readWorkerMeta(workerId);
       if (fresh) meta = fresh;
+      if (sessionId) meta.sessionId = sessionId;
     }
 
     if (overrideModel) meta.model = overrideModel;
@@ -766,49 +772,54 @@ export class WorkerRunner {
     }
   }
 
-  private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<void> {
+  private async stopRunningChildForSteer(workerId: string, timeoutMs = 2500): Promise<string | undefined> {
     const child = this.processes.get(workerId);
     if (!child) return;
 
     // Detach the dying child from the live map before signalling so its
     // `close`/`error` events cannot delete or overwrite the replacement.
-    this.steeringWorkers.add(workerId);
+    const steering: SteeringChild = { child };
+    this.steeringWorkers.set(workerId, steering);
     this.processes.delete(workerId);
 
-    try {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        return;
-      }
-      const closed = new Promise<void>((resolve) => {
-        child.once('close', () => resolve());
-      });
+    // 'exit' can precede the final readline events. Only 'close' means both
+    // output streams have drained, even if the child had already exited.
+    const closed = new Promise<boolean>((resolve) => child.once('close', () => resolve(true)));
+    const waitForClose = (ms: number) => Promise.race([closed, delay(ms, false, { ref: false })]);
+    const running = () => child.exitCode === null && child.signalCode === null;
+    const signal = (name: NodeJS.Signals) => {
+      if (!running()) return;
       try {
-        child.kill('SIGTERM');
+        child.kill(name);
       } catch {
-        // ignore
+        // The child may already have exited. Check again after the timeout.
       }
-      const termTimeout = new Promise<'timeout'>((resolve) => {
-        const t = setTimeout(() => resolve('timeout'), timeoutMs);
-        t.unref?.();
-      });
-      if ((await Promise.race([closed.then(() => 'closed' as const), termTimeout])) === 'timeout') {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+    };
+    try {
+      signal('SIGTERM');
+      if (await waitForClose(timeoutMs)) return steering.sessionId;
+      signal('SIGKILL');
+      if (await waitForClose(500)) return steering.sessionId;
+
+      // A descendant can keep a pipe open after the worker exits. Abort the
+      // steer instead of restarting with incomplete session information.
+      const stillRunning = running();
+      if (stillRunning) this.processes.set(workerId, child);
+      const reason = stillRunning ? 'is still running' : 'has not closed its output streams';
+      const error = new Error(`Worker ${workerId} ${reason}. Cannot safely replace its output files.`);
+      const current = this.store.readWorkerMeta(workerId);
+      if (current?.status === 'running' && current.pid === child.pid) {
+        if (steering.sessionId) current.sessionId = steering.sessionId;
+        if (!stillRunning) {
+          current.pid = null;
+          current.status = 'failed';
+          current.failureReason = 'process_error';
+          current.latestActivity = error.message;
+          current.finishedAt = nowIso();
         }
-        const killTimeout = new Promise<'timeout'>((resolve) => {
-          const t = setTimeout(() => resolve('timeout'), 500);
-          t.unref?.();
-        });
-        await Promise.race([closed, killTimeout]);
+        this.store.saveWorkerMeta(current);
       }
-      if (child.exitCode === null && child.signalCode === null) {
-        this.processes.set(workerId, child);
-        throw new Error(`Worker ${workerId} is still running. Cannot safely replace its output files.`);
-      }
+      throw error;
     } finally {
       this.steeringWorkers.delete(workerId);
     }
@@ -841,7 +852,14 @@ export class WorkerRunner {
     child.stdin.end();
 
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
-      if (!line.trim() || this.processes.get(meta.workerId) !== child) return;
+      if (!line.trim()) return;
+      const steering = this.steeringWorkers.get(meta.workerId);
+      if (steering?.child === child) {
+        const { sessionId } = adapter.parseEventLine(line);
+        if (sessionId) steering.sessionId = sessionId;
+        return;
+      }
+      if (this.processes.get(meta.workerId) !== child) return;
       const parsed = adapter.parseEventLine(line);
       this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
 
