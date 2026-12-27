@@ -46,6 +46,7 @@ interface SettingsTabProps {
   }) => void;
   onTriggerGitHubSync: (opts?: { silent?: boolean; ifStaleMs?: number }) => void;
   onRefreshClis: (opts?: { silent?: boolean }) => void;
+  onRefreshCliStatus: () => void;
   onInstallCli: (provider: WorkerProvider) => void;
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
@@ -57,6 +58,63 @@ interface SettingsTabProps {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 const EFFORT_OPTIONS = EFFORTS.map((lvl) => ({ value: lvl, label: lvl }));
+
+/**
+ * Reasoning efforts each CLI family understands, in ascending strength. Used
+ * to project a rich per-model effort ladder (e.g. `xhigh`/`max`/`ultra`) onto
+ * the levels the selected CLI can actually consume.
+ */
+const PROVIDER_EFFORT_LADDER: Record<WorkerProvider, string[]> = {
+  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+  droid: ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high'],
+  antigravity: ['low', 'medium', 'high', 'xhigh'],
+};
+
+function clampEffortToLadder(effort: string, ladder: string[]): string {
+  if (ladder.includes(effort)) return effort;
+  const all = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  const idx = all.indexOf(effort);
+  if (idx < 0) return ladder[ladder.length - 1] || effort;
+  // Nearest lower rung the provider supports, otherwise its strongest.
+  for (let i = idx; i >= 0; i--) {
+    if (ladder.includes(all[i])) return all[i];
+  }
+  return ladder[ladder.length - 1];
+}
+
+export interface EffortChoice {
+  value: string;
+  label: string;
+}
+
+export function resolveEffortChoices(
+  cli: DetectedCliInfo | undefined,
+  model: string
+): { options: EffortChoice[]; defaultEffort: string } {
+  const ladder = (cli && PROVIDER_EFFORT_LADDER[cli.provider]) || EFFORTS;
+  const opt = cli?.modelOptions?.find((m) => m.id === model);
+  const fallback = ladder.includes('high') ? 'high' : ladder[ladder.length - 1] || 'high';
+  if (!opt) {
+    return {
+      options: ladder.map((lvl) => ({ value: lvl, label: lvl })),
+      defaultEffort: fallback,
+    };
+  }
+  const raw =
+    opt.supportedReasoningEfforts && opt.supportedReasoningEfforts.length > 0
+      ? opt.supportedReasoningEfforts
+      : ladder;
+  const supported = raw.filter((lvl) => ladder.includes(lvl));
+  const levels = supported.length > 0 ? supported : ladder;
+  const desired = opt.defaultReasoningEffort || fallback;
+  const defaultEffort = levels.includes(desired) ? desired : clampEffortToLadder(desired, levels);
+  return {
+    options: levels.map((lvl) => ({ value: lvl, label: lvl })),
+    defaultEffort: levels.includes(defaultEffort) ? defaultEffort : levels[levels.length - 1],
+  };
+}
 
 type OverridableRole = Exclude<WorkerRole, 'default'>;
 type RoleDrafts = Partial<Record<OverridableRole, WorkerProfileSelection>>;
@@ -201,6 +259,7 @@ export function SettingsTab({
   onSaveProfile,
   onTriggerGitHubSync,
   onRefreshClis,
+  onRefreshCliStatus,
   onInstallCli,
   onListGitHubProjects,
   onBindGitHubProject,
@@ -317,10 +376,35 @@ export function SettingsTab({
     [selectedCli, model]
   );
 
+  // Per-model reasoning effort ladder for the default profile form. The
+  // choices follow the selected CLI + model and the current value snaps back
+  // to the model's default when it is not supported.
+  const effortChoices = useMemo(
+    () => resolveEffortChoices(selectedCli, model),
+    [selectedCli, model]
+  );
+  useEffect(() => {
+    if (!effortChoices.options.some((o) => o.value === effort)) {
+      setEffort(effortChoices.defaultEffort as ReasoningEffort);
+    }
+  }, [effortChoices, effort]);
+
   const handleProviderChange = (next: WorkerProvider) => {
     setProvider(next);
-    const nextModel = firstModel(snapshot.detectedClis.find((c) => c.provider === next));
-    if (nextModel) setModel(nextModel);
+    const nextCli = snapshot.detectedClis.find((c) => c.provider === next);
+    const nextModel = firstModel(nextCli);
+    if (nextModel) {
+      setModel(nextModel);
+      setEffort(resolveEffortChoices(nextCli, nextModel).defaultEffort as ReasoningEffort);
+    }
+  };
+
+  const handleModelChange = (next: string) => {
+    setModel(next);
+    const choices = resolveEffortChoices(selectedCli, next);
+    if (!choices.options.some((o) => o.value === effort)) {
+      setEffort(choices.defaultEffort as ReasoningEffort);
+    }
   };
 
   const setRoleDraft = (role: OverridableRole, selection: WorkerProfileSelection | null) => {
@@ -339,10 +423,15 @@ export function SettingsTab({
     }
     if (roleDrafts[role]?.provider === next) return;
     const info = snapshot.detectedClis.find((c) => c.provider === next);
+    const nextModel = firstModel(info) ?? 'inherit';
+    const choices = resolveEffortChoices(info, nextModel);
+    const prev = roleDrafts[role]?.reasoningEffort ?? effort;
     setRoleDraft(role, {
       provider: next as WorkerProvider,
-      model: firstModel(info) ?? 'inherit',
-      reasoningEffort: roleDrafts[role]?.reasoningEffort ?? effort,
+      model: nextModel,
+      reasoningEffort: choices.options.some((o) => o.value === prev)
+        ? prev
+        : (choices.defaultEffort as ReasoningEffort),
     });
   };
 
@@ -532,7 +621,7 @@ export function SettingsTab({
                 value={model}
                 options={modelOptions}
                 menuWidth={268}
-                onChange={(val) => setModel(val)}
+                onChange={handleModelChange}
               />
             </div>
 
@@ -541,7 +630,7 @@ export function SettingsTab({
               <SelectMenu
                 align="right"
                 value={effort}
-                options={EFFORT_OPTIONS}
+                options={effortChoices.options}
                 onChange={(val) => setEffort(val as ReasoningEffort)}
               />
             </div>
@@ -595,14 +684,29 @@ export function SettingsTab({
                             snapshot.detectedClis.find((c) => c.provider === draft.provider),
                             draft.model
                           )}
-                          onChange={(val) => setRoleDraft(role, { ...draft, model: val })}
+                          onChange={(val) => {
+                            const cli = snapshot.detectedClis.find((c) => c.provider === draft.provider);
+                            const choices = resolveEffortChoices(cli, val);
+                            setRoleDraft(role, {
+                              ...draft,
+                              model: val,
+                              reasoningEffort: choices.options.some((o) => o.value === draft.reasoningEffort)
+                                ? draft.reasoningEffort
+                                : (choices.defaultEffort as ReasoningEffort),
+                            });
+                          }}
                         />
                         <SelectMenu
                           compact
                           align="right"
                           menuWidth={120}
                           value={draft.reasoningEffort}
-                          options={EFFORT_OPTIONS}
+                          options={
+                            resolveEffortChoices(
+                              snapshot.detectedClis.find((c) => c.provider === draft.provider),
+                              draft.model
+                            ).options
+                          }
                           onChange={(val) =>
                             setRoleDraft(role, {
                               ...draft,
@@ -639,6 +743,10 @@ export function SettingsTab({
             const installing = cli.installState === 'installing';
             const errored = cli.installState === 'error';
             const hasInstallCommand = Boolean(cli.installCommand);
+            const unauthenticated =
+              cli.available &&
+              cli.provider !== 'antigravity' &&
+              cli.authStatus === 'unauthenticated';
             return (
               <div
                 key={cli.provider}
@@ -685,18 +793,34 @@ export function SettingsTab({
                       )}
                     </span>
                   )}
+                  {unauthenticated && cli.loginCommand && (
+                    <span className="ws-cli-msg warn">
+                      {t('settings.auth.loginHint', { cmd: cli.loginCommand })}
+                      <button
+                        type="button"
+                        className="ws-cli-copy"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(cli.loginCommand || '').catch(() => {});
+                        }}
+                        title={t('settings.copyLoginCmdTitle')}
+                      >
+                        {t('settings.copyCmd')}
+                      </button>
+                    </span>
+                  )}
+                  {!unauthenticated && cli.available && cli.authDetail && (
+                    <span className="ws-cli-msg" title={cli.authDetail}>
+                      {cli.authDetail}
+                    </span>
+                  )}
                 </div>
                 <div className="ws-cli-actions">
-                  {cli.available ? (
-                    <span className="ws-badge ok">
-                      {cli.provider === 'antigravity' ? t('settings.badge.builtin') : t('settings.badge.ready')}
-                    </span>
-                  ) : installing ? (
+                  {!cli.available && installing ? (
                     <button type="button" className="ws-cli-install-btn" disabled>
                       <IconRefresh spin />
                       <span>{t('settings.installing')}</span>
                     </button>
-                  ) : hasInstallCommand ? (
+                  ) : !cli.available && hasInstallCommand ? (
                     <button
                       type="button"
                       className="ws-cli-install-btn"
@@ -705,8 +829,25 @@ export function SettingsTab({
                     >
                       {errored ? t('settings.retry') : t('settings.install')}
                     </button>
+                  ) : !cli.available ? (
+                    <span className="ws-badge warn">{t('settings.badge.missing')}</span>
+                  ) : unauthenticated ? (
+                    <>
+                      <span className="ws-badge warn">{t('settings.badge.unauthenticated')}</span>
+                      <button
+                        type="button"
+                        className="ws-cli-install-btn"
+                        onClick={() => onRefreshCliStatus()}
+                        title={t('settings.auth.recheckHint')}
+                      >
+                        <IconRefresh />
+                        <span>{t('settings.auth.recheck')}</span>
+                      </button>
+                    </>
+                  ) : cli.provider === 'antigravity' ? (
+                    <span className="ws-badge ok">{t('settings.badge.builtin')}</span>
                   ) : (
-                    <span className="ws-badge">{t('settings.badge.missing')}</span>
+                    <span className="ws-badge ok">{t('settings.badge.ready')}</span>
                   )}
                 </div>
               </div>

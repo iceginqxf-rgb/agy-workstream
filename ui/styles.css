@@ -2476,6 +2476,7 @@ html, body, #root {
   min-width: 0;
 }
 .ws-cli-msg.error { color: var(--danger); }
+.ws-cli-msg.warn { color: var(--warning); }
 .ws-cli-copy {
   appearance: none;
   border: none;

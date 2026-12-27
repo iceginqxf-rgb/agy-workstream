@@ -884,6 +884,14 @@ export function App() {
     if (!opts?.silent) flashNotice(t('app.clisRescanned'));
   };
 
+  const handleRefreshCliStatus = async () => {
+    const app = appRef.current;
+    if (!app) return;
+    await app.callServerTool({ name: 'app_refresh_cli_status', arguments: {} });
+    await refreshSnapshot();
+    flashNotice(t('app.cliStatusRefreshed'));
+  };
+
   const handleInstallCli = async (provider: WorkerProvider) => {
     const app = appRef.current;
     if (!app) return;
@@ -1091,6 +1099,7 @@ export function App() {
               onSaveProfile={handleSaveProfile}
               onTriggerGitHubSync={handleTriggerGitHubSync}
               onRefreshClis={handleRefreshClis}
+              onRefreshCliStatus={handleRefreshCliStatus}
               onInstallCli={handleInstallCli}
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}

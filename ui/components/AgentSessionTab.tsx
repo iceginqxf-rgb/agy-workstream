@@ -676,6 +676,22 @@ export function AgentSessionTab({
       ? cliInfo.modelOptions
       : (cliInfo?.suggestedModels || []).map((id) => ({ id, label: id }));
 
+  // Dynamic per-model reasoning effort ladder, passed through from the CLI
+  // detection (60s server cache). Falls back to the classic four levels when
+  // the model carries no ladder metadata.
+  const effortChoices = (() => {
+    const opt = cliInfo?.modelOptions?.find((m) => m.id === model);
+    const levels =
+      opt?.supportedReasoningEfforts && opt.supportedReasoningEfforts.length > 0
+        ? opt.supportedReasoningEfforts
+        : EFFORTS;
+    const options = levels.map((lvl) => ({ value: lvl, label: lvl }));
+    if (!options.some((o) => o.value === effort)) {
+      options.push({ value: effort, label: effort });
+    }
+    return options;
+  })();
+
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || !worker || sending) return;
@@ -829,7 +845,7 @@ export function AgentSessionTab({
                 placement="up"
                 menuWidth={110}
                 value={effort}
-                options={EFFORTS.map((e) => ({ value: e, label: e }))}
+                options={effortChoices}
                 onChange={(val) => setEffort(val as ReasoningEffort)}
               />
             </div>
