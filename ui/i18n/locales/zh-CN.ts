@@ -223,6 +223,8 @@ export const zhCN: Messages = {
 
   // SettingsTab
   'settings.project': '项目',
+  'settings.disconnect': '断开连接',
+  'settings.disconnectHint': '断开此面板与当前项目的连接以重新选择项目，服务器与项目内容不受影响。',
   'settings.appearance': '外观',
   'settings.language': '界面语言',
   'settings.languageAuto': '自动（{{locale}}）',

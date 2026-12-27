@@ -223,6 +223,8 @@ export const zhTW: Messages = {
 
   // SettingsTab
   'settings.project': '專案',
+  'settings.disconnect': '中斷連線',
+  'settings.disconnectHint': '中斷此面板與目前專案的連線以重新選擇專案，伺服器與專案內容不受影響。',
   'settings.appearance': '外觀',
   'settings.language': '介面語言',
   'settings.languageAuto': '自動（{{locale}}）',

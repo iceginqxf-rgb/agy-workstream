@@ -223,6 +223,8 @@ export const ptBR: Messages = {
 
   // SettingsTab
   'settings.project': 'Projeto',
+  'settings.disconnect': 'Desconectar',
+  'settings.disconnectHint': 'Desconecta este painel do projeto para escolher outro. Nada muda no servidor nem no projeto.',
   'settings.appearance': 'Aparência',
   'settings.language': 'Idioma',
   'settings.languageAuto': 'Automático ({{locale}})',

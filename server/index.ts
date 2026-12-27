@@ -206,17 +206,35 @@ const pluginRoots = [
 /**
  * Workspace for the sidebar entry points: the explicit path or the host's MCP
  * roots. Only a host without the roots capability falls back to
- * active-context.json, its sole way to learn the project; a roots-capable host
- * that reports none stays unbound, and cwd is never used because the server
- * process outlives conversations. Callers apply isDisallowedWorkspaceRoot.
+ * active-context.json, its sole way to learn the project, and callers opt into
+ * that fallback with `acceptActiveContextAfter`: the context only binds when
+ * its updatedAt is a valid timestamp not earlier than the caller's gate, so a
+ * panel never hijacks a project left over from a previous conversation. A
+ * roots-capable host that reports none stays unbound, and cwd is never used
+ * because the server process outlives conversations. Callers apply
+ * isDisallowedWorkspaceRoot.
  */
-async function resolveSidebarWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
+function activeContextMeetsGate(updatedAt: string | undefined, acceptAfter: string): boolean {
+  const gate = Date.parse(acceptAfter);
+  if (Number.isNaN(gate) || !updatedAt) return false;
+  const ts = Date.parse(updatedAt);
+  if (Number.isNaN(ts)) return false;
+  return ts >= gate;
+}
+
+async function resolveSidebarWorkspace(
+  explicitWorkspaceRoot?: string,
+  opts?: { acceptActiveContextAfter?: string }
+): Promise<string | null> {
   if (explicitWorkspaceRoot) {
     const resolved = path.resolve(explicitWorkspaceRoot);
     return fs.existsSync(resolved) ? resolved : null;
   }
   if (!server.server.getClientCapabilities()?.roots) {
-    const resolution = resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(pluginDataDir()));
+    if (!opts?.acceptActiveContextAfter) return null;
+    const ctx = readActiveWorkspaceContext(pluginDataDir());
+    if (!activeContextMeetsGate(ctx?.updatedAt, opts.acceptActiveContextAfter)) return null;
+    const resolution = resolveWorkspaceFromActiveContext(ctx);
     return resolution.kind === 'bound' ? resolution.workspaceRoot : null;
   }
   const hostRoot = await resolveHostRootWorkspace({ forceFresh: true });
@@ -1117,11 +1135,12 @@ server.registerTool(
     description: 'Return the complete current Workstream state for the sidebar UI.',
     inputSchema: {
       workspaceRoot: z.string().optional(),
+      acceptActiveContextAfter: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ workspaceRoot }) => {
-    const resolved = await resolveSidebarWorkspace(workspaceRoot);
+  async ({ workspaceRoot, acceptActiveContextAfter }) => {
+    const resolved = await resolveSidebarWorkspace(workspaceRoot, { acceptActiveContextAfter });
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
       return jsonResult('No workstream project is bound yet.', snap);

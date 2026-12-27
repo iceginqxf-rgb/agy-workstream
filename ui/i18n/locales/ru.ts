@@ -213,6 +213,8 @@ export const ru: Messages = {
   'files.open': 'Открыть',
 
   'settings.project': 'Проект',
+  'settings.disconnect': 'Отключить',
+  'settings.disconnectHint': 'Отключает эту панель от проекта, чтобы выбрать другой. На сервере и в проекте ничего не меняется.',
   'settings.appearance': 'Внешний вид',
   'settings.language': 'Язык',
   'settings.languageAuto': 'Авто ({{locale}})',

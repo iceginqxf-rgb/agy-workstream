@@ -20,6 +20,7 @@ import {
 import { MODES, resolvePendingMode } from '../utils/delegation-mode';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconChevronDown, IconRefresh } from './Icons';
+import { KnownProjectList } from './KnownProjectList';
 import { ModeBreakdown } from './ModeBreakdown';
 import { ModeConfirmDialog } from './ModeConfirmDialog';
 import { TaskSourceConfirmDialog } from './TaskSourceConfirmDialog';
@@ -49,6 +50,8 @@ interface SettingsTabProps {
   onListGitHubProjects: () => Promise<{ owner: string | null; repo: string | null; projects: GitHubProjectOption[] }>;
   onBindGitHubProject: (projectNumber: number) => Promise<void>;
   onUnbindGitHubProject: () => Promise<void>;
+  onDisconnectProject?: () => void;
+  onSelectKnownProject?: (workspaceRoot: string) => void;
   saving?: boolean;
 }
 
@@ -202,6 +205,8 @@ export function SettingsTab({
   onListGitHubProjects,
   onBindGitHubProject,
   onUnbindGitHubProject,
+  onDisconnectProject,
+  onSelectKnownProject,
   saving,
 }: SettingsTabProps) {
   const { t, rawLocale } = useI18n();
@@ -399,12 +404,35 @@ export function SettingsTab({
             <div style={{ fontWeight: 600, fontSize: 12.5 }}>
               {snapshot.state.title || 'Workstream'}
             </div>
-            <span className={`ws-badge ${statusBadge}`}>{t(statusLabelKey)}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className={`ws-badge ${statusBadge}`}>{t(statusLabelKey)}</span>
+              {workspaceRoot && onDisconnectProject && (
+                <button
+                  type="button"
+                  className="ws-btn ws-btn-sm"
+                  title={t('settings.disconnectHint')}
+                  onClick={() => onDisconnectProject()}
+                >
+                  {t('settings.disconnect')}
+                </button>
+              )}
+            </div>
           </div>
           <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
             {workspaceRoot ||
               t(snapshot.workspaceBlockedReason ? 'app.nonProjectTitle' : 'settings.waitingContext')}
           </div>
+          {!workspaceRoot &&
+            onSelectKnownProject &&
+            (snapshot.knownProjects?.length ?? 0) > 0 && (
+              <div style={{ marginTop: 10 }}>
+                <KnownProjectList
+                  title={t('app.knownProjects')}
+                  projects={snapshot.knownProjects ?? []}
+                  onSelect={onSelectKnownProject}
+                />
+              </div>
+            )}
         </div>
       </div>
 

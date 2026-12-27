@@ -223,6 +223,8 @@ export const ja: Messages = {
 
   // SettingsTab
   'settings.project': 'プロジェクト',
+  'settings.disconnect': '切断',
+  'settings.disconnectHint': 'このパネルをプロジェクトから切断して別のプロジェクトを選び直します。サーバーやプロジェクトの状態は変わりません。',
   'settings.appearance': '外観',
   'settings.language': '言語',
   'settings.languageAuto': '自動（{{locale}}）',
