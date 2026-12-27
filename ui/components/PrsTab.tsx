@@ -1,8 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MergeMethodUi, PullRequestSummary } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
-import { IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
-import { SelectMenu } from './Controls';
+import { IconCheck, IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
 
 interface PrsTabProps {
   loadPrs: (forceRefresh?: boolean) => Promise<{ repo: string | null; prs: PullRequestSummary[] }>;
@@ -30,8 +29,132 @@ const MERGE_METHOD_KEYS: Record<MergeMethodUi, { labelKey: MessageKey; subKey: M
 
 interface MergeState {
   method: MergeMethodUi;
-  confirming: boolean;
   busy: boolean;
+}
+
+const DEFAULT_MERGE: MergeState = { method: 'squash', busy: false };
+
+interface MergeSplitButtonProps {
+  state?: MergeState;
+  onSelect: (method: MergeMethodUi) => void;
+  onMerge: (method: MergeMethodUi) => void;
+}
+
+export function MergeMethodOptions({ method, onSelect }: {
+  method: MergeMethodUi;
+  onSelect: (method: MergeMethodUi) => void;
+}) {
+  const { t } = useI18n();
+  return (Object.keys(MERGE_METHOD_KEYS) as MergeMethodUi[]).map((value) => {
+    const { labelKey, subKey } = MERGE_METHOD_KEYS[value];
+    const selected = method === value;
+    return (
+      <button
+        key={value}
+        type="button"
+        className={`ws-select-item${selected ? ' selected' : ''}`}
+        title={t(subKey)}
+        aria-pressed={selected}
+        onClick={() => onSelect(value)}
+      >
+        <span className="ws-select-item-text">
+          <span className="ws-select-item-label">{t(labelKey)}</span>
+          <span className="ws-select-item-sub">{t(subKey)}</span>
+        </span>
+        {selected && <span className="ws-select-check"><IconCheck /></span>}
+      </button>
+    );
+  });
+}
+
+export function MergeSplitButton({ state = DEFAULT_MERGE, onSelect, onMerge }: MergeSplitButtonProps) {
+  const { t } = useI18n();
+  const { method, busy } = state;
+  const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<'down' | 'up'>('down');
+  const split = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const current = t(MERGE_METHOD_KEYS[method].labelKey);
+  const chooseMethod = t('prs.chooseMethod', { method: current });
+
+  useLayoutEffect(() => {
+    if (!open || !menu.current || !split.current) return;
+    const { top, bottom } = split.current.getBoundingClientRect();
+    const below = window.innerHeight - bottom;
+    setPlacement(below < menu.current.offsetHeight + 4 && top > below ? 'up' : 'down');
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (e: Event) => {
+      const target = e.target as Node;
+      if (!split.current?.contains(target) && !menu.current?.contains(target)) setOpen(false);
+    };
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        toggle.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    document.addEventListener('focusin', closeOutside);
+    document.addEventListener('keydown', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside);
+      document.removeEventListener('focusin', closeOutside);
+      document.removeEventListener('keydown', dismiss);
+    };
+  }, [open]);
+
+  return (
+    <div className="ws-pr-merge">
+      <div className="ws-pr-split" ref={split} aria-busy={busy} onClick={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          title={current}
+          disabled={busy}
+          onClick={() => {
+            setOpen(false);
+            onMerge(method);
+          }}
+        >
+          {busy && <IconRefresh spin />}
+          {busy ? t('prs.merging') : t('prs.merge')}
+        </button>
+        <button
+          type="button"
+          ref={toggle}
+          className="ws-pr-toggle"
+          aria-label={chooseMethod}
+          title={chooseMethod}
+          aria-expanded={open}
+          disabled={busy}
+          onClick={() => setOpen(!open)}
+        >
+          <IconChevronDown />
+        </button>
+      </div>
+      {open && (
+        <div
+          className={`ws-select-menu ${placement}`}
+          ref={menu}
+          role="group"
+          aria-label={chooseMethod}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <MergeMethodOptions
+            method={method}
+            onSelect={(value) => {
+              onSelect(value);
+              setOpen(false);
+              toggle.current?.focus();
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
@@ -78,32 +201,24 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
 
   const canMerge = (pr: PullRequestSummary) => pr.state === 'OPEN' && !pr.isDraft;
 
-  const mergeFor = (prNumber: number): MergeState =>
-    mergeState[prNumber] ?? { method: 'squash', confirming: false, busy: false };
-
   const setMergeFor = (prNumber: number, patch: Partial<MergeState>) => {
     setMergeState((prev) => ({
       ...prev,
-      [prNumber]: { ...(prev[prNumber] ?? { method: 'squash', confirming: false, busy: false }), ...patch },
+      [prNumber]: { ...(prev[prNumber] ?? DEFAULT_MERGE), ...patch },
     }));
   };
 
-  const handleMergeClick = async (pr: PullRequestSummary) => {
-    const st = mergeFor(pr.number);
-    if (st.busy) return;
-    if (!st.confirming) {
-      setMergeFor(pr.number, { confirming: true });
-      return;
-    }
+  const handleMergeClick = async (prNumber: number, method: MergeMethodUi) => {
+    if (mergeState[prNumber]?.busy) return;
     setMergeError(null);
-    setMergeFor(pr.number, { busy: true });
+    setMergeFor(prNumber, { busy: true });
     try {
-      await onMergePr(pr.number, st.method, true);
-      setMergeFor(pr.number, { confirming: false, busy: false });
+      await onMergePr(prNumber, method, true);
       await refresh(true);
     } catch (err) {
       setMergeError(err instanceof Error ? err.message : String(err));
-      setMergeFor(pr.number, { confirming: false, busy: false });
+    } finally {
+      setMergeFor(prNumber, { busy: false });
     }
   };
 
@@ -123,7 +238,7 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
         </button>
       </div>
 
-      {mergeError && <div className="ws-notice" style={{ color: 'var(--danger)' }}>{mergeError}</div>}
+      {mergeError && <div className="ws-notice" style={{ color: 'var(--danger)', overflowWrap: 'anywhere' }}>{mergeError}</div>}
 
       {loading && prs.length === 0 ? (
         <div className="ws-empty">{t('prs.loading')}</div>
@@ -148,7 +263,6 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                 </button>
                 {!isCollapsed &&
                   group.items.map((pr) => {
-                    const st = mergeFor(pr.number);
                     return (
                       <div
                         key={pr.number}
@@ -165,45 +279,6 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                             {pr.repo} #{pr.number} · {relativeTime(pr.updatedAt)}
                             {pr.isDraft ? ` · ${t('prs.draft')}` : ''}
                           </div>
-                          {canMerge(pr) && (
-                            <div
-                              className="ws-pr-merge"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <SelectMenu
-                                compact
-                                value={st.method}
-                                options={(['squash', 'merge', 'rebase'] as MergeMethodUi[]).map((m) => ({
-                                  value: m,
-                                  label: t(MERGE_METHOD_KEYS[m].labelKey),
-                                  sublabel: t(MERGE_METHOD_KEYS[m].subKey),
-                                }))}
-                                onChange={(v) =>
-                                  setMergeFor(pr.number, {
-                                    method: v as MergeMethodUi,
-                                    confirming: false,
-                                  })
-                                }
-                              />
-                              <button
-                                type="button"
-                                className={`ws-btn ws-btn-sm ${st.confirming ? 'danger' : ''}`}
-                                disabled={st.busy}
-                                onClick={() => void handleMergeClick(pr)}
-                              >
-                                {st.busy ? t('prs.merging') : st.confirming ? t('prs.confirm') : t('prs.merge')}
-                              </button>
-                              {st.confirming && !st.busy && (
-                                <button
-                                  type="button"
-                                  className="ws-btn ws-btn-sm"
-                                  onClick={() => setMergeFor(pr.number, { confirming: false })}
-                                >
-                                  {t('prs.cancel')}
-                                </button>
-                              )}
-                            </div>
-                          )}
                         </div>
                         <div className="ws-pr-side">
                           {(pr.additions > 0 || pr.deletions > 0) && (
@@ -216,6 +291,13 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
                           {pr.ciStatus === 'fail' && <span className="ws-pr-ci fail">✕</span>}
                           {pr.ciStatus === 'pending' && <span className="ws-pr-ci pending">●</span>}
                         </div>
+                        {canMerge(pr) && (
+                          <MergeSplitButton
+                            state={mergeState[pr.number]}
+                            onSelect={(method) => setMergeFor(pr.number, { method })}
+                            onMerge={(method) => void handleMergeClick(pr.number, method)}
+                          />
+                        )}
                       </div>
                     );
                   })}
