@@ -64,6 +64,19 @@ export const GitHubIssueRefSchema = z.object({
   lastSyncedAt: z.string().optional(),
 });
 
+// OpenAI strict structured outputs cannot omit keys, so optional fields arrive
+// as explicit null. These schemas accept null and normalize it to undefined so
+// the parsed output keeps the original optional-type contract.
+function nullishField<T extends z.ZodTypeAny>(schema: T) {
+  return schema
+    .nullish()
+    .transform((value) => (value === null ? undefined : value)) as z.ZodType<
+    z.output<T> | undefined,
+    z.ZodTypeDef,
+    z.input<T> | null | undefined
+  >;
+}
+
 export const HandoffCommandRunSchema = z.object({
   command: z.string().min(1),
   exitCode: z.number().int(),
@@ -75,10 +88,14 @@ export const HandoffInteractiveCheckSchema = z.object({
   observed: z.string().min(1),
 });
 
+// OpenAI Structured Outputs strict mode requires every property key to appear
+// in `required`; optional fields are therefore emitted as `type: [T, "null"]`
+// in HANDOFF_JSON_SCHEMA, and the zod schemas below accept null on those fields
+// so JSON generated against that schema still validates.
 export const HandoffDiscoveredIssueSchema = z.object({
   severity: z.enum(['blocking', 'non_blocking', 'suggestion']),
   description: z.string().min(1),
-  suggestedFix: z.string().optional(),
+  suggestedFix: nullishField(z.string()),
 });
 
 export const HandoffPayloadSchema = z.object({
@@ -88,7 +105,7 @@ export const HandoffPayloadSchema = z.object({
   whatWasLeftUndone: z.string(),
   verification: z.object({
     commandsRun: z.array(HandoffCommandRunSchema),
-    interactiveChecks: z.array(HandoffInteractiveCheckSchema).optional(),
+    interactiveChecks: nullishField(z.array(HandoffInteractiveCheckSchema)),
   }),
   tests: z
     .object({
@@ -131,9 +148,9 @@ export const HandoffSubmissionSchema = z.object({
   taskId: TaskIdSchema,
   successState: z.enum(['success', 'partial', 'failure']),
   returnToOrchestrator: z.boolean(),
-  commitId: z.string().optional(),
-  repoPath: z.string().optional(),
-  validatorsPassed: z.boolean().optional(),
+  commitId: nullishField(z.string()),
+  repoPath: nullishField(z.string()),
+  validatorsPassed: nullishField(z.boolean()),
   handoff: HandoffPayloadSchema,
 });
 
@@ -197,15 +214,19 @@ export const AskQuestionItemSchema = z.object({
   multiSelect: z.boolean().optional(),
 });
 
+// OpenAI Structured Outputs strict mode rules enforced here:
+// every object sets additionalProperties: false and lists ALL of its
+// properties keys in required; genuinely optional fields accept null so the
+// model can always emit them (`type: ['string', 'null']` unions).
 export const HANDOFF_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['successState', 'returnToOrchestrator', 'handoff'],
+  required: ['successState', 'returnToOrchestrator', 'commitId', 'validatorsPassed', 'handoff'],
   properties: {
     successState: { type: 'string', enum: ['success', 'partial', 'failure'] },
     returnToOrchestrator: { type: 'boolean' },
-    commitId: { type: 'string' },
-    validatorsPassed: { type: 'boolean' },
+    commitId: { type: ['string', 'null'] },
+    validatorsPassed: { type: ['boolean', 'null'] },
     handoff: {
       type: 'object',
       additionalProperties: false,
@@ -222,7 +243,7 @@ export const HANDOFF_JSON_SCHEMA = {
         verification: {
           type: 'object',
           additionalProperties: false,
-          required: ['commandsRun'],
+          required: ['commandsRun', 'interactiveChecks'],
           properties: {
             commandsRun: {
               type: 'array',
@@ -237,6 +258,18 @@ export const HANDOFF_JSON_SCHEMA = {
                 },
               },
             },
+            interactiveChecks: {
+              type: ['array', 'null'],
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['action', 'observed'],
+                properties: {
+                  action: { type: 'string' },
+                  observed: { type: 'string' },
+                },
+              },
+            },
           },
         },
         discoveredIssues: {
@@ -244,11 +277,11 @@ export const HANDOFF_JSON_SCHEMA = {
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['severity', 'description'],
+            required: ['severity', 'description', 'suggestedFix'],
             properties: {
               severity: { type: 'string', enum: ['blocking', 'non_blocking', 'suggestion'] },
               description: { type: 'string' },
-              suggestedFix: { type: 'string' },
+              suggestedFix: { type: ['string', 'null'] },
             },
           },
         },

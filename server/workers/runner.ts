@@ -313,6 +313,25 @@ function extractJsonObject(raw: string): unknown | null {
   }
 }
 
+// The brief's example Handoff uses angle-bracket placeholders
+// (`<at least 50 characters describing concrete work done>`, `<1-4 concise
+// sentences>`) and `"..."` for command/observation/description. A worker that
+// gets rate-limited or crashes can leave that verbatim template in its tool
+// output, and it passes the zod gate because the lengths technically qualify.
+const PLACEHOLDER_ANGLE_PATTERN = /^<[^<>]+>$/;
+const PLACEHOLDER_KEYWORD_PATTERN = /at least|characters|describing|concise|sentences|fill|your |TODO/i;
+
+export function containsTemplatePlaceholder(value: unknown): boolean {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '...' || trimmed === '…') return true;
+    return PLACEHOLDER_ANGLE_PATTERN.test(trimmed) && PLACEHOLDER_KEYWORD_PATTERN.test(trimmed);
+  }
+  if (Array.isArray(value)) return value.some(containsTemplatePlaceholder);
+  if (isPlainObject(value)) return Object.values(value).some(containsTemplatePlaceholder);
+  return false;
+}
+
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
   private readonly steeringWorkers = new Set<string>();
@@ -950,6 +969,9 @@ export class WorkerRunner {
     for (const raw of sources) {
       const parsed = extractJsonObject(raw);
       if (!parsed || typeof parsed !== 'object') continue;
+      // A worker that crashed or got rate-limited can leave the brief's example
+      // template echoed in tool output; its placeholder values are not real results.
+      if (containsTemplatePlaceholder(parsed)) continue;
       const obj = { ...(parsed as Record<string, unknown>) };
       if (obj.handoff && typeof obj.handoff === 'object') {
         const h = { ...(obj.handoff as Record<string, unknown>) };
