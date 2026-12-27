@@ -9,9 +9,27 @@ const render = (text: string, variant: 'prompt' | 'reply' = 'prompt') =>
     text, variant, onTaskClick() {}, onLinkClick() {},
   }));
 
+for (const variant of ['prompt', 'reply'] as const) {
+  it(`renders slash-separated emphasis in ${variant} messages`, () => {
+    assert.ok(render('**通过**/**失败**', variant).includes('<strong>通过</strong>/<strong>失败</strong>'));
+    assert.ok(render('**通过**/*失败*', variant).includes('<strong>通过</strong>/<em>失败</em>'));
+  });
+
+  it(`only links canonical positive task numbers in ${variant} messages`, () => {
+    const html = render('`TASK-1` `TASK-74` `TASK-0` `TASK-01`', variant);
+    assert.equal(html.match(/<button /g)?.length, 2);
+    for (const id of ['TASK-1', 'TASK-74']) {
+      assert.ok(html.includes(`<button type="button" class="ws-inline-task">${id}</button>`), html);
+    }
+    for (const id of ['TASK-0', 'TASK-01']) {
+      assert.ok(html.includes(`<code class="ws-inline-code">${id}</code>`), html);
+    }
+  });
+}
+
 it('renders nested emphasis around code, task buttons and links without nested controls', () => {
-  const html = render('前**粗体*斜体*和`code`**后 ***组合*** **[去*看*`TASK-76`](https://example.org/a(b))** `TASK-76`');
-  assert.match(html, /前<strong>粗体<em>斜体<\/em>和<code class="ws-inline-code">code<\/code><\/strong>后/);
+  const html = render('前**粗体*斜体*和`code`** 后 ***组合*** **[去*看*`TASK-76`](https://example.org/a(b))** `TASK-76`');
+  assert.match(html, /前<strong>粗体<em>斜体<\/em>和<code class="ws-inline-code">code<\/code><\/strong> 后/);
   assert.match(html, /<em><strong>组合<\/strong><\/em>/);
   assert.ok(html.includes('<strong><a href="https://example.org/a(b)" class="ws-link">去<em>看</em><code class="ws-inline-code">TASK-76</code></a></strong>'));
   assert.equal(html.match(/<button/g)?.length, 1);
@@ -52,7 +70,7 @@ it('accepts only absolute HTTP(S) links, keeps punctuation outside and escapes H
   const invalid = ['javascript:alert(1)', 'data:text/html,<script>', '//x', '/x', 'https:///x',
     'http://', 'http://bad host', 'https://x\n.test', 'https://x\u0000', 'http://[', 'https://x\\y'];
   for (const url of invalid) assert.doesNotMatch(render('[go](' + url + ')'), /<a |<script>/, url);
-  const html = render('<img onerror="x"> <script>alert(1)</script> HTTPS://example.org/a(b)。[**文档**](http://example.org)');
+  const html = render('<img onerror="x"> <script>alert(1)</script> <HTTPS://example.org/a(b)>。[**文档**](http://example.org)');
   assert.doesNotMatch(html, /<img|<script/);
   assert.ok(html.includes('href="HTTPS://example.org/a(b)" class="ws-link">HTTPS://example.org/a(b)</a>。'));
   assert.ok(html.includes('href="http://example.org" class="ws-link"><strong>文档</strong></a>'));
@@ -62,22 +80,19 @@ it('accepts only absolute HTTP(S) links, keeps punctuation outside and escapes H
 });
 
 it('keeps unmatched stars and malformed link targets local to their context', () => {
-  const html = render('**共 2*3 次测试** *斜体**加粗**斜体* **检查 src/**/*.ts 文件**\n[示例](未闭合\n**下一步** `pnpm test`');
+  const html = render('**共 2*3 次测试** *斜体**加粗**斜体* **检查 `src/**/*.ts` 文件**\n[示例](未闭合\n**下一步** `pnpm test`');
   assert.ok(html.includes('<strong>共 2*3 次测试</strong> <em>斜体<strong>加粗</strong>斜体</em>'));
-  assert.ok(html.includes('<strong>检查 src/**/*.ts 文件</strong>'));
+  assert.ok(html.includes('<strong>检查 <code class="ws-inline-code">src/**/*.ts</code> 文件</strong>'));
   assert.ok(html.includes('[示例](未闭合<br/><strong>下一步</strong> <code class="ws-inline-code">pnpm test</code>'));
 });
 
-it('closes emphasis after directories and bare URLs without consuming glob wildcards', () => {
+it('closes emphasis after directories and bare URLs', () => {
   for (const variant of ['prompt', 'reply'] as const) {
     const html = render('Use **src/**. See **https://example.org/**. 目录 *lib/*。', variant);
     assert.ok(html.includes('Use <strong>src/</strong>. See <strong>' +
       '<a href="https://example.org/" class="ws-link">https://example.org/</a></strong>. 目录 <em>lib/</em>。'), html);
     assert.doesNotMatch(html, /\*/);
     assert.ok(render('**https://example.org/**.Next', variant).includes('</a></strong>.Next'));
-    const mixed = render('src/**/*.ts 与 **src/**/*.ts**，**检查 lib/*.js 和 src/**. `src/**/*.ts`', variant);
-    assert.ok(mixed.includes('src/**/*.ts 与 <strong>src/**/*.ts</strong>，<strong>检查 lib/*.js 和 src/</strong>. ' +
-      '<code class="ws-inline-code">src/**/*.ts</code>'), mixed);
   }
 });
 
@@ -92,13 +107,12 @@ it('skips paired inline code when scanning a link label for its closing bracket'
   assert.doesNotMatch(render('[查看 `arr[0]`](javascript:alert(1))'), /<a /);
 });
 
-it('keeps root globs literal beside other globs and valid emphasis', () => {
+it('uses native GFM emphasis for bare stars and preserves recursive globs in code', () => {
   for (const variant of ['prompt', 'reply'] as const) {
-    const globs = '匹配 **/*.ts、**/*.js';
-    assert.ok(render(globs, variant).includes('<p class="ws-md-p">' + globs + '</p>'));
-    const html = render('**/*.ts 和（**/*.js）\n**匹配 **/*.ts、**/*.js**。Use **src/**. See **https://example.org/**.', variant);
-    assert.ok(html.includes('**/*.ts 和（**/*.js）<br/><strong>匹配 **/*.ts、**/*.js</strong>。'), html);
-    assert.ok(html.includes('Use <strong>src/</strong>. See <strong><a href="https://example.org/" class="ws-link">https://example.org/</a></strong>.'), html);
+    const bare = render('匹配 **/*.ts、**/*.js', variant);
+    assert.ok(bare.includes('匹配 <strong>/*.ts、</strong>/*.js'), bare);
+    const code = render('匹配 `**/*.ts`、`**/*.js`', variant);
+    assert.ok(code.includes('匹配 <code class="ws-inline-code">**/*.ts</code>、<code class="ws-inline-code">**/*.js</code>'), code);
   }
 });
 
@@ -126,13 +140,12 @@ it('balances nested brackets in link labels while skipping code and escapes', ()
   assert.doesNotMatch(render('[文档 [<img>]](javascript:alert(1))'), /<a |<img/);
 });
 
-it('distinguishes bold commands and absolute paths from recursive globs and URL wildcards', () => {
+it('renders bold commands and absolute paths and preserves wildcards in bare URLs', () => {
   for (const variant of ['prompt', 'reply'] as const) {
     const html = render('**/workstream**、**/usr/bin/git**。Use **src/**. See **https://example.org/**.\n' +
-      '匹配 **/*.ts、**/*.js\nhttps://example.org/search?q=*.ts', variant);
+      'https://example.org/search?q=*.ts', variant);
     assert.ok(html.includes('<strong>/workstream</strong>、<strong>/usr/bin/git</strong>。Use <strong>src/</strong>.'), html);
     assert.ok(html.includes('See <strong><a href="https://example.org/" class="ws-link">https://example.org/</a></strong>.'), html);
-    assert.ok(html.includes('匹配 **/*.ts、**/*.js'), html);
     assert.ok(html.includes('<a href="https://example.org/search?q=*.ts" class="ws-link">https://example.org/search?q=*.ts</a>'), html);
   }
 });

@@ -18,28 +18,6 @@ function validUrl(value: string) {
   }
 }
 
-// Marked masks code and links with bracketed placeholders for emphasis pairing.
-// Keep their closing edge word-like next to Chinese text. Mask the literal glob
-// prefix at the same width, without changing any source text, code or href.
-const hooks = new marked.Hooks();
-hooks.emStrongMask = source => source.replaceAll('**/*', 'xxxx').replaceAll(']**', 'x**');
-
-class SessionTokenizer extends marked.Tokenizer {
-  override emStrong(src: string, maskedSrc: string, prevChar?: string) {
-    // Masked stars cannot start emphasis either.
-    if (maskedSrc[maskedSrc.length - src.length] !== src[0]) return;
-    return super.emStrong(src, maskedSrc, prevChar);
-  }
-
-  override url(src: string) {
-    const link = super.url(src);
-    if (!link) return;
-    // GFM bare URLs otherwise swallow adjacent Chinese sentences.
-    const boundary = link.raw.search(/[，。！？；：、（）]/u);
-    return boundary < 0 ? link : super.url(link.raw.slice(0, boundary));
-  }
-}
-
 const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const;
 
 // Older transcripts put flush-left notes between numbered steps. Only
@@ -62,7 +40,7 @@ function joinSteps(tokens: Token[]) {
 }
 
 export function MarkdownView({ text, variant = 'reply', onTaskClick, onLinkClick }: MarkdownViewProps) {
-  const tokens = marked.lexer(text, { gfm: true, breaks: true, hooks, tokenizer: new SessionTokenizer() });
+  const tokens = marked.lexer(text, { gfm: true, breaks: true });
 
   function render(input: Token[], inLink = false, depth = 0): React.ReactNode[] {
     const children = (items: Token[]) => render(items, inLink, depth);
@@ -111,7 +89,7 @@ export function MarkdownView({ text, variant = 'reply', onTaskClick, onLinkClick
         }
         case 'codespan': {
           const code = token.text;
-          if (!inLink && onTaskClick && /^TASK-\d+$/.test(code)) {
+          if (!inLink && onTaskClick && /^TASK-[1-9][0-9]*$/.test(code)) {
             return <button key={key} type="button" className="ws-inline-task" onClick={() => onTaskClick(code)}>{code}</button>;
           }
           return <code key={key} className="ws-inline-code">{code}</code>;
