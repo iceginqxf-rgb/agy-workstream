@@ -40,7 +40,7 @@ function item(id: string, optionId: string | null, repo = 'org/r', number = 1) {
   };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, mock: 'runGh' | 'runGhOnce' = 'runGh') {
   const root = mkdtempSync(join(tmpdir(), 'ws-board-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: join(root, 'data') });
@@ -53,12 +53,13 @@ async function fixture(t: TestContext) {
     failView: false,
     onCreate: () => {},
     onAdd: () => {},
+    afterAdd: () => {},
     loseAddResponse: false,
     onEdit: () => {},
   };
   const calls: string[][] = [];
   sync.detectRepo = async () => ({ owner: 'org', repo: 'r' });
-  (sync as unknown as { runGh(args: string[]): Promise<string> }).runGh = async args => {
+  (sync as unknown as Record<typeof mock, (args: string[]) => Promise<string>>)[mock] = async args => {
     calls.push(args);
     const command = args.slice(0, 2).join(' ');
     if (args.some(arg => arg.includes('addSubIssue('))) return '{}';
@@ -86,7 +87,10 @@ async function fixture(t: TestContext) {
       board.onAdd();
       const url = new URL(args[args.indexOf('--url') + 1]);
       const [, owner, repo, , number] = url.pathname.split('/');
-      board.nodes.push(item('added', null, `${owner}/${repo}`, Number(number)));
+      if (!board.nodes.some(n => n.id === 'added')) {
+        board.nodes.push(item('added', null, `${owner}/${repo}`, Number(number)));
+      }
+      board.afterAdd();
       if (board.loseAddResponse) throw new Error('item-add timeout');
       return '{"id":"added"}';
     }
@@ -474,6 +478,92 @@ it('retries a failed same-board restore without re-adding or accepting the tempo
   assert.equal(task().githubStatusPending, false);
   assert.equal(task().status, 'gh:P:Q');
   assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+});
+
+for (const scenario of ['lost add response', 'edit reset', 'already set on add'] as const) {
+  it(`never overwrites Blocked during automatic recovery with real gh retries: ${scenario}`, async t => {
+    const { board, sync, task, calls, edits } = await fixture(t, 'runGhOnce');
+    board.nodes = [item('old', 'Q')];
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    board.nodes = [];
+    board.afterAdd = () => {
+      board.afterAdd = () => {};
+      if (scenario === 'edit reset') return;
+      board.nodes[0] = item('added', 'Blocked');
+      if (scenario === 'lost add response') throw new Error('timeout');
+    };
+    board.onEdit = () => {
+      board.onEdit = () => {};
+      if (scenario !== 'edit reset') return;
+      board.nodes[0] = item('added', 'Blocked');
+      throw new Error('read ECONNRESET');
+    };
+
+    const result = await sync.syncAllTasks();
+    assert.deepEqual(result.errors, []);
+    assert.equal(board.nodes[0].statusValue?.optionId, 'Blocked');
+    assert.equal(task().status, 'gh:P:Blocked');
+    assert.equal(task().githubStatusOptionId, 'Blocked');
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusRestore, undefined);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, scenario === 'lost add response' ? 2 : 1);
+    assert.equal(calls.filter(c => c.includes('itemId=added')).length, scenario === 'edit reset' ? 2 : 1);
+    // Only the failed attempt while Status was still empty is allowed.
+    assert.equal(edits().length, scenario === 'edit reset' ? 1 : 0);
+  });
+}
+
+it('rechecks an empty item before retrying an automatic restore after ECONNRESET', async t => {
+  const { board, sync, task, calls } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.onEdit = () => {
+    board.onEdit = () => {};
+    throw new Error('ECONNRESET');
+  };
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(calls.filter(c => c.includes('itemId=added') || c[1] === 'item-edit').map(c => c[1]),
+    ['graphql', 'item-edit', 'graphql', 'item-edit']);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+  assert.equal(task().githubStatusPending, false);
+});
+
+it('does not treat a status with a missing option ID as empty during automatic recovery', async t => {
+  const { board, sync, task, edits } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.afterAdd = () => { Object.assign(board.nodes[0], { statusValue: { name: 'Blocked' } }); };
+  const result = await sync.syncAllTasks();
+  assert.match(result.errors[0].error, /Missing GitHub Status option ID/);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+});
+
+it('leaves a new local choice pending when an automatic restore is interrupted', async t => {
+  const { board, sync, store, task, edits } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.onEdit = () => {
+    board.onEdit = () => {};
+    board.nodes[0] = item('added', 'Blocked');
+    store.updateTask(task().id, { status: 'done' });
+    throw new Error('ECONNRESET');
+  };
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusRestore, undefined);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Blocked');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual(edits().map(c => c.at(-1)), ['Q', 'D']);
 });
 
 async function lostRestoreResponse(t: TestContext) {

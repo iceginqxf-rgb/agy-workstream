@@ -702,12 +702,17 @@ export class GitHubProjectSync {
    * switch`). Retries transient failures (EOF, timeouts, 5xx, ECONNRESET,
    * ETIMEDOUT, network errors) up to 2 times with exponential backoff.
    */
-  private async runGh(args: string[], owner?: string): Promise<string> {
+  private runGh(args: string[], owner?: string, { retry = true } = {}): Promise<string> {
+    const run = () => this.runGhOnce(args, owner);
+    return retry ? this.withGhRetries(run) : run();
+  }
+
+  private async withGhRetries<T>(operation: () => Promise<T>): Promise<T> {
     const maxAttempts = 3; // initial + 2 retries
     let lastErr: unknown;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        return await this.runGhOnce(args, owner);
+        return await operation();
       } catch (err) {
         lastErr = err;
         if (attempt < maxAttempts - 1 && isTransientError(err)) {
@@ -1185,22 +1190,42 @@ export class GitHubProjectSync {
       this.assertBinding(gh);
       const latest = this.store.requireActiveTask(task.id);
       if (superseded(latest)) return latest;
+      const itemId = ref.projectItemId;
+      const stillRestoring = (current: TaskRecord) => current.githubStatusRestore &&
+        current.githubStatusPending && current.githubIssue?.projectItemId === itemId && !superseded(current);
+      let restoredStatus: TaskStatus | undefined;
       if (latest.githubStatusPending && remoteStatus !== target) {
-        await this.runGh(
-          [
-            'project',
-            'item-edit',
-            '--project-id',
-            gh.projectId,
-            '--id',
-            ref.projectItemId,
-            '--field-id',
-            gh.statusFieldId,
-            '--single-select-option-id',
-            optionId,
-          ],
-          gh.owner
-        );
+        const edit = [
+          'project', 'item-edit', '--project-id', gh.projectId, '--id', itemId,
+          '--field-id', gh.statusFieldId, '--single-select-option-id', optionId,
+        ];
+        if (latest.githubStatusRestore) {
+          const { owner, projectNumber } = gh;
+          // Retry the read/check/write as a unit. A lost response can mean
+          // either our write or another board user's selection already won.
+          restoredStatus = await this.withGhRetries(async () => {
+            const { project, item } = await this.projectMetadata(owner, projectNumber, itemId);
+            this.assertBinding(gh);
+            const catalog = readCatalog(project);
+            if (!item || project.id !== gh.projectId || catalog.statusFieldId !== gh.statusFieldId) {
+              throw new Error('Cannot confirm GitHub Project item or Status field');
+            }
+            const current = this.store.requireActiveTask(task.id);
+            if (!stillRestoring(current)) return;
+            const fresh = statusResolver({ ...gh, ...catalog });
+            const value = item.statusValue;
+            if (value !== null && !value.optionId) throw new UnresolvedStatus('Missing GitHub Status option ID');
+            const status = value === null ? fresh.target(current, optionId) :
+              fresh.read({ itemId, statusOptionId: value.optionId });
+            if (!status) throw new UnresolvedStatus(`Unavailable GitHub Status: ${current.status}. Select a current option.`);
+            this.store.saveState({ githubProject: { ...this.store.getState().githubProject, ...catalog } });
+            if (value === null) await this.runGh(edit, owner, { retry: false });
+            return status;
+          });
+          if (!restoredStatus) return this.store.requireActiveTask(task.id);
+        } else {
+          await this.runGh(edit, gh.owner);
+        }
       }
 
       // Acknowledging an already matching option alone must be read-only.
@@ -1208,11 +1233,12 @@ export class GitHubProjectSync {
 
       this.assertBinding(gh);
       const current = this.store.requireActiveTask(task.id);
-      if (superseded(current)) return current;
+      if (superseded(current) || (latest.githubStatusRestore && !stillRestoring(current))) return current;
       if (!latest.githubStatusPending) return current;
       ref.lastSyncedAt = new Date().toISOString();
       const updated = this.store.updateTask(task.id, {
         githubIssue: ref,
+        status: restoredStatus,
         githubStatusPending: false,
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
         preserveUpdatedAt: true,
