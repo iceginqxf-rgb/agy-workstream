@@ -83,7 +83,7 @@ Git capabilities are probed live and apply in every orchestration mode. The back
 
 - For the last two rows, queue the card with the task's `taskId` while the task is `in_review`. The sidebar leaves anything conditional, partial, sequential ("fix X, then merge"), or unclear to you.
 - A local merge option must contain only delivery words; name the default branch in it ("合并到 main"). "合并章节" or "merge the two helpers" is a design answer and comes back to you.
-- When a task has more than one worker branch (for example after a `REJECT` and a redo), name the approved one in the option ("Merge ws/wrk_1a2b into main"). Without it the sidebar refuses to merge and reports back to you.
+- When a task has more than one worker branch (for example after a `REJECT` and a redo), name the approved one in the option ("Merge ws/wrk_1a2b into main"). The sidebar reads the branch only from the chosen answer, never from the question; without it, it refuses to merge and reports back to you.
 - Without a Git worktree only one writing worker may run at a time; `spawn_worker` and resumes are refused while another is running. Give read-only work `role: "research"` or `"review"`, which stay parallel.
 
 ## Orchestration Modes (`delegationMode`)

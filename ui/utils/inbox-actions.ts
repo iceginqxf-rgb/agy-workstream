@@ -103,7 +103,7 @@ const DELIVERY_FILLER_RE = new RegExp(
     // Ahead of the word "task", which would otherwise consume it and leave the number.
     'task-\\d+',
     '默认分支|主分支|主干|分支|交付物|交付|成果|改动|变更|代码|结果|本次|这次|这个|该|此|本地',
-    '确认|同意|批准|通过|验收|审查|审核|评审|验证|可以|可|请|直接|现在|立即|立刻|马上|执行|进行',
+    '确认|同意|批准|接受|通过|验收|审查|审核|评审|验证|可以|可|请|直接|现在|立即|立刻|马上|执行|进行',
     '好的|好|是的|是否|能否|是|要|能|吗|么|呢|吧|了|啦|并且|并|且|已经|已|的|到|进|至|入|回|将|把|标记|完成|关闭|推荐|合并|合入',
     `\\b(?:${[
       'recommended|yes|yep|ok|okay|lgtm|sure|please|approved?|accept(?:ed)?|confirm(?:ed)?|verify|verified',
@@ -120,19 +120,20 @@ const DELIVERY_TARGET_RE =
 const DELIVERY_TOPIC_RE = /交付|验收|成果|ws\/|wrk_|\b(?:delivery|deliverables?|deliver|ship)\b/i;
 const SEQUENCE_RE = /\bthen\b|然后|之后|(?<![优首原预事])先/i;
 
-function isDeliveryPhrase(text: string, baseBranch?: string | null): boolean {
-  if (!MERGE_VERB_RE.test(text)) return false;
+function isDeliveryWording(text: string, baseBranch?: string | null): boolean {
   let rest = text.replace(WORKER_REF_RE, ' ');
   if (baseBranch) rest = rest.split(baseBranch).join(' ');
   return /^[\s\p{P}\p{S}]*$/u.test(rest.replace(DELIVERY_FILLER_RE, ' '));
 }
 
-/** Whether a bare "merge" answering this question can only mean delivering the branch. */
-function asksAboutDelivery(q: Question, baseBranch?: string | null): boolean {
-  // Dots inside file names must not split a clause.
-  const clauses = q.question.split(/[，。；：,;:!?！？\n]|\.(?=\s|$)/);
-  if (clauses.some((c) => MERGE_VERB_RE.test(c) && !isDeliveryPhrase(c, baseBranch))) return false;
-  return DELIVERY_TOPIC_RE.test(q.question) || isDeliveryPhrase(q.question, baseBranch);
+/**
+ * Whether a bare "merge" answering this question can only mean delivering the branch. A delivery
+ * word alone proves nothing ("这两条验收标准重复了"), so nothing else may be in the question.
+ */
+function asksAboutDelivery(question: string, baseBranch?: string | null): boolean {
+  return (
+    (MERGE_VERB_RE.test(question) || DELIVERY_TOPIC_RE.test(question)) && isDeliveryWording(question, baseBranch)
+  );
 }
 
 function isDeliveryMergeAnswer(
@@ -141,9 +142,11 @@ function isDeliveryMergeAnswer(
   baseBranch?: string | null
 ): boolean {
   const text = answerText(answer);
-  if (!isMergeApprovalAnswer(text) || !isDeliveryPhrase(text, baseBranch)) return false;
+  if (!isMergeApprovalAnswer(text) || !MERGE_VERB_RE.test(text) || !isDeliveryWording(text, baseBranch)) {
+    return false;
+  }
   if (DELIVERY_TARGET_RE.test(text) || (baseBranch && text.includes(baseBranch))) return true;
-  return question !== undefined && asksAboutDelivery(question, baseBranch);
+  return question !== undefined && asksAboutDelivery(question.question, baseBranch);
 }
 
 export type BackendAction =
@@ -195,11 +198,9 @@ export function resolveBackendAction(
     isDeliveryMergeAnswer(a.answer, set.questions[i], capabilities.defaultBranch) ? [i] : []
   );
   if (approved.length === 0) return null;
-  const refsIn = (parts: string[]) => [...new Set(parts.join('\n').match(WORKER_REF_RE) ?? [])];
-  let refs = refsIn(approved.map((i) => texts[i]));
-  if (refs.length === 0) {
-    refs = refsIn(approved.flatMap((i) => [set.questions[i]?.header ?? '', set.questions[i]?.question ?? '']));
-  }
+  // Never from the question: it often names the rejected attempt, and a workerId skips the
+  // server's uniqueness and newest-attempt checks.
+  const refs = [...new Set(approved.flatMap((i) => texts[i].match(WORKER_REF_RE) ?? []))];
   if (refs.length === 0) return { kind, taskId: task.id };
   const named = new Set(
     refs.map((ref) => writers.find((w) => w.workerId === ref || w.branchName === ref)?.workerId)

@@ -641,7 +641,18 @@ describe('Inbox routing', () => {
     }
   });
 
-  it('carries the worker branch the card names', () => {
+  it('takes a bare "merge" from a question that is only about delivery', () => {
+    for (const question of [
+      '这两条验收标准重复了，怎么处理？',
+      '验收标准要合并吗？',
+      '交付说明和发布说明重复了，怎么处理？',
+      'The two delivery sections overlap. What should we do?',
+    ]) {
+      assert.equal(route('合并', LOCAL, { question }), null, question);
+    }
+  });
+
+  it('carries the worker branch the approved answer names', () => {
     const workers = [
       worker({ workerId: 'wrk_redo', branchName: 'ws/wrk_redo' }),
       worker({ workerId: 'wrk_rejected', branchName: 'ws/wrk_rejected' }),
@@ -649,12 +660,24 @@ describe('Inbox routing', () => {
     const redo = { kind: 'local_merge', taskId: 'TASK-1', workerId: 'wrk_redo' };
     assert.deepEqual(route('合并 ws/wrk_redo', LOCAL, { workers }), redo);
     assert.deepEqual(route('Merge wrk_redo (Recommended)', LOCAL, { workers }), redo);
-    assert.deepEqual(route('合并', LOCAL, { workers, question: '是否合并 ws/wrk_redo？' }), redo);
-    const both = '交付：ws/wrk_rejected 已否决，是否合并 ws/wrk_redo？';
-    assert.equal(route('合并', LOCAL, { workers, question: both }), null);
     assert.equal(route('合并 ws/wrk_other', LOCAL, { workers }), null);
     // Without a named branch the server decides whether the target is unambiguous.
     assert.deepEqual(route('合并', LOCAL, { workers }), { kind: 'local_merge', taskId: 'TASK-1' });
+  });
+
+  it('never takes the merge target from the question', () => {
+    const workers = [
+      worker({ workerId: 'wrk_2', branchName: 'ws/wrk_2' }),
+      worker({ workerId: 'wrk_1', branchName: 'ws/wrk_1' }),
+    ];
+    // The only branch mentioned is the rejected one.
+    for (const question of ['ws/wrk_1 审查 REJECT，重做版已 PASS，如何交付？', 'wrk_1 REJECT，是否合并？']) {
+      assert.deepEqual(
+        route('合并到 main', LOCAL, { workers, question }),
+        { kind: 'local_merge', taskId: 'TASK-1' },
+        question
+      );
+    }
   });
 
   it('still forwards merge wording about other things to the Orchestrator', () => {
