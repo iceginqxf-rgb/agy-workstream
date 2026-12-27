@@ -126,38 +126,72 @@ function ClampedText({ text, ...actions }: PromptProps & { text: string }) {
   const toggle = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const [open, setOpen] = useState(false);
-  const [overflows, setOverflows] = useState(() => text.split('\n').length > CLAMP_LINES);
+  const [overflow, setOverflow] = useState<'vertical' | 'horizontal' | null>(
+    () => text.split('\n').length > CLAMP_LINES ? 'vertical' : null
+  );
 
   useLayoutEffect(() => {
     const el = ref.current!;
+    const tables = Array.from(el.querySelectorAll<HTMLElement>('.ws-md-table-wrap'));
+    const controls = el.querySelectorAll<HTMLElement>('a, button');
+    if (open) {
+      for (const control of [...tables, ...controls]) control.inert = false;
+      return;
+    }
     let active = true;
+    function isolate(control: HTMLElement, hidden: boolean) {
+      if (control.inert === hidden) return;
+      if (hidden && control.contains(document.activeElement)) {
+        if (toggle.current) toggle.current.focus({ preventScroll: true });
+        else restoreFocus.current = true;
+      }
+      control.inert = hidden;
+    }
     function measure() {
       if (!active) return;
-      const clipped = !open && el.scrollHeight > el.clientHeight + 1;
-      if (!open) setOverflows(clipped);
-      const { bottom, right } = el.getBoundingClientRect();
+      const vertical = el.scrollHeight > el.clientHeight + 1;
+      const horizontal = tables.some(table => table.scrollWidth > table.clientWidth);
+      setOverflow(vertical ? 'vertical' : horizontal ? 'horizontal' : null);
+      if (!vertical && !horizontal) {
+        for (const control of [...tables, ...controls]) isolate(control, false);
+        return;
+      }
+      const bounds = el.getBoundingClientRect();
       const em = parseFloat(getComputedStyle(el).fontSize);
-      for (const control of el.querySelectorAll<HTMLElement>('a, button')) {
+      const tableRects = new Map(tables.map(table => [table, table.getBoundingClientRect()]));
+      for (const control of controls) {
+        const table = control.closest<HTMLElement>('.ws-md-table-wrap');
+        const viewport = table && tableRects.get(table);
+        const left = viewport ? Math.max(bounds.left, viewport.left) : bounds.left;
+        const right = viewport ? Math.min(bounds.right, viewport.right) : bounds.right;
         const rects = control.getClientRects();
         // WebKit reports full rectangles even behind the last line's ellipsis.
-        const hidden = clipped && (!rects.length || Array.from(rects).some(r =>
-          r.bottom > bottom + 0.5 || (r.bottom > bottom - em && r.right > right - em)
-        ));
-        if (hidden && control.contains(document.activeElement)) {
-          if (toggle.current) toggle.current.focus({ preventScroll: true });
-          else restoreFocus.current = true;
-        }
-        control.inert = hidden;
+        const hidden = !rects.length || Array.from(rects).some(r =>
+          r.top < bounds.top - 0.5 || r.bottom > bounds.bottom + 0.5 ||
+          r.left < left - 0.5 || r.right > right + 0.5 ||
+          (vertical && !table && r.bottom > bounds.bottom - em && r.right > right - em)
+        );
+        isolate(control, hidden);
+      }
+      // Chrome can tab to a scroll container even when it has no links.
+      for (const [table, rect] of tableRects) {
+        isolate(table, rect.top >= bounds.bottom || rect.bottom <= bounds.top);
       }
     }
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
+    for (const table of tables) {
+      observer.observe(table);
+      if (table.firstElementChild) observer.observe(table.firstElementChild);
+      table.addEventListener('scroll', measure);
+    }
     void document.fonts.ready.then(measure);
     document.fonts.addEventListener('loadingdone', measure);
     return () => {
       active = false;
+      for (const table of tables) table.removeEventListener('scroll', measure);
       document.fonts.removeEventListener('loadingdone', measure);
       observer.disconnect();
     };
@@ -168,7 +202,7 @@ function ClampedText({ text, ...actions }: PromptProps & { text: string }) {
       toggle.current.focus({ preventScroll: true });
       restoreFocus.current = false;
     }
-  }, [overflows]);
+  }, [overflow]);
 
   return (
     <>
@@ -176,11 +210,11 @@ function ClampedText({ text, ...actions }: PromptProps & { text: string }) {
         ref={ref}
         id={id}
         style={open ? undefined : { WebkitLineClamp: CLAMP_LINES }}
-        className={`ws-msg-body${open ? '' : ' clamped'}${!open && overflows ? ' faded' : ''}`}
+        className={`ws-msg-body${open ? '' : ' clamped'}${!open && overflow === 'vertical' ? ' faded' : ''}`}
       >
         <PromptText text={text} {...actions} />
       </div>
-      {overflows && (
+      {overflow && (
         <button type="button" className="ws-msg-toggle" ref={toggle} aria-controls={id}
           onClick={() => setOpen((s) => !s)} aria-expanded={open}>
           {open ? t('session.showLess') : t('session.expand')}

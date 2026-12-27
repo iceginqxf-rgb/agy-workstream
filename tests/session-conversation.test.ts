@@ -545,6 +545,79 @@ describe('expanded task sessions', () => {
   });
 });
 
+// Set CHROME_BIN to run the layout regression with an isolated headless profile.
+const chrome = process.env.CHROME_BIN;
+if (chrome) it('clamps long tables and isolates links beyond either edge until expanded', async () => {
+  const { build } = await import('vite');
+  const { execFileSync } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+  const entry = path.resolve(import.meta.dirname, 'table-probe.tsx');
+  const source = `
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { flushSync } from 'react-dom';
+    import { I18nProvider } from '../ui/i18n';
+    import { SessionConversation } from '../ui/components/AgentSessionTab';
+    const row = cells => '|' + cells.join('|') + '|';
+    const table = (rows, cols) => [
+      row(Array(cols).fill('列')), row(Array(cols).fill('---')),
+      ...Array(rows).fill(row([...Array(cols - 1).fill('字'), '[末](https://example.org)']))
+    ].join('\\n');
+    const rounds = [table(14, 2), table(1, 16)].map((text, index) => ({
+      index, prompt: { kind: 'orchestrator', text }, segments: [], producedFiles: []
+    }));
+    const root = createRoot(document.getElementById('root'));
+    flushSync(() => root.render(<I18nProvider rawLocale="zh-CN">
+      <SessionConversation rounds={rounds} worker={${JSON.stringify(worker('completed'))}}
+        handoff={null} onOpenExternal={() => {}} />
+    </I18nProvider>));
+    const snapshots = [...document.querySelectorAll('.ws-msg-body')].map(body => {
+      const button = body.nextElementSibling;
+      const link = [...body.querySelectorAll('a')].at(-1);
+      const snapshot = () => {
+        link.focus();
+        return [body.clientHeight, body.scrollHeight, body.scrollLeft, document.activeElement === link,
+          button?.ariaExpanded, body.classList.contains('faded')];
+      };
+      const closed = snapshot();
+      flushSync(() => button?.click());
+      const open = snapshot();
+      // Native focus may reveal the last column. Hide it again before closing.
+      body.querySelector('.ws-md-table-wrap').scrollLeft = 0;
+      flushSync(() => button?.click());
+      return [closed, open, snapshot()];
+    });
+    document.body.textContent = JSON.stringify(snapshots);
+  `;
+  const output = await build({
+    configFile: false, logLevel: 'silent', define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{ name: 'table-probe', resolveId: id => id === entry ? id : null, load: id => id === entry ? source : null }],
+    build: { write: false, lib: { entry, formats: ['iife'], name: 'TableProbe' } },
+  });
+  assert.ok(Array.isArray(output));
+  fs.writeFileSync(path.join(tmp, 'probe.js'), output[0].output[0].code);
+  fs.copyFileSync(path.resolve(import.meta.dirname, '../ui/styles.css'), path.join(tmp, 'styles.css'));
+  const page = path.join(tmp, 'probe.html');
+  fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
+    '<div id="root" style="width:234px"></div><script src="probe.js"></script>');
+  const html = execFileSync(chrome, [
+    '--headless=new', '--no-first-run', '--disable-background-networking',
+    '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
+  ], { encoding: 'utf8', timeout: 20000, stdio: 'pipe' });
+  const result = /<body>(\[.*?\])<\/body>/.exec(html);
+  assert.ok(result, html.slice(0, 500));
+  const [long, wide] = JSON.parse(result[1]);
+  for (const [closed, open, collapsed] of [long, wide]) {
+    assert.deepEqual(closed.slice(2, 5), [0, false, 'false']);
+    assert.deepEqual(open.slice(2), [0, true, 'true', false]);
+    assert.equal(open[0], open[1]);
+    assert.deepEqual(collapsed, closed);
+  }
+  assert.equal(long[0][0], 105);
+  assert.ok(long[0][1] > 105 && long[0][5]);
+  assert.ok(wide[0][1] < 105);
+});
+
 describe('session typography and reading width', () => {
   const css = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
 
@@ -600,6 +673,16 @@ describe('session typography and reading width', () => {
     assert.equal(code.get('background'), 'light-dark(#eef2f6, #282e37)');
     assert.equal(code.get('border-radius'), '4px');
     assert.equal(declarations('.ws-pre').get('white-space'), 'pre-wrap');
+  });
+
+  it('limits clamped blocks to five lines and confines wide tables to their own scrollport', () => {
+    const clamp = declarations('.ws-msg-body.clamped');
+    assert.equal(clamp.get('max-height'), '5lh');
+    assert.equal(clamp.get('overflow'), 'hidden');
+    assert.equal(declarations('.ws-msg-body').has('max-height'), false);
+    const table = declarations('.ws-md-table-wrap');
+    assert.equal(table.get('max-width'), '100%');
+    assert.equal(table.get('overflow-x'), 'auto');
   });
 
   it('centers the conversation and composer while using the available sidebar width', () => {

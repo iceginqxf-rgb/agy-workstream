@@ -138,10 +138,12 @@ export function MarkdownView({ text, variant = 'reply', onTaskClick, onLinkClick
             return <Cell key={i} style={{ textAlign: cell.align ?? undefined }}>{children(cell.tokens)}</Cell>;
           });
           return (
-            <table key={key}>
-              <thead><tr>{cells(token.header)}</tr></thead>
-              <tbody>{token.rows.map((row, i) => <tr key={i}>{cells(row)}</tr>)}</tbody>
-            </table>
+            <div key={key} className="ws-md-table-wrap">
+              <table>
+                <thead><tr>{cells(token.header)}</tr></thead>
+                <tbody>{token.rows.map((row, i) => <tr key={i}>{cells(row)}</tr>)}</tbody>
+              </table>
+            </div>
           );
         }
       }

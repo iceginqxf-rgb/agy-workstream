@@ -154,8 +154,8 @@ it('renders GFM quotes, tables, strikethrough, breaks, rules and task lists', ()
   const html = render('> **引用**\n> ~~删除~~\n\n---\n\n名称 | 值\n--- | ---\n*项目* | `code`\n\n- [x] 完成\n- [ ] 待办');
   assert.match(html, /<blockquote[^>]*><p class="ws-md-p"><strong>引用<\/strong><br\/><del>删除<\/del><\/p><\/blockquote>/);
   assert.match(html, /<hr\/>/);
-  assert.match(html, /<table[^>]*><thead><tr><th>名称<\/th><th>值<\/th><\/tr><\/thead>/);
-  assert.match(html, /<tbody><tr><td><em>项目<\/em><\/td><td><code class="ws-inline-code">code<\/code><\/td><\/tr><\/tbody><\/table>/);
+  assert.match(html, /<div class="ws-md-table-wrap"><table><thead><tr><th>名称<\/th><th>值<\/th><\/tr><\/thead>/);
+  assert.match(html, /<tbody><tr><td><em>项目<\/em><\/td><td><code class="ws-inline-code">code<\/code><\/td><\/tr><\/tbody><\/table><\/div>/);
   assert.equal(html.match(/<input [^>]*disabled/g)?.length, 2);
   assert.equal(html.match(/checked=""/g)?.length, 1);
 });
