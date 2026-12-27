@@ -205,13 +205,19 @@ const pluginRoots = [
 
 /**
  * Workspace for the sidebar entry points: the explicit path or the host's MCP
- * roots, never a guess. The server process outlives conversations, so
- * active-context.json and cwd may point at a different conversation's project.
+ * roots. Only a host without the roots capability falls back to
+ * active-context.json, its sole way to learn the project; a roots-capable host
+ * that reports none stays unbound, and cwd is never used because the server
+ * process outlives conversations. Callers apply isDisallowedWorkspaceRoot.
  */
 async function resolveSidebarWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
   if (explicitWorkspaceRoot) {
     const resolved = path.resolve(explicitWorkspaceRoot);
     return fs.existsSync(resolved) ? resolved : null;
+  }
+  if (!server.server.getClientCapabilities()?.roots) {
+    const resolution = resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(pluginDataDir()));
+    return resolution.kind === 'bound' ? resolution.workspaceRoot : null;
   }
   const hostRoot = await resolveHostRootWorkspace({ forceFresh: true });
   return hostRoot ? path.resolve(hostRoot) : null;

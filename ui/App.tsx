@@ -11,6 +11,7 @@ import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { IconCheck } from './components/Icons';
+import { KnownProjectList } from './components/KnownProjectList';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
@@ -243,10 +244,13 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     try {
+      const args = wsArg();
       const res = await app.callServerTool({
         name: 'app_get_snapshot',
-        arguments: wsArg(),
+        arguments: args,
       });
+      // A poll sent before the panel (re)bound may name another project.
+      if ((args.workspaceRoot ?? null) !== boundWorkspaceRef.current) return;
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         // Worker completion is surfaced to the Orchestrator via the AGY native
         // background task (`node scripts/watch-worker.mjs`), not via chat bubbles.
@@ -830,6 +834,24 @@ export function App() {
     connectClearTimerRef.current = clearTimer;
   }, [flashNotice, t]);
 
+  const handleBindKnownProject = useCallback(
+    async (workspaceRoot: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      try {
+        const res = await app.callServerTool({
+          name: 'app_get_snapshot',
+          arguments: { workspaceRoot },
+        });
+        if (res.isError || !res.structuredContent) throw new Error('Snapshot not loaded');
+        applySnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
+      } catch {
+        flashNotice(t('app.bindProjectFailed'));
+      }
+    },
+    [applySnapshot, flashNotice, t]
+  );
+
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
     if (!app) return;
@@ -936,29 +958,36 @@ export function App() {
                 </button>
               </div>
             ) : !snapshot.state.workspaceRoot ? (
-              <div className="ws-card">
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
-                  {t('app.connectTitle')}
+              <>
+                <div className="ws-card">
+                  <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
+                    {t('app.connectTitle')}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text-secondary)',
+                      marginBottom: 12,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    {t('app.connectDesc')}
+                  </div>
+                  <button
+                    type="button"
+                    className="ws-btn primary"
+                    disabled={connecting}
+                    onClick={() => void handleConnectCurrentProject()}
+                  >
+                    {connecting ? t('app.connecting') : t('app.connect')}
+                  </button>
                 </div>
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: 'var(--text-secondary)',
-                    marginBottom: 12,
-                    lineHeight: 1.45,
-                  }}
-                >
-                  {t('app.connectDesc')}
-                </div>
-                <button
-                  type="button"
-                  className="ws-btn primary"
-                  disabled={connecting}
-                  onClick={() => void handleConnectCurrentProject()}
-                >
-                  {connecting ? t('app.connecting') : t('app.connect')}
-                </button>
-              </div>
+                <KnownProjectList
+                  title={t('app.knownProjects')}
+                  projects={snapshot.knownProjects ?? []}
+                  onSelect={(workspaceRoot) => void handleBindKnownProject(workspaceRoot)}
+                />
+              </>
             ) : (
               <div className="ws-card">
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>

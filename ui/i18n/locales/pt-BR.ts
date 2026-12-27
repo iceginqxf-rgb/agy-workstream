@@ -8,6 +8,8 @@ export const ptBR: Messages = {
   'app.connect': 'Conectar projeto atual',
   'app.connecting': 'Conectando...',
   'app.connectHint': 'Envie /workstream no chat para conectar este projeto.',
+  'app.knownProjects': 'Ou escolha um projeto existente',
+  'app.bindProjectFailed': 'Não foi possível conectar a esse projeto.',
   'app.nonProjectTitle': 'Não é uma pasta de projeto',
   'app.nonProjectDesc': 'O Workstream não é executado na pasta pessoal, na raiz nem em pastas temporárias ou do sistema. Abra-o em uma pasta de projeto específica.',
   'app.initTitle': 'Inicializar Workstream',

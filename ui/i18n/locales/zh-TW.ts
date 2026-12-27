@@ -8,6 +8,8 @@ export const zhTW: Messages = {
   'app.connect': '連線目前專案',
   'app.connecting': '正在連線...',
   'app.connectHint': '在聊天中傳送 /workstream 以連線此專案。',
+  'app.knownProjects': '或直接選擇既有專案',
+  'app.bindProjectFailed': '無法連線至該專案。',
   'app.nonProjectTitle': '目前不是專案目錄',
   'app.nonProjectDesc': 'Workstream 不會在主目錄、根目錄、暫存目錄或系統目錄中執行。請在具體的專案資料夾中開啟。',
   'app.initTitle': '初始化 Workstream',

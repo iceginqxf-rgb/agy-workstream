@@ -1812,6 +1812,31 @@ html, body, #root {
   margin-bottom: 7px;
 }
 
+.ws-known-projects { margin-top: 12px; }
+.ws-known-projects-title { font-size: 11px; font-weight: 600; color: var(--text-tertiary); margin-bottom: 4px; padding: 0 2px; }
+.ws-known-projects-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+.ws-known-project {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 1px;
+  min-width: 0;
+  padding: 5px 9px;
+  font-family: inherit;
+  text-align: left;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ws-known-project:hover { background: var(--bg-hover); border-color: var(--border-secondary); }
+.ws-known-project-name,
+.ws-known-project-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-known-project-name { font-size: 12px; font-weight: 500; }
+.ws-known-project-path { font-size: 10.5px; color: var(--text-tertiary); }
+
 .ws-card-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .ws-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: var(--text-secondary); }
 
