@@ -254,7 +254,10 @@ export function SettingsTab({
   const [selectedProject, setSelectedProject] = useState<string>('');
   const [syncRetrying, setSyncRetrying] = useState(false);
 
+  const hasWorkspace = Boolean(snapshot.state.workspaceRoot);
+
   const loadProjects = useCallback(async () => {
+    if (!hasWorkspace) return;
     setProjectsLoading(true);
     try {
       const res = await onListGitHubProjects();
@@ -271,7 +274,7 @@ export function SettingsTab({
     } finally {
       setProjectsLoading(false);
     }
-  }, [onListGitHubProjects, snapshot.state.githubProject.projectNumber]);
+  }, [hasWorkspace, onListGitHubProjects, snapshot.state.githubProject.projectNumber]);
 
   useEffect(() => {
     void loadProjects();
@@ -376,7 +379,8 @@ export function SettingsTab({
             <span className={`ws-badge ${statusBadge}`}>{t(statusLabelKey)}</span>
           </div>
           <div className="ws-mono" style={{ color: 'var(--text-tertiary)', marginTop: 4, fontSize: 11 }}>
-            {workspaceRoot || t('settings.waitingContext')}
+            {workspaceRoot ||
+              t(snapshot.workspaceBlockedReason ? 'app.nonProjectTitle' : 'settings.waitingContext')}
           </div>
         </div>
       </div>
@@ -727,6 +731,10 @@ export function SettingsTab({
                 )}
               </div>
             </>
+          ) : !hasWorkspace ? (
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              {t('settings.waitingContext')}
+            </div>
           ) : projects.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               {projectsLoading ? (

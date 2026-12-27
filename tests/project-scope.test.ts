@@ -6,6 +6,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   isActiveContextFresh,
+  isDisallowedWorkspaceRoot,
   isPluginInstallDir,
   listKnownProjects,
   readActiveWorkspaceContext,
@@ -321,6 +322,36 @@ describe('Workspace Resolution Helpers', () => {
     assert.equal(isPluginInstallDir(tmp, [pluginRoot]), false);
 
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('isDisallowedWorkspaceRoot rejects home, root, temp and system dirs but not projects below them', () => {
+    for (const dir of [
+      os.homedir(),
+      `${os.homedir()}/`,
+      path.parse(os.homedir()).root,
+      os.tmpdir(),
+      '/tmp',
+      '/tmp/',
+      '/private/tmp',
+      '/var',
+      '/private/var',
+    ]) {
+      assert.equal(isDisallowedWorkspaceRoot(dir), true, dir);
+    }
+
+    const tmp = makeTempDir('ws-disallowed-');
+    try {
+      const link = path.join(tmp, 'home-link');
+      fs.symlinkSync(os.homedir(), link, 'dir');
+      assert.equal(isDisallowedWorkspaceRoot(link), true);
+
+      assert.equal(isDisallowedWorkspaceRoot(tmp), false);
+      assert.equal(isDisallowedWorkspaceRoot('/tmp/some-project'), false);
+      assert.equal(isDisallowedWorkspaceRoot(path.join(os.homedir(), 'some-project')), false);
+      assert.equal(isDisallowedWorkspaceRoot(path.resolve(import.meta.dirname, '..')), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('isActiveContextFresh returns true for recent, false for stale/invalid/null', () => {

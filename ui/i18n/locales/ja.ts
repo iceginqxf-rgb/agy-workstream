@@ -8,6 +8,8 @@ export const ja: Messages = {
   'app.connect': '現在のプロジェクトに接続',
   'app.connecting': '接続中...',
   'app.connectHint': 'チャットで /workstream を送信してこのプロジェクトに接続してください。',
+  'app.nonProjectTitle': 'プロジェクトフォルダーではありません',
+  'app.nonProjectDesc': 'Workstream はホーム、ルート、一時フォルダー、システムフォルダーでは動作しません。特定のプロジェクトフォルダーで開いてください。',
   'app.initTitle': 'Workstream を初期化',
   'app.init': 'Workstream を初期化',
   'app.initDone': 'Workstream を初期化しました',

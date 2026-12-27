@@ -426,6 +426,8 @@ export interface PullRequestSummary {
   ciStatus: 'pass' | 'fail' | 'pending' | 'none';
 }
 
+export type WorkspaceBlockedReason = 'non_project_dir';
+
 export interface WorkstreamSnapshot {
   state: WorkstreamState;
   tasks: TaskRecord[];
@@ -440,4 +442,6 @@ export interface WorkstreamSnapshot {
   profiles: WorkerProfilesConfig;
   detectedClis: DetectedCliInfo[];
   knownProjects?: KnownProjectSummary[];
+  /** Set when the requested directory can never host a project; state.workspaceRoot is then ''. */
+  workspaceBlockedReason?: WorkspaceBlockedReason;
 }

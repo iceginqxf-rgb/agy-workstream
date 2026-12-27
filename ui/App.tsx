@@ -102,6 +102,7 @@ const DEFAULT_TABS: DynamicTab[] = [
 export function App() {
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  const blockedReasonRef = useRef<WorkstreamSnapshot['workspaceBlockedReason']>(undefined);
   const hydratedRef = useRef(false);
   const connectClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connectInitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -185,8 +186,13 @@ export function App() {
         }
         return prev;
       });
+      // A later rootless poll only says "unbound", which must not replace an
+      // earlier rejection with the connect card.
+      blockedReasonRef.current = nextRoot
+        ? undefined
+        : (snap.workspaceBlockedReason ?? blockedReasonRef.current);
       markHydrated();
-      setSnapshot(snap);
+      setSnapshot({ ...snap, workspaceBlockedReason: blockedReasonRef.current });
     },
     [resetProjectScopedUi, markHydrated]
   );
@@ -754,6 +760,7 @@ export function App() {
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         applySnapshot(snap);
+        if (snap.workspaceBlockedReason) return;
       }
       flashNotice(t('app.initDone'));
     } catch {
@@ -867,7 +874,30 @@ export function App() {
           <div className="ws-empty">{t('app.loading')}</div>
         ) : showProjectGate ? (
           <div className="ws-pane-pad">
-            {!snapshot.state.workspaceRoot ? (
+            {snapshot.workspaceBlockedReason ? (
+              <div className="ws-card" style={{ textAlign: 'center', padding: '24px 16px' }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+                  {t('app.nonProjectTitle')}
+                </div>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    marginBottom: 14,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {t('app.nonProjectDesc')}
+                </div>
+                <button
+                  type="button"
+                  className="ws-btn"
+                  onClick={() => openBuiltinTab('settings', t('tab.settings'))}
+                >
+                  {t('session.openSettings')}
+                </button>
+              </div>
+            ) : !snapshot.state.workspaceRoot ? (
               <div className="ws-card">
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 4 }}>
                   {t('app.connectTitle')}

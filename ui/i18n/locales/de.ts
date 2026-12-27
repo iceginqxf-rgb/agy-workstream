@@ -8,6 +8,8 @@ export const de: Messages = {
   'app.connect': 'Aktuelles Projekt verbinden',
   'app.connecting': 'Verbinde...',
   'app.connectHint': 'Senden Sie /workstream im Chat, um dieses Projekt zu verbinden.',
+  'app.nonProjectTitle': 'Kein Projektordner',
+  'app.nonProjectDesc': 'Workstream läuft nicht im Home-, Stamm-, temporären oder Systemordner. Öffne es in einem konkreten Projektordner.',
   'app.initTitle': 'Workstream initialisieren',
   'app.init': 'Workstream initialisieren',
   'app.initDone': 'Workstream initialisiert',
