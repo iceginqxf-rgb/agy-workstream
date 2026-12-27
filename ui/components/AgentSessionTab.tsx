@@ -113,45 +113,25 @@ function DisclosureRow({
 
 const CLAMP_LINES = 5;
 
-// Scan runs once so escaped ticks and multi-backtick spans stay literal.
+// Only isolated ticks delimit code. Backslashes can escape an opener,
+// but inside a code span they are literal, even just before its closer.
 function* inlineCodeSpans(line: string): Generator<[number, number]> {
   let opening = -1;
   let escapedAt = -1;
-  let literalRun = 0;
-  let escapedSingle = -1;
   for (const match of line.matchAll(/\\+|`+/g)) {
     const run = match[0];
     const at = match.index;
     if (run[0] === '\\') {
-      escapedAt = run.length % 2 === 1 ? at + run.length : -1;
+      if (opening < 0 && run.length % 2 === 1) escapedAt = at + run.length;
       continue;
     }
-    if (at === escapedAt) {
-      if (!literalRun && run.length === 1 && opening < 0) {
-        escapedSingle = escapedSingle < 0 ? at : -1;
-      }
-      continue;
+    if (run.length !== 1 || at === escapedAt) continue;
+    if (opening < 0) {
+      opening = at;
+    } else {
+      yield [opening, at];
+      opening = -1;
     }
-    if (opening >= 0) {
-      if (run.length === 1) {
-        yield [opening, at];
-        opening = -1;
-      }
-      continue;
-    }
-    if (run.length > 1 || literalRun) {
-      if (!literalRun) literalRun = run.length;
-      else if (run.length === literalRun) literalRun = 0;
-      escapedSingle = -1;
-      continue;
-    }
-    // A word with only its opening tick escaped ("\`literal` then `code`")
-    // stays literal at a prose boundary. A path prefix like "./" isn't one.
-    const literalCloser = escapedSingle >= 0 &&
-      /^[\p{L}\p{N}_]+$/u.test(line.slice(escapedSingle + 1, at)) &&
-      /^(?:\s|[，。！？、；：]|[.,!?;:]\s)/u.test(line.slice(at + 1, at + 3));
-    escapedSingle = -1;
-    if (!literalCloser) opening = at;
   }
 }
 
@@ -161,7 +141,8 @@ function promptParagraphs(text: string) {
   let fence = '';
   return text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph) =>
     paragraph.split(/(\r?\n)/).map((line, index) => {
-      const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+      // Backtick fence info strings cannot contain backticks.
+      const marker = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
       if (fence) {
         if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
         return line;

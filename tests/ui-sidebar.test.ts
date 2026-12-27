@@ -70,7 +70,7 @@ it('renders only paired single backticks in both prompts and unfinished items', 
   const text = [
     '检查 `resumeWorker` **literal** <b> https://example.invalid',
     '``literal `nested` text``',
-    '\\`literal` then `code`',
+    '\\`literal\\` then `code`',
     'unclosed `',
     '```ts', '', '`fenced`', '```',
   ].join('\r\n');
@@ -91,9 +91,9 @@ it('renders only paired single backticks in both prompts and unfinished items', 
     }),
   }));
   assert.deepEqual([...html.matchAll(/<code class="ws-inline-code">([^<]+)<\/code>/g)].map(m => m[1]),
-    ['resumeWorker', 'code', 'resumeWorker', 'code', 'ui/App.tsx']);
+    ['resumeWorker', 'nested', 'code', 'resumeWorker', 'nested', 'code', 'ui/App.tsx']);
   assert.ok(html.includes('**literal** &lt;b&gt; https://example.invalid'));
-  assert.ok(html.includes('``literal `nested` text``'));
+  assert.ok(html.includes('``literal <code class="ws-inline-code">nested</code> text``'));
   assert.ok(html.includes('`fenced`'));
   assert.doesNotMatch(html, /<a |<strong>|<b>/);
 });
@@ -108,43 +108,41 @@ function renderPrompt(text: string) {
   }));
 }
 
-it('keeps escaped backticks literal without taking delimiters from following code', () => {
-  const text = [
-    '用 \\` 表示反引号，执行 `pnpm test`。',
-    '保留 \\`原文\\`，再运行 `pnpm build`。',
-    '保留 \\`原文`，执行 `pnpm test`。',
-    'Keep \\`literal`. Run `pnpm build`.',
-    '用 \\`，后续执行 `./run.sh`。',
-    '偶数个反斜杠 \\\\`code`',
-  ].join('\n');
-  const html = renderPrompt(text);
-  assert.ok(html.includes('用 \\` 表示反引号，执行 <code class="ws-inline-code">pnpm test</code>。'));
-  assert.ok(html.includes('保留 \\`原文\\`，再运行 <code class="ws-inline-code">pnpm build</code>。'));
-  assert.ok(html.includes('保留 \\`原文`，执行 <code class="ws-inline-code">pnpm test</code>。'));
-  assert.ok(html.includes('Keep \\`literal`. Run <code class="ws-inline-code">pnpm build</code>.'));
-  assert.ok(html.includes('用 \\`，后续执行 <code class="ws-inline-code">./run.sh</code>。'));
-  assert.ok(html.includes('偶数个反斜杠 \\\\<code class="ws-inline-code">code</code>'));
-});
-
-it('pairs single backticks by backslash parity and preserves literal prompt text', () => {
+it('only applies backslash escapes outside single-backtick code', () => {
   const code = (value: string) => '<code class="ws-inline-code">' + value + '</code>';
   const odd = '\\'.repeat(3);
   const cases = [
-    ['用\\`表示反引号后执行`./run.sh` 和 `未闭合',
-      '用\\`表示反引号后执行' + code('./run.sh') + ' 和 `未闭合'],
-    ['保留 \\`原文`，执行 `pnpm test` 和 `未闭合',
-      '保留 \\`原文`，执行 ' + code('pnpm test') + ' 和 `未闭合'],
-    [odd + '`字面' + odd + '`紧接`./run.sh` 和 `未闭合',
-      odd + '`字面' + odd + '`紧接' + code('./run.sh') + ' 和 `未闭合'],
-    ['保留 ```a ``b`` `c` ``` 再执行 `ok`', '保留 ```a ``b`` `c` ``` 再执行 ' + code('ok')],
+    ['保留 \\`TASK-74\\` 后执行 `./run.sh`，再执行 `pnpm test`。',
+      '保留 \\`TASK-74\\` 后执行 ' + code('./run.sh') + '，再执行 ' + code('pnpm test') + '。'],
+    ['保留 \\`ui/App.tsx\\`后执行`./run.sh`，再执行`pnpm test`。',
+      '保留 \\`ui/App.tsx\\`后执行' + code('./run.sh') + '，再执行' + code('pnpm test') + '。'],
     ['保留 \\`原文\\`后执行`./run.sh`，再执行`pnpm test`。',
       '保留 \\`原文\\`后执行' + code('./run.sh') + '，再执行' + code('pnpm test') + '。'],
+    ['在\\`后输入`，`。', '在\\`后输入' + code('，') + '。'],
     ['用 \\` 表示反引号，执行 `pnpm test`。', '用 \\` 表示反引号，执行 ' + code('pnpm test') + '。'],
+    ['用\\`表示反引号后执行`./run.sh` 和 `未闭合',
+      '用\\`表示反引号后执行' + code('./run.sh') + ' 和 `未闭合'],
+    [odd + '`字面' + odd + '`紧接`./run.sh` 和 `未闭合',
+      odd + '`字面' + odd + '`紧接' + code('./run.sh') + ' 和 `未闭合'],
+    ['偶数个反斜杠 \\\\`code`', '偶数个反斜杠 \\\\' + code('code')],
+    ['路径 `C:\\dir\\` 后接 `ok`', '路径 ' + code('C:\\dir\\') + ' 后接 ' + code('ok')],
     ['路径 `C:\\\\dir\\\\` 后接 `ok`', '路径 ' + code('C:\\\\dir\\\\') + ' 后接 ' + code('ok')],
-    ['`a\\`b` 后接 `ok`', code('a\\`b') + ' 后接 ' + code('ok')],
-    ['*原样* ``多`个`` 后接 `ok` 和 `未闭合', '*原样* ``多`个`` 后接 ' + code('ok') + ' 和 `未闭合'],
   ];
   for (const [text, expected] of cases) {
     assert.equal(renderPrompt(text).match(/<p>(.*?)<\/p>/)?.[1], expected, text);
   }
+});
+
+it('keeps entire backtick runs literal without blocking later isolated ticks', () => {
+  const text = [
+    '*原样* ``多重 ```标记 `ok` 和 `未闭合',
+    '```literal``` 后接 `next`',
+    '`a``b` 和 ``',
+  ].join('\n');
+  const expected = [
+    '*原样* ``多重 ```标记 <code class="ws-inline-code">ok</code> 和 `未闭合',
+    '```literal``` 后接 <code class="ws-inline-code">next</code>',
+    '<code class="ws-inline-code">a``b</code> 和 ``',
+  ].join('\n');
+  assert.ok(renderPrompt(text).includes('<p>' + expected + '</p>'));
 });
