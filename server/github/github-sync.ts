@@ -250,6 +250,46 @@ function isGraphQLNotFound(raw: unknown): boolean {
   return /Could not resolve to (?:a User|an Organization|a ProjectV2)\b/i.test(rawErrorText(raw));
 }
 
+export interface ListedProject {
+  number: number;
+  title: string;
+  url: string;
+  closed: boolean;
+}
+
+/**
+ * Parse `gh project list --format json` output. Recent gh releases emit an object
+ * shaped `{ projects: [...], totalCount }`, older ones a bare array, so accept both.
+ * Closed projects are dropped entirely. Returns `[]` on unparseable input.
+ */
+export function parseProjectListJson(raw: string): ListedProject[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const list: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { projects?: unknown[] }).projects)
+      ? ((parsed as { projects: unknown[] }).projects as unknown[])
+      : [];
+  const out: ListedProject[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as { number?: unknown; title?: unknown; url?: unknown; closed?: unknown };
+    if (typeof p.number !== 'number' || typeof p.title !== 'string' || !p.title) continue;
+    if (p.closed === true) continue;
+    out.push({
+      number: p.number,
+      title: p.title,
+      url: typeof p.url === 'string' && p.url ? p.url : '',
+      closed: false,
+    });
+  }
+  return out;
+}
+
 const TASK_PREFIX_RE = /^\[(TASK-\d+)\]\s*/;
 
 export function stripTaskPrefix(title: string): string {
@@ -696,40 +736,66 @@ export class GitHubProjectSync {
   async listRepoProjects(owner?: string): Promise<{
     owner: string | null;
     repo: string | null;
-    projects: Array<{ number: number; title: string; url: string; closed: boolean }>;
+    projects: ListedProject[];
   }> {
-    let resolvedOwner: string | null = owner ?? null;
-    let resolvedRepo: string | null = null;
-    if (!resolvedOwner) {
-      const detected = await this.detectRepo();
-      resolvedOwner = detected?.owner ?? null;
-      resolvedRepo = detected?.repo ?? null;
-    }
+    const detected = await this.detectRepo();
+    const resolvedOwner: string | null = owner ?? detected?.owner ?? null;
+    const resolvedRepo: string | null = detected?.repo ?? null;
     if (!resolvedOwner) return { owner: null, repo: resolvedRepo, projects: [] };
 
+    const fallbackUrl = (n: number) => `https://github.com/${resolvedOwner}?project=${n}`;
+
+    let ownerProjects: ListedProject[] = [];
     try {
       const raw = await this.runGh(
         ['project', 'list', '--owner', resolvedOwner, '--format', 'json', '--limit', '50'],
         resolvedOwner
       );
-      const parsed = JSON.parse(raw) as Array<{
-        number?: number;
-        title?: string;
-        url?: string;
-        closed?: boolean;
-      }>;
-      const projects = (Array.isArray(parsed) ? parsed : [])
-        .filter((p) => typeof p.number === 'number' && p.title)
-        .map((p) => ({
-          number: p.number as number,
-          title: p.title as string,
-          url: p.url || `https://github.com/${resolvedOwner}?project=${p.number}`,
-          closed: Boolean(p.closed),
-        }));
-      return { owner: resolvedOwner, repo: resolvedRepo, projects };
+      ownerProjects = parseProjectListJson(raw).map((p) => ({ ...p, url: p.url || fallbackUrl(p.number) }));
     } catch {
-      return { owner: resolvedOwner, repo: resolvedRepo, projects: [] };
+      ownerProjects = [];
     }
+
+    // Projects linked directly to this repository are the most likely binding
+    // target, so pin them ahead of the owner-wide list. Any GraphQL failure
+    // (older gh, missing scope, repo without projects) must not empty the list.
+    let pinned: ListedProject[] = [];
+    if (resolvedRepo) {
+      try {
+        const query =
+          'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { projectsV2(first: 20) { nodes { number title url closed } } } }';
+        const raw = await this.runGh(
+          ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${resolvedOwner}`, '-f', `name=${resolvedRepo}`],
+          resolvedOwner
+        );
+        const parsed = JSON.parse(raw) as {
+          data?: {
+            repository?: {
+              projectsV2?: { nodes?: Array<{ number?: unknown; title?: unknown; url?: unknown; closed?: unknown }> };
+            } | null;
+          };
+        };
+        const nodes = parsed.data?.repository?.projectsV2?.nodes ?? [];
+        const seen = new Set<number>();
+        for (const node of nodes) {
+          if (!node || typeof node.number !== 'number' || typeof node.title !== 'string' || !node.title) continue;
+          if (node.closed === true || seen.has(node.number)) continue;
+          seen.add(node.number);
+          pinned.push({
+            number: node.number,
+            title: node.title,
+            url: typeof node.url === 'string' && node.url ? node.url : fallbackUrl(node.number),
+            closed: false,
+          });
+        }
+      } catch {
+        pinned = [];
+      }
+    }
+
+    const pinnedNumbers = new Set(pinned.map((p) => p.number));
+    const projects = [...pinned, ...ownerProjects.filter((p) => !pinnedNumbers.has(p.number))];
+    return { owner: resolvedOwner, repo: resolvedRepo, projects };
   }
 
   /**
