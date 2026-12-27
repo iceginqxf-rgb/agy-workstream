@@ -6,6 +6,8 @@ export const en = {
   'app.connect': 'Connect Current Project',
   'app.connecting': 'Connecting...',
   'app.connectHint': 'Send /workstream in chat to connect this project.',
+  'app.nonProjectTitle': 'Not a project folder',
+  'app.nonProjectDesc': 'Workstream does not run in your home, root, temporary or system folders. Open it from a specific project folder.',
   'app.initTitle': 'Initialize Workstream',
   'app.init': 'Initialize Workstream',
   'app.initDone': 'Workstream initialized',

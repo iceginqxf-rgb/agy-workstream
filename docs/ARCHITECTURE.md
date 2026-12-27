@@ -70,6 +70,15 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
     └── <workerId>/
 ```
 
+### Workspace Resolution
+
+The MCP server process outlives conversations, so the two kinds of caller resolve a missing `workspaceRoot` differently:
+
+- **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`, `app_update_worker_profile`) use only the host's MCP `listRoots()`. Without a root they return an unbound snapshot; they never guess from `active-context.json` or `cwd`.
+- **Model-side tools** go through `resolveRuntime`, which still falls back to `active-context.json`, then `cwd`.
+
+Both paths reject the home, filesystem root, temp and system directories themselves (`isDisallowedWorkspaceRoot`; projects underneath them stay valid). Entry points answer with `workspaceBlockedReason: 'non_project_dir'`, other tools fail with a readable message, and nothing is written there.
+
 ## 3. Task State Machine & GitHub Projects v2 Sync Contract
 
 ### Canonical Mapping

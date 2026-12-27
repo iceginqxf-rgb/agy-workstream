@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AttentionItem,
@@ -319,6 +320,53 @@ export function isPluginInstallDir(dir: string, pluginRootCandidates: string[]):
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true;
   }
   return false;
+}
+
+const SYSTEM_DIRS = [
+  '/tmp',
+  '/private',
+  '/private/tmp',
+  '/var',
+  '/var/tmp',
+  '/private/var',
+  '/private/var/tmp',
+  '/etc',
+  '/private/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/opt',
+  '/dev',
+  '/home',
+  '/Users',
+  '/Volumes',
+  '/System',
+  '/Library',
+  '/Applications',
+];
+
+function canonicalPath(dir: string): string {
+  try {
+    // The native variant also restores on-disk casing on case-insensitive volumes.
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * Returns true when `dir` is a home, filesystem root, temp or system directory
+ * that must never become a workstream project. Only the directory itself is
+ * rejected: projects living underneath it stay valid.
+ */
+export function isDisallowedWorkspaceRoot(dir: string): boolean {
+  const resolved = path.resolve(dir);
+  const real = canonicalPath(resolved);
+  if (real === path.parse(real).root) return true;
+  return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
+    const candidate = path.resolve(blocked);
+    return resolved === candidate || real === canonicalPath(candidate);
+  });
 }
 
 const ACTIVE_CONTEXT_MAX_AGE_MS = 300_000;

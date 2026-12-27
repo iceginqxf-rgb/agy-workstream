@@ -7,6 +7,8 @@ export const ru: Messages = {
   'app.connect': 'Подключить проект',
   'app.connecting': 'Подключение...',
   'app.connectHint': 'Отправьте /workstream в чате, чтобы подключить этот проект.',
+  'app.nonProjectTitle': 'Это не папка проекта',
+  'app.nonProjectDesc': 'Workstream не работает в домашней, корневой, временной или системной папке. Откройте его из папки конкретного проекта.',
   'app.initTitle': 'Инициализация Workstream',
   'app.init': 'Инициализировать Workstream',
   'app.initDone': 'Workstream инициализирован',

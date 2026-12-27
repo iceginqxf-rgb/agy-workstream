@@ -8,6 +8,8 @@ export const ko: Messages = {
   'app.connect': '현재 프로젝트에 연결',
   'app.connecting': '연결 중...',
   'app.connectHint': '채팅에서 /workstream을 보내 이 프로젝트에 연결하세요.',
+  'app.nonProjectTitle': '프로젝트 폴더가 아닙니다',
+  'app.nonProjectDesc': 'Workstream은 홈, 루트, 임시 또는 시스템 폴더에서는 실행되지 않습니다. 특정 프로젝트 폴더에서 열어 주세요.',
   'app.initTitle': 'Workstream 초기화',
   'app.init': 'Workstream 초기화',
   'app.initDone': 'Workstream이 초기화되었습니다',

@@ -25,6 +25,7 @@ import {
 import {
   defaultGitHubProjectConfig,
   defaultLedger,
+  isDisallowedWorkspaceRoot,
   isPluginInstallDir,
   listKnownProjects,
   readActiveWorkspaceContext,
@@ -201,27 +202,33 @@ const pluginRoots = [
   path.resolve(__dirname, '..', '..'),
 ].filter(Boolean) as string[];
 
-async function resolveTargetWorkspace(
-  explicitWorkspaceRoot?: string,
-  opts?: { requireFreshContext?: boolean }
-): Promise<string | null> {
-  // 1. Explicit workspaceRoot always wins.
+/**
+ * Workspace for the sidebar entry points: the explicit path or the host's MCP
+ * roots, never a guess. The server process outlives conversations, so
+ * active-context.json and cwd may point at a different conversation's project.
+ */
+async function resolveSidebarWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
   if (explicitWorkspaceRoot) {
     const resolved = path.resolve(explicitWorkspaceRoot);
-    if (fs.existsSync(resolved)) return resolved;
-    return null;
+    return fs.existsSync(resolved) ? resolved : null;
   }
+  const hostRoot = await resolveHostRootWorkspace({ forceFresh: true });
+  return hostRoot ? path.resolve(hostRoot) : null;
+}
 
-  const dataDir = pluginDataDir();
+/** Workspace for model-side tools, which may fall back when no root is given. */
+async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
+  // 1. Explicit workspaceRoot always wins.
+  if (explicitWorkspaceRoot) return resolveSidebarWorkspace(explicitWorkspaceRoot);
 
-  // 2. Host roots (fresh when requireFreshContext) BEFORE active-context.json.
-  const hostRoot = await resolveHostRootWorkspace({ forceFresh: Boolean(opts?.requireFreshContext) });
+  // 2. Host roots BEFORE active-context.json.
+  const hostRoot = await resolveHostRootWorkspace();
   if (hostRoot) return path.resolve(hostRoot);
 
   // 3. Active workspace context (written by track-workspace hook).
   //    No freshness gate: a stale updatedAt still binds as long as the
-  //    directory exists, so >5min idle / sidebar reload stays connected.
-  const resolution = resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(dataDir));
+  //    directory exists, so >5min idle stays connected.
+  const resolution = resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(pluginDataDir()));
   if (resolution.kind === 'bound') return resolution.workspaceRoot;
   if (resolution.kind === 'unbound') return null;
 
@@ -234,6 +241,10 @@ async function resolveTargetWorkspace(
   return null;
 }
 
+function nonProjectMessage(dir: string): string {
+  return `"${dir}" is a home, root, temp or system directory, not a project folder. Nothing was created. Pass the workspaceRoot of a specific project folder.`;
+}
+
 async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<WorkstreamRuntime> {
   const resolved = await resolveTargetWorkspace(explicitWorkspaceRoot);
   if (!resolved) {
@@ -241,6 +252,7 @@ async function resolveRuntime(explicitWorkspaceRoot?: string): Promise<Workstrea
       'No workstream project resolved. Pass workspaceRoot or open the sidebar from a workspace folder.'
     );
   }
+  if (isDisallowedWorkspaceRoot(resolved)) throw new Error(nonProjectMessage(resolved));
   const runtime = getOrCreateRuntime(resolved);
   if (explicitWorkspaceRoot) {
     try {
@@ -292,6 +304,14 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     detectedClis,
     knownProjects: listKnownProjects(dataDir),
   };
+}
+
+function nonProjectResult(dir: string) {
+  const snap: WorkstreamSnapshot = {
+    ...buildEmptyUnboundSnapshot(),
+    workspaceBlockedReason: 'non_project_dir',
+  };
+  return jsonResult(nonProjectMessage(dir), snap);
 }
 
 function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
@@ -410,6 +430,7 @@ server.registerTool(
   async ({ workspaceRoot, title, orchestratorConversationId }) => {
     if (workspaceRoot) {
       const resolved = path.resolve(workspaceRoot);
+      if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
       const runtime = getOrCreateRuntime(resolved);
       if (!runtime.store.isInitialized()) {
         runtime.store.initializeProject(title);
@@ -447,11 +468,12 @@ server.registerTool(
       );
     }
 
-    const resolved = await resolveTargetWorkspace(undefined, { requireFreshContext: true });
+    const resolved = await resolveSidebarWorkspace();
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
       return jsonResult('No workstream project is bound yet. Pick or open a project.', snap);
     }
+    if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
     const stateFile = path.join(resolved, '.workstream', 'state.json');
     if (!fs.existsSync(stateFile)) {
       const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
@@ -1078,11 +1100,12 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot }) => {
-    const resolved = await resolveTargetWorkspace(workspaceRoot, { requireFreshContext: !workspaceRoot });
+    const resolved = await resolveSidebarWorkspace(workspaceRoot);
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
       return jsonResult('No workstream project is bound yet.', snap);
     }
+    if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
     const stateFile = path.join(resolved, '.workstream', 'state.json');
     if (!fs.existsSync(stateFile)) {
       const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
@@ -1153,9 +1176,9 @@ server.registerTool(
   },
   async (patch) => {
     const { workspaceRoot: _ws, ...profilePatch } = patch;
-    const resolved = await resolveTargetWorkspace(patch.workspaceRoot);
+    const resolved = await resolveSidebarWorkspace(patch.workspaceRoot);
     let profiles;
-    if (resolved) {
+    if (resolved && !isDisallowedWorkspaceRoot(resolved)) {
       const runtime = getOrCreateRuntime(resolved);
       profiles = runtime.store.updateProfiles({
         defaultProfile: profilePatch.defaultProfile,
@@ -1534,6 +1557,7 @@ server.registerTool(
     if (!fs.existsSync(resolved)) {
       throw new Error(`Workspace path does not exist: ${resolved}`);
     }
+    if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
     const runtime = getOrCreateRuntime(resolved);
     if (!runtime.store.isInitialized()) {
       runtime.store.initializeProject(title);

@@ -8,6 +8,8 @@ export const fr: Messages = {
   'app.connect': 'Connecter le projet actuel',
   'app.connecting': 'Connexion...',
   'app.connectHint': 'Envoyez /workstream dans le chat pour connecter ce projet.',
+  'app.nonProjectTitle': 'Ce n’est pas un dossier de projet',
+  'app.nonProjectDesc': 'Workstream ne s’exécute pas dans le dossier personnel, la racine, les dossiers temporaires ou système. Ouvrez-le depuis un dossier de projet précis.',
   'app.initTitle': 'Initialiser Workstream',
   'app.init': 'Initialiser Workstream',
   'app.initDone': 'Workstream initialisé',

@@ -285,6 +285,7 @@ export interface KnownProjectSummary {
 }
 
 export interface WorkstreamSnapshot {
+  workspaceBlockedReason?: 'non_project_dir';
   state: {
     active: boolean;
     title: string;
