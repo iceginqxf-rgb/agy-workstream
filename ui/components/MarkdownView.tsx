@@ -43,22 +43,29 @@ function codeEnd(text: string, start: number) {
   return end?.[0] === '`' ? end.index : -1;
 }
 
-function linkLabelEnd(text: string, start: number) {
+// Track bracket depth with a stack so unmatched '[' runs are scanned only once.
+function linkLabelEnds(text: string) {
+  const openings: number[] = [];
+  const ends = new Map<number, number>();
   const markers = /\\[\\`\[\]]|`+|[\[\]\n]/g;
-  markers.lastIndex = start;
   let match: RegExpExecArray | null;
   while ((match = markers.exec(text))) {
     const [marker] = match;
-    if (marker === '[' || marker === '\n') break;
-    if (marker === ']') {
-      return match.index > start && text[markers.lastIndex] === '(' ? match.index : -1;
-    }
-    if (marker === '`' && text[match.index - 1] !== '`') {
+    if (marker === '\n') {
+      openings.length = 0;
+    } else if (marker === '[') {
+      openings.push(match.index);
+    } else if (marker === ']') {
+      const start = openings.pop();
+      if (start !== undefined && match.index > start + 1 && text[markers.lastIndex] === '(') {
+        ends.set(start, match.index);
+      }
+    } else if (marker === '`' && text[match.index - 1] !== '`') {
       const end = codeEnd(text, markers.lastIndex);
       if (end !== -1) markers.lastIndex = end + 1;
     }
   }
-  return -1;
+  return ends;
 }
 
 function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLabel = false) {
@@ -73,6 +80,7 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
     return -1;
   };
   const tokens = /\\[\\`*\[]|`+|\*+|\[|https?:\/\//gi;
+  const labelEnds = !inLabel && text.includes('](') ? linkLabelEnds(text) : null;
   let last = 0;
   let bareUrlEnd = -1;
   let match: RegExpExecArray | null;
@@ -84,6 +92,12 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
 
     if (token[0] === '*' && token.length <= 3) {
       let count = token.length;
+      // A recursive glob at a path boundary cannot open or close emphasis.
+      if (token === '**' && text[last] === '/' &&
+          (at === 0 || /[\s\p{Ps}\p{Pi}"'、，,：:；;]/u.test(text[at - 1]))) {
+        parts.push(token);
+        continue;
+      }
       // A path segment like /**/ or /*.ts is literal. A sentence-ending
       // period after a directory or URL can instead follow a closing marker.
       if (at !== bareUrlEnd && text[at - 1] === '/' && (text[last] === '/' || text[last] === '.')) {
@@ -136,10 +150,10 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
       }
     }
 
-    const bare = /^https?:/i.test(token);
-    const labelEnd = !inLabel && token === '[' ? linkLabelEnd(text, last) : -1;
-    if (!inLabel && (bare || labelEnd !== -1)) {
-      const start = bare ? at : labelEnd + 2;
+    const bare = !inLabel && /^https?:/i.test(token);
+    const labelEnd = labelEnds?.get(at);
+    if (bare || labelEnd !== undefined) {
+      const start = labelEnd === undefined ? at : labelEnd + 2;
       const end = urlEnd(text, start, bare);
       if (!bare && text[end] !== ')') {
         parts.push(text.slice(at, end));
@@ -177,13 +191,15 @@ export function MarkdownView({ text, variant = 'reply', ...actions }: MarkdownVi
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   let i = 0;
 
-  function list(first: RegExpExecArray, depth: number): React.ReactNode {
+  function list(first: RegExpExecArray, depth: number, flushLeft = false): React.ReactNode {
     const key = i;
     const indent = first[1].length;
     const ordered = !!first[2];
     const Tag = ordered ? 'ol' : 'ul';
     const entries: React.ReactNode[] = [];
     while (i < lines.length) {
+      // A blank line ends an implicit sublist, even after several bullets.
+      if (flushLeft && !lines[i - 1].trim()) break;
       const row = item.exec(lines[i]);
       if (!row || row[1].length !== indent || !!row[2] !== ordered) break;
       const line = i++;
@@ -194,10 +210,11 @@ export function MarkdownView({ text, variant = 'reply', ...actions }: MarkdownVi
           continue;
         }
         const next = item.exec(lines[i]);
-        // Existing transcripts also use flush-left bullets below numbered steps.
-        if (!next || depth >= 16 || next[1].length < indent ||
-            (next[1].length === indent && (!ordered || next[2]))) break;
-        children.push(list(next, depth + 1));
+        if (!next || depth >= 16 || next[1].length < indent) break;
+        // Only a bullet immediately below a numbered step may omit indentation.
+        const sameIndent = next[1].length === indent;
+        if (sameIndent && (!ordered || next[2] || i !== line + 1)) break;
+        children.push(list(next, depth + 1, sameIndent));
       }
       entries.push(<li key={line}>{children}</li>);
     }

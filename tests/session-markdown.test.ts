@@ -91,3 +91,35 @@ it('skips paired inline code when scanning a link label for its closing bracket'
   assert.doesNotMatch(nested, /<img|\*\*/);
   assert.doesNotMatch(render('[查看 `arr[0]`](javascript:alert(1))'), /<a /);
 });
+
+it('keeps root globs literal beside other globs and valid emphasis', () => {
+  for (const variant of ['prompt', 'reply'] as const) {
+    const globs = '匹配 **/*.ts、**/*.js';
+    assert.ok(render(globs, variant).includes('<p class="ws-md-p">' + globs + '</p>'));
+    const html = render('**/*.ts 和（**/*.js）\n**匹配 **/*.ts、**/*.js**。Use **src/**. See **https://example.org/**.', variant);
+    assert.ok(html.includes('**/*.ts 和（**/*.js）\n<strong>匹配 **/*.ts、**/*.js</strong>。'), html);
+    assert.ok(html.includes('Use <strong>src/</strong>. See <strong><a href="https://example.org/" class="ws-link">https://example.org/</a></strong>.'), html);
+  }
+});
+
+it('ends a numbered list before blank-separated peer bullets but retains nested steps and numbering', () => {
+  const peer = render('1. 甲\n\n- 乙');
+  assert.ok(peer.includes('<li>甲</li></ol><ul class="ws-md-ul"><li>乙</li></ul>'), peer);
+  const numbered = render('3. 甲\n\n  - 子项\n\n1. 乙\n- 兼容子项\n\n1. 丙\n \t\n+ 丁');
+  assert.ok(numbered.includes('<ol start="3" class="ws-md-ol"><li>甲<ul class="ws-md-ul ws-md-sub"><li>子项</li></ul></li>' +
+    '<li>乙<ul class="ws-md-ul ws-md-sub"><li>兼容子项</li></ul></li><li>丙</li></ol><ul class="ws-md-ul"><li>丁</li></ul>'), numbered);
+  for (const children of ['  - 子项', '- 子项\n- 子项二']) {
+    const html = render('1. 甲\n' + children + '\n\n- 乙');
+    assert.ok(html.includes('</ul></li></ol><ul class="ws-md-ul"><li>乙</li></ul>'), html);
+  }
+});
+
+it('balances nested brackets in link labels while skipping code and escapes', () => {
+  const html = render('[文档 [中文]](https://example.org)');
+  assert.ok(html.includes('<a href="https://example.org" class="ws-link">文档 [中文]</a>'), html);
+  const mixed = render('[**文档 [中文 [繁体]]** \\] `a[0]]` \\[](https://example.org/a(b))', 'reply');
+  assert.ok(mixed.includes('<a href="https://example.org/a(b)" class="ws-link"><strong>文档 [中文 [繁体]]</strong> ' +
+    '\\] <code class="ws-inline-code">a[0]]</code> \\[</a>'), mixed);
+  assert.equal(mixed.match(/<a /g)?.length, 1);
+  assert.doesNotMatch(render('[文档 [<img>]](javascript:alert(1))'), /<a |<img/);
+});
