@@ -779,7 +779,9 @@ export class WorkstreamStore {
     }
     if (!changed.size) return;
     for (const task of this.listAllTasks().tasks) {
-      if (task.taskSource !== 'github_project' || !task.githubIssue?.projectItemId || task.githubStatusOptionId) continue;
+      if (task.taskSource !== 'github_project' || task.githubStatusOptionId) continue;
+      // Legacy Issue links may not yet have an item ID. A board switch clears both.
+      if (!task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
       const oldId = changed.get(task.status);
       if (oldId) writeJsonAtomic(this.taskJsonPath(task.id), { ...task, githubStatusOptionId: oldId });
     }
@@ -1023,11 +1025,17 @@ export class WorkstreamStore {
     const status = input.status ?? existing.status;
     const retry = input.status !== undefined && existing.githubStatusPending && input.githubStatusPending === undefined;
     const issue = input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue;
-    const change = input.githubStatusPending === false && !issue?.projectItemId
-      ? { githubStatusPending: false, githubStatusOptionId: undefined }
-      : status !== existing.status || input.githubStatusPending !== undefined || retry
-        ? this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true)
-        : {};
+    let change: Pick<TaskRecord, 'githubStatusPending' | 'githubStatusOptionId'> = {};
+    if (input.githubStatusPending === false && !issue?.projectItemId) {
+      // Rebinding detaches the old board's identity.
+      change = { githubStatusPending: false, githubStatusOptionId: undefined };
+    } else if (input.githubStatusPending === true && status === existing.status && existing.githubStatusOptionId) {
+      // Migrating a timestamp-based pending write is not a new selection. The
+      // current catalog may already contain a different option with this name.
+      change = { githubStatusPending: true };
+    } else if (status !== existing.status || input.githubStatusPending !== undefined || retry) {
+      change = this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true);
+    }
     const updated: TaskRecord = {
       ...existing,
       ...change,

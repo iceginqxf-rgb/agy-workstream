@@ -88,11 +88,11 @@ interface WorkstreamRuntime {
   github: GitHubProjectSync;
 }
 
-async function syncLocalChange({ store, github }: WorkstreamRuntime, task: TaskRecord) {
+async function syncLocalChange({ store, github }: WorkstreamRuntime, task: TaskRecord, parentChanged = false) {
   const config = store.getState().githubProject;
   if (!config.enabled || !config.autoSyncOnTaskUpdate) return { task };
   try {
-    return { task: await github.syncTask(task) };
+    return { task: await github.syncTask(task, parentChanged) };
   } catch (error) {
     // Issue creation may have succeeded before the project edit failed.
     return { task: store.readTask(task.id) ?? task, syncError: String(error) };
@@ -675,7 +675,7 @@ server.registerTool(
     if (patch.status === 'done' || patch.status === 'canceled') {
       store.archiveTerminalWorkersForTask(taskId);
     }
-    const { task, syncError } = await syncLocalChange(runtime, updated);
+    const { task, syncError } = await syncLocalChange(runtime, updated, !!patch.parentTaskId);
     return jsonResult(`Updated ${task.id}: ${task.status}`, { task, syncError });
   }
 );

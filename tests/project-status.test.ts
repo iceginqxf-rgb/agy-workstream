@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it, type TestContext } from 'node:test';
-import { GitHubProjectSync } from '../server/github/github-sync.js';
+import { GitHubProjectSync, selectTasksNeedingPush } from '../server/github/github-sync.js';
 import { TaskStatusSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { projectStatus, statusColumns, statusIndex, STANDARD_STATUSES } from '../server/task-status.js';
@@ -64,7 +64,9 @@ async function fixture(t: TestContext) {
       assert.match(query, /statusField: field/);
       const pull = query.includes('items(first:');
       if (pull) assert.match(query, /statusValue:[\s\S]+optionId name/);
-      return JSON.stringify({ data: { user: { projectV2: {
+      const itemId = args.find(arg => arg.startsWith('itemId='))?.slice('itemId='.length);
+      const selected = board.nodes.find(node => node.id === itemId);
+      return JSON.stringify({ data: { item: selected && { ...selected, project: { id: board.id } }, user: { projectV2: {
         id: board.id, statusField: { id: 'F', options: board.options },
         items: pull ? { nodes: board.nodes, pageInfo: { hasNextPage: board.incomplete } } : undefined,
       } } } });
@@ -283,4 +285,102 @@ it('does not restore a deleted option by name or carry Done over to a different 
   assert.deepEqual((await sync.syncAllTasks()).errors, []);
   assert.equal(task().githubIssue?.projectItemId, 'added');
   assert.deepEqual(edits(), []);
+});
+
+for (const linked of [true, false]) {
+  it(`keeps the legacy target pinned when Done is replaced (${linked ? 'item ID' : 'Issue link only'})`, async t => {
+    const { board, sync, store, task, edits } = await fixture(t);
+    await sync.syncAllTasks();
+    const legacy = task();
+    legacy.status = 'done';
+    legacy.githubIssue!.lastSyncedAt = '2025-01-01T00:00:00Z';
+    legacy.updatedAt = '2025-01-02T00:00:00Z';
+    if (!linked) delete legacy.githubIssue!.projectItemId;
+    delete legacy.githubStatusPending;
+    delete legacy.githubStatusOptionId;
+    writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+    board.options.find(o => o.id === 'D')!.id = 'D2';
+
+    for (let round = 0; round < 2; round++) {
+      const result = await sync.syncAllTasks();
+      assert.equal(task().githubStatusOptionId, 'D');
+      assert.equal(task().githubStatusPending, true);
+      assert.equal(task().updatedAt, legacy.updatedAt);
+      assert.equal(result.errors.length, 1);
+      assert.equal(board.nodes[0].statusValue?.optionId, 'T');
+      assert.deepEqual(edits(), []);
+    }
+
+    store.updateTask(legacy.id, { status: 'done' });
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.deepEqual(edits().map(args => args.at(-1)), ['D2']);
+    assert.equal(task().githubStatusOptionId, 'D2');
+    assert.equal(task().githubStatusPending, false);
+  });
+}
+
+for (const [from, to, before, after] of [
+  ['QA', 'Staging', 'gh:P:Q', 'staging'],
+  ['Staging', 'QA', 'staging', 'gh:P:Q'],
+] as const) {
+  it(`acknowledges a pending ${from} → ${to} rename by ID without editing the remote item`, async t => {
+    const { board, sync, store, task, calls } = await fixture(t);
+    board.options = [{ id: 'T', name: 'Todo' }, { id: 'Q', name: from }];
+    await sync.syncAllTasks();
+    const pending = store.updateTask(task().id, { status: before });
+    board.options[1].name = to;
+    board.nodes[0] = item('A', 'Q');
+    const directory = { ...store.getState().githubProject, statusColumns: board.options };
+    for (let round = 0; round < 2; round++) {
+      const result = await sync.syncAllTasks();
+      assert.deepEqual(result.errors, []);
+      assert.equal(task().status, after);
+      assert.equal(task().githubStatusOptionId, 'Q');
+      assert.equal(task().githubStatusPending, false);
+      assert.equal(task().updatedAt, pending.updatedAt);
+    }
+    assert.deepEqual(selectTasksNeedingPush([pending], [
+      { itemId: 'A', repo: 'org/r', number: 1, title: 'Title', statusOptionId: 'Q' },
+    ], directory), []);
+    assert.deepEqual(calls.filter(c => c[0] === 'project'), []);
+  });
+}
+
+it('pushes a renamed option by its original ID when the item still has a different status', async t => {
+  const { board, sync, store, task, edits } = await fixture(t);
+  await sync.syncAllTasks();
+  store.updateTask(task().id, { status: 'staging' });
+  board.options.find(o => o.id === 'S')!.name = 'Acceptance';
+  board.options.push({ id: 'S2', name: 'Staging' });
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P:S');
+  assert.equal(task().githubStatusOptionId, 'S');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(edits().map(args => args.at(-1)), ['S']);
+});
+
+it('re-resolves renamed targets on immediate sync and skips an already matching item', async t => {
+  const { board, sync, store, task, edits, calls } = await fixture(t);
+  board.nodes.push(item('parent', 'T', 'org/r', 2));
+  await sync.syncAllTasks();
+  await sync.syncTask(store.updateTask(task().id, { parentTaskId: 'TASK-2' }));
+  calls.length = 0;
+  const pending = store.updateTask(task().id, { status: 'gh:P:Q' });
+  board.options = [{ id: 'T', name: 'Todo' }, { id: 'Q', name: 'Staging' }];
+  board.nodes[0] = item('A', 'Q');
+  await sync.syncTask(pending);
+  assert.equal(task().status, 'staging');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+  assert.ok(!calls.some(args => args.some(arg => arg.includes('addSubIssue('))));
+
+  store.updateTask(task().id, { status: 'todo' });
+  board.options[0].name = 'Waiting';
+  await sync.syncTask(task());
+  assert.equal(task().status, 'gh:P:T');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'T');
+  assert.deepEqual(edits().map(args => args.at(-1)), ['T']);
 });
