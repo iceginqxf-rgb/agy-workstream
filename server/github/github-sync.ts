@@ -181,6 +181,12 @@ function needsLegacyStatusCheck(task: TaskRecord): boolean {
   return task.githubStatusPending === undefined || task.githubStatusInferred === true;
 }
 
+function hasPendingWrite(task: TaskRecord, item: RemoteProjectItem): boolean {
+  // An automatic restore is weaker than a real selection made on the board
+  // while the item-add response was in flight.
+  return task.githubStatusPending === true && (!task.githubStatusRestore || item.statusOptionId === null);
+}
+
 function statusResolver(board: Board = {}) {
   const index = statusIndex(board);
 
@@ -522,7 +528,7 @@ export function reconcileRemoteProjectItems(
     // A title match recovers the link, but cannot authorize overwriting an
     // existing card with a newly created task's default status.
     const pending = !!linked && (needsLegacyStatusCheck(matched)
-      ? legacyStatusPending(matched, mappedStatus) : matched.githubStatusPending === true);
+      ? legacyStatusPending(matched, mappedStatus) : hasPendingWrite(matched, item));
     const target = statuses.target(matched);
     const unpushedStatus = pending && mappedStatus !== target;
     const nextStatus = unpushedStatus ? target : mappedStatus;
@@ -619,7 +625,7 @@ export function selectTasksNeedingPush(
       needing.push(task);
       continue;
     }
-    if (task.githubStatusPending && statuses.read(remote) !== statuses.target(task)) {
+    if (hasPendingWrite(task, remote) && statuses.read(remote) !== statuses.target(task)) {
       needing.push(task);
     }
   }
@@ -1052,20 +1058,19 @@ export class GitHubProjectSync {
       return task;
     }
 
-    // A timestamp alone cannot authorize an immediate write over an unknown
-    // board column. Wait for the full pull to resolve the Issue and its Status.
-    if ((!afterPull && task.githubIssue && needsLegacyStatusCheck(task)) ||
+    // Timestamp inference and automatic restores require a full pull to
+    // resolve the Issue and its Status before any write.
+    if ((!afterPull && task.githubIssue && (needsLegacyStatusCheck(task) || task.githubStatusRestore)) ||
         (!restoreItem && !task.githubStatusPending && task.githubIssue?.projectItemId)) {
       await this.syncParent(task, gh.owner);
       return this.store.requireActiveTask(task.id);
     }
 
     let ref = task.githubIssue ? { ...task.githubIssue } : null;
-    const saveRef = (githubIssue: GitHubIssueRef, restore = false) => {
+    const saveRef = (githubIssue: GitHubIssueRef) => {
       this.assertBinding(gh);
       this.store.updateTask(task.id, {
         githubIssue,
-        githubStatusPending: restore ? true : undefined,
         preserveUpdatedAt: true,
       });
     };
@@ -1152,6 +1157,20 @@ export class GitHubProjectSync {
         saveRef(ref);
       }
 
+      if (restoreItem) {
+        // item-add can succeed remotely and time out locally. Persist the
+        // pinned target before issuing it, without weakening a user edit.
+        this.assertBinding(gh);
+        const current = this.store.requireActiveTask(task.id);
+        if (superseded(current)) return current;
+        if (!current.githubStatusPending || !current.githubStatusOptionId) {
+          this.store.updateTask(task.id, {
+            githubStatusPending: true,
+            githubStatusRestore: current.githubStatusPending ? undefined : true,
+            preserveUpdatedAt: true,
+          });
+        }
+      }
       if (restoreItem || !ref.projectItemId) {
         const itemJson = await this.runGh(
           ['project', 'item-add', String(gh.projectNumber), '--owner', gh.owner, '--url', ref.url, '--format', 'json'],
@@ -1159,10 +1178,8 @@ export class GitHubProjectSync {
         );
         ref.projectItemId = (JSON.parse(itemJson) as { id?: string }).id;
         if (!ref.projectItemId) throw new Error('Missing GitHub Project item ID');
-        // item-add leaves Status unset. Persist the restore together with the new
-        // ID so a failed edit is retried instead of importing that temporary null.
         if (restoreItem) ref.lastSyncedAt = undefined;
-        saveRef(ref, restoreItem);
+        saveRef(ref);
       }
 
       this.assertBinding(gh);

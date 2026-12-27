@@ -53,6 +53,7 @@ async function fixture(t: TestContext) {
     failView: false,
     onCreate: () => {},
     onAdd: () => {},
+    loseAddResponse: false,
     onEdit: () => {},
   };
   const calls: string[][] = [];
@@ -86,6 +87,7 @@ async function fixture(t: TestContext) {
       const url = new URL(args[args.indexOf('--url') + 1]);
       const [, owner, repo, , number] = url.pathname.split('/');
       board.nodes.push(item('added', null, `${owner}/${repo}`, Number(number)));
+      if (board.loseAddResponse) throw new Error('item-add timeout');
       return '{"id":"added"}';
     }
     if (command === 'project item-edit') {
@@ -472,6 +474,108 @@ it('retries a failed same-board restore without re-adding or accepting the tempo
   assert.equal(task().githubStatusPending, false);
   assert.equal(task().status, 'gh:P:Q');
   assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+});
+
+async function lostRestoreResponse(t: TestContext) {
+  const context = await fixture(t);
+  const { board, sync, task, edits } = context;
+  board.nodes = [item('old', 'Q')];
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  const original = task();
+  const beforeAdd: typeof original[] = [];
+  board.nodes = [];
+  board.onAdd = () => { beforeAdd.push(task()); };
+  board.loseAddResponse = true;
+  const first = await sync.syncAllTasks();
+  assert.deepEqual(first.errors, [{ taskId: original.id, error: 'item-add timeout' }]);
+  assert.equal(first.pushed, 0);
+  assert.equal(board.nodes[0].statusValue, null);
+  assert.deepEqual(edits(), []);
+  for (const saved of [beforeAdd[0], task()]) {
+    assert.equal(saved.githubStatusPending, true);
+    assert.equal(saved.githubStatusOptionId, 'Q');
+    assert.equal(saved.status, 'gh:P:Q');
+    assert.equal(saved.updatedAt, original.updatedAt);
+  }
+  board.loseAddResponse = false;
+  return context;
+}
+
+it('repairs the temporary unset status after a lost item-add response exactly once', async t => {
+  const { board, sync, task, calls, edits } = await lostRestoreResponse(t);
+  const retry = await sync.syncAllTasks();
+  assert.deepEqual(retry.errors, []);
+  assert.equal(retry.pushed, 1);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'added', '--field-id', 'F', '--single-select-option-id', 'Q']]);
+});
+
+for (const [optionId, status] of [['Q', 'gh:P:Q'], ['Blocked', 'gh:P:Blocked'], ['D', 'done']] as const) {
+  it(`accepts nonempty ${optionId} after an item-add timeout without overwriting it`, async t => {
+    const { board, sync, task, store, calls, edits } = await lostRestoreResponse(t);
+    board.nodes[0] = item('added', optionId);
+    await sync.syncTask(store.updateTask(task().id, { notes: 'metadata only' }));
+    for (let round = 0; round < 2; round++) {
+      assert.deepEqual((await sync.syncAllTasks()).errors, []);
+      assert.equal(task().githubIssue?.projectItemId, 'added');
+      assert.equal(task().status, status);
+      assert.equal(task().githubStatusOptionId, optionId);
+      assert.equal(task().githubStatusPending, false);
+    }
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits(), []);
+  });
+}
+
+it('keeps the restore across an incomplete pull and honors a subsequent explicit local choice', async t => {
+  const { board, sync, task, store, calls, edits } = await lostRestoreResponse(t);
+  board.incomplete = true;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+  board.incomplete = false;
+  board.nodes[0] = item('added', 'Blocked');
+  store.updateTask(task().id, { status: 'done' });
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().status, 'done');
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.deepEqual(edits().map(c => c.at(-1)), ['D']);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+});
+
+it('does not turn a pending local edit into an automatic restore on item-add timeout', async t => {
+  const { board, sync, task, store, edits } = await fixture(t);
+  await sync.syncAllTasks();
+  store.updateTask(task().id, { status: 'gh:P:Q' });
+  board.nodes = [];
+  board.loseAddResponse = true;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  board.nodes[0] = item('added', 'D');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual(edits().map(c => c.at(-1)), ['Q']);
+});
+
+it('drops a timed-out restore on board switch even if the new board has the same option IDs', async t => {
+  const { board, sync, task, edits } = await lostRestoreResponse(t);
+  board.id = 'P2';
+  board.nodes = [item('other', null)];
+  await sync.bindProject({ projectNumber: 2 });
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusRestore, undefined);
+  assert.equal(task().githubStatusOptionId, undefined);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P2:');
+  assert.deepEqual(edits(), []);
 });
 
 it('does not restore a deleted option by name or carry Done over to a different board', async t => {

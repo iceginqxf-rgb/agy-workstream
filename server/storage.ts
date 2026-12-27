@@ -570,6 +570,7 @@ export interface UpdateTaskInput {
   removeLinks?: TaskLink[];
   githubIssue?: TaskRecord['githubIssue'];
   githubStatusPending?: boolean;
+  githubStatusRestore?: true;
   /** For sync bookkeeping writes, which must not reorder "recently updated" views. */
   preserveUpdatedAt?: boolean;
 }
@@ -1079,6 +1080,12 @@ export class WorkstreamStore {
       links,
       updatedAt: input.preserveUpdatedAt ? existing.updatedAt : nowIso(),
     };
+    // Preserve recovery across metadata edits and option renames. An explicit
+    // selection supersedes it, even when reselecting the same status key.
+    if (input.githubStatusRestore) updated.githubStatusRestore = true;
+    if (!updated.githubStatusPending || (input.status !== undefined && input.githubStatusPending === undefined)) {
+      delete updated.githubStatusRestore;
+    }
     writeJsonAtomic(this.taskJsonPath(taskId), updated);
     return updated;
   }
