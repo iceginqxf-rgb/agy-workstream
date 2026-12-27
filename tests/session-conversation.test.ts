@@ -430,10 +430,11 @@ describe('conversation view', () => {
     assert.doesNotMatch(styles, /\.ws-(?:flow|round|msg|reply|reply-summary|system-line)\s*\{[^}]*border(?:-top|-bottom)?:/);
   });
 
-  it('preserves single line breaks and separates prompt paragraphs without parsing markup', () => {
+  it('preserves single line breaks and separates prompt paragraphs while rendering emphasis', () => {
     const { rounds } = parse([brief(0, 'First\n**literal**\n\nSecond')], 'droid');
     const html = render(rounds, worker('running'));
-    assert.ok(html.includes('<p>First\n**literal**</p><p>Second</p>'), html);
+    assert.ok(html.includes('<p class="ws-md-p">First\n<strong>literal</strong></p><p class="ws-md-p">Second</p>'), html);
+    assert.doesNotMatch(html, /\*\*/);
   });
 
   it('limits inline code to one line and keeps backslashes literal in prompts and unfinished items', () => {
@@ -442,7 +443,7 @@ describe('conversation view', () => {
     const receipt = handoff(at(20));
     receipt.handoff.whatWasLeftUndone = text;
     const html = render(rounds, worker('completed'), receipt);
-    const expected = '<p>*保留* \\`TASK-74\\` 和 `未闭合\n路径 ' +
+    const expected = '<p class="ws-md-p"><em>保留</em> \\`TASK-74\\` 和 `未闭合\n路径 ' +
       '<code class="ws-inline-code">C:\\dir\\</code> 后接 <code class="ws-inline-code">ok</code></p>';
     assert.equal(html.split(expected).length - 1, 2, html);
   });
@@ -572,11 +573,18 @@ describe('session typography and reading width', () => {
   it('shares prose metrics across prompts, commentary and conclusions with quieter disclosures', () => {
     for (const selector of ['.ws-msg-body', '.ws-md']) {
       const prose = declarations(selector);
-      assert.equal(prose.get('font-size'), '13.5px');
-      assert.equal(prose.get('line-height'), '1.65');
+      assert.equal(prose.get('font-size'), 'var(--text-title-size)');
+      assert.equal(prose.get('font-weight'), 'var(--weight-medium)');
+      assert.equal(prose.get('line-height'), '21px');
     }
     assert.equal(declarations('.ws-commentary .ws-md').has('font-size'), false);
-    assert.equal(declarations('.ws-msg-body p').get('margin'), '10px 0');
+    for (const selector of ['.ws-msg-time', '.ws-session-row-head', '.ws-session-row-label', '.ws-session-row-summary']) {
+      assert.equal(declarations(selector).get('font-weight'), 'var(--weight-regular)');
+    }
+    for (const selector of ['.ws-md strong', '.ws-md-h', '.ws-md strong .ws-inline-code']) {
+      assert.equal(declarations(selector).get('font-weight'), 'var(--weight-strong)');
+    }
+    assert.equal(declarations('.ws-md-p').get('white-space'), 'pre-wrap');
     assert.equal(declarations('.ws-md-p').get('margin'), '10px 0');
     const head = declarations('.ws-session-row-head');
     assert.equal(head.get('font-size'), '12.5px');
@@ -587,9 +595,10 @@ describe('session typography and reading width', () => {
     const code = declarations('.ws-inline-code');
     assert.equal(code.get('font-family'), 'var(--ws-mono)');
     assert.equal(code.get('font-size'), '12.5px');
-    assert.equal(code.get('padding'), '1px 5px');
-    assert.equal(code.get('background'), 'var(--bg-hover)');
-    assert.equal(code.get('border-radius'), '5px');
+    assert.equal(code.get('padding'), '1px 3px');
+    assert.equal(code.get('font-weight'), 'var(--weight-regular)');
+    assert.equal(code.get('background'), 'light-dark(#eef2f6, #282e37)');
+    assert.equal(code.get('border-radius'), '4px');
     assert.equal(declarations('.ws-pre').get('white-space'), 'pre-wrap');
   });
 
@@ -600,6 +609,22 @@ describe('session typography and reading width', () => {
       assert.equal(box.get('max-width'), '760px');
       assert.equal(box.get('margin-inline'), 'auto');
     }
+  });
+
+  it('reserves space for the entire floating composer and passes clicks through its margins', () => {
+    const wrap = declarations('.ws-composer-wrap');
+    assert.equal(wrap.get('position'), 'absolute');
+    assert.equal(wrap.get('background'), 'transparent');
+    assert.equal(wrap.get('pointer-events'), 'none');
+    assert.equal(declarations('.ws-composer').get('border'), '0');
+    const card = declarations('.ws-composer-box');
+    assert.equal(card.get('pointer-events'), 'auto');
+    assert.equal(card.get('border-radius'), '16px');
+    assert.equal(card.get('box-shadow'), 'var(--shadow-floating-card)');
+    const scroll = declarations('.ws-session-scroll');
+    assert.match(scroll.get('--clear')!, /--overlay-h.*\+ 12px/);
+    assert.equal(scroll.get('scroll-padding-block-end'), 'var(--clear)');
+    assert.match(scroll.get('padding')!, /var\(--clear\)/);
   });
 
   it('lets the effort anchor grow to the menu width next to short model names', () => {

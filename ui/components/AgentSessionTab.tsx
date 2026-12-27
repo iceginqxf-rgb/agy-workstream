@@ -113,90 +113,76 @@ function DisclosureRow({
 
 const CLAMP_LINES = 5;
 
-// Only isolated ticks delimit code. Backslashes can escape an opener,
-// but inside a code span they are literal, even just before its closer.
-function* inlineCodeSpans(line: string): Generator<[number, number]> {
-  let opening = -1;
-  let escapedAt = -1;
-  for (const match of line.matchAll(/\\+|`+/g)) {
-    const run = match[0];
-    const at = match.index;
-    if (run[0] === '\\') {
-      if (opening < 0 && run.length % 2 === 1) escapedAt = at + run.length;
-      continue;
-    }
-    if (run.length !== 1 || at === escapedAt) continue;
-    if (opening < 0) {
-      opening = at;
-    } else {
-      yield [opening, at];
-      opening = -1;
-    }
-  }
+type PromptProps = Pick<AgentSessionTabProps, 'onOpenExternal' | 'onJumpToTask'>;
+
+function PromptText({ text, onOpenExternal, onJumpToTask }: PromptProps & { text: string }) {
+  return <MarkdownView variant="prompt" text={text} onLinkClick={onOpenExternal} onTaskClick={onJumpToTask} />;
 }
 
-// Prompts are literal text except for paired single backticks on one line.
-// Keep fence state across paragraph breaks, including unclosed fences.
-function promptParagraphs(text: string) {
-  let fence = '';
-  return text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph) =>
-    paragraph.split(/(\r?\n)/).map((line, index) => {
-      // Backtick fence info strings cannot contain backticks.
-      const marker = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(line)?.[1];
-      if (fence) {
-        if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
-        return line;
-      }
-      if (marker) {
-        fence = marker;
-        return line;
-      }
-      const parts: React.ReactNode[] = [];
-      let start = 0;
-      for (const [from, to] of inlineCodeSpans(line)) {
-        parts.push(line.slice(start, from));
-        parts.push(<code className="ws-inline-code" key={from}>{line.slice(from + 1, to)}</code>);
-        start = to + 1;
-      }
-      if (!start) return line;
-      return <React.Fragment key={index}>{parts}{line.slice(start)}</React.Fragment>;
-    })
-  );
-}
-
-function PromptText({ text }: { text: string }) {
-  return promptParagraphs(text).map((paragraph, i) => <p key={i}>{paragraph}</p>);
-}
-
-function ClampedText({ text }: { text: string }) {
-  const { t } = useI18n();
-  const ref = useRef<HTMLDivElement | null>(null);
+function ClampedText({ text, ...actions }: PromptProps & { text: string }) {
+  const { t, rawLocale } = useI18n();
+  const id = React.useId();
+  const ref = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [open, setOpen] = useState(false);
-  // Guess from the source text until the wrapped height can be measured.
   const [overflows, setOverflows] = useState(() => text.split('\n').length > CLAMP_LINES);
 
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || open) return;
-    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    const el = ref.current!;
+    let active = true;
+    function measure() {
+      if (!active) return;
+      const clipped = !open && el.scrollHeight > el.clientHeight + 1;
+      if (!open) setOverflows(clipped);
+      const { bottom, right } = el.getBoundingClientRect();
+      const em = parseFloat(getComputedStyle(el).fontSize);
+      for (const control of el.querySelectorAll<HTMLElement>('a, button')) {
+        const rects = control.getClientRects();
+        // WebKit reports full rectangles even behind the last line's ellipsis.
+        const hidden = clipped && (!rects.length || Array.from(rects).some(r =>
+          r.bottom > bottom + 0.5 || (r.bottom > bottom - em && r.right > right - em)
+        ));
+        if (hidden && control.contains(document.activeElement)) {
+          if (toggle.current) toggle.current.focus({ preventScroll: true });
+          else restoreFocus.current = true;
+        }
+        control.inert = hidden;
+      }
+    }
     measure();
-    if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [text, open]);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    void document.fonts.ready.then(measure);
+    document.fonts.addEventListener('loadingdone', measure);
+    return () => {
+      active = false;
+      document.fonts.removeEventListener('loadingdone', measure);
+      observer.disconnect();
+    };
+  }, [text, rawLocale, open]);
+
+  useLayoutEffect(() => {
+    if (restoreFocus.current && toggle.current) {
+      toggle.current.focus({ preventScroll: true });
+      restoreFocus.current = false;
+    }
+  }, [overflows]);
 
   return (
     <>
       <div
         ref={ref}
+        id={id}
         style={open ? undefined : { WebkitLineClamp: CLAMP_LINES }}
         className={`ws-msg-body${open ? '' : ' clamped'}${!open && overflows ? ' faded' : ''}`}
       >
-        <PromptText text={text} />
+        <PromptText text={text} {...actions} />
       </div>
       {overflows && (
-        <button type="button" className="ws-msg-toggle" onClick={() => setOpen((s) => !s)} aria-expanded={open}>
+        <button type="button" className="ws-msg-toggle" ref={toggle} aria-controls={id}
+          onClick={() => setOpen((s) => !s)} aria-expanded={open}>
           {open ? t('session.showLess') : t('session.expand')}
         </button>
       )}
@@ -204,7 +190,7 @@ function ClampedText({ text }: { text: string }) {
   );
 }
 
-function PromptMessage({ prompt }: { prompt: TranscriptRound['prompt'] }) {
+function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: TranscriptRound['prompt'] }) {
   const { t, rawLocale } = useI18n();
   const time = prompt.ts ? formatTimeShort(prompt.ts, rawLocale) : '';
 
@@ -229,9 +215,9 @@ function PromptMessage({ prompt }: { prompt: TranscriptRound['prompt'] }) {
         {time && <time className="ws-msg-time">{time}</time>}
       </div>
       {isUser ? (
-        <div className="ws-msg-body"><PromptText text={prompt.text} /></div>
+        <div className="ws-msg-body"><PromptText text={prompt.text} {...actions} /></div>
       ) : (
-        <ClampedText text={prompt.text} />
+        <ClampedText key={prompt.text} text={prompt.text} {...actions} />
       )}
     </div>
   );
@@ -510,7 +496,9 @@ function WorkerReply({
       {leftUndone && (
         <div className="ws-receipt-undone">
           <span className="ws-receipt-undone-label">{t('session.leftUndone')}</span>
-          <div className="ws-receipt-undone-text"><PromptText text={leftUndone} /></div>
+          <div className="ws-receipt-undone-text">
+            <PromptText text={leftUndone} onOpenExternal={onOpenExternal} onJumpToTask={onJumpToTask} />
+          </div>
         </div>
       )}
       {failureText && <ErrorRow text={failureText} kindKey="session.status.failed" />}
@@ -541,7 +529,7 @@ export function SessionConversation({
         const isLast = i === rounds.length - 1;
         return (
           <div className="ws-round" key={round.index}>
-            <PromptMessage prompt={round.prompt} />
+            <PromptMessage prompt={round.prompt} onOpenExternal={onOpenExternal} onJumpToTask={onJumpToTask} />
             <WorkerReply
               round={round}
               state={replyState(round, isLast, worker.status)}
@@ -659,6 +647,85 @@ function ProducedFiles({
   );
 }
 
+function growDraft(input: HTMLTextAreaElement) {
+  input.style.height = 'auto';
+  input.style.height = `${input.scrollHeight}px`;
+}
+
+function useSessionLayout(workerId: string, ready: boolean, hasRounds: boolean, missingCli: boolean, draft: string) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const pinned = useRef(true);
+
+  useLayoutEffect(() => {
+    pinned.current = !missingCli;
+  }, [workerId, missingCli]);
+
+  useLayoutEffect(() => {
+    if (inputRef.current) growDraft(inputRef.current);
+  }, [ready, draft]);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const wrap = wrapRef.current;
+    const input = inputRef.current;
+    if (!scroll || !wrap || !input) return;
+    let menu: Element | null = null;
+    let width = input.clientWidth;
+    const onScroll = () => {
+      pinned.current = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 3;
+    };
+    const measure = () => {
+      if (input.clientWidth !== width) {
+        width = input.clientWidth;
+        growDraft(input);
+      }
+      // The fixed menu sits 4px above the wrap and contributes no layout height.
+      const menuHeight = menu ? menu.getBoundingClientRect().height + 4 : 0;
+      const height = Math.ceil(wrap.getBoundingClientRect().height + menuHeight);
+      const value = `${height}px`;
+      if (scroll.style.getPropertyValue('--overlay-h') !== value) {
+        scroll.style.setProperty('--overlay-h', value);
+      }
+      if (scroll.scrollHeight <= scroll.clientHeight) pinned.current = true;
+      if (pinned.current) scroll.scrollTop = scroll.scrollHeight;
+    };
+    const resize = new ResizeObserver(measure);
+    const observe = (node: Element) => resize.observe(node, { box: 'border-box' });
+    observe(scroll);
+    observe(wrap);
+    const flow = scroll.querySelector('.ws-flow');
+    if (flow) observe(flow);
+    const trackMenu = () => {
+      const current = wrap.querySelector('.ws-select-menu');
+      if (current === menu) return;
+      if (menu) resize.unobserve(menu);
+      menu = current;
+      if (menu) observe(menu);
+      measure();
+    };
+    const changes = new MutationObserver(trackMenu);
+    changes.observe(wrap, { childList: true, subtree: true });
+    trackMenu();
+    measure();
+    scroll.addEventListener('scroll', onScroll);
+    const onFonts = () => {
+      growDraft(input);
+      measure();
+    };
+    document.fonts.addEventListener('loadingdone', onFonts);
+    return () => {
+      resize.disconnect();
+      changes.disconnect();
+      scroll.removeEventListener('scroll', onScroll);
+      document.fonts.removeEventListener('loadingdone', onFonts);
+    };
+  }, [workerId, ready, hasRounds]);
+
+  return { scrollRef, wrapRef, inputRef, pinned };
+}
+
 export function AgentSessionTab({
   workerId,
   snapshot,
@@ -683,7 +750,10 @@ export function AgentSessionTab({
   const [model, setModel] = useState(initialWorker?.model || '');
   const [effort, setEffort] = useState<ReasoningEffort>(initialWorker?.reasoningEffort || 'high');
   const [sendError, setSendError] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const missingCli = worker?.failureReason === 'cli_not_found';
+  const { scrollRef, wrapRef, inputRef, pinned } = useSessionLayout(
+    workerId, !loading && !!worker, !!transcript?.rounds.length, missingCli, draft
+  );
 
   const refresh = useCallback(async () => {
     const res = await loadTranscript(workerId);
@@ -740,9 +810,8 @@ export function AgentSessionTab({
     try {
       await onSendMessage(worker.workerId, text, model || undefined, effort);
       await refresh();
-      setTimeout(() => {
-        scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-      }, 150);
+      pinned.current = true;
+      if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const friendly = /cli_not_found|not available|ENOENT|not installed/i.test(raw)
@@ -805,18 +874,22 @@ export function AgentSessionTab({
         )}
       </div>
 
-      {worker.failureReason === 'cli_not_found' && (
-        <div style={{ padding: '10px 14px 0' }}>
+      <div
+        className="ws-session-scroll"
+        ref={scrollRef}
+        onClickCapture={(event) => {
+          // Keep the start of a long brief in view when the reader expands it.
+          if ((event.target as Element).closest('.ws-msg-toggle[aria-expanded="false"]')) pinned.current = false;
+        }}
+      >
+        {missingCli && (
           <CliMissingCallout
             worker={worker}
             cliInfo={cliInfo}
             onOpenSettings={onOpenSettings}
             onInstallCli={onInstallCli}
           />
-        </div>
-      )}
-
-      <div className="ws-session-scroll" ref={scrollRef}>
+        )}
         {rounds.length === 0 ? (
           <div className="ws-empty">{t('session.noEvents')}</div>
         ) : (
@@ -831,74 +904,78 @@ export function AgentSessionTab({
         )}
       </div>
 
-      {processingSince && <ProcessingPill key={processingSince} since={processingSince} />}
-      {sendError && (
-        <div className="ws-send-error" role="alert">
-          {sendError}
-        </div>
-      )}
-      <div className="ws-composer">
-        <div className="ws-composer-box">
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-            placeholder={
-              worker.status === 'running'
-                ? t('session.steerPlaceholder')
-                : t('session.messagePlaceholder')
-            }
-          />
-          <div className="ws-composer-foot">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
-              <SelectMenu
-                compact
-                searchable
-                placement="up"
-                menuWidth={260}
-                maxWidth={195}
-                value={model}
-                options={
-                  model && !modelChoices.some((m) => m.id === model)
-                    ? [{ value: model, label: model }, ...modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))]
-                    : modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))
+      <div className="ws-composer-wrap" ref={wrapRef}>
+        {processingSince && <ProcessingPill key={processingSince} since={processingSince} />}
+        {sendError && (
+          <div className="ws-send-error" role="alert">
+            {sendError}
+          </div>
+        )}
+        <div className="ws-composer">
+          <div className="ws-composer-box">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void handleSend();
                 }
-                onChange={(val) => setModel(val)}
-              />
-              <SelectMenu
-                compact
-                placement="up"
-                align="right"
-                value={effort}
-                options={effortChoices}
-                onChange={(val) => setEffort(val as ReasoningEffort)}
-              />
+              }}
+              placeholder={
+                worker.status === 'running'
+                  ? t('session.steerPlaceholder')
+                  : t('session.messagePlaceholder')
+              }
+            />
+            <div className="ws-composer-foot">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, flex: 1 }}>
+                <SelectMenu
+                  compact
+                  searchable
+                  placement="up"
+                  menuWidth={260}
+                  maxWidth={195}
+                  value={model}
+                  options={
+                    model && !modelChoices.some((m) => m.id === model)
+                      ? [{ value: model, label: model }, ...modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))]
+                      : modelChoices.map((m) => ({ value: m.id, label: m.label, sublabel: m.id }))
+                  }
+                  onChange={(val) => setModel(val)}
+                />
+                <SelectMenu
+                  compact
+                  placement="up"
+                  align="right"
+                  value={effort}
+                  options={effortChoices}
+                  onChange={(val) => setEffort(val as ReasoningEffort)}
+                />
+              </div>
+              {showStopButton ? (
+                <button
+                  className="ws-send-btn ws-stop-btn"
+                  onClick={() => onInterrupt(worker.workerId)}
+                  title={t('session.stop')}
+                  aria-label={t('session.stop')}
+                >
+                  <IconStop />
+                </button>
+              ) : (
+                <button
+                  className="ws-send-btn"
+                  disabled={!draft.trim() || sending}
+                  onClick={() => void handleSend()}
+                  title={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
+                  aria-label={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
+                >
+                  <IconSend />
+                </button>
+              )}
             </div>
-            {showStopButton ? (
-              <button
-                className="ws-send-btn ws-stop-btn"
-                onClick={() => onInterrupt(worker.workerId)}
-                title={t('session.stop')}
-                aria-label={t('session.stop')}
-              >
-                <IconStop />
-              </button>
-            ) : (
-              <button
-                className="ws-send-btn"
-                disabled={!draft.trim() || sending}
-                onClick={() => void handleSend()}
-                title={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
-                aria-label={interruptible ? t('session.sendSteer') : t('session.sendMessage')}
-              >
-                <IconSend />
-              </button>
-            )}
           </div>
         </div>
       </div>
