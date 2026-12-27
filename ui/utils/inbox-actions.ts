@@ -1,4 +1,4 @@
-import type { PendingQuestionSet, TaskRecord } from '../types';
+import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
 
 type Question = PendingQuestionSet['questions'][number];
 type Answer = { header: string; question: string; answer: string | string[] };
@@ -9,7 +9,7 @@ const NEGATED_MERGE_RE =
   /[暂先]不|(?<!分)[不别勿][^，。；,.;!?！？]{0,4}(?:合并|合入)|无需|禁止|don’t|\bdo\s+not\b|\b(?:not|never|without)\s+merg|\bnot\s+yet\b|^\s*no\b/i;
 // Conditional or partial approvals need judgment, so they are not for the backend.
 const CONDITIONAL_RE =
-  /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|conflict/i;
+  /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|\bthen\b[^.;!?]{0,30}\bmerg|conflict/i;
 // The lookbehind keeps "emergency" from counting as "merge".
 const APPROVE_RE = /合并|合入|(?<![a-z])merge/i;
 
@@ -74,12 +74,153 @@ export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRe
   );
 }
 
+function isHoldAnswer(text: string): boolean {
+  return DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text);
+}
+
 export function isMergeApprovalAnswer(answer: string | string[]): boolean {
   const text = answerText(answer);
-  if (DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text)) {
+  return !isHoldAnswer(text) && APPROVE_RE.test(text);
+}
+
+// Acceptance needs explicit wording: a bare "approve" also answers plan approval cards.
+const ACCEPT_RE =
+  /验收通过|通过验收|确认验收|同意验收|确认完成|标记?为?(?:已?完成|\s*done)|驗收通過|通過驗收|確認驗收|同意驗收|確認完成|標記?為?(?:已?完成|\s*done)|\bmark(?:ed)?\b[^.;,]{0,30}\bdone\b|\baccept(?:ed)?\b(?:\s+(?:the\s+)?(?:deliverables?|delivery|work|results?)\b|\s*(?:&|and)\s*(?:mark|close)\b|\s*(?:\(recommended\))?\s*$)|\bsign[- ]?off\b/i;
+const NOT_ACCEPT_RE =
+  /[不未别別勿]|[没沒]有?(?:通过|通過|完成)|无需|無需|禁止|修改|返工|[后後再才](?:验收|驗收|完成|标|標)|\b(?:not|never|without|no)\b|n['’]t\b/i;
+
+export function isAcceptanceAnswer(answer: string | string[]): boolean {
+  const text = answerText(answer);
+  return !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
+}
+
+// A local merge has no pull request to name its target, and design answers also say "merge"
+// ("合并章节", "merge them into one helper"). So the text must be made of delivery words only.
+const MERGE_VERB_RE = /合并|合入|(?<![a-z])merge(?![a-z])/i;
+const WORKER_REF_RE = /ws\/[\w-]+|wrk_[\w-]+/g;
+const DELIVERY_FILLER_RE = new RegExp(
+  [
+    // Ahead of the word "task", which would otherwise consume it and leave the number.
+    'task-\\d+',
+    '默认分支|主分支|主干|分支|交付物|交付|成果|改动|变更|代码|结果|本次|这次|这个|该|此|本地',
+    '确认|同意|批准|接受|通过|验收|审查|审核|评审|验证|可以|可|请|直接|现在|立即|立刻|马上|执行|进行',
+    '好的|好|是的|是否|能否|是|要|能|吗|么|呢|吧|了|啦|并且|并|且|已经|已|的|到|进|至|入|回|将|把|标记|完成|关闭|推荐|合并|合入',
+    `\\b(?:${[
+      'recommended|yes|yep|ok|okay|lgtm|sure|please|approved?|accept(?:ed)?|confirm(?:ed)?|verify|verified',
+      'and|go|ahead|proceed|squash|locally|local|now|it|this|the|worker|task|branch|changes|work',
+      'delivery|deliverables?|results?|into|to|default|main|master|mark(?:ed)?|as|done|close|ship',
+      'review(?:ed)?|passed|ready|should|shall|we|i|can|you|do|merge',
+    ].join('|')})\\b`,
+  ].join('|'),
+  'gi'
+);
+// Wording that names what gets delivered, so no other reading of "merge" is left.
+const DELIVERY_TARGET_RE =
+  /ws\/|wrk_|task-\d+|默认分支|主分支|主干|交付|成果|\b(?:main|master|delivery|deliverables?|default\s+branch)\b/i;
+const DELIVERY_TOPIC_RE = /交付|验收|成果|ws\/|wrk_|\b(?:delivery|deliverables?|deliver|ship)\b/i;
+const SEQUENCE_RE = /\bthen\b|然后|之后|(?<![优首原预事])先/i;
+
+function isDeliveryWording(text: string, baseBranch?: string | null): boolean {
+  let rest = text.replace(WORKER_REF_RE, ' ');
+  if (baseBranch) rest = rest.split(baseBranch).join(' ');
+  return /^[\s\p{P}\p{S}]*$/u.test(rest.replace(DELIVERY_FILLER_RE, ' '));
+}
+
+/**
+ * Whether a bare "merge" answering this question can only mean delivering the branch. A delivery
+ * word alone proves nothing ("这两条验收标准重复了"), so nothing else may be in the question.
+ */
+function asksAboutDelivery(question: string, baseBranch?: string | null): boolean {
+  return (
+    (MERGE_VERB_RE.test(question) || DELIVERY_TOPIC_RE.test(question)) && isDeliveryWording(question, baseBranch)
+  );
+}
+
+function isDeliveryMergeAnswer(
+  answer: string | string[],
+  question: Question | undefined,
+  baseBranch?: string | null
+): boolean {
+  const text = answerText(answer);
+  if (!isMergeApprovalAnswer(text) || !MERGE_VERB_RE.test(text) || !isDeliveryWording(text, baseBranch)) {
     return false;
   }
-  return APPROVE_RE.test(text);
+  if (DELIVERY_TARGET_RE.test(text) || (baseBranch && text.includes(baseBranch))) return true;
+  return question !== undefined && asksAboutDelivery(question.question, baseBranch);
+}
+
+export type BackendAction =
+  | { kind: 'pr'; prNumbers: number[] }
+  | { kind: 'accept'; taskId: string }
+  /** `workerId` is set when the card names the branch to merge. */
+  | { kind: 'local_merge'; taskId: string; workerId?: string };
+
+export interface BackendActionContext {
+  tasks: TaskRecord[];
+  workers: WorkerRunMeta[];
+  capabilities?: WorkspaceCapabilities;
+}
+
+/**
+ * What the sidebar may do itself for these answers, or null to leave it to the Orchestrator.
+ * Without a pull request, a task awaiting review is squash-merged locally (Git, no GitHub
+ * remote) or accepted directly (no Git worktree).
+ */
+export function resolveBackendAction(
+  set: PendingQuestionSet,
+  answers: Answer[],
+  { tasks, workers, capabilities }: BackendActionContext
+): BackendAction | null {
+  const prNumbers = shouldRunBackendMerge(set, answers, tasks);
+  if (prNumbers.length > 0) return { kind: 'pr', prNumbers };
+  if (!capabilities) return null;
+  if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
+  const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
+
+  const task = tasks.find((t) => t.id === set.taskId);
+  if (!task || task.status !== 'in_review' || task.links.some((link) => 'pr_url' in link)) return null;
+  const writers = workers.filter(
+    (w) => w.taskId === task.id && w.role !== 'research' && w.role !== 'review'
+  );
+  if (writers.some((w) => w.status === 'running' || w.status === 'pending')) return null;
+  if (!writers.some((w) => w.status === 'completed' && (kind === 'accept' || w.branchName))) return null;
+
+  const texts = answers.map((a) => answerText(a.answer));
+  const unclear = (text: string) =>
+    isHoldAnswer(text) ||
+    SEQUENCE_RE.test(text) ||
+    /只|仅|僅|\bonly\b/i.test(text) ||
+    (text.match(/TASK-\d+/gi) ?? []).some((id) => id.toUpperCase() !== task.id);
+  if (texts.some(unclear)) return null;
+  if (kind === 'accept') return texts.some(isAcceptanceAnswer) ? { kind, taskId: task.id } : null;
+
+  const approved = answers.flatMap((a, i) =>
+    isDeliveryMergeAnswer(a.answer, set.questions[i], capabilities.defaultBranch) ? [i] : []
+  );
+  if (approved.length === 0) return null;
+  // Never from the question: it often names the rejected attempt, and a workerId skips the
+  // server's uniqueness and newest-attempt checks.
+  const refs = [...new Set(approved.flatMap((i) => texts[i].match(WORKER_REF_RE) ?? []))];
+  if (refs.length === 0) return { kind, taskId: task.id };
+  const named = new Set(
+    refs.map((ref) => writers.find((w) => w.workerId === ref || w.branchName === ref)?.workerId)
+  );
+  const [workerId] = named;
+  return named.size === 1 && workerId ? { kind, taskId: task.id, workerId } : null;
+}
+
+/** Answers the backend action does not cover, which still have to reach the Orchestrator. */
+export function unhandledAnswers<T extends Answer>(
+  action: BackendAction,
+  set: PendingQuestionSet,
+  answers: T[],
+  capabilities?: WorkspaceCapabilities
+): T[] {
+  return answers.filter((a, i) => {
+    if (action.kind === 'accept') return !isAcceptanceAnswer(a.answer);
+    if (action.kind === 'pr') return !isMergeApprovalAnswer(a.answer);
+    return !isDeliveryMergeAnswer(a.answer, set.questions[i], capabilities?.defaultBranch);
+  });
 }
 
 /**

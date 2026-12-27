@@ -13,8 +13,10 @@ import type {
   WorkerProvider,
   WorkerRole,
   WorkerRunMeta,
+  WorkspaceCapabilities,
 } from '../types.js';
 import { buildWorkerBrief, detectAllClis, invalidateCliCache, pickBestAvailableProfile, WORKER_ADAPTERS } from './adapters.js';
+import { detectWorkspaceCapabilities } from './capabilities.js';
 
 export interface SpawnWorkerOptions {
   taskId: string;
@@ -60,6 +62,29 @@ export function selectWorkersForListing(
       w.status === 'waiting' ||
       !w.orchestratorNotified
   );
+}
+
+/** Every role except the read-only ones may change files. */
+export function isWritingRole(role: WorkerRole | undefined): boolean {
+  return role !== 'research' && role !== 'review';
+}
+
+export function buildDeliveryInstruction(
+  capabilities: WorkspaceCapabilities,
+  worktree: { worktreePath: string; branchName: string | null }
+): string {
+  const { worktreePath, branchName } = worktree;
+  let line: string;
+  if (!capabilities.hasGitWorktree || !branchName) {
+    line =
+      'No Git isolation here: edit files directly in the working directory; do not commit, push, or open a PR. List every file you created or changed in the Handoff `whatWasImplemented`.';
+  } else if (capabilities.hasGitHubRemote) {
+    const base = capabilities.defaultBranch ? ` against \`${capabilities.defaultBranch}\`` : '';
+    line = `Work in \`${worktreePath}\`: commit on branch \`${branchName}\`, push it to GitHub, and open a Pull Request${base}.`;
+  } else {
+    line = `Work in \`${worktreePath}\`: commit all your changes to the local branch \`${branchName}\`. There is no GitHub remote, so do not push or open a PR.`;
+  }
+  return `## Delivery\n\n${line}`;
 }
 
 const AUTO_RETRY_LIMITS: Record<DelegationMode, number> = { default: 0, balanced: 1, extreme: 2 };
@@ -141,11 +166,23 @@ export function buildValidatorPrompt(input: {
   prUrl?: string | null;
   planContent?: string | null;
   workerSummary?: string | null;
+  /** false reviews the files listed in the Handoff instead of a diff (default true). */
+  hasGitWorktree?: boolean;
+  baseRef?: string | null;
+  handoffPath?: string | null;
 }): string {
-  const target = [
-    input.branchName ? `- Branch: ${input.branchName} (diff: \`git diff HEAD...${input.branchName}\`)` : null,
-    input.prUrl ? `- Pull request: ${input.prUrl} (diff: \`gh pr diff ${input.prUrl}\`)` : null,
-  ].filter(Boolean);
+  const useDiff = input.hasGitWorktree !== false;
+  const base = input.baseRef || 'HEAD';
+  const target = useDiff
+    ? [
+        input.branchName ? `- Branch: ${input.branchName} (diff: \`git diff ${base}...${input.branchName}\`)` : null,
+        input.prUrl ? `- Pull request: ${input.prUrl} (diff: \`gh pr diff ${input.prUrl}\`)` : null,
+      ].filter(Boolean)
+    : [
+        '- This workspace has no Git worktree, so there is no diff: do not run `git diff`.',
+        input.handoffPath ? `- Implementer Handoff: ${input.handoffPath}` : null,
+        '- Open every file the Handoff lists as created or changed. If it lists none, or a listed file is missing, REJECT.',
+      ].filter(Boolean);
   const prompt = [
     `Independently review the implementation of ${input.taskId}: ${input.taskTitle}`,
     '',
@@ -156,8 +193,12 @@ export function buildValidatorPrompt(input: {
     '',
     '## Rules',
     '- Read-only review: do not edit files, commit, push, merge, comment on the PR, switch branches, or run `gh auth switch`.',
-    '- Judge the actual diff, not the implementer summary.',
-    '- Check: the diff itself; whether it meets the contract in plan.md; regression risk for existing callers; test evidence (the claimed tests exist, cover the change, and pass).',
+    useDiff
+      ? '- Judge the actual diff, not the implementer summary.'
+      : '- Judge the actual file contents, not the implementer summary.',
+    useDiff
+      ? '- Check: the diff itself; whether it meets the contract in plan.md; regression risk for existing callers; test evidence (the claimed tests exist, cover the change, and pass).'
+      : '- Check: each listed file against the acceptance criteria in plan.md; regression risk for existing content and callers; verification evidence (the claimed checks hold).',
     '',
     '## Output',
     '- The first line of your final response and of the Handoff `salientSummary` must be exactly `VERDICT: PASS` or `VERDICT: REJECT`.',
@@ -282,7 +323,11 @@ export class WorkerRunner {
     return this.processes.has(workerId);
   }
 
-  private prepareWorktree(workerId: string): { worktreePath: string; branchName: string | null } {
+  private prepareWorktree(workerId: string): {
+    worktreePath: string;
+    branchName: string | null;
+    baseCommit?: string;
+  } {
     const root = this.store.workspaceRoot;
     try {
       const isRepo = execFileSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
@@ -304,7 +349,7 @@ export class WorkerRunner {
       execFileSync('git', ['-C', root, 'worktree', 'add', '-b', branch, wtPath, 'HEAD'], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      return { worktreePath: wtPath, branchName: branch };
+      return { worktreePath: wtPath, branchName: branch, baseCommit: hasHead };
     } catch {
       return { worktreePath: root, branchName: null };
     }
@@ -318,7 +363,14 @@ export class WorkerRunner {
     }
   }
 
-  cleanupWorktreesForTask(taskId: string): { removedWorktrees: string[]; deletedBranches: string[] } {
+  /**
+   * With `keepUnmerged`, only the listed workers are discarded unconditionally; any other
+   * branch or worktree of the task survives if it holds work missing from `baseBranch`.
+   */
+  cleanupWorktreesForTask(
+    taskId: string,
+    keepUnmerged?: { baseBranch: string; mergedWorkerIds: string[] }
+  ): { removedWorktrees: string[]; deletedBranches: string[] } {
     const root = this.store.workspaceRoot;
     const removedWorktrees: string[] = [];
     const deletedBranches: string[] = [];
@@ -337,17 +389,44 @@ export class WorkerRunner {
       if (this.processes.has(meta.workerId)) continue;
 
       const wtPath = meta.worktreePath;
+      const branch = meta.branchName;
+      const discard = !keepUnmerged || keepUnmerged.mergedWorkerIds.includes(meta.workerId);
+      if (!discard && branch && !git(['merge-base', '--is-ancestor', branch, keepUnmerged.baseBranch])) continue;
       // Workers without their own worktree record the main workspace here.
       if (wtPath && isInsideDir(this.store.worktreesDir, path.resolve(wtPath)) && fs.existsSync(wtPath)) {
-        if (git(['worktree', 'remove', '--force', wtPath])) removedWorktrees.push(wtPath);
+        // Without --force git refuses to remove a worktree that has uncommitted work.
+        const force = discard ? ['--force'] : [];
+        if (git(['worktree', 'remove', ...force, wtPath])) removedWorktrees.push(wtPath);
       }
-      const branch = meta.branchName;
       if (branch && /^ws\//.test(branch) && git(['branch', '-D', branch])) {
         deletedBranches.push(branch);
       }
     }
     git(['worktree', 'prune']);
     return { removedWorktrees, deletedBranches };
+  }
+
+  /** Without worktrees every writer shares one directory, so only one may run at a time. */
+  private assertWriteSlot(
+    workerId: string | null,
+    role: WorkerRole,
+    capabilities: WorkspaceCapabilities
+  ): void {
+    if (capabilities.hasGitWorktree || !isWritingRole(role)) return;
+    // An auto-retrying worker stays 'running' on disk, so it keeps the slot between attempts.
+    const holder = this.store
+      .listWorkers()
+      .find(
+        (w) =>
+          w.workerId !== workerId &&
+          isWritingRole(w.role) &&
+          (w.status === 'running' || w.status === 'pending')
+      );
+    if (!holder) return;
+    throw new Error(
+      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${holder.taskId}) is still ${holder.status}. ` +
+        'Wait for it to finish or stop it with interrupt_worker, then retry. Read-only research/review workers can run in parallel.'
+    );
   }
 
   private getStartPaths(workerId: string) {
@@ -369,6 +448,9 @@ export class WorkerRunner {
     }
 
     const role: WorkerRole = opts.role || 'default';
+    const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
+    // No await may separate this check from saveWorkerMeta, or two spawns could both pass it.
+    this.assertWriteSlot(null, role, capabilities);
     const storedProfile = this.store.resolveProfileForRole(role);
     const detectedClis = detectAllClis();
     const profile = pickBestAvailableProfile(detectedClis, storedProfile);
@@ -377,13 +459,16 @@ export class WorkerRunner {
     const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;
     const adapter = WORKER_ADAPTERS[provider];
 
-    const prompt =
+    const brief =
       opts.includePlan === false
         ? opts.prompt
         : mergePromptWithPlan(opts.prompt, this.readTaskPlan(opts.taskId));
 
     const workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
-    const { worktreePath, branchName } = this.prepareWorktree(workerId);
+    const { worktreePath, branchName, baseCommit } = this.prepareWorktree(workerId);
+    const prompt = isWritingRole(role)
+      ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
+      : brief;
     const paths = this.getStartPaths(workerId);
 
     const meta: WorkerRunMeta = {
@@ -400,6 +485,7 @@ export class WorkerRunner {
       pid: null,
       worktreePath,
       branchName,
+      baseCommit: baseCommit ?? null,
       latestActivity: 'Initializing worker...',
       exitCode: null,
       handoffPath: null,
@@ -492,6 +578,9 @@ export class WorkerRunner {
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     // An auto-retried worker stays 'running' on disk although its turn has ended.
     const wasRunning = !autoRetry && (this.processes.has(workerId) || meta.status === 'running');
+    if (!autoRetry && meta.status !== 'running' && meta.status !== 'pending') {
+      this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+    }
 
     if (meta.provider === 'antigravity') {
       if (overrideModel) meta.model = overrideModel;

@@ -341,6 +341,15 @@ describe('runMergeAndVerifyPipeline', () => {
       cleanupWorktreesForTask: (taskId) => {
         calls.push(`cleanup ${taskId}`);
       },
+      capabilities: () => ({
+        hasGitRepo: true,
+        hasGitWorktree: true,
+        defaultBranch: 'main',
+        hasGitHubRemote: true,
+      }),
+      readTask: () => null,
+      listWorkers: () => [],
+      completeTask: async () => {},
       runCommand: async (command, args, { cwd, timeoutMs }) => {
         const line = [command, ...args].join(' ');
         assert.equal(cwd, '/repo');

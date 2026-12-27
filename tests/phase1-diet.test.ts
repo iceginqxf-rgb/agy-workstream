@@ -107,6 +107,8 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
       const withPlan = await runner.spawnWorker(base);
       assert.match(withPlan.nativeSubagentBrief ?? '', /## Task Plan \(plan\.md\)\n\nUNIQUE-PLAN-LINE/);
 
+      // Without Git only one writing worker may run at a time.
+      runner.interruptWorker(withPlan.workerId);
       const without = await runner.spawnWorker({ ...base, includePlan: false });
       assert.doesNotMatch(without.nativeSubagentBrief ?? '', /UNIQUE-PLAN-LINE/);
     });

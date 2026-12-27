@@ -34,7 +34,7 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
-import { isMergeApprovalAnswer, shouldRunBackendMerge } from './utils/inbox-actions';
+import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 
 // Merging and then running typecheck/build/test outlasts the SDK's 60s default.
 const MERGE_AND_VERIFY_TIMEOUT_MS = 15 * 60_000;
@@ -408,10 +408,14 @@ export function App() {
   ) => {
     const app = appRef.current;
     if (!app) return;
-    await app.callServerTool({
+    const res = await app.callServerTool({
       name: 'app_send_worker_message',
       arguments: { workerId, message, model, reasoningEffort, ...wsArg() },
     });
+    // Tool errors resolve normally; throwing keeps the draft and shows the reason.
+    if (res.isError) {
+      throw new Error(res.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' '));
+    }
     await refreshSnapshot();
   };
 
@@ -521,14 +525,24 @@ export function App() {
   const runBackendMerge = async (
     set: PendingQuestionSet,
     answers: BufferedInboxAnswer['answers'],
-    prNumbers: number[]
+    action: BackendAction
   ) => {
     const app = appRef.current;
     if (!app || mergeInFlightRef.current) return;
     mergeInFlightRef.current = true;
     setMergingSetId(set.id);
     const ws = wsArg();
-    const prs = prNumbers.map((n) => '#' + n).join(', ');
+    const accept = action.kind === 'accept';
+    const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
+    let target: Record<string, unknown>;
+    if (action.kind === 'pr') {
+      target = { prNumbers: action.prNumbers };
+    } else {
+      const { kind, ...rest } = action;
+      target = { ...rest, action: kind };
+    }
+    // Computed before the pipeline runs, while the snapshot still matches the decision.
+    const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
     const tellOrchestrator = async (text: string) => {
       try {
         await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
@@ -544,7 +558,7 @@ export function App() {
           {
             name: 'app_merge_and_verify',
             arguments: {
-              prNumbers,
+              ...target,
               method: 'squash',
               deleteBranch: true,
               verify: true,
@@ -564,8 +578,6 @@ export function App() {
         failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
       }
 
-      // Other answers in the same set still have to reach the Orchestrator.
-      const rest = answers.filter((a) => !isMergeApprovalAnswer(a.answer));
       if (rest.length > 0) {
         setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
       }
@@ -582,17 +594,17 @@ export function App() {
           // The next snapshot shows the card again if nothing was persisted.
         }
         await tellOrchestrator(
-          `[Workstream] Auto-merge failed for ${prs}: ${failure}. Please inspect and resolve.`
+          `[Workstream] ${accept ? 'Auto-accept' : 'Auto-merge'} failed for ${prs}: ${failure}. Please inspect and resolve.`
         );
-        flashNotice(t('app.mergeFailedFallback'));
+        flashNotice(t(accept ? 'app.acceptFailedFallback' : 'app.mergeFailedFallback'));
       } else if (res?.needsPluginReload) {
         const commit = res.headCommit ? ` (${res.headCommit})` : '';
         await tellOrchestrator(
-          `[Workstream] Merged & verified ${prs}${commit}. Please reload plugin (RefreshMcpServers).`
+          `[Workstream] ${accept ? 'Accepted' : 'Merged & verified'} ${prs}${commit}. Please reload plugin (RefreshMcpServers).`
         );
-        flashNotice(t('app.mergeVerifiedReload', { prs }));
+        flashNotice(accept ? t('app.accepted', { taskId: prs }) : t('app.mergeVerifiedReload', { prs }));
       } else {
-        flashNotice(t('app.mergeVerified', { prs }));
+        flashNotice(accept ? t('app.accepted', { taskId: prs }) : t('app.mergeVerified', { prs }));
       }
       await refreshSnapshot();
     } finally {
@@ -607,9 +619,9 @@ export function App() {
   ) => {
     const app = appRef.current;
     if (!app) return;
-    const prNumbers = shouldRunBackendMerge(set, answers, snapshot.tasks);
-    if (prNumbers.length > 0) {
-      await runBackendMerge(set, answers, prNumbers);
+    const action = resolveBackendAction(set, answers, snapshot);
+    if (action) {
+      await runBackendMerge(set, answers, action);
       return;
     }
     await app.callServerTool({

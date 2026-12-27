@@ -54,14 +54,14 @@ function readJsonSafe(filePath, fallback) {
 
 const MODE_MESSAGES = {
   balanced: [
-    'Workstream Orchestration Mode: balanced. Delegate cross-module code research/root-cause investigation to a research worker.',
+    'Workstream Orchestration Mode: balanced. Delegate cross-module or multi-file research/root-cause investigation to a research worker.',
     'Keep plan.md focused on goals, constraints, and acceptance criteria (avoid duplicating full specs in spawn_worker prompt).',
-    'Route large/multi-file PRs through an independent review worker before presenting for approval.',
+    'Route large or multi-file deliverables (PR, local branch, or changed files) through an independent review worker before presenting for approval.',
   ].join('\n'),
   extreme: [
-    'Workstream Orchestration Mode: extreme. Delegate ALL source-code reading/investigation to a research worker instead of reading large files in the Orchestrator.',
+    'Workstream Orchestration Mode: extreme. Delegate ALL reading/investigation of project files to a research worker instead of reading large files in the Orchestrator.',
     'Keep plan.md to a minimal 5-8 line validation contract (spawn_worker auto-inlines plan.md).',
-    'Route every PR through an independent review worker and review only its PASS/REJECT summary.',
+    'Route every deliverable through an independent review worker and review only its PASS/REJECT summary.',
   ].join('\n'),
 };
 

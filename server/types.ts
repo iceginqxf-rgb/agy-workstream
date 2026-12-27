@@ -177,6 +177,8 @@ export interface WorkerRunMeta {
   pid?: number | null;
   worktreePath?: string | null;
   branchName?: string | null;
+  /** Commit the worker's branch was forked from. */
+  baseCommit?: string | null;
   latestActivity?: string | null;
   exitCode?: number | null;
   handoffPath?: string | null;
@@ -428,6 +430,14 @@ export interface PullRequestSummary {
 
 export type WorkspaceBlockedReason = 'non_project_dir';
 
+export interface WorkspaceCapabilities {
+  hasGitRepo: boolean;
+  /** True when worker worktrees can be created, i.e. a repository with at least one commit. */
+  hasGitWorktree: boolean;
+  defaultBranch: string | null;
+  hasGitHubRemote: boolean;
+}
+
 export interface WorkstreamSnapshot {
   state: WorkstreamState;
   tasks: TaskRecord[];
@@ -442,6 +452,8 @@ export interface WorkstreamSnapshot {
   profiles: WorkerProfilesConfig;
   detectedClis: DetectedCliInfo[];
   knownProjects?: KnownProjectSummary[];
+  /** Absent when no project is bound. */
+  capabilities?: WorkspaceCapabilities;
   /** Set when the requested directory can never host a project; state.workspaceRoot is then ''. */
   workspaceBlockedReason?: WorkspaceBlockedReason;
 }
