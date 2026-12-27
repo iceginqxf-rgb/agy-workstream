@@ -113,6 +113,48 @@ function DisclosureRow({
 
 const CLAMP_LINES = 5;
 
+// Scan runs once so escaped ticks and multi-backtick spans stay literal.
+function* inlineCodeSpans(line: string): Generator<[number, number]> {
+  let opening = -1;
+  let escapedAt = -1;
+  let literalRun = 0;
+  let escapedSingle = -1;
+  for (const match of line.matchAll(/\\+|`+/g)) {
+    const run = match[0];
+    const at = match.index;
+    if (run[0] === '\\') {
+      escapedAt = run.length % 2 === 1 ? at + run.length : -1;
+      continue;
+    }
+    if (at === escapedAt) {
+      if (!literalRun && run.length === 1 && opening < 0) {
+        escapedSingle = escapedSingle < 0 ? at : -1;
+      }
+      continue;
+    }
+    if (opening >= 0) {
+      if (run.length === 1) {
+        yield [opening, at];
+        opening = -1;
+      }
+      continue;
+    }
+    if (run.length > 1 || literalRun) {
+      if (!literalRun) literalRun = run.length;
+      else if (run.length === literalRun) literalRun = 0;
+      escapedSingle = -1;
+      continue;
+    }
+    // A word with only its opening tick escaped ("\`literal` then `code`")
+    // stays literal at a prose boundary. A path prefix like "./" isn't one.
+    const literalCloser = escapedSingle >= 0 &&
+      /^[\p{L}\p{N}_]+$/u.test(line.slice(escapedSingle + 1, at)) &&
+      /^(?:\s|[，。！？、；：]|[.,!?;:]\s)/u.test(line.slice(at + 1, at + 3));
+    escapedSingle = -1;
+    if (!literalCloser) opening = at;
+  }
+}
+
 // Prompts are literal text except for paired single backticks on one line.
 // Keep fence state across paragraph breaks, including unclosed fences.
 function promptParagraphs(text: string) {
@@ -130,32 +172,10 @@ function promptParagraphs(text: string) {
       }
       const parts: React.ReactNode[] = [];
       let start = 0;
-      let opening: RegExpExecArray | undefined;
-      let escapedOpener = false;
-      for (const run of line.matchAll(/`+/g)) {
-        let slashes = 0;
-        while (line[run.index - slashes - 1] === '\\') slashes++;
-        if (slashes % 2) {
-          escapedOpener = !opening && run[0] === '`' && /[\p{L}\p{N}]/u.test(line[run.index + 1] ?? '');
-          continue;
-        }
-        if (!opening) {
-          // In "\`literal` then `code`", the orphan closing tick is also literal.
-          const orphan = escapedOpener && run[0] === '`' &&
-            /\S/.test(line[run.index - 1]) && /[\s\p{P}]/u.test(line[run.index + 1] ?? '');
-          escapedOpener = false;
-          if (orphan) continue;
-          opening = run;
-          continue;
-        }
-        if (run[0] !== opening[0]) continue;
-        const from = opening.index;
-        if (run[0].length === 1) {
-          parts.push(line.slice(start, from));
-          parts.push(<code className="ws-inline-code" key={from}>{line.slice(from + 1, run.index)}</code>);
-          start = run.index + 1;
-        }
-        opening = undefined;
+      for (const [from, to] of inlineCodeSpans(line)) {
+        parts.push(line.slice(start, from));
+        parts.push(<code className="ws-inline-code" key={from}>{line.slice(from + 1, to)}</code>);
+        start = to + 1;
       }
       if (!start) return line;
       return <React.Fragment key={index}>{parts}{line.slice(start)}</React.Fragment>;

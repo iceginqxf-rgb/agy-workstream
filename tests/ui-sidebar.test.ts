@@ -98,6 +98,16 @@ it('renders only paired single backticks in both prompts and unfinished items', 
   assert.doesNotMatch(html, /<a |<strong>|<b>/);
 });
 
+function renderPrompt(text: string) {
+  return renderToStaticMarkup(createElement(I18nProvider, {
+    rawLocale: 'zh-CN',
+    children: createElement(SessionConversation, {
+      worker, handoff: null, onOpenFile: noop, onOpenExternal: noop, onJumpToTask: noop,
+      rounds: [{ index: 1, prompt: { kind: 'user', text }, segments: [], producedFiles: [] }],
+    }),
+  }));
+}
+
 it('keeps escaped backticks literal without taking delimiters from following code', () => {
   const text = [
     '用 \\` 表示反引号，执行 `pnpm test`。',
@@ -107,17 +117,34 @@ it('keeps escaped backticks literal without taking delimiters from following cod
     '用 \\`，后续执行 `./run.sh`。',
     '偶数个反斜杠 \\\\`code`',
   ].join('\n');
-  const html = renderToStaticMarkup(createElement(I18nProvider, {
-    rawLocale: 'zh-CN',
-    children: createElement(SessionConversation, {
-      worker, handoff: null, onOpenFile: noop, onOpenExternal: noop, onJumpToTask: noop,
-      rounds: [{ index: 1, prompt: { kind: 'user', text }, segments: [], producedFiles: [] }],
-    }),
-  }));
+  const html = renderPrompt(text);
   assert.ok(html.includes('用 \\` 表示反引号，执行 <code class="ws-inline-code">pnpm test</code>。'));
   assert.ok(html.includes('保留 \\`原文\\`，再运行 <code class="ws-inline-code">pnpm build</code>。'));
   assert.ok(html.includes('保留 \\`原文`，执行 <code class="ws-inline-code">pnpm test</code>。'));
   assert.ok(html.includes('Keep \\`literal`. Run <code class="ws-inline-code">pnpm build</code>.'));
   assert.ok(html.includes('用 \\`，后续执行 <code class="ws-inline-code">./run.sh</code>。'));
   assert.ok(html.includes('偶数个反斜杠 \\\\<code class="ws-inline-code">code</code>'));
+});
+
+it('pairs single backticks by backslash parity and preserves literal prompt text', () => {
+  const code = (value: string) => '<code class="ws-inline-code">' + value + '</code>';
+  const odd = '\\'.repeat(3);
+  const cases = [
+    ['用\\`表示反引号后执行`./run.sh` 和 `未闭合',
+      '用\\`表示反引号后执行' + code('./run.sh') + ' 和 `未闭合'],
+    ['保留 \\`原文`，执行 `pnpm test` 和 `未闭合',
+      '保留 \\`原文`，执行 ' + code('pnpm test') + ' 和 `未闭合'],
+    [odd + '`字面' + odd + '`紧接`./run.sh` 和 `未闭合',
+      odd + '`字面' + odd + '`紧接' + code('./run.sh') + ' 和 `未闭合'],
+    ['保留 ```a ``b`` `c` ``` 再执行 `ok`', '保留 ```a ``b`` `c` ``` 再执行 ' + code('ok')],
+    ['保留 \\`原文\\`后执行`./run.sh`，再执行`pnpm test`。',
+      '保留 \\`原文\\`后执行' + code('./run.sh') + '，再执行' + code('pnpm test') + '。'],
+    ['用 \\` 表示反引号，执行 `pnpm test`。', '用 \\` 表示反引号，执行 ' + code('pnpm test') + '。'],
+    ['路径 `C:\\\\dir\\\\` 后接 `ok`', '路径 ' + code('C:\\\\dir\\\\') + ' 后接 ' + code('ok')],
+    ['`a\\`b` 后接 `ok`', code('a\\`b') + ' 后接 ' + code('ok')],
+    ['*原样* ``多`个`` 后接 `ok` 和 `未闭合', '*原样* ``多`个`` 后接 ' + code('ok') + ' 和 `未闭合'],
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(renderPrompt(text).match(/<p>(.*?)<\/p>/)?.[1], expected, text);
+  }
 });
