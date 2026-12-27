@@ -553,4 +553,14 @@ describe('session typography and reading width', () => {
       assert.equal(box.get('margin-inline'), 'auto');
     }
   });
+
+  it('lets the effort anchor grow to the menu width next to short model names', () => {
+    const anchor = declarations('.ws-composer-foot .ws-select-wrap:last-child');
+    const menu = declarations('.ws-composer-foot .ws-select-menu.right');
+    assert.equal(anchor.get('flex'), '1 0 auto');
+    assert.equal(anchor.get('--effort-menu-width'), '110px');
+    assert.equal(anchor.get('max-width'), 'var(--effort-menu-width)');
+    assert.equal(menu.get('width'), anchor.get('max-width'));
+    assert.equal(declarations('.ws-select-menu.right').get('right'), '0');
+  });
 });

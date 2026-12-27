@@ -1720,6 +1720,16 @@ pre, code { font-family: var(--ws-mono); }
   min-width: 0;
   max-width: 100%;
 }
+/* Grow the effort anchor into spare space. Its right-aligned menu then
+   starts at the trigger, shifting left only when the model needs the room. */
+.ws-composer-foot .ws-select-wrap:last-child {
+  --effort-menu-width: 110px;
+  flex: 1 0 auto;
+  max-width: var(--effort-menu-width);
+}
+.ws-composer-foot .ws-select-menu.right {
+  width: var(--effort-menu-width);
+}
 .ws-composer-select {
   border: none;
   background: transparent;

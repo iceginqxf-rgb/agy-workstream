@@ -838,7 +838,6 @@ export function AgentSessionTab({
                 compact
                 placement="up"
                 align="right"
-                menuWidth={110}
                 value={effort}
                 options={effortChoices}
                 onChange={(val) => setEffort(val as ReasoningEffort)}
