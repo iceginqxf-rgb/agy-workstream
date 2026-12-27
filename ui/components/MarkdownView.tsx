@@ -34,13 +34,47 @@ function urlEnd(text: string, start: number, bare: boolean) {
   return text.length;
 }
 
+// Only isolated ticks on the same line pair. Backslashes inside code are
+// literal, including a Windows path's trailing separator.
+function codeEnd(text: string, start: number) {
+  const close = /(?<!`)`(?!`)|\n/g;
+  close.lastIndex = start;
+  const end = close.exec(text);
+  return end?.[0] === '`' ? end.index : -1;
+}
+
+function linkLabelEnd(text: string, start: number) {
+  const markers = /\\[\\`\[\]]|`+|[\[\]\n]/g;
+  markers.lastIndex = start;
+  let match: RegExpExecArray | null;
+  while ((match = markers.exec(text))) {
+    const [marker] = match;
+    if (marker === '[' || marker === '\n') break;
+    if (marker === ']') {
+      return match.index > start && text[markers.lastIndex] === '(' ? match.index : -1;
+    }
+    if (marker === '`' && text[match.index - 1] !== '`') {
+      const end = codeEnd(text, markers.lastIndex);
+      if (end !== -1) markers.lastIndex = end + 1;
+    }
+  }
+  return -1;
+}
+
 function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLabel = false) {
   const parts: React.ReactNode[] = [];
   // Keep open delimiters in the output until paired. Code and links can be
   // wrapped in emphasis without ever scanning their contents as prose again.
   const open: { index: number; count: number }[] = [];
-  const tokens = /\\[\\`*\[]|`+|\*+|\[[^[\]\n]+\]\(|https?:\/\//gi;
+  const matchingOpener = (count: number) => {
+    for (let i = open.length - 1; i >= 0; i--) {
+      if (count === 3 || open[i].count === count || open[i].count === 3) return i;
+    }
+    return -1;
+  };
+  const tokens = /\\[\\`*\[]|`+|\*+|\[|https?:\/\//gi;
   let last = 0;
+  let bareUrlEnd = -1;
   let match: RegExpExecArray | null;
   while ((match = tokens.exec(text))) {
     const [token] = match;
@@ -49,17 +83,21 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
     last = tokens.lastIndex;
 
     if (token[0] === '*' && token.length <= 3) {
-      if (text[at - 1] === '/' && /[./]/.test(text[last])) {
-        parts.push(token);
-        continue;
-      }
       let count = token.length;
+      // A path segment like /**/ or /*.ts is literal. A sentence-ending
+      // period after a directory or URL can instead follow a closing marker.
+      if (at !== bareUrlEnd && text[at - 1] === '/' && (text[last] === '/' || text[last] === '.')) {
+        const continuesPath = text[last] === '/' || /\w/.test(text[last + 1] ?? '');
+        if (continuesPath || matchingOpener(count) < 0) {
+          parts.push(token);
+          continue;
+        }
+      }
       if (at && !/\s/.test(text[at - 1])) {
         while (count && open.length) {
           // Match like delimiters first. An unmatched inner star (e.g. 2*3)
           // stays in the children when an outer strong span closes.
-          let index = open.length - 1;
-          while (index >= 0 && count < 3 && open[index].count !== count && open[index].count !== 3) index--;
+          const index = matchingOpener(count);
           if (index < 0) break;
           open.length = index + 1;
           const prev = open[index];
@@ -87,14 +125,10 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
     }
 
     if (token === '`' && text[at - 1] !== '`') {
-      // Only isolated ticks on the same line pair. Backslashes inside code
-      // are literal, including a Windows path's trailing separator.
-      const close = /(?<!`)`(?!`)|\n/g;
-      close.lastIndex = last;
-      const end = close.exec(text);
-      if (end?.[0] === '`') {
-        const code = text.slice(last, end.index);
-        last = tokens.lastIndex = close.lastIndex;
+      const end = codeEnd(text, last);
+      if (end !== -1) {
+        const code = text.slice(last, end);
+        last = tokens.lastIndex = end + 1;
         parts.push(onTaskClick && /^TASK-[1-9]\d*$/.test(code)
           ? <button key={at} type="button" className="ws-inline-task" onClick={() => onTaskClick(code)}>{code}</button>
           : <code key={at} className="ws-inline-code">{code}</code>);
@@ -103,8 +137,9 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
     }
 
     const bare = /^https?:/i.test(token);
-    if (!inLabel && (bare || token[0] === '[')) {
-      const start = bare ? at : last;
+    const labelEnd = !inLabel && token === '[' ? linkLabelEnd(text, last) : -1;
+    if (!inLabel && (bare || labelEnd !== -1)) {
+      const start = bare ? at : labelEnd + 2;
       const end = urlEnd(text, start, bare);
       if (!bare && text[end] !== ')') {
         parts.push(text.slice(at, end));
@@ -118,7 +153,8 @@ function renderInline(text: string, { onTaskClick, onLinkClick }: Actions, inLab
         parts.push(text.slice(at, last));
         continue;
       }
-      const label = bare ? url : renderInline(token.slice(1, -2), {}, true);
+      if (bare) bareUrlEnd = last;
+      const label = bare ? url : renderInline(text.slice(at + 1, labelEnd), {}, true);
       parts.push(onLinkClick ? (
         <a key={at} href={url} className="ws-link" onClick={(event) => {
           event.preventDefault();

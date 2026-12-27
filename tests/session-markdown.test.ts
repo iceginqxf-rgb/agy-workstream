@@ -67,3 +67,27 @@ it('keeps unmatched stars and malformed link targets local to their context', ()
   assert.ok(html.includes('<strong>检查 src/**/*.ts 文件</strong>'));
   assert.ok(html.includes('[示例](未闭合\n<strong>下一步</strong> <code class="ws-inline-code">pnpm test</code>'));
 });
+
+it('closes emphasis after directories and bare URLs without consuming glob wildcards', () => {
+  for (const variant of ['prompt', 'reply'] as const) {
+    const html = render('Use **src/**. See **https://example.org/**. 目录 *lib/*。', variant);
+    assert.ok(html.includes('Use <strong>src/</strong>. See <strong>' +
+      '<a href="https://example.org/" class="ws-link">https://example.org/</a></strong>. 目录 <em>lib/</em>。'), html);
+    assert.doesNotMatch(html, /\*/);
+    assert.ok(render('**https://example.org/**.Next', variant).includes('</a></strong>.Next'));
+    const mixed = render('src/**/*.ts 与 **src/**/*.ts**，**检查 lib/*.js 和 src/**. `src/**/*.ts`', variant);
+    assert.ok(mixed.includes('src/**/*.ts 与 <strong>src/**/*.ts</strong>，<strong>检查 lib/*.js 和 src/</strong>. ' +
+      '<code class="ws-inline-code">src/**/*.ts</code>'), mixed);
+  }
+});
+
+it('skips paired inline code when scanning a link label for its closing bracket', () => {
+  const html = render('[查看 `arr[0]`](https://example.org)');
+  assert.ok(html.includes('<a href="https://example.org" class="ws-link">查看 <code class="ws-inline-code">arr[0]</code></a>'), html);
+  assert.doesNotMatch(html, /\]\(/);
+  const nested = render('**[查看 `arr[0]` 和 `let x = "](<img>"`](https://example.org/a(b))**', 'reply');
+  assert.match(nested, /<strong><a href="https:\/\/example.org\/a\(b\)".*<\/a><\/strong>/);
+  assert.equal(nested.match(/<code /g)?.length, 2);
+  assert.doesNotMatch(nested, /<img|\*\*/);
+  assert.doesNotMatch(render('[查看 `arr[0]`](javascript:alert(1))'), /<a /);
+});
