@@ -131,14 +131,26 @@ function promptParagraphs(text: string) {
       const parts: React.ReactNode[] = [];
       let start = 0;
       let opening: RegExpExecArray | undefined;
+      let escapedOpener = false;
       for (const run of line.matchAll(/`+/g)) {
+        let slashes = 0;
+        while (line[run.index - slashes - 1] === '\\') slashes++;
+        if (slashes % 2) {
+          escapedOpener = !opening && run[0] === '`' && /[\p{L}\p{N}]/u.test(line[run.index + 1] ?? '');
+          continue;
+        }
         if (!opening) {
+          // In "\`literal` then `code`", the orphan closing tick is also literal.
+          const orphan = escapedOpener && run[0] === '`' &&
+            /\S/.test(line[run.index - 1]) && /[\s\p{P}]/u.test(line[run.index + 1] ?? '');
+          escapedOpener = false;
+          if (orphan) continue;
           opening = run;
           continue;
         }
         if (run[0] !== opening[0]) continue;
         const from = opening.index;
-        if (run[0].length === 1 && line[from - 1] !== '\\' && line[run.index - 1] !== '\\') {
+        if (run[0].length === 1) {
           parts.push(line.slice(start, from));
           parts.push(<code className="ws-inline-code" key={from}>{line.slice(from + 1, run.index)}</code>);
           start = run.index + 1;

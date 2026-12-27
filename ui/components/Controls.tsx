@@ -105,7 +105,7 @@ export function SelectMenu({
 
       {open && (
         <div
-          ref={positionMenu}
+          ref={(menu) => positionMenu(menu, () => setOpen(false))}
           className={`ws-select-menu ${placement === 'up' ? 'up' : 'down'} ${align === 'right' ? 'right' : 'left'}`}
           style={menuWidth ? { width: menuWidth } : undefined}
         >

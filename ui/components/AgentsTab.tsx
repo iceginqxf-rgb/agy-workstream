@@ -140,13 +140,14 @@ interface TimeWindowFilterProps {
   value: TimeWindow;
   open: boolean;
   onToggle: () => void;
+  onClose: () => void;
   onSelect: (next: TimeWindow) => void;
 }
 
 // Reusable Factory-style time-window filter for the Idle and Archived group
 // headers. Clicks inside stop propagating so they never collapse the group or
 // trigger the root outside-click closer.
-export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindowFilterProps) {
+export function TimeWindowFilter({ value, open, onToggle, onClose, onSelect }: TimeWindowFilterProps) {
   const { t } = useI18n();
   return (
     <div className="ws-idle-filter">
@@ -191,7 +192,7 @@ export function TimeWindowFilter({ value, open, onToggle, onSelect }: TimeWindow
       </button>
       {open && (
         <div
-          ref={positionMenu}
+          ref={(menu) => positionMenu(menu, onClose)}
           className="ws-popover ws-idle-filter-menu"
           role="menu"
           onClick={(e) => e.stopPropagation()}
@@ -385,6 +386,7 @@ export function AgentsTab({
                     <TimeWindowFilter
                       value={group.key === 'idle' ? idleWindow : archivedWindow}
                       open={openFilterGroup === group.key}
+                      onClose={() => setOpenFilterGroup(null)}
                       onToggle={() => handleFilterToggle(group.key as FilterGroup)}
                       onSelect={(next) => handleFilterSelect(group.key as FilterGroup, next)}
                     />
@@ -466,7 +468,7 @@ export function AgentsTab({
                           </button>
                           {menuId === w.workerId && (
                             <div
-                              ref={positionMenu}
+                              ref={(menu) => positionMenu(menu, () => setMenuId(null))}
                               className="ws-popover ws-agent-menu"
                               onClick={(e) => e.stopPropagation()}
                             >

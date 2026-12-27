@@ -157,7 +157,7 @@ export function TabBar({
         </button>
 
         {menuOpen && (
-          <div ref={positionMenu} className="ws-popover">
+          <div ref={(menu) => positionMenu(menu, () => setMenuOpen(false))} className="ws-popover">
             {MENU_ITEMS.map((item) => {
               const isOpen = openIds.has(item.key);
               const itemTitle = t(item.titleKey as Parameters<typeof t>[0]);

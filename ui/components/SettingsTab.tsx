@@ -226,7 +226,7 @@ function ModeSelector({
         ))}
       </div>
       {openInfo && (
-        <div ref={positionMenu} className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
+        <div ref={(menu) => positionMenu(menu, close)} className="ws-mode-popover" id="ws-mode-popover" role="tooltip">
           <div className="ws-mode-popover-title">{t(openInfo.labelKey)}</div>
           <ModeBreakdown mode={openInfo.mode} />
         </div>

@@ -97,3 +97,27 @@ it('renders only paired single backticks in both prompts and unfinished items', 
   assert.ok(html.includes('`fenced`'));
   assert.doesNotMatch(html, /<a |<strong>|<b>/);
 });
+
+it('keeps escaped backticks literal without taking delimiters from following code', () => {
+  const text = [
+    '用 \\` 表示反引号，执行 `pnpm test`。',
+    '保留 \\`原文\\`，再运行 `pnpm build`。',
+    '保留 \\`原文`，执行 `pnpm test`。',
+    'Keep \\`literal`. Run `pnpm build`.',
+    '用 \\`，后续执行 `./run.sh`。',
+    '偶数个反斜杠 \\\\`code`',
+  ].join('\n');
+  const html = renderToStaticMarkup(createElement(I18nProvider, {
+    rawLocale: 'zh-CN',
+    children: createElement(SessionConversation, {
+      worker, handoff: null, onOpenFile: noop, onOpenExternal: noop, onJumpToTask: noop,
+      rounds: [{ index: 1, prompt: { kind: 'user', text }, segments: [], producedFiles: [] }],
+    }),
+  }));
+  assert.ok(html.includes('用 \\` 表示反引号，执行 <code class="ws-inline-code">pnpm test</code>。'));
+  assert.ok(html.includes('保留 \\`原文\\`，再运行 <code class="ws-inline-code">pnpm build</code>。'));
+  assert.ok(html.includes('保留 \\`原文`，执行 <code class="ws-inline-code">pnpm test</code>。'));
+  assert.ok(html.includes('Keep \\`literal`. Run <code class="ws-inline-code">pnpm build</code>.'));
+  assert.ok(html.includes('用 \\`，后续执行 <code class="ws-inline-code">./run.sh</code>。'));
+  assert.ok(html.includes('偶数个反斜杠 \\\\<code class="ws-inline-code">code</code>'));
+});

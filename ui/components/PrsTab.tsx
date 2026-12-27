@@ -80,7 +80,7 @@ export function MergeSplitButton({ state = DEFAULT_MERGE, onSelect, onMerge }: M
 
   useLayoutEffect(() => {
     if (!open) return;
-    return positionMenu(menu.current);
+    return positionMenu(menu.current, () => setOpen(false));
   }, [open]);
 
   useEffect(() => {

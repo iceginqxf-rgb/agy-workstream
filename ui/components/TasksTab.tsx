@@ -319,7 +319,7 @@ export function TasksTab({
     if (!showFilter) return null;
     return (
       <div
-        ref={positionMenu}
+        ref={(menu) => positionMenu(menu, closeFilter)}
         className="ws-filter-popover"
         onClick={(e) => e.stopPropagation()}
       >
@@ -556,7 +556,7 @@ export function TasksTab({
 
   const renderStatusPopover = (task: TaskRecord) => (
     <div
-      ref={positionMenu}
+      ref={(menu) => positionMenu(menu, () => setPickerTaskId(null))}
       className="ws-popover ws-status-menu"
       onClick={(e) => e.stopPropagation()}
     >
