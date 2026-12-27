@@ -54,8 +54,9 @@ function fakeGitHub(store: WorkstreamStore, projectId = () => 'PVT_1') {
     const command = `${args[0]} ${args[1]}`;
     if (args.some((a) => a.includes('projectV2(number'))) {
       const status = { id: 'F_status', name: 'Status', options: [{ id: 'o_todo', name: 'Todo' }] };
+      const itemId = args.find(a => a.startsWith('itemId='))?.slice('itemId='.length);
       return JSON.stringify({
-        data: { user: { projectV2: {
+        data: { item: itemId && { id: itemId, project: { id: projectId() }, statusValue: null }, user: { projectV2: {
           id: projectId(), title: 'Board', statusField: status,
           items: args.some(a => a.includes('items(first:')) ? { nodes: [], pageInfo: { hasNextPage: false } } : undefined,
         } } },

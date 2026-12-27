@@ -938,6 +938,10 @@ export class WorkstreamStore {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
+    // The default Todo may fill an empty item, but is not a user selection.
+    if (taskSource === 'github_project' && !input.importedIssue && input.status === undefined) {
+      task.githubStatusRestore = true;
+    }
     writeJsonAtomic(this.taskJsonPath(id), task);
     return task;
   }

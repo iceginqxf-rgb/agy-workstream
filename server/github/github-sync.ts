@@ -1072,6 +1072,17 @@ export class GitHubProjectSync {
     }
 
     let ref = task.githubIssue ? { ...task.githubIssue } : null;
+    // Persist intent before creating an Issue or adding a missing item.
+    // Only an explicit local selection may bypass the empty-Status check.
+    const pinItemStatus = (current: TaskRecord) => {
+      const automatic = needsLegacyStatusCheck(current) || !current.githubStatusPending;
+      if (!automatic && current.githubStatusOptionId) return current;
+      return this.store.updateTask(current.id, {
+        githubStatusPending: true,
+        githubStatusRestore: automatic ? true : undefined,
+        preserveUpdatedAt: true,
+      });
+    };
     const saveRef = (githubIssue: GitHubIssueRef) => {
       this.assertBinding(gh);
       this.store.updateTask(task.id, {
@@ -1081,11 +1092,9 @@ export class GitHubProjectSync {
     };
 
     try {
-      // Pin the first write before creating an Issue or adding an existing
-      // Issue so a retry cannot import the new item's temporary unset value.
       // An explicit false after a board switch must stay read-only.
       if (!ref?.projectItemId && needsLegacyStatusCheck(task)) {
-        task = this.store.updateTask(task.id, { githubStatusPending: true, preserveUpdatedAt: true });
+        task = pinItemStatus(this.store.requireActiveTask(task.id));
       }
       let statuses = statusResolver(gh);
       const expected = task.githubStatusOptionId ?? statuses.byKey.get(task.status)?.optionId;
@@ -1133,6 +1142,7 @@ export class GitHubProjectSync {
         (current.githubStatusOptionId !== undefined && current.githubStatusOptionId !== optionId);
       const beforeCreate = this.store.requireActiveTask(task.id);
       if (superseded(beforeCreate)) return beforeCreate;
+      if (restoreItem) task = pinItemStatus(beforeCreate);
       if (target !== task.status) {
         task = this.store.updateTask(task.id, {
           status: target, githubStatusPending: task.githubStatusPending, preserveUpdatedAt: true,
@@ -1162,21 +1172,10 @@ export class GitHubProjectSync {
         saveRef(ref);
       }
 
-      if (restoreItem) {
-        // item-add can succeed remotely and time out locally. Persist the
-        // pinned target before issuing it, without weakening a user edit.
+      if (restoreItem || !ref.projectItemId) {
         this.assertBinding(gh);
         const current = this.store.requireActiveTask(task.id);
         if (superseded(current)) return current;
-        if (!current.githubStatusPending || !current.githubStatusOptionId) {
-          this.store.updateTask(task.id, {
-            githubStatusPending: true,
-            githubStatusRestore: current.githubStatusPending ? undefined : true,
-            preserveUpdatedAt: true,
-          });
-        }
-      }
-      if (restoreItem || !ref.projectItemId) {
         const itemJson = await this.runGh(
           ['project', 'item-add', String(gh.projectNumber), '--owner', gh.owner, '--url', ref.url, '--format', 'json'],
           gh.owner
