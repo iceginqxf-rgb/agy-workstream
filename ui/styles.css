@@ -1878,9 +1878,10 @@ pre, code { font-family: var(--ws-mono); }
 }
 /* === PRs === */
 .ws-pr-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 8px;
   padding: 8px 10px;
   margin: 0 4px;
   border-radius: 6px;
@@ -1888,7 +1889,6 @@ pre, code { font-family: var(--ws-mono); }
 }
 .ws-pr-row:hover { background: var(--bg-hover); }
 .ws-pr-main {
-  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1930,11 +1930,57 @@ pre, code { font-family: var(--ws-mono); }
 .ws-pr-ci.fail { color: var(--danger); }
 .ws-pr-ci.pending { color: var(--warning); }
 .ws-pr-merge {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 6px;
+  grid-column: 2 / -1;
+  position: relative;
+  min-width: 0;
 }
+.ws-pr-split {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: top;
+  overflow: hidden;
+  border-radius: 6px;
+  color: #fff;
+  background: #1f7b39;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 1px 2px var(--border-primary);
+}
+.ws-pr-split > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 27px;
+  padding: 4px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 600 12px/1.4 var(--ws-sans);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.ws-pr-split > .ws-pr-toggle {
+  flex: 0 0 28px;
+  padding: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.32);
+}
+.ws-pr-split > button:enabled:hover { background: rgba(0, 0, 0, 0.1); }
+.ws-pr-split > button:enabled:active,
+.ws-pr-split > button[aria-expanded="true"] { background: rgba(0, 0, 0, 0.2); }
+.ws-pr-split > button:focus-visible { outline: 2px solid white; outline-offset: -3px; }
+.ws-pr-split[aria-busy="true"] { background: #497558; }
+.ws-pr-split > button:disabled { cursor: progress; }
+.ws-pr-merge .ws-select-menu {
+  width: min(202px, 100%);
+  cursor: default;
+  min-width: 0;
+}
+.ws-pr-merge .ws-select-item-sub {
+  font-family: inherit;
+  color: var(--text-secondary);
+}
+.ws-pr-merge .ws-select-check { color: var(--success); }
 .ws-diff-add { color: var(--success); font-family: var(--ws-mono); font-size: 11px; }
 .ws-diff-del { color: var(--danger); font-family: var(--ws-mono); font-size: 11px; }
 
