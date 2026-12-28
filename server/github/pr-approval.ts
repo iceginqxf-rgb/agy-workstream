@@ -116,14 +116,15 @@ function mentionedNumbers(text: string): number[] {
   return Array.from(text.matchAll(reference), m => Number(m[1]));
 }
 
-// A named veto overrides the prompt. Only an unnumbered veto inherits the
-// prompt's scope. null means an unscoped merge veto that blocks the whole card.
+// Only a plain reply such as "暂缓" inherits the prompt's scope. Background
+// references must never narrow an explicit merge veto or a global hold.
 function vetoScope(choice: string, q: Card['questions'][number]): number[] | null {
   const named = mentionedNumbers(choice);
   if (named.length) return named;
+  if (APPROVE_RE.test(choice) || /所有|全部|\ball\b/i.test(choice)) return null;
   const implied = [...mentionedNumbers(q.question), ...mentionedNumbers(q.context)];
   if (implied.length) return implied;
-  return APPROVE_RE.test(choice) || APPROVE_RE.test(q.question) ? null : [];
+  return APPROVE_RE.test(q.question) ? null : [];
 }
 
 type Selection = { numbers: number[]; sources: string[] };
@@ -169,11 +170,11 @@ function approvedSelections(set: Card, answers: Answer[]): Selection[] {
         numbers = asked;
       } else {
         // A bare approval can use one frozen task link, never a batch of links.
-        const otherText = [q.header, q.context, q.detailedContext ?? '', ...q.options];
-        if (!asked || set.questions.length !== 1 || set.prUrls?.length !== 1 ||
-            otherText.some(text => /#\d+|\/pull\/\d+/i.test(text))) return [];
+        if (!asked || set.questions.length !== 1 || set.prUrls?.length !== 1) return [];
         const linked = targetList(set.prUrls[0]);
         if (linked?.length !== 1) return [];
+        if ([q.question, q.context, choice].some(text => mentionedNumbers(text).some(n => n !== linked[0]))) return [];
+        if ([q.header, q.detailedContext ?? '', ...q.options].some(text => mentionedNumbers(text).length)) return [];
         numbers = linked;
       }
       picked.push({ numbers, sources: [choice, q.question, q.context] });

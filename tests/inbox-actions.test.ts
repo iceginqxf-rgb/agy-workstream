@@ -389,6 +389,34 @@ describe('Inbox approval repository identity', () => {
     assert.deepEqual(route(set([first, { ...second, context: 'PR #8' }]), 'one', '合并', '暂缓'), separate);
   });
 
+  it('never narrows a global veto to a background PR, but keeps a plain hold scoped', () => {
+    const first = { question: '合并 org/one#7？', options: ['合并'] };
+    const card = set([first, { question: '还有其他要求？', context: '另有 PR #8 待审查', options: ['继续'] }]);
+    for (const reply of ['暂缓合并所有 PR', '挂起全部', '取消所有', 'hold all', '暂缓合并', '不要合并',
+      '先不合并', '取消合并', 'do not merge', 'hold merge']) {
+      assert.equal(route(card, 'one', '合并', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, '合并', reply)), null, reply);
+    }
+    const scoped = set([first, { question: '是否合并 org/one#8？', options: ['暂缓', '跳过'] }]);
+    for (const reply of ['暂缓', '跳过']) {
+      assert.deepEqual(route(scoped, 'one', '合并', reply), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+      assert.equal(approvalRepository(scoped, [7], answers(scoped, '合并', reply)), 'org/one');
+    }
+  });
+
+  it('rejects conflicting PR mentions before falling back to a single frozen link', () => {
+    const linked = (context: string) => ({
+      ...set([{ question: '是否合并？', context, options: ['合并'] }]),
+      prUrls: ['https://github.com/org/one/pull/7'],
+    });
+    for (const ref of ['PR 8', 'PR #8', '#8', 'pull request 8', '/pull/8', 'org/one#8']) {
+      const card = linked(ref + ' 已通过评审');
+      assert.equal(route(card, 'one'), null, ref);
+      assert.equal(approvalRepository(card, [7], answers(card)), null, ref);
+    }
+    assert.deepEqual(route(linked('PR 7 已通过评审'), 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+  });
+
   it('requires unambiguous evidence for each approved number, even after rebinding', () => {
     for (const context of [
       '', 'https://example.com/org/two/pull/7', 'https://github.com/org/two/pull/8',

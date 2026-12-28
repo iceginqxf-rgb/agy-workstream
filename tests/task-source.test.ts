@@ -750,12 +750,19 @@ esac
     ] });
     bind('one');
     const hold = '暂缓合并 org/one#7';
-    const pair = (options: string[]) => store.queueQuestions({ questions: [
-      first, { header: '补充', question: '还有其他要求？', context: '', options },
+    const pair = (options: string[], context = '') => store.queueQuestions({ questions: [
+      first, { header: '补充', question: '还有其他要求？', context, options },
     ] });
     const custom = pair(['继续']);
     const selected = pair([hold, '继续']);
     const other = pair(['暂缓合并 org/one#8']);
+    const background = pair(['继续'], '另有 PR #8 待审查');
+    const task = store.createTask({ title: 'review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/one/pull/7' }] });
+    const conflicting = store.queueQuestions({ taskId: task.id, questions: [
+      { ...first, question: '是否合并？', context: 'PR 8 已通过评审' },
+    ] });
+    assert.deepEqual(conflicting.prUrls, ['https://github.com/org/one/pull/7']);
     const log = path.join(home, 'calls');
     fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
 echo "$@" >> "$HOME/calls"
@@ -774,6 +781,8 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
       assert.equal((await submit(custom, hold)).isError, true);
       assert.equal((await submit(selected)).isError, true);
       assert.equal((await submit(custom, '先暂缓合并')).isError, true);
+      assert.equal((await submit(background, '暂缓合并所有 PR')).isError, true);
+      assert.equal((await submit(conflicting)).isError, true);
       assert.ok(store.listQuestionSets().every(c => c.status === 'pending' && !c.answers));
       assert.equal(fs.existsSync(log), false);
       assert.notEqual((await submit(other)).isError, true);

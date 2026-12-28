@@ -216,6 +216,16 @@ const probe = `
       check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === id &&
         window.recordedAnswer.answers[1].answer === (reply || veto), 'missed veto ' + id);
     }
+    await present('global-background', first, { ...second, context: '另有 PR #8 待审查' });
+    await typeReply('暂缓合并所有 PR', 1);
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'global-background',
+      'background PR narrowed a global veto');
+    await bind('one', { ...card, id: 'conflicting-link', prUrls: ['https://github.com/org/one/pull/7'],
+      questions: [{ ...first, question: '是否合并？', context: 'PR 8 已通过评审' }] });
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'conflicting-link',
+      'frozen link overrode a different PR in context');
     await present('separate', first, { ...second, options: ['暂缓合并 org/one#8'] });
     await click('.ws-decision-confirm');
     const separate = window.inboxMerges.at(-1);
