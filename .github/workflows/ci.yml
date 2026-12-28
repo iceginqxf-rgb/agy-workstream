@@ -50,6 +50,19 @@ jobs:
           chrome=("$RUNNER_TEMP"/browser/chrome/*/chrome-linux64/chrome)
           "${chrome[0]}" --version
           echo "CHROME_BIN=${chrome[0]}" >> "$GITHUB_ENV"
+      - name: Ensure Chinese fonts for table layout tests
+        shell: bash
+        run: |
+          # The wide-table fixture measures columns containing Chinese glyphs.
+          if [[ -z "$(fc-list :lang=zh-cn family)" ]]; then
+            echo "Providing Noto Sans SC for this job"
+            export XDG_DATA_HOME="$RUNNER_TEMP/xdg"
+            mkdir -p "$XDG_DATA_HOME/fonts"
+            npm install --ignore-scripts --prefer-offline --no-audit --no-fund \
+              --prefix "$RUNNER_TEMP/fonts" @expo-google-fonts/noto-sans-sc@0.4.4
+            cp "$RUNNER_TEMP/fonts/node_modules/@expo-google-fonts/noto-sans-sc"/400Regular/*.ttf "$XDG_DATA_HOME/fonts/"
+            echo "XDG_DATA_HOME=$XDG_DATA_HOME" >> "$GITHUB_ENV"
+          fi
       - name: Run tests with Chrome
         env:
           # Temporary Git fixtures create commits on the runner.

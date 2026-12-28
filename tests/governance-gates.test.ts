@@ -60,6 +60,8 @@ it('runs all gates in order for manual runs, main PRs and pushes including docs'
     'echo "CHROME_BIN=$candidate" >> "$GITHUB_ENV"', 'exit 0',
     'npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"',
     'echo "CHROME_BIN=${chrome[0]}" >> "$GITHUB_ENV"',
+    'if [[ -z "$(fc-list :lang=zh-cn family)" ]]; then',
+    'echo "XDG_DATA_HOME=$XDG_DATA_HOME" >> "$GITHUB_ENV"',
     'test -x "$CHROME_BIN"', 'pnpm test',
     "const manifest = require('./plugin.json');",
     "assert.deepEqual(fs.readdirSync('dist/ui'), ['index.html']);",
