@@ -233,11 +233,30 @@ const probe = `
     await click('.ws-decision-confirm');
     check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'separate',
       'hold on another PR did not veto the card');
+    for (const reply of ['否 (Recommended)', '否。', 'No.', '继续']) {
+      const id = 'confirm-' + reply;
+      await present(id, first, { ...second, question: '确认现在执行以上操作？', options: [reply, '是'] });
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === id &&
+        window.recordedAnswer.answers[1].answer === reply, 'mixed card or changed confirmation: ' + reply);
+    }
+    for (const [only, other] of [['仅合并 PR #7', '合并 org/one#8'], ['Merge only PR #7', 'Merge org/one#8']]) {
+      await present(only, { ...first, options: [only] }, { ...second, question: '合并 org/one#8？', options: [other] });
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === only,
+        'expanded exclusive answer: ' + only);
+    }
     await present('all-approved', first, { ...first, question: '合并 org/one#8？' });
     await click('.ws-decision-confirm');
     const approved = window.inboxMerges.at(-1);
     check(window.inboxMerges.length === 6 && approved.questionSetId === 'all-approved' &&
       approved.expectedRepo === 'org/one' && approved.prNumbers.join() === '7,8', 'lost unanimous approval');
+    const recommended = '合并 PR #174 和 PR #175 (Recommended)';
+    await present('recommended', { ...first, question: '是否合并 org/one#174 和 org/one#175？', options: [recommended] });
+    await click('.ws-decision-confirm');
+    const batch = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 7 && batch.questionSetId === 'recommended' &&
+      batch.prNumbers.join() === '174,175' && batch.answers[0].answer === recommended, 'lost recommended batch');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
@@ -307,7 +326,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=6200',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=7400',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

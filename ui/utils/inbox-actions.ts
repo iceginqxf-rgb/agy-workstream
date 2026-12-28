@@ -170,7 +170,7 @@ export function resolveBackendAction(
   }
   // An ambiguous PR approval must not fall through to local delivery.
   if (!capabilities || !normalizeQuestionAnswers(set, answers) || answers.some(a => isHoldAnswer(a.answer))) return null;
-  if (extractMergeablePrNumbers(set, []).length) return null;
+  if (extractMergeablePrNumbers(set, []).length || answers.some(a => findPrNumbers(answerText(a.answer)).length)) return null;
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
   const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
 
@@ -185,7 +185,7 @@ export function resolveBackendAction(
   const texts = answers.map((a) => answerText(a.answer));
   const unclear = (text: string) =>
     SEQUENCE_RE.test(text) ||
-    /只|仅|僅|\bonly\b/i.test(text) ||
+    /只|仅|僅|\b(?:only|just)\b/i.test(text) ||
     (text.match(/TASK-\d+/gi) ?? []).some((id) => id.toUpperCase() !== task.id);
   if (texts.some(unclear)) return null;
   if (kind === 'accept') return texts.some(isAcceptanceAnswer) ? { kind, taskId: task.id } : null;

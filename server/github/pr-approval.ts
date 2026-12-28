@@ -14,9 +14,17 @@ const CONDITIONAL_RE =
   /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|\bthen\b[^.;!?]{0,30}\bmerg|conflict/i;
 // The lookbehind keeps "emergency" from counting as "merge".
 const APPROVE_RE = /合并|合入|(?<![a-z])merge/i;
+const EXCLUSIVE_RE = /仅|只|\b(?:only|just)\b/i;
+
+// For interpretation only. Keep question marks and use the raw choice for
+// persisted option membership and storage.
+function normalizeReply(raw: string): string {
+  const edges = /^[\s。.!！，,；;]+|[\s。.!！，,；;]+$/g;
+  return raw.replace(edges, '').replace(/[(（](?:Recommended|推荐)[)）]$/i, '').replace(edges, '');
+}
 
 export function answerText(answer: string | string[]): string {
-  return Array.isArray(answer) ? answer.join('\n') : answer;
+  return Array.isArray(answer) ? answer.map(normalizeReply).join('\n') : normalizeReply(answer);
 }
 
 function hasHoldWording(text: string): boolean {
@@ -24,8 +32,9 @@ function hasHoldWording(text: string): boolean {
 }
 
 // These markers apply only to replies. In particular, "分别合并" is affirmative.
-export function isHoldAnswer(text: string | string[]): boolean {
-  if (Array.isArray(text)) return text.some(isHoldAnswer);
+export function isHoldAnswer(answer: string | string[]): boolean {
+  if (Array.isArray(answer)) return answer.some(isHoldAnswer);
+  const text = normalizeReply(answer);
   return hasHoldWording(text) ||
     /不|勿|(?<!分)别|等|停止|延后|^\s*否\s*$|\b(?:no|not|never|deny|disapprove|stop)\b/i.test(text);
 }
@@ -41,9 +50,10 @@ export function isQuestionLikeAnswer(text: string): boolean {
 
 export function isMergeApprovalAnswer(answer: string | string[]): boolean {
   const choices = Array.isArray(answer) ? answer : [answer];
-  return choices.length > 0 && choices.every(text =>
-    !isQuestionLikeAnswer(text) && !isHoldAnswer(text) && APPROVE_RE.test(text)
-  );
+  return choices.length > 0 && choices.every(choice => {
+    const text = normalizeReply(choice);
+    return !isQuestionLikeAnswer(text) && !isHoldAnswer(text) && APPROVE_RE.test(text);
+  });
 }
 
 // Accept only canonical GitHub PR links and explicit owner/repo#N references.
@@ -83,17 +93,18 @@ function targetList(text: string): number[] | null {
 
 // [] means an unqualified merge request. null means unclear or unrelated wording.
 export function mergeClause(raw: string, source: 'question' | 'answer'): number[] | null {
-  if (source === 'answer' && isQuestionLikeAnswer(raw)) return null;
-  const text = raw.trim().replace(/[？?！!.。]+$/, '').replace(/\s*[(（](?:Recommended|推荐)[)）]$/i, '').trim();
+  const text = source === 'answer' ? normalizeReply(raw)
+    : raw.trim().replace(/[？?！!.。]+$/, '').replace(/\s*[(（](?:Recommended|推荐)[)）]$/i, '').trim();
+  if (source === 'answer' && isQuestionLikeAnswer(text)) return null;
   if (source === 'answer' ? isHoldAnswer(text) : hasHoldWording(text)) return null;
   const verb = source === 'answer'
-    ? /^(?:(?:可以|请|确认|同意|全部|仅|只)\s*|(?:please|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i
+    ? /^(?:(?:可以|请|确认|同意|全部|仅|只要?)\s*|(?:please|only|just)\s+)?(?:合并|合入|merge\b)\s*(?:(?:only|just|the|both)\s+)?/i
     : /^(?:(?:是否|能否|可以|请|确认|同意|全部|仅|只)\s*|(?:please|should we|can we|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i;
   const direct = verb.exec(text);
   if (direct) {
     const rest = text.slice(direct[0].length).replace(/\s*\bnow$/i, '');
     const targets = source === 'question' ? rest.replace(/[吗呢]$/, '') : rest;
-    if (!targets && /只|仅|\bonly\b/i.test(text)) return null;
+    if (!targets && EXCLUSIVE_RE.test(text)) return null;
     return targetList(targets);
   }
   const before = source === 'answer'
@@ -123,29 +134,23 @@ function mentionedNumbers(text: string): number[] {
   return Array.from(text.matchAll(reference), m => Number(m[1]));
 }
 
-type Selection = { numbers: number[]; sources: string[] };
+type Selection = { numbers: number[]; sources: string[]; exclusive: boolean };
 
 /** Keep each selected answer's evidence separate until every target is verified.
  * A second approval for the same number cannot repair an ambiguous first one. */
 function approvedSelections(set: Card, answers: Answer[]): Selection[] {
   const normalized = normalizeQuestionAnswers(set, answers);
-  if (!normalized) return [];
-  // A veto applies to the whole card. Check every chosen reply before parsing
-  // any targets so a PR mentioned in a hold can never restrict its scope.
-  if (normalized.some(({ answer }) => isHoldAnswer(answer))) return [];
+  // Every reply must express approval and parse to a concrete scope below.
+  // A confirmation or unrelated question cannot be silently skipped.
+  if (!normalized?.length || !normalized.every(({ answer }) => isMergeApprovalAnswer(answer))) return [];
 
   const picked: Selection[] = [];
   for (const [i, q] of set.questions.entries()) {
     const { answer } = normalized[i];
     const choices = Array.isArray(answer) ? answer : [answer];
     const asked = mergeClause(q.question, 'question');
-    if (!isMergeApprovalAnswer(answer)) {
-      if (asked?.length) return [];
-      continue;
-    }
     // A free-form reply to a multi-select question cannot introduce new choices.
     if (q.multiSelect === true && choices.some(choice => !q.options.includes(choice))) return [];
-    if (choices.length > 1 && choices.some(c => /只|仅|\bonly\b/i.test(c))) return [];
     for (const choice of choices) {
       const selected = mergeClause(choice, 'answer');
       if (!selected) return [];
@@ -171,8 +176,15 @@ function approvedSelections(set: Card, answers: Answer[]): Selection[] {
         if ([q.header, q.detailedContext ?? '', ...q.options].some(text => mentionedNumbers(text).length)) return [];
         numbers = linked;
       }
-      picked.push({ numbers, sources: [choice, q.question, q.context] });
+      const text = normalizeReply(choice);
+      picked.push({ numbers, sources: [text, q.question, q.context], exclusive: EXCLUSIVE_RE.test(text) });
     }
+  }
+  const all = new Set(picked.flatMap(p => p.numbers));
+  for (const { exclusive, numbers } of picked) {
+    if (!exclusive) continue;
+    const allowed = new Set(numbers);
+    for (const n of all) if (!allowed.has(n)) return [];
   }
   return picked;
 }

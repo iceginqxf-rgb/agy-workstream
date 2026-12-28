@@ -695,21 +695,32 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
     const single = store.queueQuestions({ questions: [{ ...q, multiSelect: false }] });
     const implicit = store.queueQuestions({ questions: [q] });
     const multi = store.queueQuestions({ questions: [{ ...q, multiSelect: true }] });
+    const first = { ...q, question: '合并 org/one#7？', options: ['合并'] };
+    const confirm = store.queueQuestions({ questions: [
+      first, { ...q, question: '确认现在执行以上操作？', options: ['否 (Recommended)', '是'] },
+    ] });
+    const both = store.queueQuestions({ questions: [first, { ...q, question: '合并 org/one#8？' }] });
+    const recommended = '合并 PR #174 和 PR #175 (Recommended)';
+    const batch = store.queueQuestions({ questions: [{
+      ...q, question: '是否合并 org/one#174 和 org/one#175？', options: [recommended],
+    }] });
     const log = path.join(home, 'calls');
     fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
 echo "$@" >> "$HOME/calls"
 case "$1 $2 $3" in
   auth*) echo fake ;;
-  "pr view 7") echo '{"state":"MERGED"}' ;;
+  "pr view 7"|"pr view 174") echo '{"state":"MERGED"}' ;;
   *) echo '{"state":"OPEN"}' ;;
 esac
 `, { mode: 0o755 });
     await withServer(async call => {
       const submit = (card: typeof single, prNumbers: number[], ...replies: (string | string[])[]) => {
-        const { header, question } = card.questions[0];
         return call({ name: 'app_merge_and_verify', arguments: {
           workspaceRoot, expectedRepo: 'org/one', questionSetId: card.id, prNumbers,
-          answers: replies.map(answer => ({ header, question, answer })),
+          answers: replies.map((answer, i) => {
+            const { header, question } = card.questions[i] ?? card.questions[0];
+            return { header, question, answer };
+          }),
         } });
       };
       for (const reply of ['可以合并吗', 'PR #7 是否合并', 'Can we merge', '合并？']) {
@@ -725,14 +736,24 @@ esac
       }
       assert.equal((await submit(multi, [7, 8], [options[0], '合并 PR #8'])).isError, true);
       assert.equal((await submit(multi, [7], options)).isError, true);
+      for (const reply of ['否 (Recommended)', '否。', 'No.', '继续', '是']) {
+        assert.equal((await submit(confirm, [7], '合并', reply)).isError, true, reply);
+      }
+      assert.equal((await submit(both, [7, 8], '仅合并 PR #7', '合并 org/one#8')).isError, true);
+      assert.equal((await submit(both, [7, 8], 'Merge only PR #7', 'Merge org/one#8')).isError, true);
       assert.ok(store.listQuestionSets().every(card => card.status === 'pending' && !card.answers));
       assert.equal(fs.existsSync(log), false);
 
       const result = await submit(multi, [7, 8], [...options, options[0]]);
       assert.notEqual(result.isError, true);
       assert.deepEqual(store.listQuestionSets().find(c => c.id === multi.id)?.answers?.[0].answer, options);
+      assert.notEqual((await submit(both, [7, 8], '合并', '合并 org/one#8')).isError, true);
+      assert.notEqual((await submit(batch, [174, 175], recommended)).isError, true);
+      assert.equal(store.listQuestionSets().find(c => c.id === batch.id)?.answers?.[0].answer, recommended);
       const calls = fs.readFileSync(log, 'utf8');
-      assert.deepEqual(calls.match(/^pr merge \d+/gm), ['pr merge 7', 'pr merge 8']);
+      assert.deepEqual(calls.match(/^pr merge \d+/gm), [
+        'pr merge 7', 'pr merge 8', 'pr merge 7', 'pr merge 8', 'pr merge 174', 'pr merge 175',
+      ]);
     }, home);
   });
 
@@ -786,10 +807,9 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
       assert.equal((await submit(custom, 'Hold all PR merges until PR #8 is reviewed')).isError, true);
       assert.equal((await submit(other)).isError, true);
       assert.equal((await submit(conflicting)).isError, true);
+      assert.equal((await submit(custom)).isError, true);
       assert.ok(store.listQuestionSets().every(c => c.status === 'pending' && !c.answers));
       assert.equal(fs.existsSync(log), false);
-      assert.notEqual((await submit(custom)).isError, true);
-      assert.deepEqual(fs.readFileSync(log, 'utf8').match(/^pr merge \d+/gm), ['pr merge 7']);
     }, home);
   });
 
