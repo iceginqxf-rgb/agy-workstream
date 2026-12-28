@@ -1,5 +1,7 @@
 # AGENTS.md — agy-workstream
 
+last-verified: 2026-12-28
+
 Instructions and engineering guardrails for coding agents working in this repository.
 
 ## Project Mission
@@ -7,7 +9,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 `agy-workstream` is an Antigravity plugin implementing a Factory Workstream–style orchestrator workflow:
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
-- The **right sidebar (MCP App `aux_pane`)** acts as the **Workstream Control Plane** (Tasks Kanban synced with **GitHub Projects v2**, live Workers roster, non-blocking Inbox `AskUser` queue, Threads & Ledger, and Workers & GitHub Settings).
+- The **right sidebar (MCP App `aux_pane`)** has six built-in panels. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. Threads and ledger records live in the backend without a ThreadsTab.
 - **Local Coding Agent CLIs** (`codex`, `droid`, `pi`, `claude`, plus native `antigravity` subagent fallback) run as isolated background workers in backend-managed git worktrees so Gemini quota can be conserved and models/effort levels can be switched per role.
 
 ## Repository Map
@@ -16,10 +18,11 @@ Instructions and engineering guardrails for coding agents working in this reposi
 agy-workstream/
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
-├── hooks.json                  # PreToolUse & Stop lifecycle hooks
+├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop
 ├── hooks/
+│   ├── track-workspace.mjs     # Workspace discovery and mode reminders
 │   ├── pre-tool-use.mjs        # Runtime guardrails for active Orchestrator sessions
-│   └── stop-check.mjs          # Turn-end reminder for dirty tasks / pending completions
+│   └── stop-check.mjs          # Fallback for unreviewed failures and completions
 ├── skills/workstream/SKILL.md  # /workstream Orchestrator playbook
 ├── agents/ws-worker.md         # Built-in Antigravity worker fallback subagent
 ├── rules/AGENTS.md             # Always-on plugin rule when enabled
@@ -27,6 +30,7 @@ agy-workstream/
 ├── server/
 │   ├── index.ts                # MCP Server + ui://workstream/app.html resource + tools
 │   ├── types.ts                # Shared TypeScript interfaces
+│   ├── task-status.ts          # Browser-safe shared task status contract
 │   ├── schemas.ts              # Zod validation schemas (Task, Handoff, AskUser, GitHub Project, etc.)
 │   ├── storage.ts              # File-as-truth WorkstreamStore
 │   ├── github/github-sync.ts   # GitHub Issues + Projects v2 incremental sync via `gh`
@@ -37,18 +41,20 @@ agy-workstream/
 ├── ui/
 │   ├── index.html
 │   ├── main.tsx
-│   ├── App.tsx                 # MCP App bridge + 5-tab sidebar shell
+│   ├── App.tsx                 # MCP App bridge + six built-in panels and dynamic sessions
 │   ├── styles.css              # Host theme variables & monochrome adaptive styling
 │   ├── types.ts                # Snapshot types mirroring server responses
-│   └── components/             # Tasks, Agents, Inbox, Threads/Ledger, Settings panels
-├── tests/core.test.ts          # Node test runner suite
+│   └── components/             # Tasks, Agents, Inbox, PRs, Files, Settings and sessions
+├── scripts/watch-worker.mjs    # Single-worker and wave watcher
+├── tests/                      # Node test runner suites
+├── docs/workflow-profile.md    # Gates, ownership and evidence
 └── docs/ARCHITECTURE.md        # Detailed protocol and lifecycle architecture
 ```
 
 ## Development Commands
 
 ```bash
-pnpm install        # Install dependencies
+pnpm install --frozen-lockfile  # Install locked dependencies
 pnpm typecheck      # Type-check server, UI, and tests
 pnpm build          # Build dist/server/index.js and single-file dist/ui/index.html
 pnpm build:server   # Build MCP server only
@@ -63,25 +69,31 @@ pnpm dev:ui         # Vite dev server for UI iteration
 2. **Hook protojson contract (`hooks/*.mjs`)**:
    - All stdin/stdout keys MUST use **camelCase** matching Antigravity's hook schemas.
    - Always emit valid JSON to stdout and exit `0` when failing open.
-   - Inactive conversations (no active workstream state) MUST immediately return `{}`.
+   - Inactive PreToolUse and Stop calls MUST immediately return `{}`. SessionStart / PreInvocation may record discovery context via the tracker.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
 3. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
-   - Preserve canonical GitHub Project v2 Status options: `Backlog`, `Todo`, `In Progress`, `In Review`, `Done`, `Canceled`.
+   - Preserve the seven canonical mappings in `server/task-status.ts` (`backlog` → Backlog, `todo` → Todo, `in_progress` → In Progress, `in_review` → In Review, `staging` → Staging, `done` → Done, `canceled` → Canceled). Preserve custom IDs as `gh:<project>:<option>`. Unset and missing columns are read-only. Waiting is derived.
    - Do NOT hardcode agent-attribution HTML comments (e.g. `<!-- rail:agent ... -->`) inside the plugin; that belongs in user-controlled skills such as `rail-kanban`.
 4. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.
-   - Users only select **Coding Agent CLI**, **Model**, **Thinking/Reasoning Effort**, and **GitHub Project binding**. Auto-waking the Orchestrator on worker completion is always enabled as a core loop invariant; all directories and worktrees are managed automatically by the backend.
+   - Settings exposes global language, known projects, task source / GitHub binding, delegation mode, default CLI / model / effort and per-role overrides. Save Worker settings and mode to project `.workstream/profiles.json`. Global `profiles.json` supplies language and an initial template. Ignore legacy `worker-profiles.json`.
 5. **MCP App CSP & Isolation**:
    - `dist/ui/index.html` MUST compile to a single self-contained HTML document via `vite-plugin-singlefile` (under 10 MiB).
    - Register `app.ontoolinput`, `app.ontoolresult`, `app.onhostcontextchanged` BEFORE calling `app.connect()`.
    - Do not rely on `localStorage`, `IndexedDB`, or cookies for persistent state; persist everything via MCP app-only tools.
    - Use host CSS variables (`--color-background-*`, `--color-text-*`, `--color-border-*`, `--font-sans`) with safe light/dark fallbacks.
 
+## Worker lifecycle
+
+- Inline `plan.md` by default unless `includePlan=false`. Start and resume Pi with `pi --mode json`. Keep pending Inbox decisions in `.workstream/pending-questions.json`.
+- Attach a single or wave watcher after every external launch or resume. Review the exact worker on notification. Prefer resuming the same session after `worker_exited_without_handoff`. Stop prioritizes unreviewed failures and reminds about completions once no workers are running in the active source.
+- Preserve `autoNotifyOrchestrator` for compatibility. It does not disable watchers or Stop. The sidebar only reports worker results on manual Report. Consult the [workflow profile](docs/workflow-profile.md) for verification and acceptance evidence.
+
 ## Roadmap
 
-- **Phase 1 (Current MVP Skeleton)**: Core MCP server, file-as-truth store, Handoff Zod gate, 5 CLI adapters + background worktree runner, GitHub Projects v2 incremental sync via `gh`, hooks, `/workstream` skill, and 5-tab right-sidebar MCP App UI.
+- **Phase 1 (Current MVP Skeleton)**: Core MCP server, file-as-truth store, Handoff Zod gate, 5 CLI adapters + background worktree runner, GitHub Projects v2 incremental sync via `gh`, hooks, `/workstream` skill, and six built-in sidebar panels.
 - **Phase 2 (Hardening & Live Loops)**: Real-time SSE/incremental transcript tailing, `pi` CLI native JSON event parser alignment, automated PR CI/review follow-through, GitHub webhook/Actions sync installer helper, silent check-in cron templates.
 - **Phase 3 (Multi-Workstream & Fleet)**: Switching multiple workstreams in the sidebar, Fishbone Epic progress analytics, cost/quota telemetry per CLI provider.

@@ -1,0 +1,24 @@
+# 模块注册表
+
+last-verified: 2026-12-28
+
+沿用 TASK-83 第 3 节的八组职责，按 `71b1e0c` 复核。范围为 `server/`、`ui/`、`hooks/`、`scripts/` 的 69 个受版本控制文件。相对报告的 65 项，新增登记 `question-answers.ts`、`pr-approval.ts`、`worktree-cleanup.ts` 和 `plugin-data.mjs`。入口与领域分开统计，目录位置不决定依赖方向。
+
+下表约束跨组源码引用，包括类型和重导出。只允许所列方向，禁止列强调容易误用的边界。组内可以复用，不能引入环。测试名相对 `tests/`，均以 `.test.ts` 结尾。
+
+| 模块 / 状态 / 文件数 | 职责与公共入口 | 允许依赖 | 禁止依赖 | 契约测试 | last-verified |
+| --- | --- | --- | --- | --- | --- |
+| MCP 入口 · 在用 · 1 | `server/index.ts` 注册 stdio 工具、快照、`ui://workstream/app.html` | 领域、存储、GitHub、Workers，读取构建后的 HTML | UI 源码、Hook 与脚本实现 | `entry-guard`、`task-source` | 2026-12-28 |
+| 领域 · 在用 · 4 | `server/types.ts`、`schemas.ts`、`task-status.ts`、`question-answers.ts` 定义类型、校验、状态和答复归一化 | 无跨组依赖 | 存储、编排、UI，浏览器入口禁止 Node 传递依赖 | `project-status`、`handoff-schema`、`inbox-actions` | 2026-12-28 |
+| 存储 · 在用 · 1 | `server/storage.ts` 的 `WorkstreamStore` 管理配置、任务源、运行记录与 Inbox | 领域 | GitHub、Workers、MCP 入口、UI | `project-scope`、`task-source` | 2026-12-28 |
+| GitHub · 在用 · 3 | `server/github/` 的 `GitHubProjectSync`、`remote-url.ts`、`pr-approval.ts` 处理同步、远端解析与审批 | 领域、存储的类型和 `legacyStatusPending`，审批入口仅依赖领域 | Workers、MCP 入口、UI，审批入口禁止进程与磁盘访问 | `github-project-list`、`project-status`、`merge-safety` | 2026-12-28 |
+| Workers · 在用 · 7 | `server/workers/` 的 `WorkerRunner`、`WorkerCliAdapter`、`detectWorkspaceCapabilities`、`parseWorkerTranscript`、`runMergeAndVerifyPipeline`、`cleanupMergedHead` 负责执行与交付 | 领域、注入的存储和 GitHub 接口类型、GitHub 远端解析器 | MCP 入口、UI、直接构造同步客户端 | `cli-adapters`、`adaptive-delivery`、`phase3-pipeline`、`merge-safety` | 2026-12-28 |
+| UI · 在用 · 47 | `ui/index.html` → `main.tsx` → `App.tsx`，侧栏和 MCP App 桥接 | 领域的状态与答复入口、GitHub 的纯审批入口，其他操作走 MCP | Node、存储、同步客户端、Runner、宿主文件系统 | `ui-sidebar`、`inbox-actions`、`settings-browser`、`session-conversation` | 2026-12-28 |
+| Hooks · 在用 · 4 | `hooks.json` 调用 `hooks/` 的 track-workspace、pre-tool-use、stop-check，共用 plugin-data 定位数据 | 无跨组导入，使用 stdin/stdout 和磁盘协议 | 直接载入 server、UI 或调用其他常驻进程 | `core`、`delegation-mode`、`project-scope` | 2026-12-28 |
+| Scripts · 在用 · 2 | `scripts/watch-worker.mjs` 观察单人或波次，`scripts/doctor.mjs` 诊断环境 | 无跨组导入，通过 CLI 和运行文件交互 | 依赖服务启动、导入 UI 或 Hook 实现 | `core`、`phase1-diet` 覆盖 watcher，doctor 缺专测 | 2026-12-28 |
+
+## 边界与已知偏差
+
+- UI 仅能直接引用 `server/task-status.ts`、`server/question-answers.ts`、`server/github/pr-approval.ts` 三个纯入口。[ADR 001](adr/001-shared-status-boundary.md) 记录状态边界。Workers 使用的 `remote-url.ts` 会读取 SSH 配置，不能复用于浏览器。
+- 快照类型在两端分别维护。变更 `server/types.ts` 时同步检查 `ui/types.ts` 与旧数据回退。Hooks 和 watcher 独立读写文件，变更任务源、配置或元数据布局时，需核对隐藏任务源和损坏文件处理。UI 产物加载、文件协议和跨进程调用另行核对，不计作源码导入。
+- 增删或移动模块时同步列明消费者、迁移方式、回归测试与清理结果。保持 `dist/server/index.js` 和 `dist/ui/index.html` 入口稳定。
