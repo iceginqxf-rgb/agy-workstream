@@ -98,7 +98,11 @@ describe('selectWorkersForListing', () => {
 });
 
 describe('WorkerRunner plan inlining and worktree cleanup', () => {
-  async function closeAfterAcknowledgement(t: TestContext, replacement: 'unchanged' | 'partial' | 'changed details') {
+  async function closeAfterAcknowledgement(
+    t: TestContext,
+    replacement: 'unchanged' | 'partial' | 'changed details',
+    successState: 'success' | 'failure' = 'success'
+  ) {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-submit-')));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: path.join(dir, 'data') });
@@ -122,6 +126,7 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
         if (process.argv[2] === 'changed details') payload.handoff.whatWasLeftUndone = 'Check the final build.';
         fs.writeFileSync(file, JSON.stringify(payload));
         console.log(JSON.stringify({type: 'session', id: 'late-session'}));
+        if (payload.successState === 'failure') process.exitCode = 1;
       }, 10);
     `;
     t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', ({ handoffOutputPath }: { handoffOutputPath: string }) => ({
@@ -133,7 +138,7 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
     // submit_handoff can finish and be acknowledged before the CLI closes.
     const { workerId } = worker;
     const { file } = runner.submitHandoff({
-      workerId, taskId: task.id, timestamp: new Date().toISOString(), successState: 'success', returnToOrchestrator: false,
+      workerId, taskId: task.id, timestamp: new Date().toISOString(), successState, returnToOrchestrator: false,
       handoff: {
         whatWasImplemented: 'Completed research and delivered the result before the CLI stopped.',
         whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'Ready for implementation.',
@@ -144,7 +149,7 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
     fs.writeFileSync(file + '.ready', '');
     while (runner.isWorkerProcessRunning(workerId)) await new Promise(resolve => setTimeout(resolve, 10));
     const closed = store.requireActiveWorker(workerId);
-    assert.equal(closed.exitCode, 0);
+    assert.equal(closed.exitCode, successState === 'failure' ? 1 : 0);
     assert.equal(closed.sessionId, 'late-session');
     const record = store.readActiveSourceView().handoffs[workerId];
     assert.equal(record?.workerId, workerId);
@@ -155,9 +160,18 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
   it('keeps a submitted handoff acknowledged through late CLI activity and close', async (t) => {
     const { ack, closed, record } = await closeAfterAcknowledgement(t, 'unchanged');
     assert.equal(closed.orchestratorNotified, true);
+    assert.equal(closed.failureReason, null);
     assert.equal(closed.finishedAt, ack.finishedAt);
     assert.equal(closed.updatedAt, ack.updatedAt);
     assert.equal(record.timestamp, ack.finishedAt);
+  });
+
+  it('records process_error when a submitted failure exits without retry', async (t) => {
+    const { ack, closed } = await closeAfterAcknowledgement(t, 'unchanged', 'failure');
+    assert.equal(closed.status, 'failed');
+    assert.equal(closed.failureReason, 'process_error');
+    assert.equal(closed.orchestratorNotified, true);
+    assert.equal(closed.updatedAt, ack.updatedAt);
   });
 
   it('surfaces a partial CLI result replacing an acknowledged success', async (t) => {
