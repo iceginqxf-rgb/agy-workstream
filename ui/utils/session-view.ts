@@ -26,6 +26,36 @@ export function replyState(
   return 'running';
 }
 
+/** Keep every sender on the same local 24-hour clock, including in 12-hour locales. */
+export function messageTime(ts?: string): string {
+  if (!ts) return '';
+  const date = new Date(ts);
+  if (!Number.isFinite(date.getTime())) return '';
+  return [date.getHours(), date.getMinutes()].map(n => String(n).padStart(2, '0')).join(':');
+}
+
+export function replyTime(round: TranscriptRound, state: ReplyState): string {
+  // A live round's endedAt advances with every event, even before completion.
+  if (state === 'running') return '';
+  const end = messageTime(round.endedAt);
+  if (end) return end;
+
+  for (let i = round.segments.length - 1; i >= 0; i--) {
+    const segment = round.segments[i];
+    if (segment.kind === 'activity') {
+      // The group timestamp belongs to its first step.
+      for (let j = segment.steps.length - 1; j >= 0; j--) {
+        const step = segment.steps[j];
+        const time = messageTime(step.ts) || (step.kind === 'action' && messageTime(step.action.ts));
+        if (time) return time;
+      }
+    }
+    const time = messageTime(segment.ts);
+    if (time) return time;
+  }
+  return '';
+}
+
 /** Split a reply into the foldable process and the conclusion shown below it. */
 export function splitReply(
   segments: TranscriptSegment[],

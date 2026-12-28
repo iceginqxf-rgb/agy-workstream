@@ -339,6 +339,53 @@ function render(
 }
 
 describe('conversation view', () => {
+  const localTime = (minute: number) => new Date(2026, 11, 27, 16, minute).toISOString();
+
+  it('places each terminal reply time between the role and any checks, using local HH:mm', () => {
+    const { rounds } = parse(STEERED, 'droid');
+    const history = rounds.map((round, i) => ({
+      ...round,
+      prompt: { ...round.prompt, ts: localTime(i * 10) },
+      endedAt: localTime(i * 10 + 2),
+    }));
+    const html = render(history, worker('interrupted'), handoff(localTime(13)), 'en');
+    assert.match(html, /ws-role-orchestrator"[^>]*>[^<]+<\/span><time class="ws-msg-time">16:00<\/time>/);
+    assert.match(html, /ws-role-user"[^>]*>[^<]+<\/span><time class="ws-msg-time">16:10<\/time>/);
+    const replies = [...html.matchAll(/ws-role-implementation"[^>]*>[^<]+<\/span><time class="ws-msg-time">([^<]+)<\/time>/g)];
+    assert.deepEqual(replies.map(m => m[1]), ['16:02', '16:12', '16:22', '16:32']);
+    assert.match(html, /16:12<\/time><button [^>]*ws-receipt-pill/);
+  });
+
+  it('uses the last valid reply event when endedAt is absent or invalid', () => {
+    const [round] = parse(TRANSCRIPTS.droid, 'droid').rounds;
+    round.endedAt = 'invalid';
+    round.segments = [
+      { kind: 'activity', ts: localTime(1), steps: [
+        { kind: 'thinking', text: 'Thinking', ts: localTime(1) },
+        { kind: 'thinking', text: 'Checking', ts: localTime(2) },
+      ] },
+      { kind: 'error', text: 'Failed', ts: 'invalid' },
+    ];
+    assert.match(render([round], worker('failed')), />16:02<\/time>/);
+    round.endedAt = undefined;
+    round.segments.push({ kind: 'conclusion', text: 'Done', ts: localTime(3) });
+    assert.match(render([round], worker('completed')), />16:03<\/time>/);
+  });
+
+  it('omits live and undated reply times without borrowing prompt or worker timestamps', () => {
+    const [round] = parse(TRANSCRIPTS.droid, 'droid').rounds;
+    for (const status of ['running', 'pending', 'completed', 'failed', 'interrupted'] as const) {
+      const live = status === 'running' || status === 'pending';
+      const undated: TranscriptRound = {
+        ...round, endedAt: 'bad', segments: [{ kind: 'conclusion', text: 'Done', ts: 'bad' }],
+      };
+      const html = render([live ? round : undated], { ...worker(status), finishedAt: localTime(5) });
+      assert.match(html, /class="ws-reply-head"/);
+      assert.equal(html.match(/class="ws-msg-time"/g)?.length, 1, html);
+      assert.doesNotMatch(html, /Invalid Date|NaN/);
+    }
+  });
+
   it('interleaves folded tool rows with commentary while running', () => {
     const { rounds } = parse(TRANSCRIPTS.droid.slice(0, -2), 'droid');
     const html = render(rounds, worker('running'), handoff(at(20)));
@@ -425,8 +472,6 @@ describe('conversation view', () => {
     assert.match(html, /class="ws-role-chip ws-role-orchestrator"/);
     assert.match(html, /class="ws-role-chip ws-role-implementation"/);
     const styles = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
-    assert.match(styles, /\.ws-flow\s*\{[^}]*gap:\s*(18|19|20)px/);
-    assert.match(styles, /\.ws-round\s*\{[^}]*gap:\s*1[234]px/);
     assert.doesNotMatch(styles, /\.ws-(?:flow|round|msg|reply|reply-summary|system-line)\s*\{[^}]*border(?:-top|-bottom)?:/);
   });
 
@@ -547,7 +592,7 @@ describe('expanded task sessions', () => {
 
 // Set CHROME_BIN to run the layout regression with an isolated headless profile.
 const chrome = process.env.CHROME_BIN;
-if (chrome) it('clamps long tables and isolates links beyond either edge until expanded', async () => {
+if (chrome) it('measures collapsed message gaps and isolates clipped table links until expanded', async () => {
   const { build } = await import('vite');
   const { execFileSync } = await import('node:child_process');
   const { pathToFileURL } = await import('node:url');
@@ -563,8 +608,11 @@ if (chrome) it('clamps long tables and isolates links beyond either edge until e
       row(Array(cols).fill('列')), row(Array(cols).fill('---')),
       ...Array(rows).fill(row([...Array(cols - 1).fill('字'), '[末](https://example.org)']))
     ].join('\\n');
-    const rounds = [table(14, 2), table(1, 16)].map((text, index) => ({
-      index, prompt: { kind: 'orchestrator', text }, segments: [], producedFiles: []
+    const paragraphs = Array(6).fill('Paragraph').join('\\n\\n');
+    const list = Array(6).fill('- Item').join('\\n');
+    const rounds = [table(14, 2), table(1, 16), paragraphs, list].map((text, index) => ({
+      index, prompt: { kind: 'orchestrator', text }, durationMs: 1000,
+      segments: [{ kind: 'commentary', text: 'Done' }], producedFiles: []
     }));
     const root = createRoot(document.getElementById('root'));
     flushSync(() => root.render(<I18nProvider rawLocale="zh-CN">
@@ -573,6 +621,18 @@ if (chrome) it('clamps long tables and isolates links beyond either edge until e
     </I18nProvider>));
     const snapshots = [...document.querySelectorAll('.ws-msg-body')].map(body => {
       const button = body.nextElementSibling;
+      const round = body.closest('.ws-round');
+      const box = node => node.getBoundingClientRect();
+      const gap = (first, second) => box(second).top - box(first).bottom;
+      if (body.querySelector('li, p')) {
+        const fifth = body.querySelectorAll('li, p')[4];
+        const reply = round.querySelector('.ws-reply-head');
+        return [
+          gap(body.previousElementSibling, body), gap(fifth, button), gap(button, reply),
+          gap(reply, round.querySelector('.ws-session-row-summary')),
+          gap(round.previousElementSibling.querySelector('.ws-conclusion'), body.previousElementSibling),
+        ];
+      }
       const link = [...body.querySelectorAll('a')].at(-1);
       const snapshot = () => {
         link.focus();
@@ -606,7 +666,10 @@ if (chrome) it('clamps long tables and isolates links beyond either edge until e
   ], { encoding: 'utf8', timeout: 20000, stdio: 'pipe' });
   const result = /<body>(\[.*?\])<\/body>/.exec(html);
   assert.ok(result, html.slice(0, 500));
-  const [long, wide] = JSON.parse(result[1]);
+  const [long, wide, paragraphs, list] = JSON.parse(result[1]);
+  for (const gaps of [paragraphs, list]) {
+    assert.deepEqual(gaps, [4, 4, 14, 4, 28]);
+  }
   for (const [closed, open, collapsed] of [long, wide]) {
     assert.deepEqual(closed.slice(2, 5), [0, false, 'false']);
     assert.deepEqual(open.slice(2), [0, true, 'true', false]);
@@ -643,6 +706,19 @@ describe('session typography and reading width', () => {
     assert.equal(declarations('code').get('font-family'), 'var(--ws-mono)');
   });
 
+  it('keeps a compact message gap, 14px within rounds and 28px between rounds', () => {
+    for (const selector of ['.ws-msg', '.ws-reply']) {
+      const message = declarations(selector);
+      assert.match(message.get('gap')!, /^[4-6]px$/);
+      assert.equal(message.get('padding'), '0 2px');
+    }
+    assert.equal(declarations('.ws-msg-body').has('margin-top'), false);
+    assert.equal(declarations('.ws-msg-toggle').get('padding'), '0');
+    assert.equal(declarations('.ws-session-row-head').get('padding'), '0 4px');
+    assert.equal(declarations('.ws-round').get('gap'), '14px');
+    assert.equal(declarations('.ws-flow').get('gap'), '28px');
+  });
+
   it('shares prose metrics across prompts, commentary and conclusions with quieter disclosures', () => {
     for (const selector of ['.ws-msg-body', '.ws-md']) {
       const prose = declarations(selector);
@@ -651,6 +727,10 @@ describe('session typography and reading width', () => {
       assert.equal(prose.get('line-height'), '21px');
     }
     assert.equal(declarations('.ws-commentary .ws-md').has('font-size'), false);
+    const time = declarations('.ws-msg-time');
+    assert.equal(time.get('font-size'), 'var(--text-meta-size)');
+    assert.equal(time.get('color'), 'var(--text-tertiary)');
+    assert.equal(time.get('font-variant-numeric'), 'tabular-nums');
     for (const selector of ['.ws-msg-time', '.ws-session-row-head', '.ws-session-row-label', '.ws-session-row-summary']) {
       assert.equal(declarations(selector).get('font-weight'), 'var(--weight-regular)');
     }
