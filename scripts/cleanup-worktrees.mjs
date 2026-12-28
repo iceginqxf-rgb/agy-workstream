@@ -3,8 +3,8 @@
  * node scripts/cleanup-worktrees.mjs [--workspace <primary checkout>] [--dry-run | --apply] [--json] [--no-github]
  *
  * Run --apply only with exclusive access. Rechecking cannot lock out editors
- * or a runner resuming a worker. --no-github disables gh, not the live Git
- * comparison required to retire local origin/ws tracking refs.
+ * or a runner resuming a worker. --no-github skips both PR and remote
+ * queries, so all remote-tracking refs are retained.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -122,6 +122,73 @@ function directory(dir) {
   check(stat(dir)?.isDirectory() && fs.realpathSync(dir) === dir, 'Missing or redirected directory');
 }
 
+function readState(file) {
+  check(stat(file)?.isFile(), 'Missing or redirected Git state');
+  const data = fs.readFileSync(file, 'utf8').trimEnd();
+  check(data && !data.includes('\0') && !data.includes('\uFFFD'), 'Invalid Git state');
+  return data;
+}
+
+// During rebase and bisect the registry may show only a detached HEAD.
+// Inspect the primary and every linked gitdir, including checkouts outside
+// .workstream. A missing registration or unreadable state must fail closed.
+function checkOperations(root, records, ref) {
+  const common = git(root, 'rev-parse', '--absolute-git-dir').trim();
+  const linked = path.join(common, 'worktrees');
+  const admins = new Set([common]);
+  if (stat(linked)) {
+    directory(linked);
+    for (const name of fs.readdirSync(linked)) admins.add(path.join(linked, name));
+  }
+  for (const { dir, fields } of records) {
+    directory(dir);
+    let admin = common;
+    if (dir !== root) {
+      const pointer = readState(path.join(dir, '.git'));
+      check(pointer.startsWith('gitdir: '), 'Invalid worktree pointer');
+      admin = path.resolve(dir, pointer.slice(8));
+      check(path.dirname(admin) === linked, 'Unexpected worktree gitdir');
+    }
+    check(admins.delete(admin), 'Unknown or duplicate worktree gitdir');
+    directory(admin);
+    if (dir !== root) {
+      const target = readState(path.join(admin, 'gitdir'));
+      check(path.resolve(admin, target) === path.join(dir, '.git'), 'Mismatched worktree pointer');
+    }
+    const head = readState(path.join(admin, 'HEAD'));
+    const attached = head.startsWith('ref: refs/heads/') && fields.includes(`branch ${head.slice(5)}`);
+    check(attached || (oid.test(head) && fields.includes('detached') && fields.includes(`HEAD ${head}`)),
+      'Unreadable or changed worktree HEAD');
+
+    checkOperationState(admin, ref);
+  }
+  check(!admins.size, 'Incomplete worktree registry');
+}
+
+function checkOperationState(admin, ref) {
+  for (const operation of ['rebase-merge', 'rebase-apply']) {
+    const state = path.join(admin, operation);
+    if (!stat(state)) continue;
+    directory(state);
+    const original = readState(path.join(state, 'head-name'));
+    check(/^refs\/heads\/\S+$/.test(original) && original !== ref, `Branch in use or unknown during ${operation}`);
+    // --update-refs can also rewrite branches other than head-name.
+    check(!stat(path.join(state, 'update-refs')), 'Pending rebase ref updates');
+  }
+  const start = path.join(admin, 'BISECT_START');
+  const log = path.join(admin, 'BISECT_LOG');
+  const hasLog = stat(log);
+  if (hasLog || stat(start)) {
+    if (hasLog) readState(log);
+    const original = readState(start);
+    check(!/\s/.test(original) && original !== ref && `refs/heads/${original}` !== ref, 'Branch in use during bisect');
+  }
+  // These operations do not reliably record an original branch name.
+  for (const marker of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'index.lock']) {
+    check(!stat(path.join(admin, marker)), `Git operation in progress: ${marker}`);
+  }
+}
+
 function worker(root, id, dir) {
   const data = path.join(root, '.workstream');
   const file = path.join(data, 'runs', id, 'meta.json');
@@ -193,8 +260,7 @@ function inspectTree(root, dir, ref, sha, records) {
     path.resolve(admin, fs.readFileSync(path.join(admin, 'gitdir'), 'utf8').trim()) === path.join(dir, '.git') &&
     git(dir, 'symbolic-ref', 'HEAD').trim() === ref && git(dir, 'rev-parse', 'HEAD').trim() === sha,
     'Worktree identity mismatch');
-  const operations = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply',
-    'sequencer', 'index.lock', 'BISECT_START', 'info/sparse-checkout'];
+  const operations = ['rebase-merge', 'rebase-apply', 'BISECT_START', 'BISECT_LOG', 'info/sparse-checkout'];
   check(!operations.some(name => stat(path.join(admin, name))), 'Git operation or sparse checkout');
   check(!git(dir, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v2', '-z',
     '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'), 'Dirty, untracked or ignored files');
@@ -233,6 +299,7 @@ function processWorker(root, id, sha, verify, apply, results) {
       if (expectTree) inspectTree(root, dir, ref, sha, records);
       else check(!stat(dir) && !records.some(r => r.dir === dir || r.fields.includes(`branch ${ref}`)),
         'Branch checked out or worktree still present');
+      checkOperations(root, records, ref);
       check(worker(root, id, dir).raw === meta.raw, 'Worker changed');
     };
     validate(Boolean(tree));
@@ -291,8 +358,12 @@ function remoteHeads(root) {
   return live;
 }
 
-function processTracking(root, items, apply) {
+function processTracking(root, items, apply, noGithub) {
   if (!items.length) return;
+  if (noGithub) {
+    for (const item of items) item.reason = 'Remote comparison disabled by --no-github';
+    return;
+  }
   let live;
   try {
     live = remoteHeads(root);
@@ -351,7 +422,7 @@ function main() {
       results.push({ kind: 'worktree', name, status: 'blocked', reason: 'Outside workspace or no matching ws branch' });
     }
   }
-  processTracking(root, cache, values.apply);
+  processTracking(root, cache, values.apply, values['no-github']);
   results.push(...cache);
   const mode = values.apply ? 'apply' : 'dry-run';
   if (values.json) console.log(JSON.stringify({ mode, results }, null, 2));

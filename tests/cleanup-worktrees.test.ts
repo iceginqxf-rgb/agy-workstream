@@ -23,7 +23,7 @@ function fixture(t: TestContext) {
   function shim(name: string, body: string) {
     fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nset -eu\n' + body, { mode: 0o755 });
   }
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8', stdio: 'pipe' }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@example.invalid');
@@ -156,6 +156,95 @@ test('backs up merged branches for recovery and never overwrites a conflicting b
   assert.equal(git('rev-parse', 'main'), main);
 });
 
+test('protects a branch while another worktree has detached HEAD for a paused rebase', t => {
+  const { tmp, git, add, run, snapshot } = fixture(t);
+  git('commit', '-qm', 'delivered', '--allow-empty');
+  add('wrk_rebase', {}, false);
+  const other = path.join(tmp, 'other checkout');
+  git('worktree', 'add', '-q', other, 'ws/wrk_rebase');
+  assert.throws(() => git('-C', other, 'rebase', '--exec', 'false', 'HEAD~1'));
+  const admin = git('-C', other, 'rev-parse', '--absolute-git-dir');
+  assert.equal(git('-C', other, 'branch', '--show-current'), '');
+  assert.equal(fs.readFileSync(path.join(admin, 'rebase-merge/head-name'), 'utf8').trim(),
+    'refs/heads/ws/wrk_rebase');
+  const before = snapshot();
+  const preview = run('--dry-run');
+  const applied = run('--apply');
+  assert.deepEqual(snapshot(), before);
+  for (const report of [preview, applied]) {
+    const branch = report.find(i => i.name === 'refs/heads/ws/wrk_rebase')!;
+    assert.equal(branch.status, 'blocked');
+    assert.match(branch.reason, /rebase/);
+  }
+  git('-C', other, 'rebase', '--continue');
+  assert.equal(git('-C', other, 'branch', '--show-current'), 'ws/wrk_rebase');
+});
+
+test('blocks bisect, ambiguous Git operations and unreadable state in other checkouts', t => {
+  const { tmp, git, add, run, snapshot } = fixture(t);
+  add('wrk_busy', {}, false);
+  const other = path.join(tmp, 'detached');
+  git('worktree', 'add', '-q', '--detach', other);
+  const admin = git('-C', other, 'rev-parse', '--absolute-git-dir');
+  const before = snapshot();
+  for (const marker of ['BISECT_START', 'BISECT_LOG', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+    const file = path.join(admin, marker);
+    fs.writeFileSync(file, marker === 'BISECT_START' ? 'ws/wrk_busy\n' : git('rev-parse', 'HEAD'));
+    assert.equal(run('--apply').find(i => i.kind === 'branch')!.status, 'blocked', marker);
+    fs.unlinkSync(file);
+  }
+  fs.mkdirSync(path.join(admin, 'rebase-apply'));
+  fs.symlinkSync('missing', path.join(admin, 'rebase-apply/head-name'));
+  assert.equal(run('--apply').find(i => i.kind === 'branch')!.status, 'blocked');
+  assert.deepEqual(snapshot(), before);
+});
+
+test('rechecks the primary gitdir for a rebase started after the branch backup', t => {
+  const { git, add, base, shim, invoke } = fixture(t);
+  add('wrk_late', {}, false);
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  shim('git', `
+if [ "$1" = update-ref ] && [ "$3" = refs/workstream-backup/ws/wrk_late ]; then
+  "${real}" "$@"
+  mkdir .git/rebase-apply
+  echo refs/heads/ws/wrk_late > .git/rebase-apply/head-name
+  exit 0
+fi
+exec "${real}" "$@"
+`);
+  const result = invoke('--apply');
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /rebase-apply/);
+  assert.equal(git('rev-parse', 'refs/heads/ws/wrk_late'), base);
+  assert.equal(git('rev-parse', 'refs/workstream-backup/ws/wrk_late'), base);
+});
+
+test('--no-github keeps tracking refs without calling gh or git ls-remote in either mode', t => {
+  const { tmp, git, add, base, run, shim, snapshot } = fixture(t);
+  git('remote', 'add', 'origin', 'git@github.com:owner/project.git');
+  git('update-ref', 'refs/remotes/origin/ws/stale', base);
+  add('wrk_local', {}, false);
+  const tip = git('commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'undelivered');
+  git('update-ref', 'refs/heads/ws/wrk_local', tip);
+  const log = path.join(tmp, 'remote-calls');
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  shim('gh', `echo gh >> "${log}"; exit 1`);
+  shim('git', `
+for arg do
+  if [ "$arg" = ls-remote ]; then echo ls-remote >> "${log}"; exit 1; fi
+done
+exec "${real}" "$@"
+`);
+  const before = snapshot();
+  for (const mode of ['--dry-run', '--apply']) {
+    const items = run(mode, '--no-github');
+    assert.equal(items.length, 2);
+    assert.ok(items.every(i => i.status === 'blocked'));
+    assert.deepEqual(snapshot(), before);
+  }
+  assert.ok(!fs.existsSync(log), 'unexpected gh or ls-remote invocation');
+});
+
 test('only drops stale origin/ws tracking refs after a successful live comparison', t => {
   const { tmp, git, base, run, snapshot } = fixture(t);
   const remote = path.join(tmp, 'origin.git');
@@ -169,7 +258,7 @@ test('only drops stale origin/ws tracking refs after a successful live compariso
   git('pack-refs', '--all');
   const before = snapshot();
   const live = git('ls-remote', '--heads', 'origin');
-  assert.deepEqual(run('--no-github').filter(i => i.status === 'eligible').map(i => i.name),
+  assert.deepEqual(run('--dry-run').filter(i => i.status === 'eligible').map(i => i.name),
     ['refs/remotes/origin/ws/gone']);
   assert.deepEqual(snapshot(), before);
   git('remote', 'set-url', 'origin', remote + '.missing');
