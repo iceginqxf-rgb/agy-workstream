@@ -20,7 +20,7 @@ last-verified: 2026-12-28
 
 启用前须确认同仓分支作者和手动运行者均可信，作业会执行分支代码和依赖脚本。使用隔离的执行器，禁止将实际标签或机器配置写入仓库。复核实跑时按 PR 最新提交定位运行，核对 `gates` 的执行器 ID 与登记记录、步骤日志及最终结论。
 
-门禁使用 Node 22 和 pnpm 12.30.1。CI 优先使用系统 Chrome，缺少时在作业临时目录安装 Chrome for Testing。以下为已有 Chrome 时的本地复核命令。
+门禁使用 Node 22 和 pnpm 12.30.1。CI 依次探测 `CHROME_BIN`、系统 `google-chrome` 和 `$RUNNER_TOOL_CACHE/setup-chrome/chrome/*/x64/chrome`。仅在没有可用浏览器时才在线安装 Chrome for Testing 到作业临时目录。通过 `--version` 验证后，工作流将 `CHROME_BIN` 写入 `GITHUB_ENV` 供全量测试使用。以下为已有 Chrome 时的本地复核命令。
 
 ```bash
 pnpm install --frozen-lockfile

@@ -28,11 +28,28 @@ jobs:
           package-manager-cache: false
       - name: Install pnpm for this job
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@12.30.1
+          npm install --global --prefer-offline --no-audit --no-fund --prefix "$RUNNER_TEMP/pnpm" pnpm@12.30.1
           echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build
+      - name: Find Chrome
+        shell: bash
+        run: |
+          for candidate in "${CHROME_BIN:-}" "$(command -v google-chrome || true)" "$RUNNER_TOOL_CACHE"/setup-chrome/chrome/*/x64/chrome; do
+            if [[ -f "$candidate" && -x "$candidate" ]] && "$candidate" --version; then
+              if [[ "$candidate" == "$RUNNER_TOOL_CACHE"/* ]]; then
+                echo "Using Chrome from the runner tool cache"
+              fi
+              echo "CHROME_BIN=$candidate" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+
+          npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"
+          chrome=("$RUNNER_TEMP"/browser/chrome/*/chrome-linux64/chrome)
+          "${chrome[0]}" --version
+          echo "CHROME_BIN=${chrome[0]}" >> "$GITHUB_ENV"
       - name: Run tests with Chrome
         env:
           # Temporary Git fixtures create commits on the runner.
@@ -41,13 +58,7 @@ jobs:
           GIT_COMMITTER_NAME: CI
           GIT_COMMITTER_EMAIL: ci@example.invalid
         run: |
-          if ! CHROME_BIN="$(command -v google-chrome)"; then
-            npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"
-            chrome=("$RUNNER_TEMP"/browser/chrome/*/chrome-linux64/chrome)
-            CHROME_BIN="${chrome[0]}"
-          fi
           test -x "$CHROME_BIN"
-          export CHROME_BIN
           pnpm test
       - name: Check plugin.json top-level keys
         run: |

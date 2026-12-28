@@ -56,9 +56,11 @@ it('runs all gates in order for manual runs, main PRs and pushes including docs'
   let previous = -1;
   for (const command of [
     'pnpm install --frozen-lockfile', 'pnpm typecheck', 'pnpm build',
-    'if ! CHROME_BIN="$(command -v google-chrome)"; then',
+    'for candidate in "${CHROME_BIN:-}" "$(command -v google-chrome || true)" "$RUNNER_TOOL_CACHE"/setup-chrome/chrome/*/x64/chrome; do',
+    'echo "CHROME_BIN=$candidate" >> "$GITHUB_ENV"', 'exit 0',
     'npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"',
-    'test -x "$CHROME_BIN"', 'export CHROME_BIN', 'pnpm test',
+    'echo "CHROME_BIN=${chrome[0]}" >> "$GITHUB_ENV"',
+    'test -x "$CHROME_BIN"', 'pnpm test',
     "const manifest = require('./plugin.json');",
     "assert.deepEqual(fs.readdirSync('dist/ui'), ['index.html']);",
     "const file = fs.lstatSync('dist/ui/index.html');",
