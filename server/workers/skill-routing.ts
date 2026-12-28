@@ -444,9 +444,10 @@ export class SkillRedactor {
     const redactString = (item: string, key: string, blockBreaks?: ReadonlySet<number>) => {
       // Some CLIs wrap an entire handoff in a string. Decode the envelope
       // before looking for JSON objects embedded in the individual fields.
-      if (!embedded && item.includes('"whatWasImplemented"') && item.trimStart().startsWith('{')) {
+      const candidate = blockBreaks ? item.replace(/\n/g, (line, offset) => blockBreaks.has(offset) ? '' : line) : item;
+      if (!embedded && candidate.includes('"whatWasImplemented"') && candidate.trimStart().startsWith('{')) {
         try {
-          const nested = JSON.parse(item);
+          const nested = JSON.parse(candidate);
           if (nested.handoff) return this.serialize(nested, streamed, true);
         } catch { /* Incomplete messages are handled by the stream guard. */ }
       }

@@ -675,6 +675,54 @@ it('keeps split pi updates private before and after message_end, including a par
   }
 });
 
+it('redacts complete and split routes inside a stringified Pi handoff before publishing activity', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'private-echo');
+  skill(roots[0], 'private-route', 'Second description');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'test' });
+  const runner = new WorkerRunner(store);
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    const handoff = echoedHandoff(buildWorkerBrief(params));
+    handoff.handoff.salientSummary += '\nsecond:\n' + JSON.stringify(params.skillRoutes![1]) + '\ndone';
+    const text = JSON.stringify(handoff);
+    const split = text.indexOf('private-route/SKILL.md') + 4;
+    assert.ok(text.slice(0, split).endsWith('/skills/priv'));
+    const content = [text.slice(0, split), text.slice(split)].map(text => ({ type: 'text', text }));
+    const event = { type: 'message_end', sessionId: 'ready', message: { role: 'assistant', content } };
+    // Hold the process open so the final worker status cannot overwrite the activity.
+    return { command: process.execPath, cwd: params.worktreePath, args: [
+      '-e', 'console.log(process.argv[1]); setTimeout(() => {}, 15000);', JSON.stringify(event),
+    ] };
+  });
+  const { workerId } = await runner.spawnWorker({
+    taskId: task.id, title: 'worker', prompt: 'check output', provider: 'pi', skills: ['private-echo', 'private-route'],
+  });
+  try {
+    await waitUntil(() => store.requireActiveWorker(workerId).sessionId === 'ready');
+    const run = store.workerRunDir(workerId);
+    const events = fs.readFileSync(path.join(run, 'events.jsonl'), 'utf8');
+    const meta = fs.readFileSync(path.join(run, 'meta.json'), 'utf8');
+    const listed = await call('list_workers', { workerId });
+    for (const value of [events, meta, JSON.stringify(listed)]) {
+      assert.doesNotMatch(value, /private-echo|SENSITIVE_FIXTURE|private-route|Second description|skills\/priv|ate-route\/SKILL\.md/);
+    }
+    const output = store.readWorkerLogs(workerId, 100).map(line => JSON.parse(line)).find(e => e.stream === 'stdout');
+    const message = pi.parseEventLine(output.raw).textChunk!;
+    assert.equal(JSON.parse(message).handoff.salientSummary, publicSummary + '\nsecond:\n[redacted-skill-route]\ndone');
+    assert.equal(JSON.parse(meta).latestActivity, message.slice(0, 140));
+    assert.equal(listed.workers[0].latestActivity, message.slice(0, 140));
+  } finally {
+    if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
+  }
+});
+
 it('preserves three-field JSON examples in events and handoffs without injected skills', () => {
   const redactor = new SkillRedactor([]);
   const command = 'echo ' + example;
