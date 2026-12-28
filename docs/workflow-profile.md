@@ -14,7 +14,15 @@ last-verified: 2026-12-28
 
 ## 合并前门禁
 
-[CI](../.github/workflows/ci.yml) 在目标为 main 的 PR 和 main 推送上运行，包含纯文档改动。使用 GitHub 托管的 `ubuntu-latest`、Node 22 和 pnpm 12.30.1。升级 Action 时用 GitHub API 或 `git ls-remote` 核实实际提交，注解标签取解引用后的提交。固定完整 40 位 SHA。
+[CI](../.github/workflows/ci.yml) 默认采用 Profile B，在目标为 `main` 的 PR 和 `main` 推送上运行，包含纯文档改动，也支持手动触发。同一 PR 的新运行会取消旧运行。每次作业限时 20 分钟，仓库权限仅为 `contents: read`。升级 Action 时用 GitHub API 或 `git ls-remote` 核实实际提交，注解标签取解引用后的提交。固定完整 40 位 SHA。
+
+默认使用 GitHub 托管的 `ubuntu-latest`。私有仓库可将 Actions 仓库变量 `WORKSTREAM_CI_RUNNER_LABELS` 设为匹配已登记 Linux x64 自托管执行器的非空 JSON 字符串数组。仅私有仓库的同仓 PR、推送和手动运行读取该配置。公开仓库、来自 fork 的 PR、变量未设置或为空时都回退到 `ubuntu-latest`。无效 JSON 会导致解析失败，标签不匹配会使作业排队。
+
+启用前须确认同仓分支作者和手动运行者均可信，作业会执行分支代码和依赖脚本。使用隔离的执行器，禁止将实际标签或机器配置写入仓库。复核实跑时按 PR 最新提交定位运行，核对 `gates` 的执行器 ID 与登记记录、步骤日志及最终结论。
+
+门禁使用 Node 22 和 pnpm 12.30.1。CI 依次探测 `CHROME_BIN`、系统 `google-chrome` 和 `$RUNNER_TOOL_CACHE/setup-chrome/chrome/*/x64/chrome`。仅在没有可用浏览器时才在线安装 Chrome for Testing 到作业临时目录。通过 `--version` 验证后，工作流将 `CHROME_BIN` 写入 `GITHUB_ENV` 供全量测试使用。宽表格回归依赖汉字字宽，Linux 缺少简体中文字体时，CI 为当前作业提供 Noto Sans SC。
+
+以下为已有 Chrome 和中文字体时的本地复核命令。
 
 ```bash
 pnpm install --frozen-lockfile
