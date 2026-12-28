@@ -1,44 +1,30 @@
 # agy-workstream Architecture
 
+last-verified: 2026-12-28
+
 This document defines the architecture of `agy-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating a **standalone GitHub Projects v2 incremental sync layer** and **pluggable local Coding Agent CLIs**.
 
 ## 1. High-Level Topology
 
 ```text
-┌─────────────────────────────────────────────────────────────────┐
-│                    Antigravity Desktop                          │
-│                                                                 │
-│  ┌──────────────────────────┐    ┌───────────────────────────┐  │
-│  │  Main Conversation       │◄───│  Right Sidebar (MCP App)  │  │
-│  │  (Orchestrator Role)     │    │  ui://workstream/app.html │  │
-│  │  • /workstream Skill     │    │  • Tasks (GitHub Kanban)  │  │
-│  │  • PreToolUse/Stop Hooks │    │  • Agents Roster          │  │
-│  └────────────┬─────────────┘    │  • Inbox (AskUser Queue)  │  │
-│               │ MCP stdio        │  • Threads & Ledger       │  │
-│               ▼                  │  • Workers & GitHub Config│  │
-│  ┌──────────────────────────────┐└────────────┬──────────────┘  │
-│  │  agy-workstream MCP Server   │◄────────────┘ app-only tools  │
-│  │  (dist/server/index.js)      │  + app.sendMessage() wake-up  │
-│  └──────┬────────────────┬──────┘                               │
-└─────────┼────────────────┼──────────────────────────────────────┘
-          │                │
-          ▼                ▼
-┌───────────────────┐  ┌──────────────────────────────────────────┐
-│  File-as-Truth    │  │  Pluggable Multi-CLI Worker Runner       │
-│  Store            │  │  • Auto-managed git worktrees            │
-│  • tasks/TASK-N/  │  │  • codex / droid / pi / claude / agy     │
-│  • ledger/        │  │  • JSONL event stream + Handoff gate     │
-│  • handoffs/      │  │  • Interrupt & Resume by sessionId       │
-│  • pending-q.json │  └───────────────────┬──────────────────────┘
-│  • threads.jsonl  │                      │
-│  • shared/        │                      ▼
-└─────────┬─────────┘  ┌──────────────────────────────────────────┐
-          └───────────►│  GitHub Projects v2 Sync (`gh` CLI)    │
-                       │  • Scoped GH_TOKEN per owner             │
-                       │  • Fishbone sub-issues (addSubIssue)     │
-                       │  • Incremental single-flight auto-sync   │
-                       └──────────────────────────────────────────┘
+Antigravity Desktop
+├── Main conversation (/workstream Orchestrator)
+│   ├── Background watcher → host task notification → review handoff
+│   └── Lifecycle hooks → workspace tracking, tool guard, Stop reminder
+└── Sidebar MCP App (ui://workstream/app.html)
+    ├── Always open: Tasks, Agents, Inbox
+    ├── Tab menu: PRs, Files, Settings
+    └── Dynamic worker sessions
+
+Main conversation (stdio) + sidebar (app-only tools)
+                   ↓
+MCP server (dist/server/index.js)
+├── WorkstreamStore → tasks, pending-questions.json, threads, ledger
+├── WorkerRunner → worktrees, CLI sessions, events, handoffs
+└── GitHubProjectSync → gh → Issues, Projects v2, PRs
 ```
+
+The six built-in panels have no ThreadsTab. `post_update` and `update_ledger` maintain backend history. Use the main conversation for visible summaries and Inbox for decisions or document review. The [module registry](architecture/module-registry.md) lists public entry points and dependency rules.
 
 ## 2. File-as-Truth Storage Layout
 
@@ -47,7 +33,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 ```text
 .workstream/
 ├── state.json                  # Active orchestrator conversationId, workspaceRoot, taskSource, GitHub Project config
-├── profiles.json               # Project orchestration mode, Worker selections and notification preference
+├── profiles.json               # Project orchestration mode, Worker selections and compatibility flag
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
 ├── threads.jsonl               # Multi-thread updates emitted by post_update
@@ -55,7 +41,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 │   └── progress.json           # progressEstimate (0-100), current summary, history[]
 ├── tasks/
 │   └── TASK-1/
-│       ├── task.json           # Canonical task schema (5 statuses, stage, fields, 5-type links, githubIssue)
+│       ├── task.json           # Task status, stage, fields, links and GitHub Issue reference
 │       └── plan.md             # Orchestrator-authored plan & "Choices I made"
 ├── shared/                     # Cross-agent shared memory (deliverables, findings, contracts)
 ├── handoffs/
@@ -75,6 +61,8 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 `<pluginDataDir>/profiles.json` provides the global `uiLanguage` and a read-only initial Worker template. Uninitialized projects only preview this template. Reading profiles never seeds either file, compares timestamps across scopes or imports the legacy `worker-profiles.json` mirror.
 
 `app_update_worker_profile` accepts a language change even without a binding. Project changes require an explicit, allowed absolute workspace root with `.workstream/state.json`. The first project save snapshots `delegationMode`, `defaultProfile`, `roleOverrides`, `autoNotifyOrchestrator` and a project `updatedAt`. Missing or invalid fields fall back to the template and then built-in defaults. The role table is selected as a whole so deleting an override with `null` persists. Mixed changes validate the root first and replace each file atomically, without a cross-file transaction.
+
+The project file `.workstream/profiles.json` stores mode, default CLI / model / effort and role overrides. Settings also supports known project selection and task source / board binding. `autoNotifyOrchestrator` round-trips for compatibility and does not control the watcher or Stop.
 
 On the first PreInvocation, the hook selects a unique active project matching the conversation and reads its mode before the template. Explicit `default` suppresses injection. Deduplication tracks the directory and mode per conversation.
 
@@ -104,17 +92,21 @@ Both paths reject the home, filesystem root, temp and system directories themsel
 
 | Workstream `status` | GitHub Project v2 `Status` | Meaning |
 | --- | --- | --- |
+| `backlog` | `Backlog` | Deferred work |
 | `todo` | `Todo` | Ready to be started |
 | `in_progress` | `In Progress` | Worker actively executing |
 | `in_review` | `In Review` | Waiting on human decision, spec approval, PR review, or verification |
-| `done` | `Done` | Accepted / merged |
+| `staging` | `Staging` | Staged for verification |
+| `done` | `Done` | Task closed |
 | `canceled` | `Canceled` | Dropped (retains history) |
 
-UI additionally computes a derived `Waiting` group for tasks that have an active worker awaiting input or a pending AskUser question.
+[Shared status contract](architecture/adr/001-shared-status-boundary.md) defines these seven native statuses. Bound boards preserve option order and IDs. Unmatched or ambiguous options use `gh:<project>:<option>` with each ID URI-encoded. An empty option (`gh:<project>:`) denotes Unset. Unset and missing columns retained for existing tasks are read-only. Without a status field ID, board options are also read-only.
+
+The store derives `waitingTaskIds` from waiting workers and pending questions with a task ID. The UI groups them under `Waiting` without writing an eighth status.
 
 ### GitHub Projects v2 Compatibility Rules
 
-1. **Scoped `GH_TOKEN`**: Every `gh` call resolves `gh auth token -u <owner>` and injects it into the child process `env.GH_TOKEN`. `gh auth switch` is never called.
+1. **Scoped `GH_TOKEN`**: Every `gh` call tries `gh auth token -u <owner>` then `gh auth token` as fallback and injects it into the child process `env.GH_TOKEN`. If neither lookup succeeds, the sync command fails before execution. `gh auth switch` is never called.
 2. **Fishbone Tree**: If a task specifies `parentTaskId` and both parent and child have GitHub Issue numbers, `GitHubProjectSync` executes GraphQL `addSubIssue` (`GraphQL-Features: sub_issues`).
 3. **Incremental single-flight sync**: `syncAllTasks()` pulls remote board items, reconciles remote → local via `reconcileRemoteProjectItems`, then pushes only the subset selected by `selectTasksNeedingPush` (unlinked tasks, missing remote items, status mismatches, or missing `projectItemId`/`nodeId`). Concurrent triggers coalesce via `syncInFlight`; `isSyncing()` exposes the in-flight state and `maybeAutoSync(minIntervalMs)` fires a throttled background sync.
 4. **Transient retry & error classification**: `runGh` retries EOF/timeout/5xx/`ECONNRESET`/`ETIMEDOUT`/network errors up to 2 times with exponential backoff. `classifyGitHubError` maps raw stderr into `network` / `auth` / `not_found` / `unknown`, persisted as `lastError` / `lastErrorCode` / `lastErrorDetail` on `state.githubProject` and cleared on success.
@@ -137,7 +129,7 @@ Each provider in `server/workers/adapters.ts` implements:
 | --- | --- | --- | --- |
 | `codex` | `codex` | `exec --json -m <model> -c model_reasoning_effort=<effort> --output-schema <file> -o <file> -C <worktree>` | `codex exec resume <sessionId> ...` |
 | `droid` | `droid` | `exec -o stream-json -m <model> -r <effort> --cwd <worktree>` | `droid exec -s <sessionId> ...` |
-| `pi` | `pi` | `--model <model> --thinking <effort> --print <prompt>` | `--session <sessionId>` |
+| `pi` | `pi` | `pi --mode json --model <model> --thinking <effort> --print <prompt>` | `pi --mode json --session <sessionId> --model <model> --thinking <effort> --print <message>` |
 | `claude` | `claude` | `-p --output-format stream-json --model <model>` | `--resume <sessionId>` |
 | `antigravity` | *(native)* | Returns structured `invoke_subagent` brief for the host AGY agent | `send_message` to `conversationId` |
 
@@ -147,28 +139,29 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 
 - Default & per-role **Provider** (`codex` / `droid` / `pi` / `claude` / `antigravity`)
 - **Model** (editable preset or custom ID)
-- **Reasoning / Thinking Effort** (`low` / `medium` / `high` / `xhigh`)
+- **Reasoning / Thinking Effort** (provider-specific)
 
 ### Closed-Loop Handoff & Wake-Up
 
-1. Orchestrator calls `create_task` → writes `plan.md` → calls `spawn_worker(taskId, prompt, role?)`.
-2. Backend creates an isolated git worktree under `.workstream/worktrees/<workerId>` (or falls back to the workspace root without a git repo or first commit, where writing workers run one at a time), writes `handoff-schema.json`, injects shared-folder & handoff instructions into the brief, spawns the CLI detached in the background, and updates the task status to `in_progress`.
-3. Worker runs and exits; runner parses `last-message.txt` / JSONL output / `handoffs/<workerId>.json` and validates strictly against `HandoffSchema`.
-   - Valid handoff → `state = "completed"`, task moves to `in_review` (if `returnToOrchestrator` or `partial`) or keeps ready for orchestrator acceptance.
-   - Missing or invalid handoff → `state = "failed"`, `failureReason = "worker_exited_without_handoff"` (Orchestrator should prefer `send_worker_message` / resume over spawning a brand-new worker).
-4. The right-sidebar MCP App polls `app_get_snapshot`. When a worker finishes with an unacknowledged event, it always marks the notification delivered (via `app_ack_worker_event`) and invokes `app.sendMessage()` to wake the main AGY Orchestrator conversation with the concise structured summary.
+1. The Orchestrator creates a task and writes `plan.md`. By default `spawn_worker` inlines it. With `includePlan=false`, the caller supplies the full assignment.
+2. The backend prepares an isolated worktree on `ws/<workerId>` when Git has a commit. Otherwise it serializes writing workers in the workspace. It prepares the handoff schema and brief, advances only `todo` to `in_progress` and launches an external CLI or returns a native subagent brief.
+3. Immediately after each external launch or resume, the Orchestrator starts `node scripts/watch-worker.mjs <workerId> [moreIds...] --workspace <workspaceRoot>` as a host background task. It polls run metadata and exits to notify the host. A wave barrier can finish early on failure or tail grace expiry. Inspect each result and reattach a watcher for unfinished or resumed workers.
+4. The runner validates structured output against `HandoffSubmissionSchema`. After applicable retries, success and partial handoffs yield `completed`, a failure handoff yields `failed`. Returning control or reporting a non-success requests review for tasks in `todo` or `in_progress`. A normal assignment exiting zero without a valid handoff fails with `worker_exited_without_handoff`. A nonzero exit without one yields `process_error`. A successful direct user turn may finish without a handoff.
+5. Review the specific worker via `list_workers({workerId})` or `get_worker_logs` to acknowledge it. Prefer `send_worker_message` to recover the same session. Sidebar polling refreshes state. Manual Report calls `app.sendMessage()` then `app_ack_worker_event`. Stop provides a fallback even when the sidebar is closed.
+6. Record merge outcome, verification and user acceptance separately. The merge pipeline can skip verification or run only available scripts. Check actual results even if a task is `done`. Record release evidence separately in the [workflow profile format](workflow-profile.md).
 
 ## 5. Non-Blocking AskUser Queue & Ownership
 
 - `queue_ask_user` appends 1–4 questions (each requiring `context`, options without `Other`, first option `(Recommended)`) to `pending-questions.json` and returns immediately so the Orchestrator can keep coordinating unrelated tasks.
-- When the user submits answers in the **Inbox** tab, the sidebar invokes `app_answer_question` to persist the answer, then calls `app.sendMessage()` targeting the main conversation so the Orchestrator resumes with the user's decision.
+- Inbox persists ordinary answers through `app_answer_question` and buffers them for delivery via `app.sendMessage()` when the queue clears. Recognized delivery approvals go through `app_merge_and_verify`.
 - `withdraw_ask_user` cancels stale questions; omitting `questionSetId` lists pending sets.
 
 ## 6. Lifecycle Hooks
 
+- `hooks/track-workspace.mjs` handles SessionStart and PreInvocation discovery and mode reminders.
 - `hooks/pre-tool-use.mjs`:
   - Immediately returns `{}` if no active workstream matches `conversationId` (zero impact on regular chats).
   - For active Orchestrator sessions, denies direct file edit tools (`write_file`, `edit_file`) targeting workspace source code outside `.workstream/`.
 - `hooks/stop-check.mjs`:
-  - Immediately returns `{}` if inactive or `continuationActive` is `true`.
-  - Reminds the Orchestrator if there are unacknowledged completed workers or tasks needing status/ledger review.
+  - Only continues for an active conversation with explicit `continuationActive=false`. Missing, null and other values return `{}`.
+  - For the active task source, unacknowledged failures take priority even with running workers. Unacknowledged completions trigger a reminder only once no workers are running.
