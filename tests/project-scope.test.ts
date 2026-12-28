@@ -635,11 +635,28 @@ describe('track-workspace hook', () => {
     assert.equal(JSON.parse(fs.readFileSync(ctxPath, 'utf8')).workspaceRoot, child);
   });
 
-  it('does not create a context on malformed input or without a workspace', () => {
+  it('marks a first conversation without a workspace as unbound instead of allowing cwd fallback', (t) => {
+    const tmp = makeTempDir('ws-hook-unbound-');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    for (const workspacePaths of [[], undefined]) {
+      const dataDir = path.join(tmp, workspacePaths ? 'empty' : 'omitted');
+      const result = runHook('hooks/track-workspace.mjs', {
+        conversationId: 'unbound', workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout.trim(), '{}');
+      const context = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-context.json'), 'utf8'));
+      assert.equal(context.workspaceRoot, null);
+      assert.equal(context.conversationId, 'unbound');
+      assert.deepEqual(resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(dataDir)), { kind: 'unbound' });
+    }
+  });
+
+  it('does not create a context on malformed or empty input', () => {
     const tmp = makeTempDir('ws-hook-bad-');
     try {
       const dataDir = path.join(tmp, 'data');
-      for (const input of ['not-json{{{', '', 'null', '{}', '{"conversationId":"unbound","workspacePaths":[]}']) {
+      for (const input of ['not-json{{{', '', 'null', '{}', '{"conversationId":" "}', '{"conversationId":0}']) {
         const result = spawnSync('node', [hookPath], {
           input,
           encoding: 'utf8',

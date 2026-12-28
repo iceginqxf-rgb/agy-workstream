@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -427,6 +428,23 @@ describe('sidebar entry workspace resolution', () => {
       assert.equal(res.isError, true);
       await call({ name: 'app_update_worker_profile', arguments: { uiLanguage: 'ja' } });
       assert.equal(fs.existsSync(path.join(fx.home, '.workstream')), false);
+    });
+  });
+
+  it('prevents model-side cwd fallback after the first unbound tracker event', async () => {
+    await withServer({}, async ({ fx, call }) => {
+      fs.unlinkSync(path.join(fx.dataDir, 'active-context.json'));
+      assert.ok(fs.existsSync(path.join(fx.cwdProject, '.workstream', 'state.json')));
+      const output = execFileSync(process.execPath, [path.join(repoRoot, 'hooks/track-workspace.mjs')], {
+        env: { ...process.env, WORKSTREAM_DATA_DIR: fx.dataDir },
+        input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'unbound', workspacePaths: [] }),
+        encoding: 'utf8',
+      });
+      assert.equal(output.trim(), '{}');
+      const res = await call({ name: 'create_task', arguments: { title: 'must not reach cwd' } });
+      assert.equal(res.isError, true);
+      assert.match(JSON.stringify(res.content), /No workstream project resolved/);
+      assert.equal(fs.existsSync(path.join(fx.cwdProject, '.workstream', 'tasks', 'TASK-1')), false);
     });
   });
 

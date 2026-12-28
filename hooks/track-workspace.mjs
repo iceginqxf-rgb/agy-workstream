@@ -174,9 +174,9 @@ function trackWorkspace(payload) {
     workspaceRoot = mapped ?? null;
   }
 
-  // Discovery also runs for inactive conversations. Clear a previous binding
-  // explicitly on unbind so the server cannot reuse a different project.
-  if (workspaceRoot || fs.existsSync(activeContextPath)) {
+  // Even a first conversation needs an explicit null root when unbound.
+  // A missing context lets model-side tools fall back to the server's cwd.
+  if (workspaceRoot || conversationId || fs.existsSync(activeContextPath)) {
     writeJsonAtomic(activeContextPath, {
       workspaceRoot: workspaceRoot ? path.resolve(workspaceRoot) : null,
       conversationId,
