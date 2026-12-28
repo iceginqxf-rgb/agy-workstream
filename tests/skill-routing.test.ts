@@ -348,7 +348,10 @@ it('rebuilds from private intent on retry and restart, filters CLI echoes and re
   assert.equal(fs.statSync(state).mode & 0o777, 0o600);
   const intent = JSON.parse(fs.readFileSync(state, 'utf8'));
   assert.match(intent.target, /^[a-f0-9]{64}$/);
-  assert.deepEqual(intent, { version: 1, skills: ['explicit'], target: intent.target });
+  assert.deepEqual(intent, {
+    version: 1, skills: ['explicit'], target: intent.target,
+    routes: [{ name: 'explicit', description: marker, path: file, dirname: path.dirname(file) }],
+  });
   store.saveWorkerMeta({ ...current, sessionId: null });
   await assert.rejects(fresh.resumeWorker(meta.workerId, 'missing'), unavailable);
   skill(roots[1], 'explicit');
@@ -557,4 +560,176 @@ it('releases the write slot when steering cannot restart a sessionless child aft
   } finally {
     if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
   }
+});
+
+it('keeps split pi updates private before and after message_end, including a partial directory', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[1], 'private-echo');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'test' });
+  const runner = new WorkerRunner(store);
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  const release = path.join(tmp, 'release');
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const sibling = path.join(roots[1], 'private-echo-extra', 'SKILL.md');
+  const command = 'cat ' + sibling;
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    const [route] = params.skillRoutes!;
+    const row = JSON.stringify(route);
+    const message = (type: string, text: string) => ({
+      type, message: { role: 'assistant', content: [{ type: 'text', text }] },
+    });
+    const updates = [
+      message('message_update', command),
+      message('message_update', header),
+      message('message_update', row.slice(0, row.indexOf(',"description"'))),
+      message('message_update', route.description),
+      message('message_update', 'reading "' + path.dirname(route.path).slice(0, -3) + '"'),
+      message('message_update', 'selected ' + route.name),
+      message('message_update', 'reading ' + route.path.slice(0, -14)),
+      message('message_update', 'opening ' + path.dirname(route.path)),
+      ...['{"name":"pri', 'vate-echo","des', 'SENSITIVE_', 'FIXTURE', '/.agents/skills/pri'].map((delta) => ({
+        type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta },
+      })),
+      // A session ID in the final update is a barrier: the parent has processed
+      // every earlier line, even if none of them was safe to log.
+      { ...message('message_update', 'path=' + roots[1] + '/priv'), sessionId: 'stream-ready' },
+    ];
+    const handoff = echoedHandoff(buildWorkerBrief(params));
+    handoff.handoff.salientSummary = 'VERDICT: PASS ' + route.path + ' ' + route.description;
+    handoff.handoff.whatWasLeftUndone = 'partial ' + roots[1] + '/priv';
+    handoff.handoff.verification.commandsRun.push({ command, exitCode: 0, observation: 'ok' });
+    const final = message('message_end', JSON.stringify(handoff));
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', [
+      "const fs = require('node:fs');",
+      "for (const update of JSON.parse(process.argv[1])) console.log(JSON.stringify(update));",
+      "const timer = setInterval(() => {",
+      "  if (!fs.existsSync(process.argv[2])) return;",
+      "  clearInterval(timer); console.log(process.argv[3]);",
+      "}, 10);",
+    ].join('\n'), JSON.stringify(updates), release, JSON.stringify(final)] };
+  });
+  const { workerId } = await runner.spawnWorker({
+    taskId: task.id, title: 'worker', prompt: 'check output', provider: 'pi', skills: ['private-echo'],
+  });
+  const inspect = async () => {
+    const listed = await call('list_workers', { workerId });
+    const run = store.workerRunDir(workerId);
+    const events = fs.readFileSync(path.join(run, 'events.jsonl'), 'utf8');
+    assert.ok(events.includes(command));
+    for (const value of [events, fs.readFileSync(path.join(run, 'meta.json'), 'utf8'),
+      JSON.stringify(listed), JSON.stringify(await call('app_get_snapshot'))]) {
+      const rest = value.replaceAll(sibling, '');
+      assert.doesNotMatch(rest, /private-echo|SENSITIVE_|FIXTURE|vate-echo|可用技能|\.agents\/skills\/pri/);
+      assert.ok(!rest.includes(roots[1]));
+    }
+    return listed;
+  };
+  try {
+    await waitUntil(() => store.requireActiveWorker(workerId).sessionId === 'stream-ready');
+    assert.equal((await inspect()).workers[0].status, 'running');
+    fs.unlinkSync(file);
+    fs.writeFileSync(release, '');
+    await waitUntil(() => !runner.isWorkerProcessRunning(workerId));
+    const result = await inspect();
+    assert.equal(result.workers[0].status, 'completed');
+    assert.match(result.workers[0].latestActivity, /^VERDICT: PASS/);
+    assert.equal(result.handoffs[workerId].handoff.verification.commandsRun[1].command, command);
+  } finally {
+    if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
+  }
+});
+
+it('preserves ordinary skill paths, commands and verdicts for disabled, unmatched, legacy and routed runs', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'private-echo');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'unrelated' });
+  const runner = new WorkerRunner(store);
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  const repoFile = path.join(opts.worktreePath, 'skills/workstream/SKILL.md');
+  const command = 'test -f "' + repoFile + '" && cat skills/workstream/SKILL.md';
+  const row = JSON.stringify({ name: 'private-echo', description: marker, path: file });
+  for (const mode of ['disabled', 'unmatched', 'legacy', 'routed']) {
+    const skills = mode === 'disabled' ? [] : mode === 'unmatched' ? undefined : ['private-echo'];
+    const { workerId } = await runner.spawnWorker({
+      taskId: task.id, title: mode, role: 'review', prompt: 'check output', provider: 'antigravity', skills,
+    });
+    if (mode === 'legacy') {
+      // Previous releases saved only intent and a path digest.
+      const dir = path.join(data, 'worker-skill-intents');
+      const files = fs.readdirSync(dir).map((name) => path.join(dir, name));
+      const legacy = files.find((name) => JSON.parse(fs.readFileSync(name, 'utf8')).skills?.length)!;
+      const state = JSON.parse(fs.readFileSync(legacy, 'utf8'));
+      delete state.routes;
+      fs.writeFileSync(legacy, JSON.stringify(state));
+    }
+    const verdict = (mode === 'legacy' ? 'VERDICT: REJECT ' : 'VERDICT: PASS ') + repoFile;
+    const payload = {
+      whatWasImplemented: 'Validated the repository skill without changing any source files. ' + repoFile,
+      whatWasLeftUndone: mode === 'routed' ? '' : 'Also checked ' + file,
+      salientSummary: verdict,
+      verification: { commandsRun: [{ command, exitCode: 0, observation: repoFile }] },
+      discoveredIssues: [],
+    };
+    const result = await call('submit_handoff', {
+      workerId, taskId: task.id, successState: 'success', returnToOrchestrator: true, handoff: payload,
+    });
+    assert.deepEqual(result.handoff.handoff, payload);
+    assert.equal(store.requireActiveWorker(workerId).latestActivity, verdict.slice(0, 180));
+    const listed = await call('list_workers', { workerId });
+    assert.deepEqual(listed.handoffs[workerId].handoff, payload);
+    // An unvalidated on-disk handoff can still contain a literal injected row.
+    const raw = { ...result.handoff, handoff: { ...payload, whatWasLeftUndone: header + '\n' + row } };
+    fs.writeFileSync(result.path, JSON.stringify(raw));
+    const reread = (await call('list_workers', { workerId })).handoffs[workerId].handoff;
+    assert.doesNotMatch(reread.whatWasLeftUndone, /private-echo|SENSITIVE_FIXTURE|可用技能/);
+    assert.equal(reread.salientSummary, verdict);
+    assert.equal(reread.verification.commandsRun[0].command, command);
+  }
+});
+
+it('refreshes automatic redaction only on a fresh start and keeps an existing session private', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'private-echo');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  store.initializeProject();
+  const task = store.createTask({ title: 'private-echo' });
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const command = 'cat ' + file;
+  const output = JSON.stringify({
+    type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: command }] },
+  });
+  const spec = { command: process.execPath, cwd: opts.worktreePath, args: ['-e', 'console.log(process.argv[1])', output] };
+  const starts: number[] = [];
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    starts.push(params.skillRoutes?.length ?? 0);
+    return spec;
+  });
+  t.mock.method(pi, 'buildResumeCommand', () => spec);
+  const runner = new WorkerRunner(store);
+  const { workerId } = await runner.spawnWorker({
+    taskId: task.id, title: 'worker', prompt: 'check output', provider: 'pi',
+  });
+  await waitUntil(() => !runner.isWorkerProcessRunning(workerId));
+  fs.unlinkSync(file);
+  const fresh = new WorkerRunner(store);
+  const logs = () => store.readWorkerLogs(workerId, 100).join('\n');
+  store.saveWorkerMeta({ ...store.requireActiveWorker(workerId), sessionId: 'resume-session' });
+  await fresh.resumeWorker(workerId, 'continue');
+  await waitUntil(() => !fresh.isWorkerProcessRunning(workerId));
+  assert.ok(!logs().includes(command));
+  store.saveWorkerMeta({ ...store.requireActiveWorker(workerId), sessionId: null });
+  await fresh.resumeWorker(workerId, 'start again');
+  await waitUntil(() => !fresh.isWorkerProcessRunning(workerId));
+  assert.deepEqual(starts, [1, 0]);
+  assert.equal(logs().split(command).length, 2);
 });
