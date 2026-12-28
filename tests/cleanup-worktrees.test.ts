@@ -114,6 +114,28 @@ test('preserves changes, ignored secrets, active states, live PIDs and unmerged 
   assert.ok(fs.readFileSync(dirty, 'utf8').endsWith('local'));
 });
 
+test('a tag named refs/heads/main cannot replace a missing main branch', t => {
+  const { git, add, run, snapshot } = fixture(t);
+  const dir = add('wrk_unmerged');
+  git('-C', dir, 'commit', '-qm', 'undelivered', '--allow-empty');
+  const ref = 'refs/heads/ws/wrk_unmerged';
+  const tip = git('show-ref', '--verify', '--hash', ref);
+  git('branch', '-m', 'main', 'trunk');
+  git('update-ref', 'refs/tags/refs/heads/main', tip);
+  assert.throws(() => git('show-ref', '--verify', 'refs/heads/main'));
+  const before = snapshot();
+  const preview = run('--dry-run', '--no-github');
+  assert.deepEqual(snapshot(), before);
+  const applied = run('--apply', '--no-github');
+  assert.ok(fs.existsSync(dir));
+  assert.equal(git('show-ref', '--verify', '--hash', ref), tip);
+  assert.deepEqual(snapshot(), before);
+  for (const report of [preview, applied]) {
+    assert.equal(report.find(i => i.name === dir)?.status, 'blocked');
+    assert.equal(report.find(i => i.name === ref)?.status, 'blocked');
+  }
+});
+
 test('rejects symlink substitution, outside or locked checkouts, legacy and orphan branches', t => {
   const { tmp, root, git, add, run, snapshot } = fixture(t);
   const dir = add('wrk_link');

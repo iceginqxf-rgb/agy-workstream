@@ -101,7 +101,7 @@ function mergedPulls(root) {
 function deliveryVerifier(root, noGithub) {
   let pulls, queryError;
   return (branch, sha, base) => {
-    const main = git(root, 'rev-parse', '--verify', 'refs/heads/main^{commit}').trim();
+    const main = git(root, 'show-ref', '--verify', '--hash', 'refs/heads/main').trim();
     if (ancestor(root, sha, main)) return base === sha ? 'baseCommit protected by main' : 'ancestor of main';
     check(!noGithub, 'Not on main and GitHub disabled');
     if (!pulls && !queryError) {
