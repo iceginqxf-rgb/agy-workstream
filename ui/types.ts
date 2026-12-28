@@ -1,4 +1,5 @@
-export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
+import type { StatusOption, TaskStatus } from '../server/task-status.js';
+export type { StatusOption, TaskStatus };
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
 export type ReasoningEffort =
   | 'none'
@@ -42,7 +43,10 @@ export interface TaskRecord {
   id: string;
   title: string;
   notes: string;
+  taskSource?: TaskSource;
   status: TaskStatus;
+  githubStatusPending?: boolean;
+  githubStatusOptionId?: string;
   stage: string | null;
   priority?: 'Urgent' | 'High' | 'Medium' | 'Low';
   parentTaskId?: string | null;
@@ -329,6 +333,7 @@ export interface WorkstreamSnapshot {
       projectTitle?: string;
       statusFieldId?: string;
       statusOptions?: Record<string, string>;
+      statusColumns?: StatusOption[];
       priorityFieldId?: string;
       priorityOptions?: Record<string, string>;
       autoSyncOnTaskUpdate: boolean;

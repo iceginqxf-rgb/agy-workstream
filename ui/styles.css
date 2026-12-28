@@ -240,8 +240,16 @@ pre, code { font-family: var(--ws-mono); }
 }
 .ws-popover, .ws-filter-popover { max-width: calc(100vw - 16px); }
 .ws-mode-popover { width: var(--anchor-width); }
-.ws-status-menu .ws-popover-title { flex: 1; }
-.ws-popover.ws-status-menu { width: 154px; }
+.ws-status-menu .ws-popover-title { flex: 1; display: block; }
+.ws-popover.ws-status-menu { width: 220px; }
+.ws-status-menu .ws-popover-item:disabled { opacity: 0.6; cursor: default; }
+.ws-status-menu .ws-popover-title, .ws-status-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-status-notice { color: var(--warning); padding: 4px 10px; font-size: var(--text-ui-size); }
 .ws-popover.ws-agent-menu { width: 168px; }
 .ws-popover-item.danger { color: var(--danger); }
 
@@ -871,6 +879,7 @@ pre, code { font-family: var(--ws-mono); }
 }
 
 .ws-board-col {
+  min-height: min(120px, 100%);
   width: min(264px, 100%);
   min-width: min(264px, 100%);
   flex-shrink: 0;

@@ -1,17 +1,12 @@
-export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'canceled';
+import type { STATUS_TO_GITHUB, StatusOption, TaskStatus } from './task-status.js';
+export type { StatusOption, TaskStatus };
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
 
 /** Where tasks come from. Only one source is active; records of the other stay on disk, hidden. */
 export type TaskSource = 'native' | 'github_project';
 
-export type GitHubProjectStatusOption =
-  | 'Backlog'
-  | 'Todo'
-  | 'In Progress'
-  | 'In Review'
-  | 'Done'
-  | 'Canceled';
+export type GitHubProjectStatusOption = typeof STATUS_TO_GITHUB[keyof typeof STATUS_TO_GITHUB];
 
 export type TaskLink =
   | { session_id: string }
@@ -36,6 +31,13 @@ export interface TaskRecord {
   title: string;
   notes: string;
   status: TaskStatus;
+  githubStatusPending?: boolean;
+  /** Automatic same-board recovery may only fill an unset Status. */
+  githubStatusRestore?: true;
+  /** The legacy timestamp comparison still needs confirmation against the board. */
+  githubStatusInferred?: true;
+  /** Last confirmed or pending option ID. A same-name replacement cannot inherit it. */
+  githubStatusOptionId?: string;
   stage: string | null;
   priority?: TaskPriority;
   parentTaskId?: string | null;
@@ -263,7 +265,8 @@ export interface GitHubProjectConfig {
   projectId?: string;
   projectTitle?: string;
   statusFieldId?: string;
-  statusOptions?: Partial<Record<GitHubProjectStatusOption, string>>;
+  statusOptions?: Record<string, string>;
+  statusColumns?: StatusOption[];
   priorityFieldId?: string;
   priorityOptions?: Partial<Record<TaskPriority, string>>;
   autoSyncOnTaskUpdate: boolean;

@@ -1,3 +1,4 @@
+import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,6 +29,16 @@ import type {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+// Only the original five states can be compared using legacy timestamps.
+// A metadata edit may already have frozen the result before changing updatedAt.
+const legacyStatuses = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'canceled']);
+export function legacyStatusPending(task: TaskRecord, remote?: TaskStatus): boolean {
+  const syncedAt = task.githubIssue?.lastSyncedAt;
+  if (remote !== undefined && (!syncedAt || !legacyStatuses.has(remote))) return false;
+  if (!syncedAt) return !task.githubIssue?.projectItemId;
+  return legacyStatuses.has(task.status) && (task.githubStatusPending ?? task.updatedAt > syncedAt);
 }
 
 function ensureDir(dir: string): void {
@@ -542,6 +553,7 @@ export interface CreateTaskInput {
   fields?: Record<string, string | number | boolean | string[]>;
   links?: TaskLink[];
   createdBySessionId?: string | null;
+  importedIssue?: NonNullable<TaskRecord['githubIssue']>;
   /** Defaults to the active source; GitHub pulls name theirs explicitly. */
   taskSource?: TaskSource;
 }
@@ -557,6 +569,8 @@ export interface UpdateTaskInput {
   addLinks?: TaskLink[];
   removeLinks?: TaskLink[];
   githubIssue?: TaskRecord['githubIssue'];
+  githubStatusPending?: boolean;
+  githubStatusRestore?: true;
   /** For sync bookkeeping writes, which must not reorder "recently updated" views. */
   preserveUpdatedAt?: boolean;
 }
@@ -711,6 +725,10 @@ export class WorkstreamStore {
       this.assertTaskSourceSwitchable();
       this.stampTaskSources();
     }
+    if (partial.githubProject?.statusColumns && githubProject.projectId &&
+        githubProject.projectId === current.githubProject.projectId) {
+      this.pinPreviousStatusOptions(current.githubProject, githubProject);
+    }
     const next: WorkstreamState = {
       ...current,
       ...partial,
@@ -761,6 +779,26 @@ export class WorkstreamStore {
     );
   }
 
+  // Older records discarded option IDs after a successful sync. Before replacing
+  // the catalog, preserve IDs that can no longer be recovered from the new one.
+  private pinPreviousStatusOptions(previous: GitHubProjectConfig, next: GitHubProjectConfig): void {
+    const before = statusIndex(previous).byKey;
+    const after = statusIndex(next).byKey;
+    const changed = new Map<TaskStatus, string>();
+    for (const [key, { optionId }] of before) {
+      if (optionId && optionId !== after.get(key)?.optionId) changed.set(key, optionId);
+    }
+    if (!changed.size) return;
+    for (const task of this.listAllTasks().tasks) {
+      if (task.taskSource !== 'github_project' || task.githubStatusOptionId) continue;
+      // Legacy tasks awaiting an Issue or item still target the old catalog.
+      // A board switch explicitly sets pending to false, including unlinked tasks.
+      if (task.githubStatusPending === false && !task.githubIssue?.projectItemId && !task.githubIssue?.lastSyncedAt) continue;
+      const oldId = changed.get(task.status);
+      if (oldId) writeJsonAtomic(this.taskJsonPath(task.id), { ...task, githubStatusOptionId: oldId });
+    }
+  }
+
   /** Writes the inferred source into older records, before the inference fallback changes. */
   private stampTaskSources(): void {
     for (const task of this.listAllTasks().tasks) {
@@ -805,6 +843,43 @@ export class WorkstreamStore {
     return `TASK-${maxNum + 1}`;
   }
 
+  getStatusColumns() {
+    const { taskSource, githubProject } = this.getState();
+    return taskSource === 'native' ? statusColumns(null, []) :
+      statusColumns(githubProject.enabled ? githubProject : {}, this.listTasks().tasks);
+  }
+
+  // MCP writes require a current destination. Internal lifecycle transitions
+  // may retain a missing standard status locally until the board supports it.
+  assertWritableStatus(status?: TaskStatus): void {
+    if (status === undefined) return;
+    const { taskSource, githubProject } = this.getState();
+    if (taskSource === 'native' ? isStandardStatus(status) :
+      githubProject.enabled && statusIndex(githubProject).byKey.get(status)?.writable) return;
+    throw new Error(`Status "${status}" is unavailable or read-only for this task source. Check list_tasks.`);
+  }
+
+  private statusChange(source: TaskSource, status: TaskStatus, pending: boolean) {
+    if (source === 'native') {
+      if (!isStandardStatus(status)) throw new Error('Invalid native task status');
+      return {};
+    }
+    const { githubProject: gh } = this.getState();
+    const target = statusIndex(gh).byKey.get(status);
+    const unset = !pending && gh.projectId && status === projectStatus(gh.projectId);
+    if (!isStandardStatus(status) && (!gh.enabled || (!target?.writable && !unset))) {
+      throw new Error('Invalid GitHub Project status');
+    }
+    return { githubStatusPending: pending, githubStatusOptionId: target?.optionId };
+  }
+
+  requestTaskReview(taskId: string): void {
+    const task = this.readTask(taskId);
+    if (task && (task.status === 'todo' || task.status === 'in_progress')) {
+      this.updateTask(taskId, { status: 'in_review' });
+    }
+  }
+
   createTask(input: CreateTaskInput): TaskRecord {
     const id = input.id || this.nextTaskId();
     const tDir = this.taskDir(id);
@@ -812,6 +887,8 @@ export class WorkstreamStore {
       throw new Error(`Task ${id} already exists`);
     }
     const taskSource = input.taskSource ?? this.getTaskSource();
+    const status = input.status ?? 'todo';
+    const change = this.statusChange(taskSource, status, !input.importedIssue);
     this.assertParentSource(input.parentTaskId, taskSource);
     ensureDir(tDir);
     const planFile = this.taskPlanPath(id);
@@ -849,17 +926,22 @@ export class WorkstreamStore {
       taskSource,
       title: input.title,
       notes: input.notes || '',
-      status: input.status || 'todo',
+      status,
+      ...change,
       stage: input.stage ?? null,
       priority: input.priority || 'Medium',
       parentTaskId: input.parentTaskId ?? null,
       fields: input.fields ? { ...input.fields } : {},
       links: this.dedupeLinks(initialLinks),
-      githubIssue: null,
+      githubIssue: input.importedIssue ?? null,
       createdBySessionId: input.createdBySessionId ?? null,
       createdAt: timestamp,
       updatedAt: timestamp,
     };
+    // The default Todo may fill an empty item, but is not a user selection.
+    if (taskSource === 'github_project' && !input.importedIssue && input.status === undefined) {
+      task.githubStatusRestore = true;
+    }
     writeJsonAtomic(this.taskJsonPath(id), task);
     return task;
   }
@@ -956,19 +1038,58 @@ export class WorkstreamStore {
 
     if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
+    const status = input.status ?? existing.status;
+    // Only an explicit selection can replace a pinned ID for the same key.
+    const reselect = existing.taskSource === 'github_project' && input.status === existing.status &&
+      input.githubStatusPending === undefined && !input.preserveUpdatedAt;
+    const column = reselect ? statusIndex(this.getState().githubProject).byKey.get(status) : undefined;
+    const retry = column?.writable && (existing.githubStatusPending || !isCurrentStatus(existing, column));
+    const issue = input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue;
+    let change: Pick<TaskRecord, 'githubStatusPending' | 'githubStatusOptionId' | 'githubStatusInferred'> = {};
+    if (input.githubStatusPending === false && !issue?.projectItemId) {
+      // Rebinding detaches the old board's identity.
+      change = { githubStatusPending: false, githubStatusOptionId: undefined };
+    } else if (input.githubStatusPending === true && status === existing.status && existing.githubStatusOptionId) {
+      // Migrating a timestamp-based pending write is not a new selection. The
+      // current catalog may already contain a different option with this name.
+      change = { githubStatusPending: true };
+    } else if (status !== existing.status || input.githubStatusPending !== undefined || retry) {
+      change = this.statusChange(existing.taskSource, status, input.githubStatusPending ?? true);
+    } else if (existing.taskSource === 'github_project' && existing.githubStatusPending === undefined && !input.preserveUpdatedAt) {
+      // Freeze the old comparison before a notes/title edit advances updatedAt.
+      const pending = legacyStatusPending(existing);
+      change.githubStatusPending = pending;
+      // An Issue-only link needs a pull even when the task was clean. Unlike a
+      // board switch, it may need to initialize a genuinely missing item.
+      if (pending || !existing.githubIssue?.projectItemId) {
+        change.githubStatusInferred = true;
+        change.githubStatusOptionId = existing.githubStatusOptionId ??
+          statusIndex(this.getState().githubProject).byKey.get(status)?.optionId;
+      }
+    }
+    if (existing.githubStatusInferred && change.githubStatusPending !== undefined) {
+      change.githubStatusInferred = undefined;
+    }
     const updated: TaskRecord = {
       ...existing,
+      ...change,
       title: input.title !== undefined ? input.title : existing.title,
       notes: input.notes !== undefined ? input.notes : existing.notes,
-      status: input.status !== undefined ? input.status : existing.status,
+      status,
       stage: input.stage !== undefined ? input.stage : existing.stage,
       priority: input.priority !== undefined ? input.priority : existing.priority,
       parentTaskId: input.parentTaskId !== undefined ? input.parentTaskId : existing.parentTaskId,
-      githubIssue: input.githubIssue !== undefined ? input.githubIssue : existing.githubIssue,
+      githubIssue: issue,
       fields,
       links,
       updatedAt: input.preserveUpdatedAt ? existing.updatedAt : nowIso(),
     };
+    // Preserve recovery across metadata edits and option renames. An explicit
+    // selection supersedes it, even when reselecting the same status key.
+    if (input.githubStatusRestore) updated.githubStatusRestore = true;
+    if (!updated.githubStatusPending || (input.status !== undefined && input.githubStatusPending === undefined)) {
+      delete updated.githubStatusRestore;
+    }
     writeJsonAtomic(this.taskJsonPath(taskId), updated);
     return updated;
   }

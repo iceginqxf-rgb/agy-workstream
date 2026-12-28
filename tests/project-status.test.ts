@@ -1,0 +1,885 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { it, type TestContext } from 'node:test';
+import { GitHubProjectSync, selectTasksNeedingPush } from '../server/github/github-sync.js';
+import { TaskStatusSchema } from '../server/schemas.js';
+import { WorkstreamStore } from '../server/storage.js';
+import { projectStatus, statusColumns, statusIndex, STANDARD_STATUSES } from '../server/task-status.js';
+
+it('indexes canonical, ambiguous, numeric and legacy options without guessing from names', () => {
+  const names = ['QA', '10', '2', 'QA', 'constructor', '__proto__', 'Almost Done', 'Done', 'done',
+    'in REVIEW ', 'Cancelled', 'Canceled', ' todo', 'TODO', '验收🚀'];
+  const project = { projectId: 'P:1', statusFieldId: 'F', statusColumns: names.map((name, i) => ({ name, id: String(i) })) };
+  const { byId, byKey, byName } = statusIndex(project);
+  assert.deepEqual([...byKey.values()].map(c => c.label), names);
+  assert.equal(byName.get('QA'), undefined);
+  for (const [i, key] of byId) {
+    const canonical = new Map([['7', 'done'], ['9', 'in_review'], ['11', 'canceled']]);
+    assert.equal(key, canonical.get(i) ?? 'gh:P%3A1:' + i);
+    assert.equal(byKey.get(key)?.optionId, i);
+    assert.equal(TaskStatusSchema.parse(key), key);
+  }
+  const legacy = statusIndex({ projectId: 'P', statusOptions: { Cancelled: 'A', QA: 'B' } });
+  assert.equal(legacy.byId.get('A'), 'canceled');
+  assert.equal(legacy.byId.get('B'), 'gh:P:B');
+  assert.equal(projectStatus('p:', 'a:/'), 'gh:p%3A:a%3A%2F');
+  for (const bad of ['gh::', 'gh:a:b:c', 'gh:a:%', 'gh:P:%51', 'QA', '__proto__']) {
+    assert.equal(TaskStatusSchema.safeParse(bad).success, false);
+  }
+  assert.deepEqual(statusColumns(null, []).map(c => c.key), STANDARD_STATUSES);
+  assert.equal(statusColumns({ ...project, statusColumns: [] }, [{ status: 'done' }])[0].writable, false);
+});
+
+function item(id: string, optionId: string | null, repo = 'org/r', number = 1) {
+  return {
+    id, statusValue: optionId === null ? null : { optionId, name: 'Todo' }, // Intentionally misleading.
+    content: { __typename: 'Issue', number, id: 'I' + id, title: 'Title', url: `https://github.com/${repo}/issues/${number}`,
+      repository: { nameWithOwner: repo } },
+  };
+}
+
+async function fixture(t: TestContext, mock: 'runGh' | 'runGhOnce' = 'runGh') {
+  const root = mkdtempSync(join(tmpdir(), 'ws-board-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: join(root, 'data') });
+  const sync = new GitHubProjectSync(store);
+  const board = {
+    id: 'P',
+    options: ['Todo', 'Staging', 'QA', 'Blocked', 'Backlog', 'Done', 'Ready for Release'].map(name => ({ name, id: name[0] === 'B' ? name : name[0] })),
+    nodes: [item('A', 'T')],
+    incomplete: false,
+    failView: false,
+    onCreate: () => {},
+    onAdd: () => {},
+    afterAdd: () => {},
+    loseAddResponse: false,
+    onEdit: () => {},
+  };
+  const calls: string[][] = [];
+  sync.detectRepo = async () => ({ owner: 'org', repo: 'r' });
+  (sync as unknown as Record<typeof mock, (args: string[]) => Promise<string>>)[mock] = async args => {
+    calls.push(args);
+    const command = args.slice(0, 2).join(' ');
+    if (args.some(arg => arg.includes('addSubIssue('))) return '{}';
+    if (command === 'api graphql') {
+      const query = args[3];
+      assert.match(query, /statusField: field/);
+      const pull = query.includes('items(first:');
+      if (pull) assert.match(query, /statusValue:[\s\S]+optionId name/);
+      const itemId = args.find(arg => arg.startsWith('itemId='))?.slice('itemId='.length);
+      const selected = board.nodes.find(node => node.id === itemId);
+      return JSON.stringify({ data: { item: selected && { ...selected, project: { id: board.id } }, user: { projectV2: {
+        id: board.id, statusField: { id: 'F', options: board.options },
+        items: pull ? { nodes: board.nodes, pageInfo: { hasNextPage: board.incomplete } } : undefined,
+      } } } });
+    }
+    if (command === 'issue create') {
+      board.onCreate();
+      return 'https://github.com/org/r/issues/8';
+    }
+    if (command === 'issue view') {
+      if (board.failView) throw new Error('network');
+      return 'I8';
+    }
+    if (command === 'project item-add') {
+      board.onAdd();
+      const url = new URL(args[args.indexOf('--url') + 1]);
+      const [, owner, repo, , number] = url.pathname.split('/');
+      if (!board.nodes.some(n => n.id === 'added')) {
+        board.nodes.push(item('added', null, `${owner}/${repo}`, Number(number)));
+      }
+      board.afterAdd();
+      if (board.loseAddResponse) throw new Error('item-add timeout');
+      return '{"id":"added"}';
+    }
+    if (command === 'project item-edit') {
+      board.onEdit();
+      const target = board.nodes.find(node => node.id === args[args.indexOf('--id') + 1]);
+      assert.ok(target, 'editing a missing item');
+      target.statusValue = { optionId: args[args.indexOf('--single-select-option-id') + 1], name: 'Todo' };
+      return '';
+    }
+    throw new Error(command);
+  };
+  await sync.bindProject({ projectNumber: 1 });
+  const edits = () => calls.filter(c => c[1] === 'item-edit');
+  const task = () => store.requireActiveTask('TASK-1');
+  return { store, sync, board, calls, edits, task };
+}
+
+it('preserves option IDs on first pull, repeated transitions, metadata repairs and transfers', async t => {
+  const { board, sync, store, edits, task } = await fixture(t);
+  board.nodes.push(item('B', 'Q', 'org/other'));
+  for (const [id, key] of [['T','todo'], ['Q','gh:P:Q'], ['Blocked','gh:P:Blocked'], [null,'gh:P:'],
+    ['S','staging'], ['Backlog','backlog'], ['R','gh:P:R']] as const) {
+    board.nodes[0] = item('A', id);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, key);
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(store.requireActiveTask('TASK-2').status, 'gh:P:Q');
+    if (key !== 'todo') store.requestTaskReview(task().id);
+    await sync.syncTask(store.updateTask(task().id, { notes: 'note' }));
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, key);
+  }
+  board.nodes[0] = item('A', 'Q', 'org/new', 3);
+  await sync.syncAllTasks();
+  assert.equal(task().githubIssue?.repo, 'new');
+  assert.equal(task().githubIssue?.number, 3);
+  const before = task().updatedAt;
+  board.options.find(o => o.id === 'Q')!.name = 'Quality';
+  board.options.reverse();
+  await sync.syncAllTasks();
+  assert.equal(store.listTasks().tasks.length, 2);
+  assert.equal(task().updatedAt, before);
+  assert.deepEqual(store.getState().githubProject.statusColumns, board.options);
+  assert.deepEqual(edits(), []);
+});
+
+it('writes exactly the chosen IDs, serializes rapid moves, and preserves pending targets on deletion', async t => {
+  const { sync, store, board, edits, task } = await fixture(t);
+  await sync.syncAllTasks();
+  store.updateTask(task().id, { status: 'gh:P:Q' });
+  await sync.syncAllTasks();
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'A', '--field-id', 'F', '--single-select-option-id', 'Q']]);
+  assert.equal(task().githubStatusPending, false);
+  let later: Promise<unknown> | undefined;
+  board.onEdit = () => {
+    board.onEdit = () => {};
+    later = sync.syncTask(store.updateTask(task().id, { status: 'done' }));
+  };
+  await sync.syncTask(store.updateTask(task().id, { status: 'gh:P:Blocked' }));
+  await later;
+  assert.deepEqual(edits().map(c => c.at(-1)), ['Q', 'Blocked', 'D']);
+  assert.equal(task().githubStatusPending, false);
+  store.updateTask(task().id, { status: 'staging' });
+  board.options.find(o => o.id === 'S')!.id = 'replacement';
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(edits().length, 3);
+  board.nodes[0] = item('A', 'replacement');
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().githubStatusOptionId, 'S');
+  store.updateTask(task().id, { status: 'staging' }); // Explicitly accept the new option.
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(edits().length, 3);
+});
+
+it('keeps cached columns and pauses writes on partial pages, unreadable items or unresolved IDs', async t => {
+  const { store, sync, board, edits } = await fixture(t);
+  store.createTask({ title: 'Title', status: 'staging' });
+  const cached = store.getState().githubProject.statusColumns;
+  board.options.reverse();
+  board.incomplete = true;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  board.incomplete = false;
+  board.nodes = [item('A', 'invalid')];
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  Object.assign(board.nodes[0], { statusValue: null, content: null });
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.deepEqual(store.getState().githubProject.statusColumns, cached);
+  assert.deepEqual(edits(), []);
+});
+
+it('does not recreate an Issue on retry or add a foreign custom column to a new board', async t => {
+  const { store, sync, board, calls, task } = await fixture(t);
+  board.failView = true;
+  await assert.rejects(sync.syncTask(store.createTask({ title: 'Title', status: 'gh:P:Q' })), /network/);
+  board.failView = false;
+  await sync.syncTask(task());
+  assert.equal(calls.filter(c => c[1] === 'create').length, 1);
+  board.id = 'P2';
+  board.nodes = [];
+  await sync.bindProject({ projectNumber: 2 });
+  calls.length = 0;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(store.getStatusColumns().at(-1)?.writable, false);
+  assert.equal(calls.some(c => c[0] === 'project'), false);
+  board.nodes.push(item('B', 'S', 'org/r', 8));
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'staging');
+});
+
+it('never claims a foreign [TASK-N] or writes its custom status, even with the same issue number', async t => {
+  const { board, sync, store, edits, task } = await fixture(t);
+  store.createTask({ title: 'Local' });
+  const foreign = item('foreign', 'Q', 'org/other', 8);
+  foreign.content.title = '[TASK-1] Foreign';
+  board.nodes = [foreign];
+
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(foreign.statusValue?.optionId, 'Q');
+    assert.equal(task().githubIssue?.repo, 'r');
+    assert.equal(task().githubIssue?.number, 8);
+    assert.equal(store.listTasks().tasks.length, 2);
+    const imported = store.requireActiveTask('TASK-2');
+    assert.equal(imported.githubIssue?.projectItemId, 'foreign');
+    assert.equal(imported.status, 'gh:P:Q');
+  }
+  assert.deepEqual(edits().map(args => args[args.indexOf('--id') + 1]), ['added']);
+});
+
+it('imports a same-repository prefix collision separately without moving the existing QA item', async t => {
+  const { board, sync, store, task, edits } = await fixture(t);
+  store.createTask({ title: 'Unrelated new task' });
+  const remote = item('existing', 'Q', 'org/r', 77);
+  remote.content.title = '[TASK-1] Existing remote';
+  board.nodes = [remote];
+
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(remote.statusValue?.optionId, 'Q');
+    assert.equal(task().githubIssue?.number, 8);
+    assert.equal(task().status, 'todo');
+    assert.equal(store.listTasks().tasks.length, 2);
+    const imported = store.requireActiveTask('TASK-2');
+    assert.equal(imported.githubIssue?.number, 77);
+    assert.equal(imported.title, 'Existing remote');
+    assert.equal(imported.status, 'gh:P:Q');
+  }
+  assert.deepEqual(edits().map(c => c[c.indexOf('--id') + 1]), ['added']);
+});
+
+it('adopts the board status on a matching prefix and title even for a new pending task', async t => {
+  const { board, sync, store, task, edits, calls } = await fixture(t);
+  store.createTask({ title: 'Existing remote' });
+  board.nodes = [item('existing', 'Q', 'org/r', 77)];
+  board.nodes[0].content.title = '[TASK-1] Existing remote';
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().githubIssue?.number, 77);
+    assert.equal(task().status, 'gh:P:Q');
+    assert.equal(task().githubStatusOptionId, 'Q');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(store.listTasks().tasks.length, 1);
+  }
+  assert.deepEqual(edits(), []);
+  assert.equal(calls.some(c => c[1] === 'create'), false);
+});
+
+it('sends addSubIssue on a parent-only update without writing Status, even for an unset child', async t => {
+  const { board, sync, store, calls } = await fixture(t);
+  board.nodes.push(item('child', null, 'org/r', 2));
+  await sync.syncAllTasks();
+  calls.length = 0;
+  const child = store.updateTask('TASK-2', { parentTaskId: 'TASK-1' });
+  assert.equal(child.githubStatusPending, false);
+  const linked = await sync.syncTask(child);
+  assert.equal(linked.status, 'gh:P:');
+  assert.equal(linked.githubStatusPending, false);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].some(arg => arg.includes('addSubIssue(')));
+  assert.ok(calls[0].includes('parentId=IA'));
+  assert.ok(calls[0].includes('subId=Ichild'));
+});
+
+async function legacyIssue(t: TestContext, status: 'todo' | 'done', newer: boolean, itemLinked: boolean) {
+  const context = await fixture(t, 'runGhOnce');
+  const { sync, store, task } = context;
+  await sync.syncAllTasks();
+  const legacy = task();
+  legacy.status = status;
+  legacy.githubIssue!.lastSyncedAt = '2025-01-02T00:00:00Z';
+  legacy.updatedAt = newer ? '2025-01-03T00:00:00Z' : '2025-01-01T00:00:00Z';
+  if (!itemLinked) delete legacy.githubIssue!.projectItemId;
+  delete legacy.githubStatusPending;
+  delete legacy.githubStatusOptionId;
+  writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+  return { ...context, legacy };
+}
+
+it('freezes the pre-edit legacy timestamp so a notes edit cannot overwrite remote Done', async t => {
+  const { board, store, sync, task, edits } = await legacyIssue(t, 'todo', false, true);
+  board.nodes = [item('A', 'D')];
+  const edited = store.updateTask(task().id, { notes: 'local notes' });
+  assert.ok(edited.updatedAt > edited.githubIssue!.lastSyncedAt!);
+  await sync.syncTask(edited);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(edits(), []);
+  assert.equal(edited.githubStatusPending, false);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusOptionId, 'D');
+  assert.equal(task().notes, 'local notes');
+});
+
+for (const remote of ['T', 'Q']) {
+  it(`preserves a pre-existing legacy change across notes edits without guessing about option ${remote}`, async t => {
+    const { board, store, sync, task, edits } = await legacyIssue(t, 'done', true, true);
+    board.nodes = [item('A', remote)];
+    const edited = store.updateTask(task().id, { notes: 'local notes' });
+    assert.equal(edited.githubStatusPending, true);
+    assert.equal(edited.githubStatusOptionId, 'D');
+    await sync.syncTask(edited);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, remote === 'T' ? 'done' : 'gh:P:Q');
+    assert.deepEqual(edits().map(c => c.at(-1)), remote === 'T' ? ['D'] : []);
+    assert.equal(task().githubStatusPending, false);
+  });
+}
+
+for (const hasItem of [true, false]) {
+  it(`checks the board before syncing an older Issue-only task after a notes edit (item present: ${hasItem})`, async t => {
+    const { board, sync, store, task, calls, edits } = await legacyIssue(t, 'done', false, false);
+    board.nodes = hasItem ? [item('A', 'Q')] : [];
+    const edited = store.updateTask(task().id, { notes: 'local notes' });
+    assert.equal(edited.githubStatusPending, false);
+    await sync.syncTask(edited);
+    assert.equal(calls.some(c => c[1] === 'item-add'), false);
+    const first = await sync.syncAllTasks();
+    assert.deepEqual(first.errors, []);
+    assert.equal(first.pushed, hasItem ? 0 : 1);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, hasItem ? 'gh:P:Q' : 'done');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusInferred, undefined);
+    assert.deepEqual(edits().map(c => c.at(-1)), hasItem ? [] : ['D']);
+  });
+}
+
+for (const explicit of [false, true]) {
+  it(`distinguishes a default Todo from a selected Todo during item-add (explicit: ${explicit})`, async t => {
+    const { board, sync, store, task, edits } = await fixture(t, 'runGhOnce');
+    board.nodes = [];
+    board.afterAdd = () => { board.nodes[0] = item('added', 'Blocked', 'org/r', 8); };
+    await sync.syncTask(store.createTask({ title: 'Title', status: explicit ? 'todo' : undefined }));
+    assert.equal(board.nodes[0].statusValue?.optionId, explicit ? 'T' : 'Blocked');
+    assert.equal(task().status, explicit ? 'todo' : 'gh:P:Blocked');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusRestore, undefined);
+    assert.deepEqual(edits().map(c => c.at(-1)), explicit ? ['T'] : []);
+  });
+}
+
+for (const timeout of [false, true]) {
+  it(`keeps concurrent Blocked on an Issue-only legacy task after a notes edit (item-add timeout: ${timeout})`, async t => {
+    const { board, sync, store, task, calls, edits } = await legacyIssue(t, 'todo', false, false);
+    board.nodes = [];
+    const edited = store.updateTask(task().id, { notes: 'metadata only' });
+    assert.equal(edited.githubStatusPending, false);
+    await sync.syncTask(edited);
+    const attempts: typeof edited[] = [];
+    board.onAdd = () => { attempts.push(task()); };
+    board.afterAdd = () => {
+      board.afterAdd = () => {};
+      board.nodes[0] = item('added', 'Blocked');
+      if (timeout) throw new Error('item-add timeout');
+    };
+
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(board.nodes[0].statusValue?.optionId, 'Blocked');
+    assert.equal(task().status, 'gh:P:Blocked');
+    assert.equal(task().githubStatusOptionId, 'Blocked');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusRestore, undefined);
+    assert.equal(task().notes, edited.notes);
+    assert.equal(attempts.length, timeout ? 2 : 1);
+    for (const saved of attempts) {
+      assert.equal(saved.githubStatusPending, true);
+      assert.equal(saved.githubStatusRestore, true);
+      assert.equal(saved.githubStatusOptionId, 'T');
+    }
+    assert.equal(calls.filter(c => c.includes('itemId=added')).length, 1);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.deepEqual(edits(), []);
+  });
+}
+
+for (const failFirst of [false, true]) {
+  it(`pins legacy Issue-only Done before item-add and keeps it after ${failFirst ? 'retry' : 'two syncs'}`, async t => {
+    const { board, sync, task, legacy, calls, edits } = await legacyIssue(t, 'done', true, false);
+    board.nodes = [];
+    const snapshots: typeof legacy[] = [];
+    board.onAdd = () => { snapshots.push(task()); };
+    if (failFirst) board.onEdit = () => { throw new Error('network'); };
+    const first = await sync.syncAllTasks();
+    assert.deepEqual(snapshots, [{ ...legacy, githubStatusPending: true, githubStatusRestore: true, githubStatusOptionId: 'D' }]);
+    assert.equal(first.pushed, failFirst ? 0 : 1);
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(task().githubStatusPending, failFirst);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().status, 'done');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, failFirst ? undefined : 'D');
+    if (failFirst) {
+      assert.deepEqual(first.errors, [{ taskId: legacy.id, error: 'network' }]);
+      board.onEdit = () => {};
+      const retry = await sync.syncAllTasks();
+      assert.deepEqual(retry.errors, []);
+      assert.equal(retry.pushed, 1);
+    } else {
+      assert.deepEqual(first.errors, []);
+    }
+    const next = await sync.syncAllTasks();
+    assert.deepEqual(next.errors, []);
+    assert.equal(next.pushed, 0);
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().status, 'done');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, 'D');
+    assert.equal(calls.some(c => c[1] === 'create'), false);
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits().map(c => c.at(-1)), failFirst ? ['D', 'D', 'D', 'D'] : ['D']);
+  });
+}
+
+async function unlinkedLegacyDone(t: TestContext) {
+  const context = await fixture(t);
+  const { board, store } = context;
+  board.nodes = [];
+  const legacy = store.createTask({ title: 'Title', status: 'done' });
+  delete legacy.githubStatusPending;
+  delete legacy.githubStatusOptionId;
+  writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+  return { ...context, legacy };
+}
+
+it('pins legacy Done before Issue creation and keeps it through the next pull', async t => {
+  const { board, sync, task, legacy, edits } = await unlinkedLegacyDone(t);
+  const snapshots: typeof legacy[] = [];
+  board.onCreate = () => { snapshots.push(task()); };
+  const first = await sync.syncAllTasks();
+  assert.deepEqual(first.errors, []);
+  assert.equal(first.pushed, 1);
+  assert.deepEqual(snapshots, [{ ...legacy, githubStatusPending: true, githubStatusRestore: true, githubStatusOptionId: 'D' }]);
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'added', '--field-id', 'F', '--single-select-option-id', 'D']]);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.equal(task().githubStatusPending, false);
+  const second = await sync.syncAllTasks();
+  assert.deepEqual(second.errors, []);
+  assert.equal(second.pushed, 0);
+  assert.equal(edits().length, 1);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusOptionId, 'D');
+});
+
+it('retries the first legacy Done edit on the existing item without importing unset', async t => {
+  const { board, sync, task, calls, edits } = await unlinkedLegacyDone(t);
+  board.onEdit = () => { throw new Error('network'); };
+  const first = await sync.syncAllTasks();
+  assert.equal(first.pushed, 0);
+  assert.deepEqual(first.errors, [{ taskId: 'TASK-1', error: 'network' }]);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'D');
+  assert.equal(task().status, 'done');
+  assert.equal(board.nodes.at(0)?.statusValue, null);
+  board.onEdit = () => {};
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'done');
+  assert.equal(calls.filter(c => c[1] === 'create').length, 1);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  // Three failed attempts followed by one successful write on the next pull.
+  assert.deepEqual(edits().map(c => c.at(-1)), ['D', 'D', 'D', 'D']);
+});
+
+it('never migrates unlinked Done to a replacement option or across boards', async t => {
+  const { board, sync, task, calls, edits } = await unlinkedLegacyDone(t);
+  board.options.find(o => o.id === 'D')!.id = 'D2';
+  for (let round = 0; round < 2; round++) {
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().githubStatusPending, true);
+    assert.equal(calls.some(c => c[1] === 'create'), false);
+  }
+  board.id = 'P2';
+  await sync.bindProject({ projectNumber: 2 });
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(board.nodes[0].statusValue, null);
+  assert.deepEqual(edits(), []);
+});
+
+it('restores Done once on the replacement item and keeps it on the next pull', async t => {
+  const { board, sync, calls, edits, task } = await fixture(t);
+  board.nodes = [item('old', 'D')];
+  await sync.syncAllTasks();
+  assert.equal(task().githubStatusPending, false);
+  board.nodes = [];
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().status, 'done');
+    assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  }
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'added', '--field-id', 'F', '--single-select-option-id', 'D']]);
+});
+
+it('retries a failed same-board restore without re-adding or accepting the temporary unset value', async t => {
+  const { board, sync, calls, task } = await fixture(t);
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.onEdit = () => { throw new Error('network'); };
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  board.onEdit = () => {};
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+});
+
+for (const scenario of ['lost add response', 'edit reset', 'already set on add'] as const) {
+  it(`never overwrites Blocked during automatic recovery with real gh retries: ${scenario}`, async t => {
+    const { board, sync, task, calls, edits } = await fixture(t, 'runGhOnce');
+    board.nodes = [item('old', 'Q')];
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    board.nodes = [];
+    board.afterAdd = () => {
+      board.afterAdd = () => {};
+      if (scenario === 'edit reset') return;
+      board.nodes[0] = item('added', 'Blocked');
+      if (scenario === 'lost add response') throw new Error('timeout');
+    };
+    board.onEdit = () => {
+      board.onEdit = () => {};
+      if (scenario !== 'edit reset') return;
+      board.nodes[0] = item('added', 'Blocked');
+      throw new Error('read ECONNRESET');
+    };
+
+    const result = await sync.syncAllTasks();
+    assert.deepEqual(result.errors, []);
+    assert.equal(board.nodes[0].statusValue?.optionId, 'Blocked');
+    assert.equal(task().status, 'gh:P:Blocked');
+    assert.equal(task().githubStatusOptionId, 'Blocked');
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusRestore, undefined);
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, scenario === 'lost add response' ? 2 : 1);
+    assert.equal(calls.filter(c => c.includes('itemId=added')).length, scenario === 'edit reset' ? 2 : 1);
+    // Only the failed attempt while Status was still empty is allowed.
+    assert.equal(edits().length, scenario === 'edit reset' ? 1 : 0);
+  });
+}
+
+it('rechecks an empty item before retrying an automatic restore after ECONNRESET', async t => {
+  const { board, sync, task, calls } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.onEdit = () => {
+    board.onEdit = () => {};
+    throw new Error('ECONNRESET');
+  };
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(calls.filter(c => c.includes('itemId=added') || c[1] === 'item-edit').map(c => c[1]),
+    ['graphql', 'item-edit', 'graphql', 'item-edit']);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+  assert.equal(task().githubStatusPending, false);
+});
+
+it('does not treat a status with a missing option ID as empty during automatic recovery', async t => {
+  const { board, sync, task, edits } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.afterAdd = () => { Object.assign(board.nodes[0], { statusValue: { name: 'Blocked' } }); };
+  const result = await sync.syncAllTasks();
+  assert.match(result.errors[0].error, /Missing GitHub Status option ID/);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+});
+
+it('leaves a new local choice pending when an automatic restore is interrupted', async t => {
+  const { board, sync, store, task, edits } = await fixture(t, 'runGhOnce');
+  board.nodes = [item('old', 'Q')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.onEdit = () => {
+    board.onEdit = () => {};
+    board.nodes[0] = item('added', 'Blocked');
+    store.updateTask(task().id, { status: 'done' });
+    throw new Error('ECONNRESET');
+  };
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'done');
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusRestore, undefined);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Blocked');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual(edits().map(c => c.at(-1)), ['Q', 'D']);
+});
+
+async function lostRestoreResponse(t: TestContext) {
+  const context = await fixture(t);
+  const { board, sync, task, edits } = context;
+  board.nodes = [item('old', 'Q')];
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  const original = task();
+  const beforeAdd: typeof original[] = [];
+  board.nodes = [];
+  board.onAdd = () => { beforeAdd.push(task()); };
+  board.loseAddResponse = true;
+  const first = await sync.syncAllTasks();
+  assert.deepEqual(first.errors, [{ taskId: original.id, error: 'item-add timeout' }]);
+  assert.equal(first.pushed, 0);
+  assert.equal(board.nodes[0].statusValue, null);
+  assert.deepEqual(edits(), []);
+  for (const saved of [beforeAdd[0], task()]) {
+    assert.equal(saved.githubStatusPending, true);
+    assert.equal(saved.githubStatusOptionId, 'Q');
+    assert.equal(saved.status, 'gh:P:Q');
+    assert.equal(saved.updatedAt, original.updatedAt);
+  }
+  board.loseAddResponse = false;
+  return context;
+}
+
+it('repairs the temporary unset status after a lost item-add response exactly once', async t => {
+  const { board, sync, task, calls, edits } = await lostRestoreResponse(t);
+  const retry = await sync.syncAllTasks();
+  assert.deepEqual(retry.errors, []);
+  assert.equal(retry.pushed, 1);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(board.nodes[0].statusValue?.optionId, 'Q');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+  assert.deepEqual(edits(), [['project', 'item-edit', '--project-id', 'P', '--id', 'added', '--field-id', 'F', '--single-select-option-id', 'Q']]);
+});
+
+for (const [optionId, status] of [['Q', 'gh:P:Q'], ['Blocked', 'gh:P:Blocked'], ['D', 'done']] as const) {
+  it(`accepts nonempty ${optionId} after an item-add timeout without overwriting it`, async t => {
+    const { board, sync, task, store, calls, edits } = await lostRestoreResponse(t);
+    board.nodes[0] = item('added', optionId);
+    await sync.syncTask(store.updateTask(task().id, { notes: 'metadata only' }));
+    for (let round = 0; round < 2; round++) {
+      assert.deepEqual((await sync.syncAllTasks()).errors, []);
+      assert.equal(task().githubIssue?.projectItemId, 'added');
+      assert.equal(task().status, status);
+      assert.equal(task().githubStatusOptionId, optionId);
+      assert.equal(task().githubStatusPending, false);
+    }
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits(), []);
+  });
+}
+
+it('keeps the restore across an incomplete pull and honors a subsequent explicit local choice', async t => {
+  const { board, sync, task, store, calls, edits } = await lostRestoreResponse(t);
+  board.incomplete = true;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  assert.equal(task().githubStatusPending, true);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+  board.incomplete = false;
+  board.nodes[0] = item('added', 'Blocked');
+  store.updateTask(task().id, { status: 'done' });
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().status, 'done');
+  assert.equal(board.nodes[0].statusValue?.optionId, 'D');
+  assert.deepEqual(edits().map(c => c.at(-1)), ['D']);
+  assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+});
+
+it('does not turn a pending local edit into an automatic restore on item-add timeout', async t => {
+  const { board, sync, task, store, edits } = await fixture(t);
+  await sync.syncAllTasks();
+  store.updateTask(task().id, { status: 'gh:P:Q' });
+  board.nodes = [];
+  board.loseAddResponse = true;
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  board.nodes[0] = item('added', 'D');
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P:Q');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual(edits().map(c => c.at(-1)), ['Q']);
+});
+
+it('drops a timed-out restore on board switch even if the new board has the same option IDs', async t => {
+  const { board, sync, task, edits } = await lostRestoreResponse(t);
+  board.id = 'P2';
+  board.nodes = [item('other', null)];
+  await sync.bindProject({ projectNumber: 2 });
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusRestore, undefined);
+  assert.equal(task().githubStatusOptionId, undefined);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P2:');
+  assert.deepEqual(edits(), []);
+});
+
+it('does not restore a deleted option by name or carry Done over to a different board', async t => {
+  const { board, sync, edits, store, task } = await fixture(t);
+  board.nodes = [item('old', 'D')];
+  await sync.syncAllTasks();
+  // Records written before the fix cleared their option ID on successful sync.
+  const legacy = task();
+  assert.equal(legacy.githubStatusOptionId, 'D');
+  delete legacy.githubStatusOptionId;
+  writeFileSync(store.taskJsonPath(legacy.id), JSON.stringify(legacy));
+  board.nodes = [];
+  board.options.find(o => o.id === 'D')!.id = 'replacement';
+  for (let round = 0; round < 2; round++) {
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    assert.equal(task().status, 'done');
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().updatedAt, legacy.updatedAt);
+    assert.deepEqual(board.nodes, []);
+  }
+  board.id = 'P2';
+  await sync.bindProject({ projectNumber: 2 });
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().githubIssue?.projectItemId, 'added');
+  assert.deepEqual(edits(), []);
+});
+
+for (const immediate of [false, true]) {
+  it(`restores a missing item to replacement Done only after explicit reselection (${immediate ? 'immediate' : 'full'} sync)`, async t => {
+    const { board, sync, store, task, calls, edits } = await fixture(t);
+    board.nodes = [item('old', 'D')];
+    await sync.syncAllTasks();
+    board.nodes = [];
+    board.options.find(o => o.id === 'D')!.id = 'D2';
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    store.updateTask(task().id, { notes: 'ordinary edit' });
+    assert.equal((await sync.syncAllTasks()).errors.length, 1);
+    assert.equal(task().githubStatusOptionId, 'D');
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(board.nodes.length, 0);
+    assert.deepEqual(edits(), []);
+
+    const selected = store.updateTask(task().id, { status: 'done' });
+    assert.equal(selected.githubStatusOptionId, 'D2');
+    assert.equal(selected.githubStatusPending, true);
+    if (immediate) await sync.syncTask(selected);
+    else assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().githubStatusPending, false);
+    assert.equal(task().githubStatusOptionId, 'D2');
+    assert.equal(task().githubIssue?.projectItemId, 'added');
+    assert.equal(board.nodes.at(0)?.statusValue?.optionId, 'D2');
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.equal(task().status, 'done');
+    assert.equal(calls.filter(c => c[1] === 'item-add').length, 1);
+    assert.deepEqual(edits().map(c => c.at(-1)), ['D2']);
+    assert.equal(store.updateTask(task().id, { status: 'done' }).githubStatusPending, false);
+  });
+}
+
+it('checks the full board before restoring a stale item and reuses a re-added Issue', async t => {
+  const { board, sync, store, task, calls, edits } = await fixture(t);
+  board.nodes = [item('old', 'D')];
+  await sync.syncAllTasks();
+  board.nodes = [];
+  board.options.find(o => o.id === 'D')!.id = 'D2';
+  assert.equal((await sync.syncAllTasks()).errors.length, 1);
+  const selected = store.updateTask(task().id, { status: 'done' });
+  board.incomplete = true;
+  await assert.rejects(sync.syncTask(selected), /Incomplete/);
+  assert.equal(task().githubStatusPending, true);
+  board.incomplete = false;
+  board.nodes = [item('re-added', 'D2')];
+  await sync.syncTask(task());
+  assert.equal(task().githubIssue?.projectItemId, 're-added');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'D2');
+  assert.deepEqual(edits(), []);
+  assert.equal(calls.some(c => c[1] === 'item-add'), false);
+});
+
+for (const linked of [true, false]) {
+  it(`keeps the legacy target pinned when Done is replaced (${linked ? 'item ID' : 'Issue link only'})`, async t => {
+    const { board, sync, store, task, edits, legacy } = await legacyIssue(t, 'done', true, linked);
+    board.options.find(o => o.id === 'D')!.id = 'D2';
+
+    for (let round = 0; round < 2; round++) {
+      const result = await sync.syncAllTasks();
+      assert.equal(task().githubStatusOptionId, 'D');
+      assert.equal(task().githubStatusPending, true);
+      assert.equal(task().updatedAt, legacy.updatedAt);
+      assert.equal(result.errors.length, 1);
+      assert.equal(board.nodes[0].statusValue?.optionId, 'T');
+      assert.deepEqual(edits(), []);
+    }
+
+    store.updateTask(legacy.id, { status: 'done' });
+    assert.deepEqual((await sync.syncAllTasks()).errors, []);
+    assert.deepEqual(edits().map(args => args.at(-1)), ['D2']);
+    assert.equal(task().githubStatusOptionId, 'D2');
+    assert.equal(task().githubStatusPending, false);
+  });
+}
+
+for (const [from, to, before, after] of [
+  ['QA', 'Staging', 'gh:P:Q', 'staging'],
+  ['Staging', 'QA', 'staging', 'gh:P:Q'],
+] as const) {
+  it(`acknowledges a pending ${from} → ${to} rename by ID without editing the remote item`, async t => {
+    const { board, sync, store, task, calls } = await fixture(t);
+    board.options = [{ id: 'T', name: 'Todo' }, { id: 'Q', name: from }];
+    await sync.syncAllTasks();
+    const pending = store.updateTask(task().id, { status: before });
+    board.options[1].name = to;
+    board.nodes[0] = item('A', 'Q');
+    const directory = { ...store.getState().githubProject, statusColumns: board.options };
+    for (let round = 0; round < 2; round++) {
+      const result = await sync.syncAllTasks();
+      assert.deepEqual(result.errors, []);
+      assert.equal(task().status, after);
+      assert.equal(task().githubStatusOptionId, 'Q');
+      assert.equal(task().githubStatusPending, false);
+      assert.equal(task().updatedAt, pending.updatedAt);
+    }
+    assert.deepEqual(selectTasksNeedingPush([pending], [
+      { itemId: 'A', repo: 'org/r', number: 1, title: 'Title', statusOptionId: 'Q' },
+    ], directory), []);
+    assert.deepEqual(calls.filter(c => c[0] === 'project'), []);
+  });
+}
+
+it('pushes a renamed option by its original ID when the item still has a different status', async t => {
+  const { board, sync, store, task, edits } = await fixture(t);
+  await sync.syncAllTasks();
+  store.updateTask(task().id, { status: 'staging' });
+  board.options.find(o => o.id === 'S')!.name = 'Acceptance';
+  board.options.push({ id: 'S2', name: 'Staging' });
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.equal(task().status, 'gh:P:S');
+  assert.equal(task().githubStatusOptionId, 'S');
+  assert.equal(task().githubStatusPending, false);
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(edits().map(args => args.at(-1)), ['S']);
+});
+
+it('re-resolves renamed targets on immediate sync and skips an already matching item', async t => {
+  const { board, sync, store, task, edits, calls } = await fixture(t);
+  board.nodes.push(item('parent', 'T', 'org/r', 2));
+  await sync.syncAllTasks();
+  await sync.syncTask(store.updateTask(task().id, { parentTaskId: 'TASK-2' }));
+  calls.length = 0;
+  const pending = store.updateTask(task().id, { status: 'gh:P:Q' });
+  board.options = [{ id: 'T', name: 'Todo' }, { id: 'Q', name: 'Staging' }];
+  board.nodes[0] = item('A', 'Q');
+  await sync.syncTask(pending);
+  assert.equal(task().status, 'staging');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'Q');
+  assert.deepEqual(edits(), []);
+  assert.ok(!calls.some(args => args.some(arg => arg.includes('addSubIssue('))));
+
+  store.updateTask(task().id, { status: 'todo' });
+  board.options[0].name = 'Waiting';
+  await sync.syncTask(task());
+  assert.equal(task().status, 'gh:P:T');
+  assert.equal(task().githubStatusPending, false);
+  assert.equal(task().githubStatusOptionId, 'T');
+  assert.deepEqual(edits().map(args => args.at(-1)), ['T']);
+});

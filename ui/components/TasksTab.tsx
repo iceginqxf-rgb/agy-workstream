@@ -1,8 +1,9 @@
+import { isCurrentStatus, isStandardStatus, isTerminalStatus, statusColumns, type StatusColumn } from '../../server/task-status';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { WorkerTitle } from './WorkerIdentity';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n } from '../i18n';
 import {
   AgentBrandIcon,
   IconAgents,
@@ -20,7 +21,6 @@ import {
 } from './Icons';
 import {
   UNASSIGNED_AGENT_ID,
-  STATUS_FILTER_ORDER,
   computeAgentCounts,
   computeStatusCounts,
   countActiveFilters,
@@ -36,37 +36,11 @@ interface TasksTabProps {
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
-  onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void;
+  onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void | Promise<void>;
   githubSyncing?: boolean;
 }
 
 type FilterView = 'root' | 'agent' | 'ordering';
-
-function getGroups(t: (key: MessageKey) => string): Array<{
-  key: string;
-  label: string;
-  statusIcon: TaskStatus;
-  waiting?: boolean;
-  match: (t: TaskRecord, waiting: Set<string>) => boolean;
-}> {
-  return [
-    { key: 'waiting', label: t('tasks.group.waiting'), statusIcon: 'in_review', waiting: true, match: (t, w) => w.has(t.id) },
-    { key: 'in_review', label: t('tasks.status.in_review'), statusIcon: 'in_review', match: (t, w) => t.status === 'in_review' && !w.has(t.id) },
-    { key: 'in_progress', label: t('tasks.status.in_progress'), statusIcon: 'in_progress', match: (t, w) => t.status === 'in_progress' && !w.has(t.id) },
-    { key: 'todo', label: t('tasks.status.todo'), statusIcon: 'todo', match: (t, w) => t.status === 'todo' && !w.has(t.id) },
-    { key: 'done', label: t('tasks.status.done'), statusIcon: 'done', match: (t, w) => t.status === 'done' && !w.has(t.id) },
-    { key: 'canceled', label: t('tasks.status.canceled'), statusIcon: 'canceled', match: (t, w) => t.status === 'canceled' && !w.has(t.id) },
-  ];
-}
-
-function getBoardCols(t: (key: MessageKey) => string): Array<{ status: TaskStatus; label: string }> {
-  return [
-    { status: 'todo', label: t('tasks.status.todo') },
-    { status: 'in_progress', label: t('tasks.status.in_progress') },
-    { status: 'in_review', label: t('tasks.status.in_review') },
-    { status: 'done', label: t('tasks.status.done') },
-  ];
-}
 
 function formatShortDate(iso: string, rawLocale: string): string {
   const d = new Date(iso);
@@ -139,6 +113,48 @@ export function TasksTab({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
 
+  const [failed, setFailed] = useState(false);
+  const canSelect = (task: TaskRecord, column: StatusColumn) =>
+    column.writable && (!isCurrentStatus(task, column) || task.githubStatusPending === true);
+  const updateStatus = async (task: TaskRecord, column: StatusColumn) => {
+    if (!canSelect(task, column)) return;
+    setFailed(false);
+    try {
+      await onUpdateTaskStatus(task.id, column.key);
+    } catch {
+      setFailed(true);
+    }
+  };
+
+  const columns = useMemo(() => {
+    const { taskSource, githubProject } = snapshot.state;
+    const project = taskSource === 'github_project' ? (githubProject.enabled ? githubProject : {}) : null;
+    const directory = statusColumns(project, snapshot.tasks);
+    const names = new Map<string, number>();
+    for (const col of directory) names.set(col.label, (names.get(col.label) ?? 0) + 1);
+    return directory.map(col => {
+      const label = isStandardStatus(col.key) ? t(`tasks.status.${col.key}`)
+        : col.unset ? t('tasks.status.unset')
+        : col.optionId ? col.label : `${t('tasks.status.unavailable')} (${col.key})`;
+      const duplicate = col.optionId && (names.get(col.label) ?? 0) > 1;
+      return { ...col, label: duplicate ? `${label} (${col.optionId})` : label };
+    });
+  }, [snapshot.state, snapshot.tasks, t]);
+  const groups = [
+    { key: 'waiting', label: t('tasks.group.waiting'), statusIcon: 'in_review' as const, waiting: true },
+    ...columns.map(col => ({ ...col, statusIcon: col.key, waiting: false })),
+  ];
+  const statusTitle = (task: TaskRecord) => {
+    const label = columns.find(col => col.key === task.status)?.label ?? task.status;
+    return task.githubStatusPending ? `${label} · ${t('tasks.status.pending')}` : label;
+  };
+  useEffect(() => {
+    setSelectedStatuses(prev => {
+      const valid = prev.filter(key => columns.some(col => col.key === key));
+      return valid.length === prev.length ? prev : valid;
+    });
+  }, [columns]);
+
   const filterWrapRef = useRef<HTMLDivElement | null>(null);
 
   const waitingSet = useMemo(() => new Set(snapshot.waitingTaskIds), [snapshot.waitingTaskIds]);
@@ -187,18 +203,19 @@ export function TasksTab({
     () =>
       computeStatusCounts(snapshot.tasks, workersByTask, {
         agentIds: selectedAgentIds,
-        query: filterSearch || query,
+        query,
+        keys: columns.map(col => col.key),
       }),
-    [snapshot.tasks, workersByTask, selectedAgentIds, filterSearch, query]
+    [snapshot.tasks, workersByTask, selectedAgentIds, columns, query]
   );
 
   const agentCounts = useMemo(
     () =>
       computeAgentCounts(snapshot.tasks, workersByTask, {
         statuses: selectedStatuses,
-        query: agentSearch || query,
+        query,
       }),
-    [snapshot.tasks, workersByTask, selectedStatuses, agentSearch, query]
+    [snapshot.tasks, workersByTask, selectedStatuses, query]
   );
 
   const filterableAgents = useMemo(
@@ -273,11 +290,9 @@ export function TasksTab({
   };
 
   const fs = filterSearch.trim().toLowerCase();
-  const statusRowsVisible = STATUS_FILTER_ORDER.filter((st) => {
-    if (!fs) return true;
-    const label = t(`tasks.status.${st}` as MessageKey).toLowerCase();
-    return label.includes(fs) || st.replace('_', ' ').includes(fs);
-  });
+  const statusRowsVisible = columns.filter(({ label, key }) =>
+    !fs || label.toLowerCase().includes(fs) || (isStandardStatus(key) && key.replace('_', ' ').includes(fs))
+  );
   const orderingVisible =
     !fs ||
     t('tasks.filter.ordering').toLowerCase().includes(fs) ||
@@ -338,7 +353,7 @@ export function TasksTab({
             {statusRowsVisible.length > 0 && (
               <>
                 <div className="ws-filter-section-label">{t('tasks.filterSection.status')}</div>
-                {statusRowsVisible.map((st) => {
+                {statusRowsVisible.map(({ key: st, label }) => {
                   const checked = selectedStatuses.includes(st);
                   return (
                     <button
@@ -350,7 +365,7 @@ export function TasksTab({
                       <span className="ws-filter-icon">
                         <IconStatus status={st} size={14} />
                       </span>
-                      <span className="ws-filter-label">{t(`tasks.status.${st}` as MessageKey)}</span>
+                      <span className="ws-filter-label" title={label}>{label}</span>
                       <span className="ws-filter-count-num">{statusCounts[st]}</span>
                     </button>
                   );
@@ -560,20 +575,22 @@ export function TasksTab({
       className="ws-popover ws-status-menu"
       onClick={(e) => e.stopPropagation()}
     >
-      {(['todo', 'in_progress', 'in_review', 'done', 'canceled'] as TaskStatus[]).map((opt) => (
+      {columns.map(col => (
         <button
-          key={opt}
+          key={col.key}
+          disabled={!canSelect(task, col)}
+          title={col.writable ? col.label : t('tasks.status.unavailable')}
           className="ws-popover-item"
           onClick={() => {
-            onUpdateTaskStatus(task.id, opt);
+            void updateStatus(task, col);
             setPickerTaskId(null);
           }}
         >
-          <IconStatus status={opt} size={13} />
+          <IconStatus status={col.key} size={13} />
           <span className="ws-popover-title">
-            {t(`tasks.status.${opt}` as MessageKey)}
+            {col.label}
           </span>
-          {task.status === opt && <span className="ws-popover-open">✓</span>}
+          {isCurrentStatus(task, col) && <span className="ws-popover-open">✓</span>}
         </button>
       ))}
     </div>
@@ -743,9 +760,10 @@ export function TasksTab({
         )}
       </div>
 
-      {snapshot.tasks.length === 0 ? (
+      {failed && <div role="alert" className="ws-status-notice">{t('tasks.status.failed')}</div>}
+      {view === 'list' && snapshot.tasks.length === 0 ? (
         <div className="ws-empty">{t('tasks.empty')}</div>
-      ) : filteredTasks.length === 0 ? (
+      ) : view === 'list' && filteredTasks.length === 0 ? (
         <div className="ws-empty-filtered">
           <span>{t('tasks.emptyFiltered')}</span>
           {activeFilterCount > 0 && (
@@ -756,8 +774,8 @@ export function TasksTab({
         </div>
       ) : view === 'list' ? (
         <div className="ws-list-scroll ws-task-list">
-          {getGroups(t).map((group) => {
-            const items = filteredTasks.filter((t) => group.match(t, waitingSet));
+          {groups.map((group) => {
+            const items = filteredTasks.filter((t) => group.waiting ? waitingSet.has(t.id) : t.status === group.key && !waitingSet.has(t.id));
             if (items.length === 0) return null;
             const collapsed = Boolean(collapsedGroups[group.key]);
             return (
@@ -767,7 +785,7 @@ export function TasksTab({
                   onClick={() => setCollapsedGroups((p) => ({ ...p, [group.key]: !p[group.key] }))}
                 >
                   <IconStatus status={group.statusIcon} waiting={group.waiting} size={13} />
-                  <span>{group.label}</span>
+                  <span className="ws-status-label" title={group.label}>{group.label}</span>
                   <span className="ws-task-group-count">{items.length}</span>
                   <span style={{ marginLeft: 'auto', opacity: 0.55 }}>
                     <IconChevronDown collapsed={collapsed} />
@@ -779,7 +797,7 @@ export function TasksTab({
                     const isOpen = Boolean(expanded[task.id]);
                     const taskWorkers = workersByTask.get(task.id) || [];
                     const latestWorker = taskWorkers[0];
-                    const isClosed = task.status === 'done' || task.status === 'canceled';
+                    const isClosed = isTerminalStatus(task.status);
                     return (
                       <div key={task.id}>
                         <div
@@ -791,6 +809,8 @@ export function TasksTab({
                           <div style={{ position: 'relative', display: 'inline-flex' }}>
                             <button
                               className="ws-status-btn"
+                              aria-label={statusTitle(task)}
+                              title={statusTitle(task)}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setPickerTaskId((cur) => (cur === task.id ? null : task.id));
@@ -799,6 +819,7 @@ export function TasksTab({
                               <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
                             </button>
                             {pickerTaskId === task.id && renderStatusPopover(task)}
+                            {task.githubStatusPending && <span title={t('tasks.status.pending')}>↑</span>}
                           </div>
                           <span title={task.title} className={`ws-task-title ${isClosed ? 'closed' : ''}`}>
                             {task.title}
@@ -835,34 +856,43 @@ export function TasksTab({
           })}
         </div>
       ) : (
-        <div className="ws-board">
-          {getBoardCols(t).map((col) => {
-            const items = filteredTasks.filter((t) => t.status === col.status);
-            const isDragOver = dragOverCol === col.status;
+        <div className="ws-board" onDragOver={event => {
+          if (!draggingId) return;
+          const board = event.currentTarget;
+          const { left, right } = board.getBoundingClientRect();
+          if (event.clientX < left + 32) board.scrollLeft -= 32;
+          if (event.clientX > right - 32) board.scrollLeft += 32;
+        }}>
+          {columns.map((col) => {
+            const dragged = draggingId ? taskById.get(draggingId) : undefined;
+            const canDrop = dragged && dragged.status !== col.key && col.writable;
+            const items = filteredTasks.filter((t) => t.status === col.key);
+            const isDragOver = canDrop && dragOverCol === col.key;
             return (
               <div
-                key={col.status}
+                key={col.key}
                 className={`ws-board-col ${isDragOver ? 'drag-over' : ''}`}
                 onDragOver={(e) => {
+                  if (!canDrop) return;
                   e.preventDefault();
-                  if (dragOverCol !== col.status) setDragOverCol(col.status);
+                  if (dragOverCol !== col.key) setDragOverCol(col.key);
                 }}
                 onDragLeave={() => {
-                  if (dragOverCol === col.status) setDragOverCol(null);
+                  if (dragOverCol === col.key) setDragOverCol(null);
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
                   const taskId = e.dataTransfer.getData('text/plain');
                   setDragOverCol(null);
                   setDraggingId(null);
-                  if (taskId && taskById.get(taskId)?.status !== col.status) {
-                    onUpdateTaskStatus(taskId, col.status);
+                  if (canDrop && taskId === dragged.id) {
+                    void updateStatus(dragged, col);
                   }
                 }}
               >
                 <div className="ws-board-col-head">
-                  <IconStatus status={col.status} size={14} />
-                  <span>{col.label}</span>
+                  <IconStatus status={col.key} size={14} />
+                  <span className="ws-status-label" title={col.label}>{col.label}</span>
                   <span className="ws-task-group-count">{items.length}</span>
                 </div>
 
@@ -897,6 +927,8 @@ export function TasksTab({
                           <div style={{ position: 'relative', marginTop: 1.5 }}>
                             <button
                               className="ws-status-btn"
+                              aria-label={statusTitle(task)}
+                              title={statusTitle(task)}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setPickerTaskId((cur) => (cur === task.id ? null : task.id));
@@ -905,6 +937,7 @@ export function TasksTab({
                               <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
                             </button>
                             {pickerTaskId === task.id && renderStatusPopover(task)}
+                            {task.githubStatusPending && <span title={t('tasks.status.pending')}>↑</span>}
                           </div>
                           <div className="ws-board-title">
                             {task.title}

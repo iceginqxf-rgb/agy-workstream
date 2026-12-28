@@ -1,3 +1,4 @@
+import { STANDARD_STATUSES } from '../../server/task-status';
 import type { TaskRecord, TaskStatus, WorkerRunMeta } from '../types';
 
 export const UNASSIGNED_AGENT_ID = '__unassigned__';
@@ -5,13 +6,7 @@ export const UNASSIGNED_AGENT_ID = '__unassigned__';
 export type TaskSortField = 'updatedAt' | 'createdAt';
 export type TaskSortDirection = 'desc' | 'asc';
 
-export const STATUS_FILTER_ORDER: TaskStatus[] = [
-  'in_review',
-  'in_progress',
-  'todo',
-  'done',
-  'canceled',
-];
+export const STATUS_FILTER_ORDER = STANDARD_STATUSES;
 
 export interface TaskFilterState {
   statuses: TaskStatus[];
@@ -65,25 +60,6 @@ function taskMatchesAgents(
   return agentIds.some((id) => own.includes(id));
 }
 
-function countStatuses(
-  tasks: TaskRecord[],
-  workersByTask: Map<string, WorkerRunMeta[]>,
-  keep: (t: TaskRecord) => boolean
-): Record<TaskStatus, number> {
-  const counts: Record<TaskStatus, number> = {
-    todo: 0,
-    in_progress: 0,
-    in_review: 0,
-    done: 0,
-    canceled: 0,
-  };
-  for (const task of tasks) {
-    if (!keep(task)) continue;
-    counts[task.status] += 1;
-  }
-  return counts;
-}
-
 /**
  * Real-time per-status counts under the current query + agent selection.
  * The `statuses` selection itself is ignored so checkboxes can be toggled
@@ -92,14 +68,16 @@ function countStatuses(
 export function computeStatusCounts(
   tasks: TaskRecord[],
   workersByTask: Map<string, WorkerRunMeta[]>,
-  opts: { agentIds: string[]; query: string }
+  opts: { agentIds: string[]; query: string; keys?: readonly TaskStatus[] }
 ): Record<TaskStatus, number> {
   const q = opts.query.trim().toLowerCase();
-  const agentIds = opts.agentIds;
-  return countStatuses(tasks, workersByTask, (t) => {
-    if (!taskMatchesText(t, q)) return false;
-    return taskMatchesAgents(agentIds, t, workersByTask);
-  });
+  const counts: Record<TaskStatus, number> = Object.create(null);
+  for (const key of opts.keys ?? STANDARD_STATUSES) counts[key] = 0;
+  for (const task of tasks) {
+    if (!taskMatchesText(task, q) || !taskMatchesAgents(opts.agentIds, task, workersByTask)) continue;
+    counts[task.status] = (counts[task.status] ?? 0) + 1;
+  }
+  return counts;
 }
 
 /**

@@ -321,14 +321,14 @@ describe('GitHub Project helpers', () => {
   it('maps statuses bidirectionally between Workstream and GitHub Projects v2', () => {
     assert.equal(STATUS_TO_GITHUB.in_progress, 'In Progress');
     assert.equal(STATUS_TO_GITHUB.in_review, 'In Review');
-    assert.equal(GITHUB_TO_STATUS['in review'], 'in_review');
-    assert.equal(GITHUB_TO_STATUS['in progress'], 'in_progress');
-    assert.equal(GITHUB_TO_STATUS.done, 'done');
-    assert.equal(GITHUB_TO_STATUS.backlog, 'todo');
+    assert.equal(GITHUB_TO_STATUS.get('in review'), 'in_review');
+    assert.equal(GITHUB_TO_STATUS.get('in progress'), 'in_progress');
+    assert.equal(GITHUB_TO_STATUS.get('done'), 'done');
+    assert.equal(GITHUB_TO_STATUS.get('backlog'), 'backlog');
 
     // Round-trip every status.
     for (const [status, option] of Object.entries(STATUS_TO_GITHUB)) {
-      assert.equal(GITHUB_TO_STATUS[option.toLowerCase()], status);
+      assert.equal(GITHUB_TO_STATUS.get(option.toLowerCase()), status);
     }
   });
 
@@ -642,8 +642,9 @@ describe('selectTasksNeedingPush', () => {
     assert.equal(res.length, 0);
   });
 
-  it('includes a task whose remote status differs', () => {
+  it('includes an explicit local status change when the remote status differs', () => {
     const task = makeTask({
+      githubStatusPending: true,
       id: 'TASK-3',
       status: 'todo',
       githubIssue: {
@@ -685,7 +686,7 @@ describe('selectTasksNeedingPush', () => {
     assert.equal(res[0].id, 'TASK-4');
   });
 
-  it('includes a linked task missing projectItemId or nodeId even when status matches', () => {
+  it('does not write status to repair a missing projectItemId or nodeId', () => {
     const task = makeTask({
       id: 'TASK-5',
       githubIssue: {
@@ -705,8 +706,7 @@ describe('selectTasksNeedingPush', () => {
       }),
     ];
     const res = selectTasksNeedingPush([task], remote, ctx);
-    assert.equal(res.length, 1);
-    assert.equal(res[0].id, 'TASK-5');
+    assert.deepEqual(res, []);
   });
 });
 
@@ -843,6 +843,7 @@ describe('GitHub Project sync with a working pull', () => {
         store.taskJsonPath(created.id),
         JSON.stringify({
           ...created,
+          githubStatusPending: undefined, // pre-migration fixture
           updatedAt: local.updatedAt,
           githubIssue: {
             owner: 'acme',
@@ -858,7 +859,7 @@ describe('GitHub Project sync with a working pull', () => {
       const sync = new GitHubProjectSync(store);
       const pushed: string[] = [];
       sync.pullFromProject = async () => board;
-      sync.syncTask = async (task) => {
+      (sync as unknown as { pushTask: typeof sync.syncTask }).pushTask = async (task) => {
         pushed.push(task.status);
         return task;
       };

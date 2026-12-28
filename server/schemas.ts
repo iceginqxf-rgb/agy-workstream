@@ -1,12 +1,8 @@
 import { z } from 'zod';
 
-export const TaskStatusSchema = z.enum([
-  'todo',
-  'in_progress',
-  'in_review',
-  'done',
-  'canceled',
-]);
+import { isProjectStatus, STANDARD_STATUSES } from './task-status.js';
+
+export const TaskStatusSchema = z.union([z.enum(STANDARD_STATUSES), z.string().refine(isProjectStatus)]);
 
 export const TaskPrioritySchema = z.enum(['Urgent', 'High', 'Medium', 'Low']);
 

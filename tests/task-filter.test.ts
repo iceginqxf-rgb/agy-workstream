@@ -55,14 +55,8 @@ function state(partial: Partial<TaskFilterState>): TaskFilterState {
 }
 
 describe('STATUS_FILTER_ORDER', () => {
-  it('orders statuses as in_review, in_progress, todo, done, canceled', () => {
-    assert.deepEqual(STATUS_FILTER_ORDER, [
-      'in_review',
-      'in_progress',
-      'todo',
-      'done',
-      'canceled',
-    ]);
+  it('uses the native seven-state order', () => {
+    assert.deepEqual(STATUS_FILTER_ORDER, ['backlog', 'todo', 'in_progress', 'in_review', 'staging', 'done', 'canceled']);
   });
 });
 
@@ -176,6 +170,18 @@ describe('filterAndSortTasks - query', () => {
 });
 
 describe('computeStatusCounts', () => {
+  it('keeps empty custom columns and counts by key under agent and text filters', () => {
+    const keys = ['gh:P:qa', 'gh:P:empty', 'staging'] as const;
+    const tasks = keys.map((status, i) => task({ id: `TASK-${i}`, status }));
+    const counts = computeStatusCounts(tasks, new Map([['TASK-0', [worker({ workerId: 'w', taskId: 'TASK-0' })]]]),
+      { agentIds: ['w'], query: 'TASK', keys });
+    assert.equal(counts['gh:P:qa'], 1);
+    assert.equal(counts['gh:P:empty'], 0);
+    assert.equal(counts.staging, 0);
+    assert.deepEqual(filterAndSortTasks(tasks, new Map(), {
+      statuses: ['gh:P:qa'], agentIds: [], query: '', sortField: 'updatedAt', sortDirection: 'desc',
+    }), [tasks[0]]);
+  });
   it('counts statuses under query + agentIds but ignores statuses selection', () => {
     const tasks = [
       task({ id: 'TASK-1', status: 'todo' }),
