@@ -8,6 +8,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -17,7 +18,8 @@ const backups = 'refs/workstream-backup/ws/';
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const env = {
   ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
-  GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1',
+  GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: os.devNull,
+  GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1',
 };
 // Do not let a caller's checkout/index override cwd, or an ambient token
 // override the per-owner account selection.

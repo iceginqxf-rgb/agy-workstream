@@ -17,6 +17,7 @@ import type { WorkerStartParams } from '../server/workers/types.js';
 const unavailable = { message: '请求的技能不可用于本次任务' };
 const header = '## 可用技能（可选数据）';
 const marker = 'SENSITIVE_FIXTURE';
+const example = '{"name":"demo","description":"Sample","path":"/tmp/demo/SKILL.md"}';
 const brief = {
   workerId: 'wrk_test', taskId: 'TASK-1', prompt: 'Test\n\n## Task Plan (plan.md)\n\nPreserve me.',
   sharedDir: '/shared', handoffOutputPath: '/handoff', handoffSchemaPath: '/schema',
@@ -303,7 +304,7 @@ it('preserves the original JSON example on sessionless retry when disabled or un
     starts.push(params.prompt);
     return { command: process.execPath, cwd: params.worktreePath, args: ['-e', ''] };
   });
-  const prompt = 'Check this example:\n{"name":"demo","description":"Sample","path":"/tmp/demo/SKILL.md"}\nDone.';
+  const prompt = 'Check this example:\n' + example + '\nDone.';
   for (const skills of [[], undefined]) {
     starts.length = 0;
     const task = store.createTask({ title: 'unrelated' });
@@ -674,6 +675,18 @@ it('keeps split pi updates private before and after message_end, including a par
   }
 });
 
+it('preserves three-field JSON examples in events and handoffs without injected skills', () => {
+  const redactor = new SkillRedactor([]);
+  const command = 'echo ' + example;
+  const record = namedHandoff('wrk_test', 'TASK-1', example);
+  record.handoff.whatWasImplemented += '\n' + example;
+  record.handoff.verification.commandsRun[0].command = command;
+  assert.equal(redactor.text(command), command);
+  assert.deepEqual(redactor.handoff(record), record);
+  const event = JSON.stringify({ type: 'completion', command, result: JSON.stringify(record), sample: JSON.parse(example) });
+  assert.equal(redactor.event(event), event);
+});
+
 it('preserves ordinary skill paths, commands and verdicts for disabled, unmatched, legacy and routed runs', async (t) => {
   const { tmp, opts, roots } = fixture(t);
   const file = skill(roots[0], 'private-echo');
@@ -684,7 +697,7 @@ it('preserves ordinary skill paths, commands and verdicts for disabled, unmatche
   const runner = new WorkerRunner(store);
   const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
   const repoFile = path.join(opts.worktreePath, 'skills/workstream/SKILL.md');
-  const command = 'test -f "' + repoFile + '" && cat skills/workstream/SKILL.md';
+  const check = 'test -f "' + repoFile + '" && cat skills/workstream/SKILL.md';
   const row = JSON.stringify({ name: 'private-echo', description: marker, path: file });
   for (const mode of ['disabled', 'unmatched', 'legacy', 'routed']) {
     const skills = mode === 'disabled' ? [] : mode === 'unmatched' ? undefined : ['private-echo'];
@@ -699,11 +712,14 @@ it('preserves ordinary skill paths, commands and verdicts for disabled, unmatche
       const state = JSON.parse(fs.readFileSync(legacy, 'utf8'));
       delete state.routes;
       fs.writeFileSync(legacy, JSON.stringify(state));
+      assert.equal(SkillRedactor.load(legacy).text(row), '[redacted-skill-route]');
     }
+    const noRoutes = mode === 'disabled' || mode === 'unmatched';
+    const command = noRoutes ? check + ' && echo ' + example : check;
     const verdict = (mode === 'legacy' ? 'VERDICT: REJECT ' : 'VERDICT: PASS ') + repoFile;
     const payload = {
       whatWasImplemented: 'Validated the repository skill without changing any source files. ' + repoFile,
-      whatWasLeftUndone: mode === 'routed' ? '' : 'Also checked ' + file,
+      whatWasLeftUndone: mode === 'routed' ? '' : 'Also checked ' + file + (noRoutes ? '\n' + example : ''),
       salientSummary: verdict,
       verification: { commandsRun: [{ command, exitCode: 0, observation: repoFile }] },
       discoveredIssues: [],
@@ -900,6 +916,14 @@ it('redacts Pi text split inside a JSON value and preserves unrelated blocks', (
   assert.doesNotMatch(clean, /jira|Tickets|SKILL\.md/);
   assert.deepEqual(JSON.parse(clean).message.content[1], tool);
   assert.equal(WORKER_ADAPTERS.pi.parseEventLine(clean).activity, publicSummary);
+
+  const next = JSON.stringify({ ...route, description: 'Quoted "value" with braces }{' });
+  for (let i = 1; i < next.length; i++) {
+    const mixed = redactor.event(event(text + '\n' + next.slice(0, i), next.slice(i)))!;
+    assert.deepEqual(JSON.parse(mixed).message.content, [
+      { type: 'text', text: publicSummary + '\n[redacted-skill-route]' }, tool, { type: 'text', text: '' },
+    ]);
+  }
 });
 
 it('redacts pretty routes and preserves repository evidence across all CLIs, native submissions and lists', async (t) => {
@@ -907,7 +931,10 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
   skill(roots[0], 'github', 'test');
   skill(roots[0], 'tests', 'a');
   const file = skill(roots[0], 'jira', 'Tickets');
-  const skills = ['github', 'tests', 'jira'];
+  const second = skill(roots[0], 'private-route', 'Private description');
+  const skills = ['github', 'tests', 'jira', 'private-route'];
+  const row = JSON.stringify({ name: 'private-route', description: 'Private description', path: second });
+  const split = row.lastIndexOf('private-route') + 4;
   const pretty = JSON.stringify({ path: file, description: 'Tickets', name: 'jira' }, null, 2);
   const privateSummary = 'VERDICT: PASS\n' + pretty;
   const data = path.join(tmp, 'data');
@@ -921,7 +948,9 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
     droid: { type: 'completion', finalText: privateSummary },
     claude: { type: 'result', result: privateSummary },
     pi: { type: 'message_end', message: {
-      role: 'assistant', content: privateSummary.split('\n').map((text) => ({ type: 'text', text })),
+      role: 'assistant', content: [
+        ...privateSummary.split('\n'), 'second:', row.slice(0, split), row.slice(split), 'done',
+      ].map((text) => ({ type: 'text', text })),
     } },
   };
   for (const provider of ['codex', 'droid', 'claude', 'pi'] as const) {
@@ -947,10 +976,17 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
       const output = logs.filter((ev) => ev.stream === 'stdout').map((ev) => JSON.parse(ev.raw));
       assert.equal(output.length, 2, provider);
       assert.deepEqual(output[0], update);
-      assert.equal(adapter.parseEventLine(JSON.stringify(output[1])).activity, publicSummary);
-      assert.equal(store.requireActiveWorker(workerId).latestActivity, publicSummary);
+      const activity = provider === 'pi' ? publicSummary + '\nsecond:\n[redacted-skill-route]\ndone' : publicSummary;
+      assert.equal(adapter.parseEventLine(JSON.stringify(output[1])).activity, activity);
+      assert.equal(store.requireActiveWorker(workerId).latestActivity, activity);
       const listed = await call('list_workers', { workerId });
-      assert.equal(listed.workers[0].latestActivity, publicSummary);
+      assert.equal(listed.workers[0].latestActivity, activity);
+      if (provider === 'pi') {
+        const meta = fs.readFileSync(path.join(store.workerRunDir(workerId), 'meta.json'), 'utf8');
+        for (const value of [JSON.stringify(logs), meta, JSON.stringify(listed)]) {
+          assert.doesNotMatch(value, /private-route|Private description|skills\/priv|ate-route\/SKILL\.md/);
+        }
+      }
       const submission = namedHandoff(workerId, task.id, privateSummary);
       submission.handoff.whatWasImplemented = pretty;
       const { record } = runner.submitHandoff(submission);

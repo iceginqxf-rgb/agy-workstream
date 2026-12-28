@@ -114,6 +114,33 @@ test('preserves changes, ignored secrets, active states, live PIDs and unmerged 
   assert.ok(fs.readFileSync(dirty, 'utf8').endsWith('local'));
 });
 
+test('ignores grafts that make an unmerged worker appear to be a parent of main', t => {
+  const { root, git, add, run, snapshot } = fixture(t);
+  const dir = add('wrk_graft');
+  const ref = 'refs/heads/ws/wrk_graft';
+  git('-C', dir, 'commit', '-qm', 'undelivered', '--allow-empty');
+  git('commit', '-qm', 'independent main change', '--allow-empty');
+  const tip = git('rev-parse', ref);
+  const main = git('rev-parse', 'main');
+  assert.throws(() => git('merge-base', '--is-ancestor', tip, main), { status: 1 });
+  fs.mkdirSync(path.join(root, '.git/info'), { recursive: true });
+  fs.writeFileSync(path.join(root, '.git/info/grafts'), `${main} ${tip}\n`);
+  assert.equal(git('merge-base', '--is-ancestor', tip, main), '');
+
+  const before = snapshot();
+  for (const mode of ['--dry-run', '--apply']) {
+    const report = run(mode, '--no-github');
+    for (const name of [dir, ref]) {
+      const item = report.find(i => i.name === name)!;
+      assert.equal(item.status, 'blocked');
+      assert.match(item.reason, /Not on main/);
+    }
+    assert.ok(fs.existsSync(dir));
+    assert.equal(git('rev-parse', ref), tip);
+    assert.deepEqual(snapshot(), before);
+  }
+});
+
 test('a tag named refs/heads/main cannot replace a missing main branch', t => {
   const { git, add, run, snapshot } = fixture(t);
   const dir = add('wrk_unmerged');
