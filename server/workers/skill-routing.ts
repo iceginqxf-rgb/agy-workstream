@@ -320,9 +320,11 @@ function literal(value: string): string {
 
 export class SkillRedactor {
   private readonly paths?: RegExp;
+  private readonly scanRoutes: boolean;
   private pendingRoute = false;
 
-  constructor(private readonly routes: SkillRoute[]) {
+  constructor(private readonly routes: SkillRoute[], legacy = false) {
+    this.scanRoutes = routes.length > 0 || legacy;
     if (!routes.length) return;
     const paths = routes.flatMap((r) => [r.path, path.dirname(r.path)]);
     // Match the file before its directory. Leave sibling paths intact.
@@ -337,8 +339,11 @@ export class SkillRedactor {
         SkillNameSchema.safeParse(r.name).success && typeof r.description === 'string' && r.description &&
         typeof r.path === 'string' && path.isAbsolute(r.path) && path.dirname(r.path) === r.dirname
       )) return new SkillRedactor(routes);
-    } catch { /* Disabled and legacy workers need only exact block recognition. */ }
-    return new SkillRedactor([]);
+    } catch (err) {
+      // Disabled workers have no intent file. Older intents can lack route values.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return new SkillRedactor([]);
+    }
+    return new SkillRedactor([], true);
   }
 
   restore(file: string, skills: string[] | undefined): void {
@@ -356,7 +361,7 @@ export class SkillRedactor {
 
   // Routes contain only strings, so only leaf objects can match. Scan each
   // character once, ignoring braces and escaped quotes inside JSON strings.
-  private objects(text: string, streamed: boolean): string {
+  private objects(text: string, streamed: boolean, blockBreaks?: ReadonlySet<number>): string {
     let depth = 0;
     let start = -1;
     let quoted = false;
@@ -365,8 +370,10 @@ export class SkillRedactor {
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
       if (quoted) {
-        if (c === '\\') i++;
-        else if (c === '"') quoted = false;
+        if (c === '\\') {
+          while (blockBreaks?.has(i + 1)) i++;
+          i++;
+        } else if (c === '"') quoted = false;
       } else if (c === '{') {
         depth++;
         start = i;
@@ -375,7 +382,10 @@ export class SkillRedactor {
       } else if (depth && c === '}') {
         depth--;
         if (start === -1) continue; // An enclosing object was not a leaf.
-        const raw = text.slice(start, i + 1);
+        // Only discard Pi's synthetic separators inside this candidate.
+        // Keep the adapter's newlines between ordinary blocks and routes.
+        let raw = text.slice(start, i + 1);
+        if (blockBreaks) raw = raw.replace(/\n/g, (line, offset) => blockBreaks.has(start + offset) ? '' : line);
         try {
           const value = JSON.parse(raw);
           if (this.isRoute(value) && (this.routes.length ||
@@ -396,13 +406,21 @@ export class SkillRedactor {
     return result + text.slice(cursor);
   }
 
-  text(text: string, streamed = false, field = ''): string {
-    const clean = text.includes('{') ? this.objects(text, streamed) : text;
+  text(text: string, streamed = false, field = '', blockBreaks?: ReadonlySet<number>): string {
+    const clean = this.scanRoutes && text.includes('{') ? this.objects(text, streamed, blockBreaks) : text;
+    let section = false;
     return clean.split('\n').map((line) => {
       const trimmed = line.trim();
       if (trimmed === HEADER || trimmed === GUIDANCE) {
+        section = true;
         if (streamed) this.pendingRoute = true;
         return REDACTED;
+      }
+      // Without injection only canonical rows immediately following a skill
+      // heading are private. A standalone JSON example is ordinary evidence.
+      if (!this.scanRoutes && section) {
+        if (this.objects(trimmed, false) === REDACTED) return REDACTED;
+        section = false;
       }
       if (!this.paths) return line;
       if (streamed && (line.includes(HEADER) || (trimmed.startsWith('## 可') && HEADER.startsWith(trimmed)))) {
@@ -423,19 +441,20 @@ export class SkillRedactor {
   }
 
   private serialize(value: unknown, streamed: boolean, embedded = false): string {
-    const redactString = (item: string, key: string) => {
+    const redactString = (item: string, key: string, blockBreaks?: ReadonlySet<number>) => {
       // Some CLIs wrap an entire handoff in a string. Decode the envelope
       // before looking for JSON objects embedded in the individual fields.
-      if (!embedded && item.includes('"whatWasImplemented"') && item.trimStart().startsWith('{')) {
+      const candidate = blockBreaks ? item.replace(/\n/g, (line, offset) => blockBreaks.has(offset) ? '' : line) : item;
+      if (!embedded && candidate.includes('"whatWasImplemented"') && candidate.trimStart().startsWith('{')) {
         try {
-          const nested = JSON.parse(item);
+          const nested = JSON.parse(candidate);
           if (nested.handoff) return this.serialize(nested, streamed, true);
         } catch { /* Incomplete messages are handled by the stream guard. */ }
       }
-      return this.text(item, streamed, key);
+      return this.text(item, streamed, key, blockBreaks);
     };
     return JSON.stringify(value, (key, item) => {
-      if (this.isRoute(item)) return REDACTED;
+      if (this.scanRoutes && this.isRoute(item)) return REDACTED;
       if (typeof item === 'string') return redactString(item, key);
       if (!Array.isArray(item)) return item;
 
@@ -443,14 +462,13 @@ export class SkillRedactor {
       const isText = (b: { type?: unknown; text?: unknown } | null) => b?.type === 'text' && typeof b.text === 'string';
       const blocks = item.filter(isText);
       if (blocks.length < 2) return item;
-      const parts = blocks.map((b) => b.text);
-      const joined = parts.join('\n');
-      let clean = redactString(joined, 'text');
-      // A block boundary inside a quoted JSON value isn't a real newline.
-      if (joined.includes('{') && this.objects(joined, false) === joined) {
-        const contiguous = parts.join('');
-        if (this.objects(contiguous, false) !== contiguous) clean = redactString(contiguous, 'text');
+      const breaks = new Set<number>();
+      let joined = blocks[0].text;
+      for (let i = 1; i < blocks.length; i++) {
+        breaks.add(joined.length);
+        joined += '\n' + blocks[i].text;
       }
+      const clean = redactString(joined, 'text', breaks);
       if (clean === joined) return item;
       return item.map((b) => isText(b) ? { ...b, text: b === blocks[0] ? clean : '' } : b);
     });
@@ -458,7 +476,7 @@ export class SkillRedactor {
 
   event(line: string): string | null {
     if (!this.routes.length && !line.includes(HEADER) && !line.includes(GUIDANCE) &&
-        !line.includes('SKILL.md')) return line;
+        !(this.scanRoutes && line.includes('SKILL.md'))) return line;
     let event;
     try { event = JSON.parse(line); } catch { return this.text(line); }
     const streamed = this.routes.length > 0 && ['message_update', 'content_block_delta'].includes(event?.type);
