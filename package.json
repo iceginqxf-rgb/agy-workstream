@@ -1,6 +1,7 @@
 {
   "name": "agy-workstream",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "Factory-style Workstream orchestrator plugin for Antigravity with native GitHub Projects v2 Kanban sync and pluggable local Coding Agent CLI workers.",
