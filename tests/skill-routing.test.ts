@@ -11,7 +11,7 @@ import { HandoffSubmissionSchema, WorkerSkillsSchema } from '../server/schemas.j
 import { WorkstreamStore } from '../server/storage.js';
 import { buildWorkerBrief, WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import { WorkerRunner } from '../server/workers/runner.js';
-import { routeSkills } from '../server/workers/skill-routing.js';
+import { routeSkills, SkillRedactor } from '../server/workers/skill-routing.js';
 import type { WorkerStartParams } from '../server/workers/types.js';
 
 const unavailable = { message: '请求的技能不可用于本次任务' };
@@ -732,4 +732,159 @@ it('refreshes automatic redaction only on a fresh start and keeps an existing se
   await waitUntil(() => !fresh.isWorkerProcessRunning(workerId));
   assert.deepEqual(starts, [1, 0]);
   assert.equal(logs().split(command).length, 2);
+});
+
+const privateSummary = 'VERDICT: PASS\nUsed private-echo';
+const publicSummary = 'VERDICT: PASS\nUsed [redacted-skill]';
+
+function namedHandoff(workerId: string, taskId: string) {
+  return {
+    workerId, taskId, timestamp: new Date().toISOString(),
+    successState: 'success' as const, returnToOrchestrator: true, commitId: 'a'.repeat(40),
+    handoff: {
+      salientSummary: privateSummary,
+      whatWasImplemented: 'Used private-echo to check a test report and verified the results.',
+      whatWasLeftUndone: 'Skipped private-echo.',
+      verification: {
+        commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'private-echo: test passed' }],
+      },
+      discoveredIssues: [{ severity: 'suggestion' as const, description: 'Review private-echo' }],
+    },
+  };
+}
+
+it('protects identifiers and verification commands from name and description matching', () => {
+  const route = { name: 'private-echo', description: 'test', path: '/tmp/private-echo/SKILL.md' };
+  const redactor = new SkillRedactor([route, { name: 'api', description: 'a', path: '/tmp/api/SKILL.md' }]);
+  const record = {
+    ...namedHandoff('private-echo', 'private-echo'), provider: 'private-echo', model: 'private-echo',
+    status: 'private-echo', branchName: 'ws/private-echo', prUrl: 'https://example.org/private-echo',
+  };
+  const commands = record.handoff.verification.commandsRun;
+  commands.push({ command: 'echo private-echo test a', exitCode: 0, observation: 'a test' });
+  commands.push({ command: 'cat ' + route.path, exitCode: 0, observation: 'api available' });
+  const result = redactor.handoff(record);
+  const { handoff, ...identifiers } = result;
+  const { handoff: original, ...expected } = record;
+  assert.equal(handoff.verification.commandsRun[0].command, 'pnpm test');
+  assert.equal(result.commitId, 'a'.repeat(40));
+  assert.deepEqual(identifiers, expected);
+  assert.deepEqual(handoff.verification.commandsRun[1], commands[1]);
+  assert.equal(handoff.verification.commandsRun[2].observation, 'api available');
+  assert.doesNotMatch(handoff.verification.commandsRun[2].command, /private-echo/);
+  assert.equal(handoff.salientSummary, publicSummary);
+  assert.equal(handoff.whatWasImplemented, original.whatWasImplemented.replace('private-echo', '[redacted-skill]'));
+  assert.equal(handoff.whatWasLeftUndone, 'Skipped [redacted-skill].');
+  assert.equal(handoff.verification.commandsRun[0].observation, '[redacted-skill]: test passed');
+  assert.equal(handoff.discoveredIssues[0].description, 'Review [redacted-skill]');
+  assert.deepEqual(redactor.handoff(result), result);
+});
+
+it('matches independent names, structured short values and nontrivial Unicode phrases only', () => {
+  const phrase = '这是一个专用技能的长描述';
+  const redactor = new SkillRedactor([
+    { name: 'api', description: 'test', path: '/tmp/api/SKILL.md' },
+    { name: 'alpha', description: phrase, path: '/tmp/alpha/SKILL.md' },
+    { name: 'x-y', description: 'abcdefghijkl', path: '/tmp/x-y/SKILL.md' },
+  ]);
+  const record = namedHandoff('wrk_test', 'TASK-1');
+  const safe = 'api test alphabet alpha_v1 x-y-z abcdefghijkl skills/workstream/SKILL.md';
+  record.handoff.salientSummary = 'VERDICT: REJECT\n' + safe + ' (alpha) x-y!';
+  record.handoff.whatWasLeftUndone = 'echo "name":"api", "description":"test" ' + phrase;
+  const { handoff } = redactor.handoff(record);
+  assert.equal(handoff.salientSummary, 'VERDICT: REJECT\n' + safe + ' ([redacted-skill]) [redacted-skill]!');
+  assert.doesNotMatch(handoff.whatWasLeftUndone, /"api"|"test"|这是一个/);
+  assert.match(handoff.whatWasLeftUndone, /"name":"\[redacted-skill\]"/);
+});
+
+it('keeps verdicts and masks standalone names in all CLI events, live activity, submissions and lists', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'private-echo', 'test');
+  skill(roots[0], 'api', 'a');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'validation' });
+  const runner = new WorkerRunner(store);
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  const events = {
+    codex: { type: 'item.completed', item: { type: 'agent_message', text: privateSummary } },
+    droid: { type: 'completion', finalText: privateSummary },
+    claude: { type: 'result', result: privateSummary },
+    pi: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: privateSummary }] } },
+  };
+  for (const provider of ['codex', 'droid', 'claude', 'pi'] as const) {
+    const adapter = WORKER_ADAPTERS[provider];
+    const detected = adapter.detect();
+    t.mock.method(adapter, 'detect', () => ({ ...detected, available: true }));
+    const update = { type: 'message_update', text: privateSummary };
+    const event = { ...events[provider], sessionId: 'ready', session_id: 'ready' };
+    t.mock.method(adapter, 'buildStartCommand', () => ({
+      command: process.execPath, cwd: opts.worktreePath,
+      args: ['-e', 'console.log(process.argv[1]); console.log(process.argv[2]); setTimeout(() => {}, 30000)',
+        JSON.stringify(update), JSON.stringify(event)],
+    }));
+    const { workerId } = await runner.spawnWorker({
+      taskId: task.id, title: 'worker', prompt: 'verify output', provider, role: 'review', skills: ['private-echo', 'api'],
+    });
+    try {
+      await waitUntil(() => store.requireActiveWorker(workerId).sessionId === 'ready');
+      const logs = store.readWorkerLogs(workerId, 100).map((line) => JSON.parse(line));
+      const output = logs.filter((ev) => ev.stream === 'stdout').map((ev) => JSON.parse(ev.raw));
+      assert.equal(output.length, 2, provider);
+      assert.equal(output[0].text, publicSummary);
+      assert.equal(adapter.parseEventLine(JSON.stringify(output[1])).activity, publicSummary);
+      assert.equal(store.requireActiveWorker(workerId).latestActivity, publicSummary);
+      const listed = await call('list_workers', { workerId });
+      assert.equal(listed.workers[0].latestActivity, publicSummary);
+      const submission = namedHandoff(workerId, task.id);
+      const { record } = runner.submitHandoff(submission);
+      assert.equal(record.commitId, submission.commitId);
+      assert.equal(record.handoff.verification.commandsRun[0].command, 'pnpm test');
+      const final = await call('list_workers', { workerId });
+      assert.equal(final.handoffs[workerId].handoff.salientSummary, publicSummary);
+      assert.equal(final.workers[0].latestActivity, publicSummary);
+      for (const value of [logs, store.requireActiveWorker(workerId), listed, final]) {
+        assert.doesNotMatch(JSON.stringify(value), /private-echo/);
+      }
+    } finally {
+      runner.interruptWorker(workerId);
+    }
+  }
+});
+
+it('keeps embedded handoff identifiers and commands intact, including on repeated event redaction', () => {
+  const redactor = new SkillRedactor([
+    { name: 'private-echo', description: 'a', path: '/tmp/private-echo/SKILL.md' },
+    { name: 'api', description: 'test', path: '/tmp/api/SKILL.md' },
+  ]);
+  const submission = namedHandoff('wrk_test', 'TASK-1');
+  submission.handoff.verification.commandsRun[0].command = 'pnpm test --filter private-echo';
+  const event = {
+    type: 'completion', result: JSON.stringify(submission),
+    model: 'private-echo', branchName: 'users/private-echo', commitId: submission.commitId,
+  };
+  const clean = redactor.event(JSON.stringify(event))!;
+  const parsed = JSON.parse(clean);
+  assert.equal(parsed.commitId, submission.commitId);
+  assert.equal(parsed.branchName, event.branchName);
+  assert.equal(parsed.model, event.model);
+  assert.deepEqual(JSON.parse(parsed.result), redactor.handoff(submission));
+  assert.equal(JSON.parse(parsed.result).handoff.verification.commandsRun[0].command, 'pnpm test --filter private-echo');
+  assert.equal(redactor.event(clean), clean);
+  for (const text of ['a', 'test', 'pnpm test', 'api', 'this is a test']) {
+    const update = JSON.stringify({ type: 'message_update', text });
+    assert.equal(redactor.event(update), update);
+  }
+});
+
+it('keeps validated handoffs schema-valid after shortening a long independent name', () => {
+  const name = 'long-' + 'a'.repeat(55);
+  const redactor = new SkillRedactor([{ name, description: 'test', path: '/tmp/' + name + '/SKILL.md' }]);
+  const submission = namedHandoff('wrk_test', 'TASK-1');
+  submission.handoff.whatWasImplemented = 'Used ' + name;
+  const record = redactor.handoff(submission);
+  assert.equal(record.handoff.whatWasImplemented.trim(), 'Used [redacted-skill]');
+  HandoffSubmissionSchema.parse(record);
+  assert.deepEqual(redactor.handoff(record), record);
 });

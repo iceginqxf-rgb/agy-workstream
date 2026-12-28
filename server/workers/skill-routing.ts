@@ -315,6 +315,11 @@ export function readSkillIntent(file: string): Pick<RoutingOptions, 'skills' | '
 // Keep the minimum length of whatWasImplemented even when it consisted
 // entirely of a route. Redaction must also survive a second validation pass.
 const REDACTED = '[Private worker skill routing information redacted.]';
+const MASKED_NAME = '[redacted-skill]';
+const IDENTIFIERS = new Set([
+  'commitId', 'workerId', 'taskId', 'status', 'successState', 'provider', 'model', 'branchName',
+  'prUrl', 'exitCode', 'timestamp', 'severity', 'type', 'role', 'id', 'sessionId', 'session_id', 'thread_id',
+]);
 const ROUTE_ROW = /\{"name":"[a-z0-9-]+","description":"(?:[^"\\]|\\.)*","path":"(?:[^"\\]|\\.)*[/\\]SKILL\.md"\}/g;
 const VERDICT = /^([ \t]*VERDICT[ \t]*[:：][ \t]*(?:PASS|REJECT)\b)/i;
 
@@ -322,34 +327,51 @@ function escaped(value: string): string {
   return JSON.stringify(value).slice(1, -1);
 }
 
+function literal(value: string): string {
+  return value.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+}
+
+function variants(strings: string[]): string[] {
+  return [...new Set(strings.flatMap((s) => [s, escaped(s)]))].sort((a, b) => b.length - a.length);
+}
+
+function distinctive(description: string): boolean {
+  return Array.from(description).length >= 12 && /[\s\p{Script=Han}\p{P}]/u.test(description);
+}
+
 export class SkillRedactor {
   private readonly rows: Set<string>;
-  private readonly values: RegExp | undefined;
-  private readonly fragments: string[];
-  private readonly names?: RegExp;
+  private readonly pathsAndRows?: RegExp;
+  private readonly prose?: RegExp;
+  private readonly fragments: string[] = [];
+  private readonly properties = new Map<string, string>();
 
   constructor(private readonly routes: SkillRoute[]) {
     this.rows = new Set(routes.map((r) => JSON.stringify({ name: r.name, description: r.description, path: r.path })));
-    if (!routes.length) {
-      this.fragments = [];
-      return;
-    }
+    if (!routes.length) return;
     const paths = routes.flatMap((r) => [r.path, path.dirname(r.path)]);
-    const descriptions = routes.map((r) => r.description);
-    const variants = (strings: string[]) => [...new Set(strings.flatMap((s) => [s, escaped(s)]))];
-    const literal = (s: string) => s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
-    // Longest first, in a single pass. Don't redact a sibling package or
-    // reprocess a marker that contains a short description such as "skill".
-    const patterns = [
-      literal(REDACTED),
+    const phrases = routes.map((r) => r.description).filter(distinctive);
+    const names = routes.map((r) => r.name).filter((n) => n.includes('-') || n.length >= 5);
+    this.pathsAndRows = new RegExp([
       ...variants([...this.rows]).map(literal),
-      ...variants(paths).sort((a, b) => b.length - a.length).map((s) => literal(s) + '(?![\\w-])'),
-      ...variants(descriptions).sort((a, b) => b.length - a.length).map(literal),
-    ];
-    this.values = new RegExp(patterns.join('|'), 'g');
-    const names = routes.map((r) => literal(r.name)).join('|');
-    this.names = new RegExp('(?:^|[^\\\\/\\w-])(?:' + names + ')(?![\\\\/\\w-])');
-    this.fragments = variants([HEADER, GUIDANCE, ...this.rows, ...paths, ...descriptions]);
+      ...variants(paths).map((s) => literal(s) + '(?![\\w-])'),
+    ].join('|'), 'g');
+
+    // Protect our own markers on repeated reads, even for a skill named "skill".
+    const patterns = [literal(REDACTED), literal(MASKED_NAME)];
+    patterns.push(...variants(phrases).map(literal));
+    if (names.length) patterns.push('(?<![A-Za-z0-9_-])(' + names.map(literal).join('|') + ')(?![A-Za-z0-9_-])');
+    this.prose = new RegExp(patterns.join('|'), 'g');
+    this.fragments = variants([HEADER, GUIDANCE, ...this.rows, ...paths, ...phrases]);
+    // Even short values identify a route when echoed as JSON properties.
+    for (const { name, description } of routes) {
+      for (const [key, value, marker] of [['name', name, MASKED_NAME], ['description', description, REDACTED]]) {
+        const field = '"' + key + '":' + JSON.stringify(value);
+        const replacement = '"' + key + '":' + JSON.stringify(marker);
+        this.properties.set(field, replacement);
+        this.properties.set(escaped(field), escaped(replacement));
+      }
+    }
   }
 
   static load(file: string): SkillRedactor {
@@ -372,33 +394,39 @@ export class SkillRedactor {
     try { return path.isAbsolute(JSON.parse(row).path); } catch { return false; }
   }
 
-  private redactLine(line: string): string {
-    if (line.trim() === HEADER || line.trim() === GUIDANCE) return REDACTED;
-    if (!this.values) {
+  private redactLine(line: string, command: boolean): string {
+    if (!command && (line.trim() === HEADER || line.trim() === GUIDANCE)) return REDACTED;
+    if (!this.pathsAndRows) {
       return line.replace(ROUTE_ROW, (row) => this.isRow(row) ? REDACTED : row);
     }
-    const verdict = VERDICT.exec(line)?.[0] ?? '';
-    let body = line.slice(verdict.length).replace(this.values, REDACTED);
-    // A worker can return an interrupted route in an otherwise valid handoff.
-    for (const { name, path: file } of this.routes) {
-      const start = body.indexOf('{"name":"' + name + '"');
-      if (start !== -1 && !body.includes('}', start)) body = body.slice(0, start) + REDACTED;
+    const clean = line.replace(this.pathsAndRows, REDACTED);
+    if (command) return clean;
+
+    const verdict = VERDICT.exec(clean)?.[0] ?? '';
+    let body = clean.slice(verdict.length);
+    if (body.includes('"')) {
+      for (const [field, replacement] of this.properties) body = body.replaceAll(field, replacement);
+    }
+    for (const { path: file } of this.routes) {
       const root = path.dirname(path.dirname(file)) + path.sep;
       const at = body.lastIndexOf(root);
       if (at !== -1 && file.startsWith(body.slice(at))) body = body.slice(0, at) + REDACTED;
     }
-    return verdict + body;
+    return verdict + body.replace(this.prose!, (match, name) => {
+      if (match === REDACTED || match === MASKED_NAME) return match;
+      return typeof name === 'string' ? MASKED_NAME : REDACTED;
+    });
   }
 
-  private text(text: string): string {
-    return text.split('\n').map((line) => this.redactLine(line)).join('\n');
+  private text(text: string, command = false): string {
+    return text.split('\n').map((line) => this.redactLine(line, command)).join('\n');
   }
 
   // A delta can be wholly inside a value. A cumulative snapshot can have
   // arbitrary prose before a partial route, directory or JSON prefix.
   private partial(text: string): boolean {
     if (!text || !this.routes.length) return false;
-    if (this.names?.test(text)) return true;
+    if (this.routes.some((r) => text === r.description || text === r.name)) return false;
     let end = text.length;
     while (end && /["'’”\])}\s.…]/u.test(text[end - 1])) end--;
     const unquoted = text.slice(0, end);
@@ -416,44 +444,65 @@ export class SkillRedactor {
     });
   }
 
-  // Check original fields before the adapter's display truncation. Never
-  // publish a raw delta separately from the snapshot that contains it.
-  suppressEvent(line: string): boolean {
-    if (!this.routes.length && !line.includes(HEADER) && !line.includes(GUIDANCE) &&
-        !line.includes('SKILL.md')) return false;
-    let event: unknown;
-    try { event = JSON.parse(line); } catch {
-      return this.text(line) !== line || this.partial(line);
-    }
-    const type = (event as { type?: string } | null)?.type;
-    const streamed = type === 'message_update' || type === 'message_end' || type === 'content_block_delta';
-    if (this.text(line) !== line) return true;
-    const pending = [event];
-    while (pending.length) {
-      const value = pending.pop();
-      if (typeof value === 'string') {
-        if (this.text(value) !== value || (streamed && this.partial(value))) return true;
-      } else if (value && typeof value === 'object') {
-        for (const [key, item] of Object.entries(value)) {
-          if (key !== 'type' && key !== 'role') pending.push(item);
-        }
+  // Handoffs and CLI events share field rules. Inspect whole values before
+  // an adapter truncates its display activity. Only incomplete deltas need
+  // withholding; complete events keep their structure and surrounding prose.
+  private serialize(value: unknown, streamed: boolean, embedded = false): string | null {
+    let partial = false;
+    const redactor = this;
+    const result = JSON.stringify(value, function (key, item) {
+      if (IDENTIFIERS.has(key)) return item;
+      if (typeof item?.path === 'string' && typeof item.name === 'string' &&
+          typeof item.description === 'string' && Object.keys(item).length === 3) {
+        const row = JSON.stringify({ name: item.name, description: item.description, path: item.path });
+        if (redactor.isRow(row) && /[/\\]SKILL\.md$/.test(item.path)) return REDACTED;
       }
+      if (typeof item !== 'string') return item;
+      // A verification record is evidence. CLI display fields (including an
+      // item.command activity) still need the normal public-text policy.
+      if (key === 'command' && 'exitCode' in this && 'observation' in this) return redactor.text(item, true);
+      if (key === 'name' && redactor.routes.some((r) => r.name === item)) return MASKED_NAME;
+      if (key === 'description' && !this.severity && redactor.routes.some((r) => r.description === item)) return REDACTED;
+
+      // The four CLIs can wrap the handoff in a JSON string. Apply the same
+      // field rules inside that envelope instead of treating it as prose.
+      if (!embedded && item.includes('"whatWasImplemented"') && item.trimStart().startsWith('{')) {
+        try {
+          const nested = JSON.parse(item);
+          if (nested.handoff) return redactor.serialize(nested, false, true);
+        } catch { /* A partial message is handled below. */ }
+      }
+      const clean = redactor.text(item);
+      if (streamed && redactor.partial(clean)) partial = true;
+      // Long names can shrink a valid submission below the schema minimum.
+      // Preserve the token and the original validation gate on the stored copy.
+      if (key === 'whatWasImplemented' && item.length >= 50 && clean.length < 50) {
+        return clean.padEnd(50);
+      }
+      return clean;
+    });
+    return partial ? null : result;
+  }
+
+  event(line: string): string | null {
+    if (!this.routes.length && !line.includes(HEADER) && !line.includes(GUIDANCE) &&
+        !line.includes('SKILL.md')) return line;
+    let event;
+    try { event = JSON.parse(line); } catch {
+      const clean = this.text(line);
+      return this.partial(clean) ? null : clean;
     }
-    return false;
+    const streamed = ['message_update', 'message_end', 'content_block_delta'].includes(event?.type);
+    try {
+      return this.serialize(event, streamed);
+    } catch {
+      // An excessively nested CLI event may exceed the serializer stack.
+      return null;
+    }
   }
 
   handoff<T extends HandoffRecord | null>(record: T): T {
     if (!record) return record;
-    return JSON.parse(JSON.stringify(record, (key, value) => {
-      if (typeof value === 'string') {
-        if (['workerId', 'taskId', 'timestamp', 'successState', 'severity'].includes(key)) return value;
-        return this.text(value);
-      }
-      if (typeof value?.path === 'string' && typeof value.name === 'string' && typeof value.description === 'string') {
-        const row = JSON.stringify({ name: value.name, description: value.description, path: value.path });
-        if (this.isRow(row) && /[/\\]SKILL\.md$/.test(value.path)) return REDACTED;
-      }
-      return value;
-    }));
+    return JSON.parse(this.serialize(record, false)!);
   }
 }

@@ -1026,16 +1026,20 @@ export class WorkerRunner {
       }
       if (this.processes.get(meta.workerId) !== child) return;
       const parsed = adapter.parseEventLine(line);
-      const echo = redactor.suppressEvent(line);
-      if (!echo) this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
+      const publicLine = redactor.event(line);
+      // Preserve the original session and handoff for protocol processing.
+      // Derive public activity from the same sanitized event as the transcript.
+      const activity = publicLine === null ? undefined
+        : (publicLine === line ? parsed : adapter.parseEventLine(publicLine)).activity;
+      if (publicLine !== null) this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(publicLine) });
 
       let changed = false;
       if (parsed.sessionId && parsed.sessionId !== meta.sessionId) {
         meta.sessionId = parsed.sessionId;
         changed = true;
       }
-      if (!echo && parsed.activity) {
-        meta.latestActivity = parsed.activity;
+      if (activity) {
+        meta.latestActivity = activity;
         changed = true;
       }
       if (parsed.candidateHandoffJson) {
