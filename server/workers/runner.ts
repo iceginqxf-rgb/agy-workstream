@@ -122,6 +122,13 @@ export function shouldAutoRetryWorker(
   );
 }
 
+// Compare the complete submission in schema order, excluding the server's
+// timestamp. The shared handoff file may already contain the CLI's final output.
+function handoffDigest(record: HandoffRecord): string {
+  const payload = HandoffSubmissionSchema.parse(record);
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 /**
  * A failure submitted while the process is still alive must not turn terminal yet:
  * watchers would wake the orchestrator before the on-close auto-retry starts.
@@ -400,6 +407,36 @@ export class WorkerRunner {
 
   isWorkerProcessRunning(workerId: string): boolean {
     return this.processes.has(workerId);
+  }
+
+  submitHandoff(record: HandoffRecord) {
+    this.store.requireActiveTask(record.taskId);
+    const meta = this.store.requireActiveWorker(record.workerId);
+    if (meta.taskId !== record.taskId) {
+      throw new Error(`Worker ${record.workerId} is not assigned to task ${record.taskId}.`);
+    }
+    const digest = handoffDigest(record);
+    const file = this.store.saveHandoff(record);
+    const deferFailure = shouldDeferFailureInSubmitHandoff(
+      meta,
+      record.successState,
+      this.isWorkerProcessRunning(record.workerId),
+      this.store.getProfiles().delegationMode
+    );
+    if (meta.submittedHandoffDigest !== digest) meta.orchestratorNotified = false;
+    meta.submittedHandoffDigest = digest;
+    meta.handoffPath = file;
+    meta.latestActivity = record.handoff.salientSummary.slice(0, 180);
+    if (!deferFailure) {
+      meta.status = record.successState === 'failure' ? 'failed' : 'completed';
+      meta.failureReason = null;
+      meta.finishedAt = nowIso();
+    }
+    this.store.saveWorkerMeta(meta);
+    if (!deferFailure && (record.returnToOrchestrator || record.successState !== 'success')) {
+      this.store.requestTaskReview(record.taskId);
+    }
+    return { file, deferFailure };
   }
 
   private prepareWorktree(workerId: string): {
@@ -754,6 +791,7 @@ export class WorkerRunner {
       if (archive) {
         archive.move();
         meta.handoffPath = null;
+        delete meta.submittedHandoffDigest;
         meta.orchestratorNotified = false;
         meta.finishedAt = null;
         meta.failureReason = null;
@@ -806,7 +844,7 @@ export class WorkerRunner {
     }
   }
 
-  private persistDrainedSession(workerId: string, { child, sessionId }: StoppingChild): void {
+  private persistDrainedSession(workerId: string, child: ChildProcess, sessionId?: string | null): void {
     if (!sessionId || !child.pid || this.processes.has(workerId)) return;
     const current = this.store.readWorkerMeta(workerId);
     if (current?.workerId !== workerId || current.pid !== child.pid || current.sessionId === sessionId) return;
@@ -821,7 +859,7 @@ export class WorkerRunner {
         // A resume may not be waiting yet. Persist only the drained session
         // header while this exact child still owns the on-disk record.
         if (this.stoppingWorkers.get(workerId) === stopping) {
-          this.persistDrainedSession(workerId, stopping);
+          this.persistDrainedSession(workerId, child, stopping.sessionId);
           this.stoppingWorkers.delete(workerId);
         }
         resolve(true);
@@ -982,9 +1020,25 @@ export class WorkerRunner {
       }
 
       const handoff = this.tryCollectHandoff(meta, handoffOutputPath, lastMessagePath, candidateHandoffText);
+      // A different MCP instance can mark a failure terminal without seeing
+      // this process. The owning runner still decides whether to retry.
+      const retryReason: WorkerFailureReason | null = handoff
+        ? handoff.successState === 'failure'
+          ? 'process_error'
+          : null
+        : code === 0
+          ? 'worker_exited_without_handoff'
+          : 'process_error';
+      const mode = this.store.getProfiles().delegationMode;
+      if (retryReason && shouldAutoRetryWorker(meta, retryReason, mode)) {
+        // A session header received after submit_handoff is only in memory.
+        this.persistDrainedSession(meta.workerId, child, meta.sessionId);
+        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), onStatusChange);
+        return;
+      }
+
       const submitted = submittedTurn();
-      if (submitted && handoff && handoff.workerId === meta.workerId && handoff.taskId === meta.taskId &&
-          submitted.status === (handoff.successState === 'failure' ? 'failed' : 'completed')) {
+      if (submitted && handoff && submitted.submittedHandoffDigest === handoffDigest(handoff)) {
         // The CLI may have replaced the canonical record with bare output
         // after submission. Persist the validated IDs without dating a new turn.
         handoff.timestamp = this.store.readHandoff(meta.workerId)?.timestamp ?? submitted.finishedAt ?? handoff.timestamp;
@@ -995,20 +1049,11 @@ export class WorkerRunner {
         void onStatusChange?.(submitted, handoff);
         return;
       }
-      const retryReason: WorkerFailureReason | null = handoff
-        ? handoff.successState === 'failure'
-          ? 'process_error'
-          : null
-        : code === 0
-          ? 'worker_exited_without_handoff'
-          : 'process_error';
-      const mode = this.store.getProfiles().delegationMode;
-      if (retryReason && shouldAutoRetryWorker(meta, retryReason, mode)) {
-        this.autoRetryWorker(meta, retryReason, getAutoRetryLimit(mode), onStatusChange);
-        return;
-      }
 
       if (handoff) {
+        // A changed result needs a fresh acknowledgement even if success and
+        // partial both map to completed.
+        meta.orchestratorNotified = false;
         const savedPath = this.store.saveHandoff(handoff);
         meta.handoffPath = savedPath;
         meta.status = handoff.successState === 'failure' ? 'failed' : 'completed';

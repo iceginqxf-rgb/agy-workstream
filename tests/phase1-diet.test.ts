@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import { GitHubProjectSync } from '../server/github/github-sync.js';
 import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import { WorkstreamStore } from '../server/storage.js';
@@ -98,56 +98,82 @@ describe('selectWorkersForListing', () => {
 });
 
 describe('WorkerRunner plan inlining and worktree cleanup', () => {
-  it('keeps a submitted handoff acknowledged through late CLI activity and close', async (t) => {
-    await withTempDir(async (dir) => {
-      const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: path.join(dir, 'data') });
-      const task = store.createTask({ title: 'early handoff' });
-      const runner = new WorkerRunner(store);
-      t.mock.method(WORKER_ADAPTERS.pi, 'detect', () => ({ provider: 'pi', available: true, suggestedModels: [] }));
-      // A CLI can overwrite the MCP record with its final bare JSON payload.
-      const script = `
-        const fs = require('node:fs');
-        const file = process.argv[1];
-        const timeout = setTimeout(() => process.exit(1), 5000);
-        const timer = setInterval(() => {
-          if (!fs.existsSync(file)) return;
-          clearInterval(timer);
-          clearTimeout(timeout);
-          const { workerId, taskId, timestamp, ...payload } = JSON.parse(fs.readFileSync(file, 'utf8'));
-          fs.writeFileSync(file, JSON.stringify(payload));
-          console.log(JSON.stringify({type: 'session', id: 'late-session'}));
-        }, 10);
-      `;
-      t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', ({ handoffOutputPath }: { handoffOutputPath: string }) => ({
-        command: process.execPath, cwd: dir, args: ['-e', script, handoffOutputPath],
-      }));
-      const worker = await runner.spawnWorker({
-        taskId: task.id, title: 'research', prompt: 'Research this task.', provider: 'pi', role: 'research',
-      });
-      // submit_handoff can finish and be acknowledged before the CLI closes.
-      const { workerId } = worker;
-      const finishedAt = new Date().toISOString();
-      const handoffPath = store.saveHandoff({
-        workerId, taskId: task.id, timestamp: finishedAt, successState: 'success', returnToOrchestrator: true,
-        handoff: {
-          whatWasImplemented: 'Completed research and delivered the result before the CLI stopped.',
-          whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'Ready for implementation.',
-        },
-      });
-      store.saveWorkerMeta({ ...worker, status: 'completed', finishedAt, handoffPath });
-      const ack = store.ackTerminalWorker(workerId, finishedAt);
-      while (runner.isWorkerProcessRunning(workerId)) await new Promise(resolve => setTimeout(resolve, 10));
-      const closed = store.requireActiveWorker(workerId);
-      assert.equal(closed.orchestratorNotified, true);
-      assert.equal(closed.finishedAt, finishedAt);
-      assert.equal(closed.updatedAt, ack.updatedAt);
-      assert.equal(closed.exitCode, 0);
-      assert.equal(closed.sessionId, 'late-session');
-      const record = store.readActiveSourceView().handoffs[workerId];
-      assert.equal(record?.workerId, workerId);
-      assert.equal(record.taskId, task.id);
-      assert.equal(record.timestamp, finishedAt);
+  async function closeAfterAcknowledgement(t: TestContext, replacement: 'unchanged' | 'partial' | 'changed details') {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-submit-')));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: path.join(dir, 'data') });
+    const task = store.createTask({ title: 'early handoff' });
+    const runner = new WorkerRunner(store);
+    t.mock.method(WORKER_ADAPTERS.pi, 'detect', () => ({ provider: 'pi', available: true, suggestedModels: [] }));
+    // A CLI can overwrite the MCP record with its final bare JSON payload.
+    const script = `
+      const fs = require('node:fs');
+      const file = process.argv[1];
+      const timeout = setTimeout(() => process.exit(1), 5000);
+      const timer = setInterval(() => {
+        if (!fs.existsSync(file + '.ready')) return;
+        clearInterval(timer);
+        clearTimeout(timeout);
+        const { workerId, taskId, timestamp, ...payload } = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (process.argv[2] === 'partial') {
+          payload.successState = 'partial';
+          payload.handoff.salientSummary = 'Further work needed.';
+        }
+        if (process.argv[2] === 'changed details') payload.handoff.whatWasLeftUndone = 'Check the final build.';
+        fs.writeFileSync(file, JSON.stringify(payload));
+        console.log(JSON.stringify({type: 'session', id: 'late-session'}));
+      }, 10);
+    `;
+    t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', ({ handoffOutputPath }: { handoffOutputPath: string }) => ({
+      command: process.execPath, cwd: dir, args: ['-e', script, handoffOutputPath, replacement],
+    }));
+    const worker = await runner.spawnWorker({
+      taskId: task.id, title: 'research', prompt: 'Research this task.', provider: 'pi', role: 'research',
     });
+    // submit_handoff can finish and be acknowledged before the CLI closes.
+    const { workerId } = worker;
+    const { file } = runner.submitHandoff({
+      workerId, taskId: task.id, timestamp: new Date().toISOString(), successState: 'success', returnToOrchestrator: false,
+      handoff: {
+        whatWasImplemented: 'Completed research and delivered the result before the CLI stopped.',
+        whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'Ready for implementation.',
+      },
+    });
+    const ack = store.ackTerminalWorker(workerId);
+    assert.equal(ack.orchestratorNotified, true);
+    fs.writeFileSync(file + '.ready', '');
+    while (runner.isWorkerProcessRunning(workerId)) await new Promise(resolve => setTimeout(resolve, 10));
+    const closed = store.requireActiveWorker(workerId);
+    assert.equal(closed.exitCode, 0);
+    assert.equal(closed.sessionId, 'late-session');
+    const record = store.readActiveSourceView().handoffs[workerId];
+    assert.equal(record?.workerId, workerId);
+    assert.equal(record.taskId, task.id);
+    return { ack, closed, record, task: store.readTask(task.id)! };
+  }
+
+  it('keeps a submitted handoff acknowledged through late CLI activity and close', async (t) => {
+    const { ack, closed, record } = await closeAfterAcknowledgement(t, 'unchanged');
+    assert.equal(closed.orchestratorNotified, true);
+    assert.equal(closed.finishedAt, ack.finishedAt);
+    assert.equal(closed.updatedAt, ack.updatedAt);
+    assert.equal(record.timestamp, ack.finishedAt);
+  });
+
+  it('surfaces a partial CLI result replacing an acknowledged success', async (t) => {
+    const { closed, record, task } = await closeAfterAcknowledgement(t, 'partial');
+    assert.equal(record.successState, 'partial');
+    assert.equal(closed.status, 'completed');
+    assert.equal(closed.orchestratorNotified, false);
+    assert.equal(closed.latestActivity, 'Further work needed.');
+    assert.equal(task.status, 'in_review');
+  });
+
+  it('requires fresh acknowledgement when only handoff details change', async (t) => {
+    const { closed, record } = await closeAfterAcknowledgement(t, 'changed details');
+    assert.equal(record.successState, 'success');
+    assert.equal(record.handoff.whatWasLeftUndone, 'Check the final build.');
+    assert.equal(closed.orchestratorNotified, false);
   });
 
   it('inlines plan.md into the worker brief unless includePlan is false', async () => {

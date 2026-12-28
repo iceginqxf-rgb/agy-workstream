@@ -48,7 +48,6 @@ import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './wor
 import {
   buildValidatorPrompt,
   selectWorkersForListing,
-  shouldDeferFailureInSubmitHandoff,
   WorkerRunner,
 } from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
@@ -946,34 +945,11 @@ server.registerTool(
   async (args) => {
     const { workspaceRoot, ...submission } = args;
     const runtime = await resolveRuntime(workspaceRoot);
-    const { store } = runtime;
     const handoffRecord = {
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    store.requireActiveTask(args.taskId);
-    const meta = store.requireActiveWorker(args.workerId);
-    if (meta.taskId !== args.taskId) {
-      throw new Error(`Worker ${args.workerId} is not assigned to task ${args.taskId}.`);
-    }
-    const file = store.saveHandoff(handoffRecord);
-    const deferFailure = shouldDeferFailureInSubmitHandoff(
-      meta,
-      args.successState,
-      runtime.runner.isWorkerProcessRunning(args.workerId),
-      store.getProfiles().delegationMode
-    );
-    meta.handoffPath = file;
-    meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
-    if (!deferFailure) {
-      meta.status = args.successState === 'failure' ? 'failed' : 'completed';
-      meta.failureReason = null;
-      meta.finishedAt = new Date().toISOString();
-    }
-    store.saveWorkerMeta(meta);
-    if (!deferFailure && (args.returnToOrchestrator || args.successState !== 'success')) {
-      store.requestTaskReview(args.taskId);
-    }
+    const { file, deferFailure } = runtime.runner.submitHandoff(handoffRecord);
     return jsonResult(
       deferFailure
         ? `Handoff recorded for ${args.workerId} (failure); worker stays running for automatic retry on exit.`
