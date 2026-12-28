@@ -11,6 +11,7 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { registerHooks } from 'node:module';
+import { QuestionsSchema, WorkerSkillsSchema } from '../server/schemas.js';
 import { WorkstreamStore, writeActiveWorkspaceContext } from '../server/storage.js';
 import type { WorkstreamSnapshot } from '../server/types.js';
 import { KnownProjectList } from '../ui/components/KnownProjectList.js';
@@ -121,6 +122,174 @@ it('open_workstream hides the floating composer in the auxiliary pane', async ()
     const pane = ui?.entrypoints?.find((item) => item.type === 'aux_pane');
     assert.equal(pane?.hideFloatingComposer, true);
   });
+});
+
+it('publishes closed tool inputs and keeps transformed arguments usable over stdio', async () => {
+  await withServer({}, async ({ listTools, call }) => {
+    const { tools } = await listTools();
+    assert.ok(tools.length >= 43);
+    const schemas = new Map(tools.map(tool => [tool.name, tool.inputSchema]));
+    for (const { name, inputSchema } of tools) {
+      assert.equal(inputSchema.type, 'object', name);
+      if (Object.keys(inputSchema.properties ?? {}).length) {
+        assert.equal(inputSchema.additionalProperties, false, name);
+      }
+      if (inputSchema.required?.length) {
+        const result = await call({ name, arguments: {} });
+        assert.equal(result.isError, true, name);
+        assert.match(JSON.stringify(result.content), /Input validation error/);
+      }
+    }
+    const handoff = schemas.get('submit_handoff')!;
+    assert.deepEqual(handoff.required, ['workerId', 'taskId', 'successState', 'returnToOrchestrator', 'handoff']);
+    assert.deepEqual(handoff.properties?.commitId, { type: ['string', 'null'] });
+    assert.equal((schemas.get('spawn_worker')!.properties?.skills as { maxItems: number }).maxItems, 5);
+    assert.deepEqual(schemas.get('get_worker_logs')!.properties?.tail, { type: 'integer', minimum: 1, maximum: 500 });
+  });
+});
+
+it('validates task maps, sparse role overrides and error paths through the SDK', async () => {
+  await withServer({}, async ({ fx, call }) => {
+    const workspaceRoot = fx.cwdProject;
+    const invoke = (name: string, args: Record<string, unknown>) =>
+      call({ name, arguments: { workspaceRoot, ...args } });
+    const fields = { label: 'one', count: 2, enabled: false, tags: ['a'] };
+    const created = await invoke('create_task', { title: 'test', fields });
+    assert.notEqual(created.isError, true, JSON.stringify(created.content));
+    const { task } = created.structuredContent as { task: { id: string; fields: typeof fields } };
+    assert.deepEqual(task.fields, fields);
+    const updated = await invoke('update_task', { taskId: task.id, fields: { count: null, enabled: true } });
+    assert.notEqual(updated.isError, true, JSON.stringify(updated.content));
+    assert.deepEqual((updated.structuredContent as { task: { fields: unknown } }).task.fields,
+      { label: 'one', enabled: true, tags: ['a'] });
+
+    const profile = { provider: 'codex', model: 'custom', reasoningEffort: 'high' };
+    const patch = (roleOverrides: object) => invoke('app_update_worker_profile', { roleOverrides });
+    assert.notEqual((await patch({ review: profile, research: profile })).isError, true);
+    const cleared = await patch({ review: null });
+    assert.notEqual(cleared.isError, true, JSON.stringify(cleared.content));
+    assert.deepEqual((cleared.structuredContent as WorkstreamSnapshot).profiles.roleOverrides,
+      { research: profile });
+
+    for (const [name, args, message] of [
+      ['create_task', {}, 'Required at title'],
+      ['create_task', { title: '' }, 'String must contain at least 1 character(s) at title'],
+      ['create_task', { title: 'test', fields: { count: null } }, 'Invalid input at fields.count'],
+      ['get_worker_logs', { workerId: 'w', tail: 1.5 }, 'Expected integer, received float at tail'],
+      ['app_update_worker_profile', { roleOverrides: { default: null } }, "received 'default' at roleOverrides.default"],
+      ['submit_handoff', { handoff: { salientSummary: 'short' } },
+        'salientSummary must be at least 10 characters at handoff.salientSummary'],
+    ] as const) {
+      const result = await invoke(name, args);
+      assert.equal(result.isError, true, name);
+      assert.ok(JSON.stringify(result.content).includes(message), JSON.stringify(result.content));
+    }
+  });
+});
+
+it('preserves PR URL input and rejects invalid and full-width-space-prefixed URLs', async () => {
+  await withServer({}, async ({ fx, call }) => {
+    const workspaceRoot = fx.cwdProject;
+    for (const name of ['spawn_validator', 'finalize_task_review']) {
+      for (const prUrl of ['invalid', '\u3000https://example.org/pull/1']) {
+        const result = await call({ name, arguments: { workspaceRoot, taskId: 'missing', summary: 'review', prUrl } });
+        assert.equal(result.isError, true);
+        assert.match(JSON.stringify(result.content), /Invalid url at prUrl/);
+      }
+    }
+    const created = await call({ name: 'create_task', arguments: { workspaceRoot, title: 'review' } });
+    const taskId = (created.structuredContent as { task: { id: string } }).task.id;
+    const prUrl = ' https://example.org/pull/1 ';
+    const result = await call({
+      name: 'finalize_task_review', arguments: { workspaceRoot, taskId, summary: 'review', prUrl },
+    });
+    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    const { task } = result.structuredContent as { task: { links: { pr_url?: string }[] } };
+    assert.ok(task.links.some(link => link.pr_url === prUrl));
+  });
+});
+
+it('matches compound stdio diagnostics captured from cd1d10c (Zod 3)', async () => {
+  await withServer({}, async ({ call }) => {
+    const question = { header: 'a', question: 'q', context: 'context', options: ['a'] };
+    for (const [name, args, lines] of [
+      ['create_task', { title: 't', links: [{ session_id: 's', pr_url: 'https://example.org' }] }, [
+        "Unrecognized key(s) in object: 'pr_url' at links[0]",
+      ]],
+      ['update_task', { taskId: 'missing', addLinks: [{ session_id: '', pr_url: 'invalid' }] }, [
+        'String must contain at least 1 character(s) at addLinks[0].session_id',
+        "Unrecognized key(s) in object: 'pr_url' at addLinks[0]",
+      ]],
+      ['spawn_validator', { taskId: 'missing', skills: ['?', 'b', 'c', 'd', 'e', '?'] }, [
+        'Array must contain at most 5 element(s) at skills',
+        'Invalid at skills[0]',
+        'Invalid at skills[5]',
+      ]],
+      ['queue_ask_user', { questions: [question, question, question, question, { ...question, context: '' }] }, [
+        'Array must contain at most 4 element(s) at questions',
+        'Each question MUST include context explaining why you are asking at questions[4].context',
+      ]],
+      ['app_update_worker_profile', { roleOverrides: { default: { model: '' }, review: false } }, [
+        "Invalid enum value. Expected 'implementation' | 'review' | 'research' | 'verification', received 'default' at roleOverrides.default",
+        'Required at roleOverrides.default.provider',
+        'String must contain at least 1 character(s) at roleOverrides.default.model',
+        'Required at roleOverrides.default.reasoningEffort',
+        'Expected object, received boolean at roleOverrides.review',
+      ]],
+    ] as const) {
+      const result = await call({ name, arguments: args });
+      assert.equal(result.isError, true, name);
+      assert.deepEqual(result.content, [{
+        type: 'text',
+        text: `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: ${lines.join('\n')}`,
+      }]);
+    }
+  });
+});
+
+it('matches cd1d10c stdio responses when strings and arrays are interchanged', async () => {
+  await withServer({}, async ({ call }) => {
+    const question = { header: 'a', question: 'q', context: 'context', options: ['a'] };
+    for (const [name, args, lines] of [
+      ['create_task', { title: [] }, ['Expected string, received array at title']],
+      ['queue_ask_user', { questions: '' }, ['Expected array, received string at questions']],
+      ['queue_ask_user', { questions: '12345' }, ['Expected array, received string at questions']],
+      ['spawn_validator', { taskId: 'missing', skills: 'abcdef' }, ['Expected array, received string at skills']],
+      ['queue_ask_user', { questions: [{ ...question, header: Array(21).fill('a'), context: [], options: '' }] }, [
+        'Expected string, received array at questions[0].header',
+        'Expected string, received array at questions[0].context',
+        'Expected array, received string at questions[0].options',
+      ]],
+      ['queue_ask_user', { questions: [
+        { ...question, options: ['', []] }, question, question, question, { ...question, header: [] },
+      ] }, [
+        'Array must contain at most 4 element(s) at questions',
+        'String must contain at least 1 character(s) at questions[0].options[0]',
+        'Expected string, received array at questions[0].options[1]',
+        'Expected string, received array at questions[4].header',
+      ]],
+    ] as const) {
+      const result = await call({ name, arguments: args });
+      assert.deepEqual(result, {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: ${lines.join('\n')}`,
+        }],
+      });
+    }
+  });
+});
+
+it('never inspects array elements beyond the first excess skill or question', () => {
+  for (const [schema, max] of [[WorkerSkillsSchema, 5], [QuestionsSchema, 4]] as const) {
+    const input = new Array(100_000);
+    Object.defineProperty(input, max + 1, { get: () => assert.fail('read past the diagnostic limit') });
+    const result = schema.safeParse(input);
+    assert.equal(result.success, false);
+    assert.equal(result.error.issues[0].code, 'too_big');
+    assert.equal(result.error.issues.length, max + 2);
+  }
 });
 
 describe('sidebar profile writes', () => {
