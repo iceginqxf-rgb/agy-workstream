@@ -597,6 +597,44 @@ describe('track-workspace hook', () => {
     assertIgnored([]);
   });
 
+  it('preserves a valid project binding for restricted roots and their symlinks', (t) => {
+    const project = makeTempDir('ws-hook-roots-');
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+    const dataDir = path.join(project, 'data');
+    const ctxPath = path.join(dataDir, 'active-context.json');
+    function track(conversationId: string, workspacePaths: string[]) {
+      const result = runHook('hooks/track-workspace.mjs', {
+        hookEventName: 'PreInvocation', conversationId, workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout.trim(), '{}');
+    }
+
+    // A project directly under os.tmpdir() is allowed even though its parent is blocked.
+    assert.equal(isDisallowedWorkspaceRoot(project), false);
+    track('previous', [project]);
+    const before = fs.readFileSync(ctxPath, 'utf8');
+    assert.equal(JSON.parse(before).workspaceRoot, project);
+
+    const link = path.join(project, 'var-link');
+    fs.symlinkSync('/var', link, 'dir');
+    const tempLink = path.join(project, 'temp-link');
+    fs.symlinkSync(fs.realpathSync.native(os.tmpdir()), tempLink, 'dir');
+    for (const root of ['/var', '/etc', '/usr', '/tmp', os.homedir(), os.tmpdir(), link, tempLink]) {
+      assert.equal(isDisallowedWorkspaceRoot(root), true, root);
+      track('other', [root]);
+      assert.equal(fs.readFileSync(ctxPath, 'utf8'), before, root);
+    }
+    fs.writeFileSync(path.join(dataDir, 'conversation-workspaces.json'), JSON.stringify({ other: link }));
+    track('other', []);
+    assert.equal(fs.readFileSync(ctxPath, 'utf8'), before);
+
+    const child = path.join(tempLink, path.basename(project));
+    assert.equal(isDisallowedWorkspaceRoot(child), false);
+    track('child', [child]);
+    assert.equal(JSON.parse(fs.readFileSync(ctxPath, 'utf8')).workspaceRoot, child);
+  });
+
   it('does not create a context on malformed input or without a workspace', () => {
     const tmp = makeTempDir('ws-hook-bad-');
     try {

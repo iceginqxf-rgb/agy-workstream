@@ -58,10 +58,58 @@ const MODE_MESSAGES = {
   ].join('\n'),
 };
 
+// Standalone hook: keep this guard aligned with server/storage.ts.
+const SYSTEM_DIRS = [
+  '/tmp',
+  '/private',
+  '/private/tmp',
+  '/var',
+  '/var/tmp',
+  '/private/var',
+  '/private/var/tmp',
+  '/etc',
+  '/private/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/opt',
+  '/dev',
+  '/home',
+  '/Users',
+  '/Volumes',
+  '/System',
+  '/Library',
+  '/Applications',
+];
+
+function canonicalPath(dir) {
+  try {
+    // The native variant also restores on-disk casing on case-insensitive volumes.
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * Returns true when `dir` is a home, filesystem root, temp or system directory
+ * that must never become a workstream project. Only the directory itself is
+ * rejected: projects living underneath it stay valid.
+ */
+function isDisallowedWorkspaceRoot(dir) {
+  const resolved = path.resolve(dir);
+  const real = canonicalPath(resolved);
+  if (real === path.parse(real).root) return true;
+  return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
+    const candidate = path.resolve(blocked);
+    return resolved === candidate || real === canonicalPath(candidate);
+  });
+}
+
 function isWorkspacePath(value) {
   if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
   const root = path.resolve(value);
-  if (root === path.parse(root).root || root === os.homedir() || root === os.tmpdir()) return false;
+  if (isDisallowedWorkspaceRoot(root)) return false;
   return fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
