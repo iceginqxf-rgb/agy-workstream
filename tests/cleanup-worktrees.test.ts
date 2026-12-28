@@ -136,6 +136,40 @@ test('a tag named refs/heads/main cannot replace a missing main branch', t => {
   }
 });
 
+for (const scenario of ['symbolic main', 'packed main with loose Main']) {
+  test(`blocks cleanup with ${scenario} pointing to an unmerged worker`, t => {
+    const { git, add, base, run, snapshot } = fixture(t);
+    const dir = add('wrk_unmerged');
+    const ref = 'refs/heads/ws/wrk_unmerged';
+    git('-C', dir, 'commit', '-qm', 'undelivered', '--allow-empty');
+    const tip = git('-C', dir, 'rev-parse', 'HEAD');
+    git('switch', '-qc', 'trunk');
+    if (scenario === 'symbolic main') {
+      git('symbolic-ref', 'refs/heads/main', ref);
+      assert.equal(git('symbolic-ref', 'refs/heads/main'), ref);
+    } else {
+      git('pack-refs', '--all');
+      git('update-ref', 'refs/heads/Main', tip);
+      const heads = git('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads').split('\n');
+      assert.ok(heads.includes(`refs/heads/main ${base}`));
+      assert.ok(heads.includes(`refs/heads/Main ${tip}`));
+    }
+    const before = snapshot();
+    const preview = run('--dry-run', '--no-github');
+    assert.deepEqual(snapshot(), before);
+    const applied = run('--apply', '--no-github');
+    assert.ok(fs.existsSync(dir));
+    assert.equal(git('show-ref', '--verify', '--hash', ref), tip);
+    assert.deepEqual(snapshot(), before);
+    for (const report of [preview, applied]) {
+      assert.equal(report.find(i => i.name === dir)?.status, 'blocked');
+      const branch = report.find(i => i.name === ref)!;
+      assert.equal(branch.status, 'blocked');
+      assert.match(branch.reason, /refs\/heads\/main/);
+    }
+  });
+}
+
 test('rejects symlink substitution, outside or locked checkouts, legacy and orphan branches', t => {
   const { tmp, root, git, add, run, snapshot } = fixture(t);
   const dir = add('wrk_link');

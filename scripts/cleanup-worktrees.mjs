@@ -101,7 +101,11 @@ function mergedPulls(root) {
 function deliveryVerifier(root, noGithub) {
   let pulls, queryError;
   return (branch, sha, base) => {
-    const main = git(root, 'show-ref', '--verify', '--hash', 'refs/heads/main').trim();
+    const candidates = git(root, 'for-each-ref', '--format=%(refname)\t%(objectname)\t%(symref)', 'refs/heads')
+      .split('\n').map(line => line.split('\t')).filter(([name]) => name.toLowerCase() === 'refs/heads/main');
+    check(candidates.length === 1 && candidates[0][0] === 'refs/heads/main' && candidates[0][2] === '',
+      'Expected a unique, non-symbolic refs/heads/main');
+    const main = candidates[0][1];
     if (ancestor(root, sha, main)) return base === sha ? 'baseCommit protected by main' : 'ancestor of main';
     check(!noGithub, 'Not on main and GitHub disabled');
     if (!pulls && !queryError) {
