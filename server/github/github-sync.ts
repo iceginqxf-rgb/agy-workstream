@@ -363,6 +363,19 @@ function sameRepo(a: { owner: string; repo: string }, b: { owner: string; repo: 
 
 export type MergeMethod = 'squash' | 'merge' | 'rebase';
 
+export interface RemoteBranchResult {
+  status: 'removed' | 'skipped';
+  reason?: string;
+}
+
+// https://docs.github.com/en/graphql/reference/git#updaterefs
+// beforeOid is checked by GitHub in the same transaction as the zero-OID deletion.
+const DELETE_MERGED_REF = `mutation($repo: ID!, $ref: GitRefname!, $sha: GitObjectID!) {
+  updateRefs(input: {repositoryId: $repo, refUpdates: [{
+    name: $ref, beforeOid: $sha, afterOid: "0000000000000000000000000000000000000000"
+  }]}) { clientMutationId }
+}`;
+
 export const MERGE_METHOD_LABELS: Record<MergeMethod, string> = {
   squash: 'Squash and merge',
   merge: 'Create a merge commit',
@@ -1428,6 +1441,30 @@ export class GitHubProjectSync {
     return owner && repo ? { owner, repo } : this.detectRepo();
   }
 
+  private async deleteMergedRef(
+    owner: string,
+    fullRepo: string,
+    repository?: { id?: string; nameWithOwner?: string },
+    branch?: string,
+    sha?: string
+  ): Promise<RemoteBranchResult> {
+    if (!repository?.id || repository.nameWithOwner?.toLowerCase() !== fullRepo.toLowerCase() ||
+        !branch || !sha || !/^[0-9a-f]{40}$/.test(sha) || /^0+$/.test(sha)) {
+      return { status: 'skipped', reason: 'Missing same-repository head or expected commit' };
+    }
+    try {
+      const raw = await this.runGh([
+        'api', 'graphql', '-f', `query=${DELETE_MERGED_REF}`,
+        '-f', `repo=${repository.id}`, '-f', `ref=refs/heads/${branch}`, '-f', `sha=${sha}`,
+      ], owner, { retry: false });
+      const response = JSON.parse(raw);
+      if (!response.errors?.length && response.data?.updateRefs) return { status: 'removed' };
+    } catch {
+      // A concurrent push, unsupported mutation or lost response must never trigger a second delete.
+    }
+    return { status: 'skipped', reason: 'Conditional deletion not confirmed. No retry or unconditional fallback.' };
+  }
+
   /** A successful merge command may only have queued the PR. Require independent confirmation. */
   async mergePullRequest(input: {
     prNumber: number;
@@ -1465,10 +1502,17 @@ export class GitHubProjectSync {
       merged: false as const, prNumber: input.prNumber, method, taskId: null, issueClosed: false, reason,
     });
     const prUrl = `https://github.com/${fullRepo}/pull/${input.prNumber}`;
-    let view: { url?: string; state?: string; headRefName?: string; headRefOid?: string; isCrossRepository?: boolean };
+    let view: {
+      url?: string;
+      state?: string;
+      headRefName?: string;
+      headRefOid?: string;
+      isCrossRepository?: boolean;
+      headRepository?: { id?: string; nameWithOwner?: string };
+    };
     try {
       view = JSON.parse(await this.runGh(
-        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state,headRefName,headRefOid,isCrossRepository'],
+        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state,headRefName,headRefOid,isCrossRepository,headRepository'],
         owner
       ));
       if (view?.state !== 'MERGED') return unconfirmed(`Merge not confirmed (state: ${view?.state || 'unknown'}).`);
@@ -1479,18 +1523,6 @@ export class GitHubProjectSync {
     // Only a same-repository head can identify a local worker or authorize remote deletion.
     const headRefName = view.isCrossRepository === false ? view.headRefName : undefined;
     const headSha = view.headRefOid;
-    if (input.deleteBranch !== false && headRefName && headSha) {
-      const ref = headRefName.split('/').map(encodeURIComponent).join('/');
-      try {
-        const sha = await this.runGh(['api', `repos/${fullRepo}/git/ref/heads/${ref}`, '--jq', '.object.sha'], owner);
-        if (sha === headSha) {
-          await this.runGh(['api', '-X', 'DELETE', `repos/${fullRepo}/git/refs/heads/${ref}`], owner, { retry: false });
-        }
-      } catch {
-        // Remote branch deletion is best-effort. Never retry a potentially reused ref.
-      }
-    }
-
     const current = await this.prRepo();
     if (!current || !sameRepo(current, target)) return unconfirmed('GitHub repository changed during merge.');
     // Search both sources with the active one first, so a PR that belongs to a hidden task
@@ -1539,7 +1571,10 @@ export class GitHubProjectSync {
       }
     }
 
-    return { merged: true as const, prNumber: input.prNumber, method, taskId, issueClosed, headRefName, headSha };
+    const remoteBranch: RemoteBranchResult = input.deleteBranch === false
+      ? { status: 'skipped', reason: 'Branch deletion disabled' }
+      : await this.deleteMergedRef(owner, fullRepo, view.headRepository, headRefName, headSha);
+    return { merged: true as const, prNumber: input.prNumber, method, taskId, issueClosed, headRefName, headSha, remoteBranch };
   }
 
   private async mergePullRequestViaRest(

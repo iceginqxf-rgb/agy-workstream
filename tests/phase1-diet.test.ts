@@ -277,20 +277,21 @@ describe('mergePullRequest REST fallback', () => {
   };
   const head = (isCrossRepository: boolean) => JSON.stringify({
     state: 'MERGED', headRefName: 'feat', headRefOid: 'f'.repeat(40), isCrossRepository,
+    headRepository: { id: 'R_1', nameWithOwner: 'o/r' },
   });
   const put = 'api -X PUT repos/o/r/pulls/7/merge -f merge_method=squash';
-  const del = 'api -X DELETE repos/o/r/git/refs/heads/feat';
 
-  it('merges and deletes the branch over REST after a GraphQL EOF', async () => {
+  it('uses REST for merge after a GraphQL EOF but still requires a conditional ref mutation', async () => {
     const { calls, merged } = await merge((args) => {
       if (args[1] === 'merge') fail('Post "https://api.github.com/graphql": EOF');
       if (args[1] === 'view') return head(false);
-      if (args.at(-1) === '.object.sha') return 'f'.repeat(40);
+      if (args[1] === 'graphql') return JSON.stringify({ data: { updateRefs: { clientMutationId: null } } });
       return '{}';
     });
     assert.equal(merged, true);
     assert.ok(calls.includes(put));
-    assert.ok(calls.includes(del));
+    assert.ok(calls.some(c => c.includes('updateRefs') && c.includes('ref=refs/heads/feat')));
+    assert.doesNotMatch(calls.join(' '), /DELETE|--delete-branch/);
   });
 
   it('skips the PUT when gh already merged, and never deletes a fork head in the base repo', async () => {
@@ -301,7 +302,7 @@ describe('mergePullRequest REST fallback', () => {
       return '{}';
     });
     assert.equal(calls.includes(put), false);
-    assert.equal(calls.some((c) => c.startsWith('api -X DELETE')), false);
+    assert.doesNotMatch(calls.join(' '), /DELETE|--delete-branch|updateRefs/);
   });
 
   it('rethrows definitive HTTP errors without touching REST', async () => {

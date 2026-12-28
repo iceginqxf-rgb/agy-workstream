@@ -33,7 +33,10 @@ function fixture(t: TestContext) {
 }
 
 const input = { prNumber: 7, expectedRepo: 'org/one' };
-const view = { state: 'MERGED', isCrossRepository: false, headRefName: 'ws/wrk_one', headRefOid: 'a'.repeat(40) };
+const view = {
+  state: 'MERGED', isCrossRepository: false, headRefName: 'ws/wrk_one', headRefOid: 'a'.repeat(40),
+  headRepository: { id: 'R_one', nameWithOwner: 'org/one' },
+};
 
 describe('PR confirmation and repository isolation', () => {
   for (const state of ['OPEN', 'QUEUED', 'CLOSED', undefined, 'read error']) {
@@ -63,23 +66,86 @@ describe('PR confirmation and repository isolation', () => {
     });
   }
 
-  it('confirms the head, closes the issue and leaves a moved remote ref intact', async t => {
+  it('confirms the head, closes the issue and reports a successful conditional deletion', async t => {
     const f = fixture(t);
     const calls: string[] = [];
     f.mockGh(async args => {
       calls.push(args.join(' '));
       if (args[0] === 'issue') return 'OPEN';
       if (args[1] === 'view') return JSON.stringify(view);
-      return 'b'.repeat(40);
+      if (args[1] === 'graphql') return JSON.stringify({ data: { updateRefs: { clientMutationId: null } } });
+      return '';
     });
     const result = await f.github.mergePullRequest(input);
     assert.ok(result.merged);
     assert.equal(result.headRefName, view.headRefName);
     assert.equal(result.headSha, view.headRefOid);
     assert.equal(result.issueClosed, true);
+    assert.equal(result.remoteBranch.status, 'removed');
     assert.equal(f.store.readTask(f.task.id)?.status, 'done');
     assert.ok(calls.some(c => c.startsWith('issue close 8')));
     assert.ok(!calls.some(c => c.includes('DELETE')));
+  });
+
+  it('protects a push between the merged-head read and atomic deletion, without retry or REST fallback', async t => {
+    const f = fixture(t);
+    let remote = view.headRefOid;
+    const newer = 'b'.repeat(40);
+    const calls: string[][] = [];
+    f.mockGh(async args => {
+      calls.push(args);
+      if (args[0] === 'pr' && args[1] === 'view') {
+        const observed = JSON.stringify({ ...view, headRefOid: remote });
+        remote = newer;
+        return observed;
+      }
+      if (args[1] === 'graphql') {
+        if (!args.includes('sha=' + remote)) throw new Error('GraphQL: beforeOid mismatch');
+        remote = '';
+      }
+      if (args.includes('DELETE') || args.includes('--delete-branch')) remote = '';
+      return '';
+    });
+    const deps = createDefaultMergePipelineDeps(f);
+    deps.capabilities = () => ({ hasGitRepo: true, hasGitWorktree: true, hasGitHubRemote: true, defaultBranch: null });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'org/one', prNumbers: [7] });
+    assert.deepEqual(result.mergedPrs, [7]);
+    assert.equal(result.remoteBranches[0].status, 'skipped');
+    assert.match(result.remoteBranches[0].reason!, /Conditional deletion/);
+    assert.equal(remote, newer);
+    const mutations = calls.filter(args => args[1] === 'graphql');
+    assert.equal(mutations.length, 1);
+    const mutation = mutations[0];
+    assert.ok(mutation.includes('repo=R_one'));
+    assert.ok(mutation.includes('ref=refs/heads/ws/wrk_one'));
+    assert.ok(mutation.includes('sha=' + view.headRefOid));
+    assert.match(mutation.join(' '), /updateRefs.*repositoryId: \$repo[\s\S]*name: \$ref, beforeOid: \$sha, afterOid: "0{40}"/);
+    assert.doesNotMatch(calls.flat().join(' '), /DELETE|--delete-branch|git\/ref/);
+  });
+
+  it('skips deletion when unsupported, missing identity or not requested', async t => {
+    const f = fixture(t);
+    const calls: string[][] = [];
+    let response: unknown = view;
+    f.mockGh(async args => {
+      calls.push(args);
+      if (args[1] === 'view') return JSON.stringify(response);
+      if (args[1] === 'graphql') return JSON.stringify({ errors: [{ message: 'unsupported mutation' }] });
+      return '';
+    });
+    for (const [card, deleteBranch] of [
+      [view, true], [view, false], [{ ...view, headRepository: null }, true],
+      [{ ...view, headRepository: { id: 'R_two', nameWithOwner: 'org/two' } }, true],
+      [{ ...view, headRefOid: 'short' }, true],
+    ] as const) {
+      response = card;
+      const result = await f.github.mergePullRequest({ ...input, deleteBranch });
+      assert.ok(result.merged);
+      assert.equal(result.remoteBranch.status, 'skipped');
+      assert.ok(result.remoteBranch.reason);
+    }
+    assert.equal(calls.filter(args => args[1] === 'graphql').length, 1);
+    assert.doesNotMatch(calls.flat().join(' '), /DELETE|--delete-branch/);
   });
 
   it('rejects a stale PR number before merge and never returns another repository on error', async t => {

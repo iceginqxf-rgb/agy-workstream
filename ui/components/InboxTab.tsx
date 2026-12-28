@@ -286,6 +286,12 @@ export function InboxTab({
             primary && <div className="ws-decision-title">{primary.question}</div>
           )}
 
+          {merge.action?.kind === 'pr' && (
+            <div className="ws-decision-evidence">
+              {merge.action.expectedRepo} {merge.action.prNumbers.map(n => `#${n}`).join(', ')}
+            </div>
+          )}
+
           {set.questions.some((q) => q.context) && (
             <div className="ws-decision-evidence">
               {set.questions.map((q, idx) =>

@@ -616,11 +616,7 @@ export function App() {
     const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
     let target: Record<string, unknown>;
     if (action.kind === 'pr') {
-      const project = snapshot.state.githubProject;
-      const expectedRepo = project.owner && project.repo
-        ? `${project.owner}/${project.repo}`
-        : snapshot.capabilities?.githubOrigin;
-      target = { prNumbers: action.prNumbers, expectedRepo };
+      target = { prNumbers: action.prNumbers, expectedRepo: action.expectedRepo };
     } else {
       const { kind, ...rest } = action;
       target = { ...rest, action: kind };

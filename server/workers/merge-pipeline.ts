@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GitHubProjectSync, MergeMethod } from '../github/github-sync.js';
+import type { GitHubProjectSync, MergeMethod, RemoteBranchResult } from '../github/github-sync.js';
 import type { WorkstreamStore } from '../storage.js';
 import type { TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types.js';
 import type { CleanupResult, MergedHead } from './worktree-cleanup.js';
@@ -25,6 +25,7 @@ export interface MergeAndVerifyResult {
   mergedPrs: number[];
   cleanedTaskIds: string[];
   cleanupResults: CleanupResult[];
+  remoteBranches: Array<RemoteBranchResult & { prNumber: number }>;
   headCommit?: string | null;
   verifyResults: MergeVerifyStepResult[];
   needsPluginReload: boolean;
@@ -47,7 +48,12 @@ export interface MergePipelineDeps {
     expectedRepo: string;
     method?: MergeMethod;
     deleteBranch?: boolean;
-  }): Promise<{ merged: boolean; reason?: string; taskId: string | null } & MergedHead>;
+  }): Promise<{
+    merged: boolean;
+    reason?: string;
+    taskId: string | null;
+    remoteBranch?: RemoteBranchResult;
+  } & MergedHead>;
   cleanupWorktreesForTask(taskId: string, head: MergedHead): CleanupResult;
   capabilities(): WorkspaceCapabilities;
   readTask(taskId: string): TaskRecord | null;
@@ -203,6 +209,7 @@ export async function runMergeAndVerifyPipeline(
     mergedPrs: [],
     cleanedTaskIds: [],
     cleanupResults: [],
+    remoteBranches: [],
     headCommit: null,
     verifyResults: [],
     needsPluginReload: false,
@@ -262,6 +269,7 @@ async function mergePullRequests(
     }
     if (pr.merged !== true) return fail(`PR #${prNumber}: ${pr.reason || 'Merge not confirmed'}`);
     result.mergedPrs.push(prNumber);
+    if (pr.remoteBranch) result.remoteBranches.push({ prNumber, ...pr.remoteBranch });
     const { taskId, headRefName, headSha } = pr;
     if (!taskId) continue;
     if (!linkedTaskIds.includes(taskId)) linkedTaskIds.push(taskId);

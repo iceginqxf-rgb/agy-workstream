@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   extractMergeablePrNumbers,
   isMergeApprovalAnswer,
+  resolveBackendAction,
   shouldRunBackendMerge,
 } from '../ui/utils/inbox-actions';
 import type { PendingQuestionSet, TaskRecord } from '../ui/types';
@@ -220,5 +221,55 @@ describe('shouldRunBackendMerge', () => {
     const tasks = [task('TASK-2', [{ pr_url: 'https://github.com/o/r/pull/42' }])];
     const s = set([{ question: '验收通过，是否合并？', options: ['合并', '暂缓'] }], 'TASK-2');
     assert.deepEqual(shouldRunBackendMerge(s, answers(s), tasks), [42]);
+  });
+});
+
+describe('Inbox approval repository identity', () => {
+  function route(card: PendingQuestionSet, repo?: string, answer = '合并') {
+    return resolveBackendAction(card, answers(card, answer), {
+      state: { githubProject: { owner: repo ? 'org' : undefined, repo } },
+      tasks: [task('TASK-1', [{ pr_url: 'https://github.com/org/two/pull/7' }])],
+      workers: [],
+    });
+  }
+
+  it('retains the repository from the card when the binding or task link changes', () => {
+    const url = 'https://github.com/Org/One/pull/7';
+    for (const q of [
+      { question: '合并 ' + url + '？' },
+      { question: '合并 PR #7？', context: url },
+      { question: '合并 PR #7？', detailedContext: url },
+      { question: '合并 PR #7？', options: ['合并 org/one#7'] },
+      { question: '合并 org/one#7？' },
+    ]) {
+      const card = set([q], 'TASK-1');
+      assert.deepEqual(route(card, 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+      assert.equal(route(card, 'two'), null);
+      assert.equal(route(card), null);
+      assert.equal(route(card, 'one', '合并 org/two#7'), null);
+      assert.equal(route(card, 'one', '合并 https://other.example/org/two/pull/7'), null);
+    }
+    const linked = { ...set([{ question: '是否合并？' }], 'TASK-1'), prUrls: [url] };
+    assert.deepEqual(route(linked, 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    assert.equal(route(linked, 'two'), null);
+  });
+
+  it('requires unambiguous evidence for each approved number, even after rebinding', () => {
+    for (const context of [
+      '', 'https://example.com/org/two/pull/7', 'https://github.com/org/two/pull/8',
+      'https://github.com/org/one/pull/7 https://github.com/org/two/pull/7',
+    ]) {
+      const card = set([{ question: '合并 PR #7？', context }], 'TASK-1');
+      assert.equal(route(card, 'two'), null, context);
+    }
+    assert.equal(route(set([{ question: '合并 org/one#7 和 org/two#8？' }]), 'one'), null);
+    const foreign = set([{ question: '合并 https://other.example/org/one/pull/7？' }]);
+    foreign.prUrls = ['https://github.com/org/two/pull/7'];
+    assert.equal(route(foreign, 'two'), null);
+    const batch = set([{ question: '合并 PR #7 和 #8？', context: 'https://github.com/org/one/pull/7' }]);
+    assert.equal(route(batch, 'one'), null);
+    batch.questions[0].context += ' https://github.com/org/two/pull/8';
+    assert.equal(route(batch, 'one'), null);
+    assert.deepEqual(route(batch, 'one', '仅合并 PR #7'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
   });
 });

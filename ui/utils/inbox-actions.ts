@@ -1,3 +1,4 @@
+import { approvalRepository } from '../../server/github/pr-approval';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
 
 type Question = PendingQuestionSet['questions'][number];
@@ -28,6 +29,11 @@ function unique(numbers: number[]): number[] {
 /** PR numbers referenced by one piece of text, in order of appearance. */
 function findPrNumbers(text: string): number[] {
   const found: Array<{ at: number; n: number }> = [];
+  // A qualified issue in "Merge PR #7, closes org/repo#8" is not a second approval.
+  const qualified = /(?:^\s*|(?:合并|合入|\bmerge|\bPRs?)\s*[:：]?\s*|(?:和|与|及|、|，|,|&|\band)\s*)[\w-]+\/[\w.-]+#(\d+)\b/gi;
+  for (const match of text.matchAll(qualified)) {
+    found.push({ at: match.index, n: Number(match[1]) });
+  }
   for (const head of text.matchAll(PR_HEAD_RE)) {
     found.push({ at: head.index, n: Number(head[1]) });
     PR_NEXT_RE.lastIndex = head.index + head[0].length;
@@ -68,6 +74,7 @@ export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRe
   const fromDetails = unique(set.questions.flatMap((q) => findPrNumbers(q.detailedContext ?? '')));
   if (fromDetails.length > 0) return fromDetails;
 
+  if (set.prUrls) return unique(set.prUrls.flatMap(findPrNumbers));
   const task = set.taskId ? tasks.find((t) => t.id === set.taskId) : undefined;
   return unique(
     (task?.links ?? []).flatMap((link) => ('pr_url' in link ? findPrNumbers(link.pr_url) : []))
@@ -150,12 +157,13 @@ function isDeliveryMergeAnswer(
 }
 
 export type BackendAction =
-  | { kind: 'pr'; prNumbers: number[] }
+  | { kind: 'pr'; prNumbers: number[]; expectedRepo: string }
   | { kind: 'accept'; taskId: string }
   /** `workerId` is set when the card names the branch to merge. */
   | { kind: 'local_merge'; taskId: string; workerId?: string };
 
 export interface BackendActionContext {
+  state?: { githubProject: { owner?: string; repo?: string } };
   tasks: TaskRecord[];
   workers: WorkerRunMeta[];
   capabilities?: WorkspaceCapabilities;
@@ -169,10 +177,19 @@ export interface BackendActionContext {
 export function resolveBackendAction(
   set: PendingQuestionSet,
   answers: Answer[],
-  { tasks, workers, capabilities }: BackendActionContext
+  { tasks, workers, capabilities, state }: BackendActionContext
 ): BackendAction | null {
-  const prNumbers = shouldRunBackendMerge(set, answers, tasks);
-  if (prNumbers.length > 0) return { kind: 'pr', prNumbers };
+  // A legacy card without a snapshot must never acquire targets from live task links.
+  const prNumbers = shouldRunBackendMerge(set, answers, []);
+  if (prNumbers.length > 0) {
+    const expectedRepo = approvalRepository(set, prNumbers, answers);
+    const project = state?.githubProject;
+    const current = project?.owner && project.repo
+      ? `${project.owner}/${project.repo}`
+      : capabilities?.githubOrigin;
+    if (!expectedRepo || current?.toLowerCase() !== expectedRepo) return null;
+    return { kind: 'pr', prNumbers, expectedRepo };
+  }
   if (!capabilities) return null;
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
   const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';

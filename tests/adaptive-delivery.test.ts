@@ -833,17 +833,17 @@ describe('Inbox routing', () => {
     assert.equal(route('验收通过', LOCAL), null);
     assert.equal(route('合并', REMOTE), null);
     assert.equal(route('合并', undefined), null);
-    assert.deepEqual(route('Merge PR #4', REMOTE), { kind: 'pr', prNumbers: [4] });
+    assert.equal(route('Merge PR #4', REMOTE), null);
+    assert.deepEqual(route('Merge PR #4', { ...REMOTE, githubOrigin: 'o/r' }, {
+      question: 'Merge https://github.com/o/r/pull/4?',
+    }), { kind: 'pr', prNumbers: [4], expectedRepo: 'o/r' });
   });
 
   it('leaves anything unclear to the Orchestrator', () => {
     assert.equal(route('验收通过', NO_GIT, { taskId: null }), null);
     assert.equal(route('验收通过', NO_GIT, { task: { status: 'in_progress' } }), null);
-    // A task delivered as a PR keeps the pull request path.
-    assert.deepEqual(route('合并', LOCAL, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), {
-      kind: 'pr',
-      prNumbers: [1],
-    });
+    // A mutable task link alone cannot establish what an old approval card meant.
+    assert.equal(route('合并', LOCAL, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), null);
     assert.equal(route('验收通过', NO_GIT, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), null);
     assert.equal(route('合并', LOCAL, { workers: [worker({ branchName: null })] }), null);
     assert.equal(route('合并', LOCAL, { workers: [worker({ role: 'research' })] }), null);

@@ -135,6 +135,8 @@ export interface HandoffRecord {
 }
 
 export interface PendingQuestionSet {
+  /** Task PR links captured when this card was queued. */
+  prUrls?: string[];
   id: string;
   owner: string;
   threadId?: string | null;

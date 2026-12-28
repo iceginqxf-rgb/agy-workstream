@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { approvalRepository } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
 import {
   AskQuestionItemSchema,
@@ -1595,6 +1596,14 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
+    if (input.questionSetId && input.prNumbers?.length) {
+      // Older sidebars may have copied the current binding onto an unrelated approval.
+      const set = runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
+      const repo = set?.status === 'pending' && approvalRepository(set, input.prNumbers, input.answers);
+      if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
+        throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
+      }
+    }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';

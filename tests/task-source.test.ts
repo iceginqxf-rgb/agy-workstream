@@ -639,6 +639,47 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
     }, home);
   });
 
+  it('rejects old clients substituting a new binding for a persisted PR approval', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    const bind = (repo: string) => store.saveState({
+      githubProject: { ...store.getState().githubProject, owner: 'org', repo },
+    });
+    bind('one');
+    const task = store.createTask({ title: 'review' });
+    const url = 'https://github.com/org/one/pull/7';
+    store.updateTask(task.id, { addLinks: [{ pr_url: url }] });
+    const question = { header: 'PR', question: 'Merge PR #7?', context: '', options: ['Merge'] };
+    const linked = store.queueQuestions({ taskId: task.id, questions: [question] });
+    const explicit = store.queueQuestions({ questions: [{ ...question, context: url }] });
+    const unclear = store.queueQuestions({ questions: [question] });
+    bind('two');
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/two/pull/7' }] });
+    assert.deepEqual(store.listQuestionSets()[0].prUrls, [url]);
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (questionSetId: string, expectedRepo: string, prNumber = 7) =>
+        call({ name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo, prNumbers: [prNumber], questionSetId,
+          answers: [{ header: 'PR', question: question.question, answer: 'Merge' }],
+        } });
+      for (const card of [linked, explicit, unclear]) {
+        assert.equal((await submit(card.id, 'org/two')).isError, true);
+      }
+      assert.equal((await submit(linked.id, 'org/one', 8)).isError, true);
+      assert.ok(store.listQuestionSets().every(q => q.status === 'pending'));
+      assert.ok(!fs.existsSync(path.join(home, 'calls')));
+      bind('one');
+      const valid = await submit(linked.id, 'org/one');
+      assert.notEqual(valid.isError, true);
+      assert.match(fs.readFileSync(path.join(home, 'calls'), 'utf8'), /pr merge 7 -R org\/one/);
+    }, home);
+  });
+
   it('skips gh and all workspace writes until state.json exists, even on forced PR refresh', async () => {
     const home = tmpDir();
     const log = path.join(home, 'calls');

@@ -225,6 +225,8 @@ export interface AskQuestionItem {
 export type QuestionSetStatus = 'pending' | 'answered' | 'withdrawn' | 'dismissed';
 
 export interface PendingQuestionSet {
+  /** Task PR links captured when this card was queued. */
+  prUrls?: string[];
   id: string;
   owner: string; // 'orchestrator' or workerId
   threadId?: string | null;

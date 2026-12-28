@@ -1335,7 +1335,9 @@ export class WorkstreamStore {
     questions: AskQuestionItem[];
   }): PendingQuestionSet {
     const sets = this.listQuestionSets();
+    const task = input.taskId ? this.readTask(input.taskId) : null;
     const created: PendingQuestionSet = {
+      prUrls: task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []) ?? [],
       id: `q_${crypto.randomBytes(4).toString('hex')}`,
       owner: input.owner || 'orchestrator',
       threadId: input.threadId ?? null,

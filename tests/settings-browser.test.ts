@@ -21,6 +21,11 @@ const bridge = `
         window.mergeArgs = args;
         return { isError: true, content: [{ type: 'text', text: 'merge queued' }] };
       }
+      if (name === 'app_merge_and_verify') {
+        window.inboxMerges.push(args);
+        return { structuredContent: { ok: true, mergedPrs: [7] } };
+      }
+      if (name === 'app_answer_question') window.recordedAnswer = args;
       if (name === 'app_update_worker_profile') {
         return new Promise(resolve => window.saves.push({ args, resolve }));
       }
@@ -132,6 +137,27 @@ const probe = `
       document.body.innerText.includes('merge queued'), 'merge error or repository missing');
     await click('.ws-toolbar .ws-icon-btn');
     check(!all('.ws-pr-row').length && document.body.innerText.includes('list offline'), 'stale list on error');
+    window.inboxMerges = [];
+    const card = { id: 'q_1', owner: 'orchestrator', status: 'pending', questions: [
+      { header: 'Review', question: 'Merge PR #7?', context: 'https://github.com/org/one/pull/7', options: ['Merge'] }
+    ] };
+    const bind = async repo => {
+      window.snapshot = { ...window.snapshot, pendingQuestions: [card],
+        state: { ...window.snapshot.state, githubProject: { enabled: true, owner: 'org', repo } } };
+      window.bridge.ontoolresult({ structuredContent: window.snapshot });
+      await tick();
+    };
+    await bind('one');
+    await click('.ws-dtab', 2);
+    check(document.body.innerText.includes('org/one #7'), 'approval target absent');
+    await bind('two');
+    await click('.ws-decision-confirm');
+    check(!window.inboxMerges.length && window.recordedAnswer?.questionSetId === 'q_1', 'cross-repo approval');
+    await bind('one');
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 1 && window.inboxMerges[0].expectedRepo === 'org/one' &&
+      window.inboxMerges[0].prNumbers.join() === '7', 'approval identity lost');
+    await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
@@ -200,7 +226,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=3300',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=3900',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);
