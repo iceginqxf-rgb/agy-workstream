@@ -131,7 +131,7 @@ export function shouldAutoRetryWorker(
 // Compare the complete submission in schema order, excluding the server's
 // timestamp. The shared handoff file may already contain the CLI's final output.
 function handoffDigest(record: HandoffRecord): string {
-  const payload = HandoffSubmissionSchema.parse(record);
+  const { timestamp, ...payload } = record;
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -415,7 +415,11 @@ export class WorkerRunner {
   }
 
   submitHandoff(submission: HandoffRecord) {
-    const record = this.publicHandoff(submission.workerId, submission);
+    // Validate the original submission. A route marker can legitimately be
+    // shorter than the minimum length required of the worker's explanation.
+    const record = this.publicHandoff(submission.workerId, {
+      ...HandoffSubmissionSchema.parse(submission), timestamp: submission.timestamp,
+    });
     this.store.requireActiveTask(record.taskId);
     const meta = this.store.requireActiveWorker(record.workerId);
     if (meta.taskId !== record.taskId) {
@@ -631,6 +635,7 @@ export class WorkerRunner {
       addLinks: [{ session_id: workerId }],
     });
 
+    const publicPrompt = new SkillRedactor(skillRoutes).text(prompt);
     if (provider === 'antigravity') {
       meta.status = 'running';
       meta.latestActivity = 'Prepared native Antigravity subagent brief (call invoke_subagent).';
@@ -641,9 +646,9 @@ export class WorkerRunner {
         sharedDir: this.store.sharedDir,
         handoffOutputPath: paths.handoffOutputPath,
       };
-      meta.nativeSubagentBrief = buildWorkerBrief(params);
+      meta.nativeSubagentBrief = buildWorkerBrief({ ...params, prompt: publicPrompt });
       this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: prompt });
+      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: publicPrompt });
       this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
       await opts.onStatusChange?.(meta);
       return { ...meta, nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }) };
@@ -680,7 +685,7 @@ export class WorkerRunner {
     this.store.saveWorkerMeta(meta);
     await opts.onStatusChange?.(meta);
 
-    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: prompt });
+    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: publicPrompt });
     this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
     return meta;
   }
@@ -1091,7 +1096,7 @@ export class WorkerRunner {
         return;
       }
 
-      const handoff = this.tryCollectHandoff(meta, handoffOutputPath, lastMessagePath, candidateHandoffText);
+      const handoff = this.tryCollectHandoff(current, handoffOutputPath, lastMessagePath, candidateHandoffText);
       // A different MCP instance can mark a failure terminal without seeing
       // this process. The owning runner still decides whether to retry.
       const retryReason: WorkerFailureReason | null = handoff
@@ -1204,7 +1209,14 @@ export class WorkerRunner {
   ): HandoffRecord | null {
     const sources: string[] = [];
     if (fs.existsSync(handoffOutputPath)) {
-      sources.push(fs.readFileSync(handoffOutputPath, 'utf8'));
+      const raw = fs.readFileSync(handoffOutputPath, 'utf8');
+      // Only the exact public copy of a previously validated submission
+      // can skip the input length check when the child closes.
+      if (meta.handoffPath === handoffOutputPath && meta.submittedHandoffDigest) {
+        const saved = extractJsonObject(raw) as HandoffRecord | null;
+        if (saved && handoffDigest(saved) === meta.submittedHandoffDigest) return saved;
+      }
+      sources.push(raw);
     }
     if (fs.existsSync(lastMessagePath)) {
       sources.push(fs.readFileSync(lastMessagePath, 'utf8'));

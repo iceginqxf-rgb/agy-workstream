@@ -458,7 +458,7 @@ it('redacts actual route echoes from CLI JSON, handoff files and last messages b
     assertPrivate(listed);
     assert.equal(listed.handoffs[workerId].handoff.whatWasLeftUndone, 'No changes left.');
     assert.match(listed.workers[0].latestActivity, /VERDICT: PASS/);
-    HandoffSubmissionSchema.parse(listed.handoffs[workerId]);
+    assert.equal(listed.handoffs[workerId].handoff.whatWasImplemented, '[redacted-skill-route]');
   }
 });
 
@@ -600,7 +600,7 @@ it('keeps split pi updates private before and after message_end, including a par
       { ...message('message_update', 'path=' + roots[1] + '/priv'), sessionId: 'stream-ready' },
     ];
     const handoff = echoedHandoff(buildWorkerBrief(params));
-    handoff.handoff.salientSummary = 'VERDICT: PASS ' + route.path + ' ' + route.description;
+    handoff.handoff.salientSummary = 'VERDICT: PASS ' + route.path + ' ' + row;
     handoff.handoff.whatWasLeftUndone = 'partial ' + roots[1] + '/priv';
     handoff.handoff.verification.commandsRun.push({ command, exitCode: 0, observation: 'ok' });
     const final = message('message_end', JSON.stringify(handoff));
@@ -734,73 +734,120 @@ it('refreshes automatic redaction only on a fresh start and keeps an existing se
   assert.equal(logs().split(command).length, 2);
 });
 
-const privateSummary = 'VERDICT: PASS\nUsed private-echo';
-const publicSummary = 'VERDICT: PASS\nUsed [redacted-skill]';
+const prUrl = 'https://github.com/org/repo/pull/179';
+const ordinary = 'tests/core.test.ts .github/workflows/check.yml ' + prUrl + ' pnpm test';
+const publicSummary = 'VERDICT: PASS\n[redacted-skill-route]';
 
-function namedHandoff(workerId: string, taskId: string) {
+function namedHandoff(workerId: string, taskId: string, summary = 'VERDICT: PASS\n' + ordinary) {
   return {
     workerId, taskId, timestamp: new Date().toISOString(),
     successState: 'success' as const, returnToOrchestrator: true, commitId: 'a'.repeat(40),
+    repoPath: '/repos/github/tests',
     handoff: {
-      salientSummary: privateSummary,
-      whatWasImplemented: 'Used private-echo to check a test report and verified the results.',
+      salientSummary: summary,
+      whatWasImplemented: 'Used github and tests to check private-echo and verified ' + ordinary,
       whatWasLeftUndone: 'Skipped private-echo.',
       verification: {
-        commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'private-echo: test passed' }],
+        commandsRun: [{ command: 'pnpm test', exitCode: 0, observation: 'github tests passed' }],
       },
-      discoveredIssues: [{ severity: 'suggestion' as const, description: 'Review private-echo' }],
+      tests: { added: [{ file: 'tests/core.test.ts', cases: [{ name: 'github', verifies: ordinary }] }] },
+      discoveredIssues: [{ severity: 'suggestion' as const, description: 'Review .github/workflows/check.yml' }],
     },
   };
 }
 
-it('protects identifiers and verification commands from name and description matching', () => {
-  const route = { name: 'private-echo', description: 'test', path: '/tmp/private-echo/SKILL.md' };
-  const redactor = new SkillRedactor([route, { name: 'api', description: 'a', path: '/tmp/api/SKILL.md' }]);
-  const record = {
-    ...namedHandoff('private-echo', 'private-echo'), provider: 'private-echo', model: 'private-echo',
-    status: 'private-echo', branchName: 'ws/private-echo', prUrl: 'https://example.org/private-echo',
-  };
-  const commands = record.handoff.verification.commandsRun;
-  commands.push({ command: 'echo private-echo test a', exitCode: 0, observation: 'a test' });
-  commands.push({ command: 'cat ' + route.path, exitCode: 0, observation: 'api available' });
-  const result = redactor.handoff(record);
-  const { handoff, ...identifiers } = result;
-  const { handoff: original, ...expected } = record;
-  assert.equal(handoff.verification.commandsRun[0].command, 'pnpm test');
-  assert.equal(result.commitId, 'a'.repeat(40));
-  assert.deepEqual(identifiers, expected);
-  assert.deepEqual(handoff.verification.commandsRun[1], commands[1]);
-  assert.equal(handoff.verification.commandsRun[2].observation, 'api available');
-  assert.doesNotMatch(handoff.verification.commandsRun[2].command, /private-echo/);
-  assert.equal(handoff.salientSummary, publicSummary);
-  assert.equal(handoff.whatWasImplemented, original.whatWasImplemented.replace('private-echo', '[redacted-skill]'));
-  assert.equal(handoff.whatWasLeftUndone, 'Skipped [redacted-skill].');
-  assert.equal(handoff.verification.commandsRun[0].observation, '[redacted-skill]: test passed');
-  assert.equal(handoff.discoveredIssues[0].description, 'Review [redacted-skill]');
-  assert.deepEqual(redactor.handoff(result), result);
-});
-
-it('matches independent names, structured short values and nontrivial Unicode phrases only', () => {
+it('leaves ordinary names, descriptions, commands, paths, URLs and identifiers unchanged', () => {
   const phrase = '这是一个专用技能的长描述';
   const redactor = new SkillRedactor([
-    { name: 'api', description: 'test', path: '/tmp/api/SKILL.md' },
-    { name: 'alpha', description: phrase, path: '/tmp/alpha/SKILL.md' },
-    { name: 'x-y', description: 'abcdefghijkl', path: '/tmp/x-y/SKILL.md' },
+    { name: 'github', description: 'test', path: '/tmp/github/SKILL.md' },
+    { name: 'tests', description: 'a', path: '/tmp/tests/SKILL.md' },
+    { name: 'private-echo', description: phrase, path: '/tmp/private-echo/SKILL.md' },
   ]);
-  const record = namedHandoff('wrk_test', 'TASK-1');
-  const safe = 'api test alphabet alpha_v1 x-y-z abcdefghijkl skills/workstream/SKILL.md';
-  record.handoff.salientSummary = 'VERDICT: REJECT\n' + safe + ' (alpha) x-y!';
-  record.handoff.whatWasLeftUndone = 'echo "name":"api", "description":"test" ' + phrase;
-  const { handoff } = redactor.handoff(record);
-  assert.equal(handoff.salientSummary, 'VERDICT: REJECT\n' + safe + ' ([redacted-skill]) [redacted-skill]!');
-  assert.doesNotMatch(handoff.whatWasLeftUndone, /"api"|"test"|这是一个/);
-  assert.match(handoff.whatWasLeftUndone, /"name":"\[redacted-skill\]"/);
+  const record = { ...namedHandoff('wrk_test', 'TASK-1'), prUrl, branchName: 'ws/github' };
+  record.handoff.whatWasLeftUndone += ' "name":"github", "description":"test" ' + phrase;
+  assert.deepEqual(redactor.handoff(record), record);
+  const event = { type: 'completion', result: JSON.stringify(record), prUrl, repoPath: record.repoPath };
+  assert.deepEqual(JSON.parse(redactor.event(JSON.stringify(event))!), event);
+  for (const text of [ordinary, 'private-echo', 'github', 'tests', 'test', 'a', phrase]) {
+    const update = JSON.stringify({ type: 'message_update', text });
+    assert.equal(redactor.event(update), update);
+  }
 });
 
-it('keeps verdicts and masks standalone names in all CLI events, live activity, submissions and lists', async (t) => {
+it('keeps repository and command paths that are only prefixes of injected directories', () => {
+  const redactor = new SkillRedactor([{ name: 'github', description: 'test', path: '/tmp/github/SKILL.md' }]);
+  const record = namedHandoff('wrk_test', 'TASK-1');
+  record.repoPath = '/tmp/git';
+  record.handoff.tests.added[0].file = '/tmp/git';
+  record.handoff.verification.commandsRun[0].command = 'ls /tmp/git';
+  assert.deepEqual(redactor.handoff(record), record);
+  const update = { type: 'message_update', repoPath: '/tmp/git', command: 'ls /tmp/git' };
+  assert.deepEqual(JSON.parse(redactor.event(JSON.stringify(update))!), update);
+});
+
+it('recognizes only matching three-string routes in prose, nested structures and escaped handoffs', () => {
+  const route = { path: '/tmp/jira/SKILL.md', description: 'Tickets', name: 'jira' };
+  const redactor = new SkillRedactor([route]);
+  const pretty = JSON.stringify(route, null, 2);
+  const moved = JSON.stringify({ description: 'a } " { \\ }', name: 'jira', path: '/other/SKILL.md' });
+  const other = JSON.stringify({ name: 'other', description: 'different', path: '/other/SKILL.md' });
+  const extra = JSON.stringify({ ...route, path: '/other/SKILL.md', status: 'open' });
+  const text = 'VERDICT: PASS\n' + pretty + ' and ' + moved + ' ' + other + ' ' + extra;
+  const record = namedHandoff('wrk_test', 'TASK-1', text);
+  const expected = publicSummary + ' and [redacted-skill-route] ' + other + ' ' + extra;
+  assert.equal(redactor.handoff(record).handoff.salientSummary, expected);
+  const event = { type: 'completion', result: JSON.stringify(record), items: [route] };
+  const clean = redactor.event(JSON.stringify(event))!;
+  assert.equal(JSON.parse(JSON.parse(clean).result).handoff.salientSummary, expected);
+  assert.deepEqual(JSON.parse(clean).items, ['[redacted-skill-route]']);
+  assert.equal(redactor.event(clean), clean);
+  assert.equal(redactor.text('cat /tmp/jira.bak /tmp/jira-extra'), 'cat /tmp/jira.bak /tmp/jira-extra');
+  assert.equal(redactor.text('read /tmp/jira and ' + route.path), 'read [redacted-skill-route] and [redacted-skill-route]');
+});
+
+it('matches an injected path independently and requires a skill entry for moved route values', () => {
+  const route = { path: '/tmp/jira/SKILL.md', description: 'Tickets', name: 'jira' };
+  const redactor = new SkillRedactor([route]);
+  for (const candidate of [
+    { name: 'other', description: 'different', path: route.path },
+    { name: 'other', path: '/other/SKILL.md', description: 'Tickets' },
+    { description: 'different', path: '/other/SKILL.md', name: 'jira' },
+  ]) {
+    const nested = '{"routes": [' + JSON.stringify(candidate, null, 2) + ']}';
+    assert.equal(redactor.text(nested), '{"routes": [[redacted-skill-route]]}');
+  }
+  for (const candidate of [
+    { ...route, path: 'tests/core.test.ts' },
+    { ...route, path: '/other/SKILL.md', description: 42 },
+    { ...route, path: '/other/SKILL.md', nested: true },
+  ]) {
+    const text = JSON.stringify(candidate, null, 2);
+    assert.equal(redactor.text(text), text);
+  }
+});
+
+it('withholds split route prefixes until the complete pi message without masking later ordinary text', () => {
+  const route = { path: '/tmp/jira/SKILL.md', description: 'Tickets', name: 'jira' };
+  const redactor = new SkillRedactor([route]);
+  const update = (text: string) => JSON.stringify({ type: 'message_update', text });
+  for (const first of ['{\n "path" : "', '{ "description": "T', '{"na', header]) {
+    assert.equal(redactor.event(update(first)), null);
+    assert.equal(redactor.event(update('jira')), null);
+    assert.equal(redactor.event(update('Tickets')), null);
+    const final = JSON.stringify({ type: 'message_end', text: JSON.stringify(route, null, 2) });
+    assert.equal(JSON.parse(redactor.event(final)!).text, '[redacted-skill-route]');
+    assert.equal(redactor.event(update('jira Tickets')), update('jira Tickets'));
+  }
+});
+
+it('redacts pretty routes and preserves repository evidence across all CLIs, native submissions and lists', async (t) => {
   const { tmp, opts, roots } = fixture(t);
-  skill(roots[0], 'private-echo', 'test');
-  skill(roots[0], 'api', 'a');
+  skill(roots[0], 'github', 'test');
+  skill(roots[0], 'tests', 'a');
+  const file = skill(roots[0], 'jira', 'Tickets');
+  const skills = ['github', 'tests', 'jira'];
+  const pretty = JSON.stringify({ path: file, description: 'Tickets', name: 'jira' }, null, 2);
+  const privateSummary = 'VERDICT: PASS\n' + pretty;
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
   store.initializeProject();
@@ -817,74 +864,65 @@ it('keeps verdicts and masks standalone names in all CLI events, live activity, 
     const adapter = WORKER_ADAPTERS[provider];
     const detected = adapter.detect();
     t.mock.method(adapter, 'detect', () => ({ ...detected, available: true }));
-    const update = { type: 'message_update', text: privateSummary };
+    const update = { type: 'message_update', text: ordinary, prUrl, repoPath: '/repos/github/tests' };
     const event = { ...events[provider], sessionId: 'ready', session_id: 'ready' };
+    const release = path.join(tmp, provider + '-release');
     t.mock.method(adapter, 'buildStartCommand', () => ({
       command: process.execPath, cwd: opts.worktreePath,
-      args: ['-e', 'console.log(process.argv[1]); console.log(process.argv[2]); setTimeout(() => {}, 30000)',
-        JSON.stringify(update), JSON.stringify(event)],
+      args: ['-e', [
+        'console.log(process.argv[1]); console.log(process.argv[2]);',
+        'const timer = setInterval(() => { if (require("node:fs").existsSync(process.argv[3])) clearInterval(timer); }, 10);',
+      ].join('\n'), JSON.stringify(update), JSON.stringify(event), release],
     }));
     const { workerId } = await runner.spawnWorker({
-      taskId: task.id, title: 'worker', prompt: 'verify output', provider, role: 'review', skills: ['private-echo', 'api'],
+      taskId: task.id, title: 'worker', prompt: 'verify output', provider, role: 'review', skills,
     });
     try {
       await waitUntil(() => store.requireActiveWorker(workerId).sessionId === 'ready');
       const logs = store.readWorkerLogs(workerId, 100).map((line) => JSON.parse(line));
       const output = logs.filter((ev) => ev.stream === 'stdout').map((ev) => JSON.parse(ev.raw));
       assert.equal(output.length, 2, provider);
-      assert.equal(output[0].text, publicSummary);
+      assert.deepEqual(output[0], update);
       assert.equal(adapter.parseEventLine(JSON.stringify(output[1])).activity, publicSummary);
       assert.equal(store.requireActiveWorker(workerId).latestActivity, publicSummary);
       const listed = await call('list_workers', { workerId });
       assert.equal(listed.workers[0].latestActivity, publicSummary);
-      const submission = namedHandoff(workerId, task.id);
+      const submission = namedHandoff(workerId, task.id, privateSummary);
+      submission.handoff.whatWasImplemented = pretty;
       const { record } = runner.submitHandoff(submission);
-      assert.equal(record.commitId, submission.commitId);
-      assert.equal(record.handoff.verification.commandsRun[0].command, 'pnpm test');
+      submission.handoff.salientSummary = publicSummary;
+      submission.handoff.whatWasImplemented = '[redacted-skill-route]';
+      assert.deepEqual(record, submission);
+      assert.throws(() => runner.submitHandoff(record), /at least 50 characters/);
+      fs.writeFileSync(release, '');
+      await waitUntil(() => !runner.isWorkerProcessRunning(workerId));
+      assert.equal(store.requireActiveWorker(workerId).status, 'completed');
       const final = await call('list_workers', { workerId });
-      assert.equal(final.handoffs[workerId].handoff.salientSummary, publicSummary);
+      assert.deepEqual(final.handoffs[workerId], submission);
       assert.equal(final.workers[0].latestActivity, publicSummary);
       for (const value of [logs, store.requireActiveWorker(workerId), listed, final]) {
-        assert.doesNotMatch(JSON.stringify(value), /private-echo/);
+        assert.doesNotMatch(JSON.stringify(value), /jira|Tickets/);
       }
     } finally {
-      runner.interruptWorker(workerId);
+      if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
     }
   }
-});
 
-it('keeps embedded handoff identifiers and commands intact, including on repeated event redaction', () => {
-  const redactor = new SkillRedactor([
-    { name: 'private-echo', description: 'a', path: '/tmp/private-echo/SKILL.md' },
-    { name: 'api', description: 'test', path: '/tmp/api/SKILL.md' },
-  ]);
-  const submission = namedHandoff('wrk_test', 'TASK-1');
-  submission.handoff.verification.commandsRun[0].command = 'pnpm test --filter private-echo';
-  const event = {
-    type: 'completion', result: JSON.stringify(submission),
-    model: 'private-echo', branchName: 'users/private-echo', commitId: submission.commitId,
-  };
-  const clean = redactor.event(JSON.stringify(event))!;
-  const parsed = JSON.parse(clean);
-  assert.equal(parsed.commitId, submission.commitId);
-  assert.equal(parsed.branchName, event.branchName);
-  assert.equal(parsed.model, event.model);
-  assert.deepEqual(JSON.parse(parsed.result), redactor.handoff(submission));
-  assert.equal(JSON.parse(parsed.result).handoff.verification.commandsRun[0].command, 'pnpm test --filter private-echo');
-  assert.equal(redactor.event(clean), clean);
-  for (const text of ['a', 'test', 'pnpm test', 'api', 'this is a test']) {
-    const update = JSON.stringify({ type: 'message_update', text });
-    assert.equal(redactor.event(update), update);
+  const { worker } = await call('spawn_worker', {
+    taskId: task.id, title: 'native', prompt: ordinary + '\n' + pretty, provider: 'antigravity', skills,
+  });
+  assert.ok(worker.nativeSubagentBrief.includes('Tickets'));
+  const { workerId } = worker;
+  const submission = namedHandoff(workerId, task.id, privateSummary);
+  submission.handoff.whatWasImplemented = pretty;
+  HandoffSubmissionSchema.parse(submission);
+  const result = await call('submit_handoff', submission);
+  const listed = await call('list_workers', { workerId });
+  assert.equal(result.handoff.handoff.whatWasImplemented, '[redacted-skill-route]');
+  assert.equal(listed.workers[0].latestActivity, publicSummary);
+  assert.equal(listed.handoffs[workerId].handoff.salientSummary, publicSummary);
+  assert.ok(store.requireActiveWorker(workerId).nativeSubagentBrief?.includes(ordinary));
+  for (const value of [result, listed, store.requireActiveWorker(workerId), store.readWorkerLogs(workerId, 100)]) {
+    assert.doesNotMatch(JSON.stringify(value), /jira|Tickets/);
   }
-});
-
-it('keeps validated handoffs schema-valid after shortening a long independent name', () => {
-  const name = 'long-' + 'a'.repeat(55);
-  const redactor = new SkillRedactor([{ name, description: 'test', path: '/tmp/' + name + '/SKILL.md' }]);
-  const submission = namedHandoff('wrk_test', 'TASK-1');
-  submission.handoff.whatWasImplemented = 'Used ' + name;
-  const record = redactor.handoff(submission);
-  assert.equal(record.handoff.whatWasImplemented.trim(), 'Used [redacted-skill]');
-  HandoffSubmissionSchema.parse(record);
-  assert.deepEqual(redactor.handoff(record), record);
 });
