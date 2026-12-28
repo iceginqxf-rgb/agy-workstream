@@ -11,7 +11,7 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../types';
-import { formatTimeShort, useI18n, type MessageKey } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
 import { RoleChip } from './WorkerIdentity';
@@ -20,8 +20,10 @@ import {
   countOperations,
   formatDuration,
   handoffRoundAt,
+  messageTime,
   processingStartedAt,
   replyState,
+  replyTime,
   roundDurationMs,
   splitReply,
   summarizeSteps,
@@ -225,8 +227,8 @@ function ClampedText({ text, ...actions }: PromptProps & { text: string }) {
 }
 
 function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: TranscriptRound['prompt'] }) {
-  const { t, rawLocale } = useI18n();
-  const time = prompt.ts ? formatTimeShort(prompt.ts, rawLocale) : '';
+  const { t } = useI18n();
+  const time = messageTime(prompt.ts);
 
   if (prompt.kind === 'auto_retry') {
     return (
@@ -245,7 +247,7 @@ function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: Transcrip
         <span className="ws-msg-icon" aria-hidden="true">
           {isUser ? <IconUser /> : <AgentBrandIcon provider="antigravity" size={14} />}
         </span>
-        {isUser ? <span className="ws-msg-name">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
+        {isUser ? <span className="ws-role-chip ws-role-user">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
         {time && <time className="ws-msg-time">{time}</time>}
       </div>
       {isUser ? (
@@ -444,6 +446,7 @@ function WorkerReply({
   const [processOpen, setProcessOpen] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
   const running = state === 'running';
+  const time = replyTime(round, state);
   const { process, conclusion } = splitReply(round.segments, state);
   const receipt = running ? null : handoff;
   const prose = conclusion || receipt?.handoff.salientSummary || '';
@@ -485,6 +488,7 @@ function WorkerReply({
           <AgentBrandIcon provider={worker.provider} running={running} size={14} />
         </span>
         <RoleChip role={worker.role} />
+        {time && <time className="ws-msg-time">{time}</time>}
         {pill && (
           <button
             type="button"
