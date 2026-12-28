@@ -1,3 +1,4 @@
+import { normalizeQuestionAnswers } from '../question-answers.js';
 import type { PendingQuestionSet } from '../types.js';
 
 type Card = Pick<PendingQuestionSet, 'questions' | 'prUrls'>;
@@ -21,9 +22,20 @@ export function isHoldAnswer(text: string): boolean {
   return DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text);
 }
 
+// Check the raw answer before removing punctuation or interpreting a merge verb.
+// The same words in the stored question are expected and must remain parseable.
+const QUESTION_OR_HESITATION =
+  /[?？吗嗎呢么麼]|是否|能否|能不能|可不可以|要不要|行不行|可否|是不是|好不好|应该不应该|不确定|也许|或许|可能|^\s*(?:can|could|should|would|is|are|do|does|will|may)\s|\b(?:maybe|perhaps|unsure|not sure)\b/im;
+
+export function isQuestionLikeAnswer(text: string): boolean {
+  return QUESTION_OR_HESITATION.test(text);
+}
+
 export function isMergeApprovalAnswer(answer: string | string[]): boolean {
-  const text = answerText(answer);
-  return !isHoldAnswer(text) && APPROVE_RE.test(text);
+  const choices = Array.isArray(answer) ? answer : [answer];
+  return choices.length > 0 && choices.every(text =>
+    !isQuestionLikeAnswer(text) && !isHoldAnswer(text) && APPROVE_RE.test(text)
+  );
 }
 
 // Accept only canonical GitHub PR links and explicit owner/repo#N references.
@@ -63,17 +75,22 @@ function targetList(text: string): number[] | null {
 
 // [] means an unqualified merge request. null means unclear or unrelated wording.
 export function mergeClause(raw: string, source: 'question' | 'answer'): number[] | null {
-  if (source === 'answer' && /[?？]|^(?:是否|能否|should we|can we)/i.test(raw.trim())) return null;
+  if (source === 'answer' && isQuestionLikeAnswer(raw)) return null;
   const text = raw.trim().replace(/[？?！!.。]+$/, '').replace(/\s*[(（](?:Recommended|推荐)[)）]$/i, '').trim();
   if (isHoldAnswer(text)) return null;
-  const verb = /^(?:(?:是否|能否|可以|请|确认|同意|全部|仅|只)\s*|(?:please|should we|can we|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i;
+  const verb = source === 'answer'
+    ? /^(?:(?:可以|请|确认|同意|全部|仅|只)\s*|(?:please|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i
+    : /^(?:(?:是否|能否|可以|请|确认|同意|全部|仅|只)\s*|(?:please|should we|can we|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i;
   const direct = verb.exec(text);
   if (direct) {
-    const targets = text.slice(direct[0].length).replace(/\s*(?:吗|呢|\bnow)$/i, '');
+    const rest = text.slice(direct[0].length).replace(/\s*\bnow$/i, '');
+    const targets = source === 'question' ? rest.replace(/[吗呢]$/, '') : rest;
     if (!targets && /只|仅|\bonly\b/i.test(text)) return null;
     return targetList(targets);
   }
-  const before = /^(.+?)\s*(?:可以|是否|能否)?\s*(?:合并|合入)(?:了吗|吗)?$/.exec(text);
+  const before = source === 'answer'
+    ? /^(.+?)\s*(?:可以)?\s*(?:合并|合入)$/.exec(text)
+    : /^(.+?)\s*(?:可以|是否|能否)?\s*(?:合并|合入)(?:了吗|吗)?$/.exec(text);
   if (before) {
     const targets = targetList(before[1]);
     if (targets?.length) return targets;
@@ -95,18 +112,20 @@ export function mergeClause(raw: string, source: 'question' | 'answer'): number[
 /** Reconstruct scope per question from the stored prompt and its actual answer.
  * Unselected options, context, and other questions cannot add targets. */
 export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
-  if (answers.length !== set.questions.length) return [];
+  const normalized = normalizeQuestionAnswers(set, answers);
+  if (!normalized) return [];
   const picked = new Set<number>();
   const held = new Set<number>();
   for (const [i, q] of set.questions.entries()) {
-    const a = answers[i];
-    if (a.header !== q.header || a.question !== q.question) return [];
+    const a = normalized[i];
     const asked = mergeClause(q.question, 'question');
     if (!isMergeApprovalAnswer(a.answer)) {
       for (const n of asked ?? []) held.add(n);
       continue;
     }
     const choices = Array.isArray(a.answer) ? a.answer : [a.answer];
+    // A free-form reply to a multi-select question cannot introduce new choices.
+    if (q.multiSelect === true && choices.some(choice => !q.options.includes(choice))) return [];
     if (choices.length > 1 && choices.some(c => /只|仅|\bonly\b/i.test(c))) return [];
     for (const choice of choices) {
       const selected = mergeClause(choice, 'answer');

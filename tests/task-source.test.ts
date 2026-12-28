@@ -682,6 +682,60 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
     }, home);
   });
 
+  it('checks question wording and persisted selection limits before recording or merging', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'org', repo: 'one' } });
+    const options = ['合并 org/one#7', '合并 org/one#8'];
+    const q = { header: '审批', question: '是否合并？', context: '', options };
+    const custom = store.queueQuestions({ questions: [{
+      ...q, question: 'PR #7 是否合并？', context: 'https://github.com/org/one/pull/7', options: ['合并', '暂缓'],
+    }] });
+    const single = store.queueQuestions({ questions: [{ ...q, multiSelect: false }] });
+    const implicit = store.queueQuestions({ questions: [q] });
+    const multi = store.queueQuestions({ questions: [{ ...q, multiSelect: true }] });
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+case "$1 $2 $3" in
+  auth*) echo fake ;;
+  "pr view 7") echo '{"state":"MERGED"}' ;;
+  *) echo '{"state":"OPEN"}' ;;
+esac
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (card: typeof single, prNumbers: number[], ...replies: (string | string[])[]) => {
+        const { header, question } = card.questions[0];
+        return call({ name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo: 'org/one', questionSetId: card.id, prNumbers,
+          answers: replies.map(answer => ({ header, question, answer })),
+        } });
+      };
+      for (const reply of ['可以合并吗', 'PR #7 是否合并', 'Can we merge', '合并？']) {
+        assert.equal((await submit(custom, [7], reply)).isError, true, reply);
+      }
+      for (const card of [single, implicit]) {
+        assert.equal((await submit(card, [7, 8], options)).isError, true);
+        assert.equal((await submit(card, [7], [options[0], options[0]])).isError, true);
+        assert.equal((await submit(card, [7], ...options)).isError, true);
+        assert.equal((await call({ name: 'app_answer_question', arguments: {
+          workspaceRoot, questionSetId: card.id, answers: [{ header: q.header, question: q.question, answer: options }],
+        } })).isError, true);
+      }
+      assert.equal((await submit(multi, [7, 8], [options[0], '合并 PR #8'])).isError, true);
+      assert.equal((await submit(multi, [7], options)).isError, true);
+      assert.ok(store.listQuestionSets().every(card => card.status === 'pending' && !card.answers));
+      assert.equal(fs.existsSync(log), false);
+
+      const result = await submit(multi, [7, 8], [...options, options[0]]);
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(store.listQuestionSets().find(c => c.id === multi.id)?.answers?.[0].answer, options);
+      const calls = fs.readFileSync(log, 'utf8');
+      assert.deepEqual(calls.match(/^pr merge \d+/gm), ['pr merge 7', 'pr merge 8']);
+    }, home);
+  });
+
   it('rejects old clients substituting a new binding for a persisted PR approval', async () => {
     const home = tmpDir();
     const store = newStore();

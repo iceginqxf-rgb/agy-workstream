@@ -98,7 +98,7 @@ export function InboxTab({
   }, [pending, attention]);
 
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Record<string, Record<number, string>>>({});
+  const [selected, setSelected] = useState<Record<string, Record<number, string[]>>>({});
   const [custom, setCustom] = useState<Record<string, Record<number, string>>>({});
 
   // Auto-advance: fall back to first item when active disappears.
@@ -127,22 +127,34 @@ export function InboxTab({
     setCustom((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: text } }));
   };
 
-  const pickOption = (setId: string, qIdx: number, opt: string) => {
-    setSelected((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: opt } }));
+  const pickOption = (set: PendingQuestionSet, qIdx: number, opt: string) => {
+    const wasCustom = !!custom[set.id]?.[qIdx]?.trim();
+    setCustomText(set.id, qIdx, '');
+    setSelected((prev) => {
+      const picks = wasCustom ? [] : prev[set.id]?.[qIdx] ?? [];
+      const next = set.questions[qIdx].multiSelect === true
+        ? (picks.includes(opt) ? picks.filter(p => p !== opt) : [...picks, opt])
+        : [opt];
+      return { ...prev, [set.id]: { ...prev[set.id], [qIdx]: next } };
+    });
   };
+
+  const selection = (set: PendingQuestionSet, idx: number) =>
+    selected[set.id]?.[idx] ?? (set.questions[idx].multiSelect === true ? [] : set.questions[idx].options.slice(0, 1));
 
   const buildAnswers = (set: PendingQuestionSet) =>
     set.questions.map((q, idx) => {
       const c = custom[set.id]?.[idx]?.trim();
-      const s = selected[set.id]?.[idx];
-      return { header: q.header, question: q.question, answer: c || s || q.options[0] || '' };
+      const picks = selection(set, idx);
+      return { header: q.header, question: q.question, answer: c || (q.multiSelect === true ? picks : picks[0] ?? '') };
     });
 
   const mergeState = (set: PendingQuestionSet) => {
     const merging = mergingSetId === set.id;
-    const action = resolveBackendAction(set, buildAnswers(set), snapshot);
+    const answers = buildAnswers(set);
+    const action = resolveBackendAction(set, answers, snapshot);
     // Only one merge pipeline may run at a time.
-    const blocked = merging || (action !== null && mergingSetId !== null);
+    const blocked = merging || (action !== null && mergingSetId !== null) || answers.some(a => !a.answer.length);
     // A running pipeline may already have changed the snapshot the action was derived from.
     const accept = action ? action.kind === 'accept' : snapshot.capabilities?.hasGitWorktree === false;
     return { merging, action, accept, blocked };
@@ -192,8 +204,7 @@ export function InboxTab({
       if (Number.isNaN(digit) || digit < 1) return;
       const opt = q.options[digit - 1];
       if (!opt) return;
-      setCustomText(set.id, 0, '');
-      pickOption(set.id, 0, opt);
+      pickOption(set, 0, opt);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -308,22 +319,21 @@ export function InboxTab({
           )}
 
           {set.questions.map((q, idx) => {
-            const currentPick = selected[set.id]?.[idx] ?? q.options[0];
+            const currentPick = selection(set, idx);
             const parsed = q.options.map((opt, i) => parseOption(opt, i));
             const hasCustom = !!custom[set.id]?.[idx]?.trim();
             return (
               <div key={idx} className="ws-decision-options">
                 {parsed.map((opt) => {
-                  const isSelected = !hasCustom && currentPick === opt.raw;
+                  const isSelected = !hasCustom && currentPick.includes(opt.raw);
                   return (
                     <button
                       key={opt.raw}
                       type="button"
                       className={`ws-decision-option ${isSelected ? 'selected' : ''}`}
-                      onClick={() => {
-                        setCustomText(set.id, idx, '');
-                        pickOption(set.id, idx, opt.raw);
-                      }}
+                      role={q.multiSelect === true ? 'checkbox' : undefined}
+                      aria-checked={q.multiSelect === true ? isSelected : undefined}
+                      onClick={() => pickOption(set, idx, opt.raw)}
                     >
                       <OptionCheck selected={isSelected} />
                       <span className="ws-decision-option-body">

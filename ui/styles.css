@@ -2589,6 +2589,9 @@ pre, code { font-family: var(--ws-mono); }
   justify-content: center;
   box-sizing: border-box;
 }
+.ws-decision-option[role="checkbox"] .ws-decision-radio {
+  border-radius: 3px;
+}
 .ws-decision-radio.selected {
   border-color: var(--text-primary);
   background: var(--text-primary);

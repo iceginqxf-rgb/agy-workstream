@@ -704,10 +704,15 @@ export function App() {
       await runBackendMerge(set, answers, action);
       return;
     }
-    await app.callServerTool({
+    const result = await app.callServerTool({
       name: 'app_answer_question',
       arguments: { questionSetId: set.id, answers, ...wsArg() },
     });
+    if (result.isError) {
+      flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
+      await refreshSnapshot();
+      return;
+    }
     const remainingPending = snapshot.pendingQuestions.filter(
       (q) => q.status === 'pending' && q.id !== set.id
     ).length;

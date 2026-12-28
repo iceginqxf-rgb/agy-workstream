@@ -226,13 +226,52 @@ describe('shouldRunBackendMerge', () => {
 });
 
 describe('Inbox approval repository identity', () => {
-  function route(card: PendingQuestionSet, repo?: string, answer = '合并') {
+  function route(card: PendingQuestionSet, repo?: string, answer: string | string[] = '合并') {
     return resolveBackendAction(card, answers(card, answer), {
       state: { githubProject: { owner: repo ? 'org' : undefined, repo } },
       tasks: [task('TASK-1', [{ pr_url: 'https://github.com/org/two/pull/7' }])],
       workers: [],
     });
   }
+
+  it('distinguishes questions without punctuation from affirmative answers', () => {
+    const card = set([{ question: 'PR #7 是否合并？', context: 'https://github.com/org/one/pull/7', options: ['合并', '暂缓'] }]);
+    for (const reply of [
+      '可以合并吗', 'PR #7 是否合并', '合并呢', '合并么', '能否合并', '能不能合并', '可不可以合并',
+      '要不要合并', '合并行不行', '合并?', '合并？', '也许可以合并', 'Maybe merge',
+      ...'Can Could Should Would Is Are Do Does Will May'.split(' ').map(word => word + ' we merge PR #7'),
+    ]) {
+      assert.equal(isMergeApprovalAnswer(reply), false, reply);
+      assert.equal(route(card, 'one', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, reply)), null, reply);
+    }
+    for (const reply of ['可以合并', 'PR #7 可以合并', 'Merge now']) {
+      assert.deepEqual(route(card, 'one', reply), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    }
+  });
+
+  it('checks raw single-choice counts and limits multiple selection to persisted options', () => {
+    const options = ['合并 org/one#7', '合并 org/one#8'];
+    const q = { question: '是否合并？', options };
+    for (const card of [set([q]), set([{ ...q, multiSelect: false }])]) {
+      for (const picks of [options, [options[0], options[0]], []]) {
+        assert.equal(route(card, 'one', picks), null);
+        assert.equal(approvalRepository(card, picks === options ? [7, 8] : [7], answers(card, picks)), null);
+      }
+      const extra = [...answers(card, options[0]), ...answers(card, options[1])];
+      assert.deepEqual(shouldRunBackendMerge(card, extra, []), []);
+      assert.equal(approvalRepository(card, [7, 8], extra), null);
+    }
+    const multi = set([{ ...q, multiSelect: true }]);
+    const picks = [...options, options[0]];
+    assert.deepEqual(route(multi, 'one', picks), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7, 8] });
+    assert.equal(approvalRepository(multi, [7, 8], answers(multi, picks)), 'org/one');
+    assert.equal(approvalRepository(multi, [7], answers(multi, picks)), null);
+    assert.equal(route(multi, 'one', [options[0], '合并 org/one#9']), null);
+    const scoped = set([{ ...q, multiSelect: true, question: '是否合并 org/one#7？' }]);
+    assert.equal(route(scoped, 'one', options), null);
+    assert.equal(route(scoped, 'one', '可以合并'), null);
+  });
 
   it('never adds an unreviewed background reference to the explicit merge request', () => {
     for (const background of ['org/one#8', 'PR #8', 'https://github.com/org/one/pull/8']) {

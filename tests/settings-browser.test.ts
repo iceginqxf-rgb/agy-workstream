@@ -168,6 +168,38 @@ const probe = `
     check(window.inboxMerges.length === 2 && window.inboxMerges[1].questionSetId === 'q_2' &&
       window.inboxMerges[1].prNumbers.join() === '7' && window.inboxMerges[1].answers[0].answer === '合并',
       'unreviewed background PR sent for merge');
+    const present = async (id, question) => {
+      window.snapshot = { ...window.snapshot, pendingQuestions: [{ ...card, id, questions: [question] }] };
+      window.bridge.ontoolresult({ structuredContent: window.snapshot });
+      await tick();
+    };
+    for (const reply of ['可以合并吗', 'PR #7 是否合并']) {
+      await present('custom-' + reply, card.questions[0]);
+      const input = document.querySelector('.ws-decision-input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, reply);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 2 && window.recordedAnswer.answers[0].answer === reply,
+        'question treated as approval: ' + reply);
+    }
+    const choice = { header: '审批', question: '是否合并？', context: '', options: ['合并 org/one#7', '合并 org/one#8'] };
+    for (const multiSelect of [undefined, false]) {
+      await present('single-' + multiSelect, { ...choice, multiSelect });
+      await click('.ws-decision-option', 0);
+      await click('.ws-decision-option', 1);
+      await click('.ws-decision-confirm');
+      const last = window.inboxMerges.at(-1);
+      check(last.questionSetId === 'single-' + multiSelect && last.prNumbers.join() === '8' &&
+        last.answers[0].answer === choice.options[1], 'single choice accumulated selections');
+    }
+    await present('multi', { ...choice, multiSelect: true });
+    check(document.querySelector('.ws-decision-confirm').disabled, 'implicit multi-select approval');
+    for (const index of [0, 1, 1, 1]) await click('.ws-decision-option[role="checkbox"]', index);
+    await click('.ws-decision-confirm');
+    const multi = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 5 && multi.questionSetId === 'multi' && multi.prNumbers.join() === '7,8' &&
+      multi.answers[0].answer.join() === choice.options.join(), 'wrong multi-select scope');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
@@ -237,7 +269,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=3900',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=5200',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizeQuestionAnswers } from './question-answers.js';
 import {
   DelegationModeSchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema, WorkerRoleSchema,
 } from './schemas.js';
@@ -1359,8 +1360,10 @@ export class WorkstreamStore {
     const sets = this.listQuestionSets();
     const target = sets.find((s) => s.id === questionSetId);
     if (!target) throw new Error(`Question set ${questionSetId} not found`);
+    const normalized = normalizeQuestionAnswers(target, answers);
+    if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
     target.status = 'answered';
-    target.answers = answers;
+    target.answers = normalized;
     target.resolvedAt = nowIso();
     writeJsonAtomic(this.questionsPath, sets);
     return target;

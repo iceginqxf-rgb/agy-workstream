@@ -1,6 +1,7 @@
 import {
-  answerText, approvedPrNumbers, isHoldAnswer, isMergeApprovalAnswer, mergeClause, resolvePrApproval,
+  answerText, approvedPrNumbers, isHoldAnswer, isMergeApprovalAnswer, isQuestionLikeAnswer, mergeClause, resolvePrApproval,
 } from '../../server/github/pr-approval';
+import { normalizeQuestionAnswers } from '../../server/question-answers';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
 
 export { isMergeApprovalAnswer };
@@ -77,7 +78,7 @@ const NOT_ACCEPT_RE =
 
 export function isAcceptanceAnswer(answer: string | string[]): boolean {
   const text = answerText(answer);
-  return !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
+  return !isQuestionLikeAnswer(text) && !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
 }
 
 // A local merge has no pull request to name its target, and design answers also say "merge"
@@ -168,7 +169,7 @@ export function resolveBackendAction(
     return { kind: 'pr', ...approval };
   }
   // An ambiguous PR approval must not fall through to local delivery.
-  if (!capabilities || extractMergeablePrNumbers(set, []).length) return null;
+  if (!capabilities || !normalizeQuestionAnswers(set, answers) || extractMergeablePrNumbers(set, []).length) return null;
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
   const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
 
