@@ -9,6 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pluginDataDir } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -27,18 +28,15 @@ function findWorkstreamDir(conversationId, workspacePaths = []) {
       candidates.push(path.join(ws, '.workstream'));
     }
   }
-  const pluginData = process.env.PLUGIN_DATA || process.env.WORKSTREAM_DATA_DIR;
-  if (pluginData) {
-    const registryPath = path.join(pluginData, 'active-orchestrators.json');
-    if (fs.existsSync(registryPath)) {
-      try {
-        const reg = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
-        if (reg && reg[conversationId]) {
-          candidates.push(reg[conversationId]);
-        }
-      } catch {
-        // Ignore
+  const registryPath = path.join(pluginDataDir(), 'active-orchestrators.json');
+  if (fs.existsSync(registryPath)) {
+    try {
+      const reg = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+      if (reg && reg[conversationId]) {
+        candidates.push(reg[conversationId]);
       }
+    } catch {
+      // Ignore
     }
   }
   for (const dir of candidates) {
@@ -99,7 +97,7 @@ async function main() {
       return;
     }
     const payload = JSON.parse(raw);
-    if (payload?.continuationActive) {
+    if (payload?.continuationActive !== false) {
       process.stdout.write('{}');
       return;
     }

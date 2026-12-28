@@ -1110,16 +1110,71 @@ describe('Lifecycle hooks', () => {
     );
   }
 
-  function runStopCheck(tmp: string, conversationId: string): { decision?: string; reason?: string } {
-    const out = execFileSync('node', [path.join(repoRoot, 'hooks/stop-check.mjs')], {
-      input: JSON.stringify({
-        conversationId,
-        workspacePaths: [tmp],
-        continuationActive: false,
-      }),
+  function runHook(script: string, payload: object, env = process.env) {
+    const out = execFileSync(process.execPath, [path.join(repoRoot, 'hooks', script)], {
+      input: JSON.stringify(payload),
       encoding: 'utf8',
+      env,
     });
     return JSON.parse(out) as { decision?: string; reason?: string };
+  }
+
+  function runStopCheck(tmp: string, conversationId: string) {
+    return runHook('stop-check.mjs', { conversationId, workspacePaths: [tmp], continuationActive: false });
+  }
+
+  for (const continuationActive of [false, true, undefined, null, 0]) {
+    it(`stop-check handles continuationActive=${continuationActive} with pending work`, (t) => {
+      const tmp = makeTempDir('ws-stop-flag-');
+      t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+      activateWorkstream(tmp, 'conv-orch');
+      writeWorkerMeta(tmp, 'wrk_a', 'completed');
+      const result = runHook('stop-check.mjs', {
+        conversationId: 'conv-orch', workspacePaths: [tmp], continuationActive,
+      });
+      if (continuationActive === false) assert.equal(result.decision, 'continue');
+      else assert.deepEqual(result, {});
+    });
+  }
+
+  for (const source of ['WORKSTREAM_DATA_DIR', 'PLUGIN_DATA', 'default'] as const) {
+    it(`resolves the same data directory from ${source} for all three hooks`, (t) => {
+      const tmp = makeTempDir('ws-hook-data-');
+      t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+      const override = path.join(tmp, 'override');
+      const plugin = path.join(tmp, 'plugin');
+      const fallback = path.join(tmp, '.gemini', 'config', 'plugin-data', 'agy-workstream');
+      const env = {
+        ...process.env,
+        HOME: tmp,
+        WORKSTREAM_DATA_DIR: source === 'WORKSTREAM_DATA_DIR' ? override : '',
+        PLUGIN_DATA: source === 'default' ? '' : plugin,
+      };
+      const dataDir = { WORKSTREAM_DATA_DIR: override, PLUGIN_DATA: plugin, default: fallback }[source];
+      const conversationId = 'conv-orch';
+      const project = path.join(tmp, 'project');
+      activateWorkstream(project, conversationId);
+      writeWorkerMeta(project, 'wrk_a', 'completed');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, 'active-orchestrators.json'),
+        JSON.stringify({ [conversationId]: path.join(project, '.workstream') }));
+
+      // No state under the supplied root, so only the selected registry can activate these hooks.
+      const workspace = path.join(tmp, 'workspace');
+      fs.mkdirSync(workspace);
+      const input = { conversationId, workspacePaths: [workspace] };
+      assert.equal(runHook('pre-tool-use.mjs', {
+        ...input, toolCall: { name: 'edit_file', args: { Path: path.join(workspace, 'source.ts') } },
+      }, env).decision, 'deny');
+      assert.equal(runHook('stop-check.mjs', { ...input, continuationActive: false }, env).decision, 'continue');
+      assert.deepEqual(runHook('track-workspace.mjs', { ...input, hookEventName: 'PreInvocation' }, env), {});
+      const context = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-context.json'), 'utf8'));
+      assert.equal(context.workspaceRoot, workspace);
+      assert.equal(context.conversationId, conversationId);
+      for (const dir of [override, plugin, fallback]) {
+        if (dir !== dataDir) assert.equal(fs.existsSync(path.join(dir, 'active-context.json')), false);
+      }
+    });
   }
 
   it('stop-check allows Stop quietly when a completed worker is still being acked by running siblings', () => {

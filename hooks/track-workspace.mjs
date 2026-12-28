@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pluginDataDir } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -24,16 +25,8 @@ function readStdin() {
     process.stdin.on('data', (chunk) => { data += chunk; });
     process.stdin.on('end', () => resolve(data));
     process.stdin.on('error', () => resolve(''));
-    setTimeout(() => resolve(data || '{}'), 4000).unref();
+    setTimeout(() => resolve(data), 4000).unref();
   });
-}
-
-function pluginDataDir() {
-  return (
-    process.env.WORKSTREAM_DATA_DIR ||
-    process.env.PLUGIN_DATA ||
-    path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'agy-workstream')
-  );
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -65,15 +58,21 @@ const MODE_MESSAGES = {
   ].join('\n'),
 };
 
-function activeWorkstreamDir(dataDir, conversationId, workspacePaths) {
+function isWorkspacePath(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
+  const root = path.resolve(value);
+  if (root === path.parse(root).root || root === os.homedir() || root === os.tmpdir()) return false;
+  return fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+function activeWorkstreamDir(dataDir, conversationId, workspacePaths, workspaceRoot) {
   // Explicit host paths constrain the search. Stale registrations outside
   // that set must never supply a different project's instructions.
   const candidates = new Set(workspacePaths.map((ws) => path.resolve(ws, '.workstream')));
   if (!candidates.size) {
-    const mapped = readJsonSafe(path.join(dataDir, 'conversation-workspaces.json'), null)?.[conversationId];
     const registered = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null)?.[conversationId];
-    if (typeof mapped === 'string' && mapped) candidates.add(path.resolve(mapped, '.workstream'));
-    if (typeof registered === 'string' && registered) candidates.add(path.resolve(registered));
+    if (workspaceRoot) candidates.add(path.resolve(workspaceRoot, '.workstream'));
+    if (isWorkspacePath(registered)) candidates.add(path.resolve(registered));
   }
   const matches = [...candidates].filter((dir) => {
     const state = readJsonSafe(path.join(dir, 'state.json'), null);
@@ -87,8 +86,7 @@ function readMode(dir) {
   return ['default', 'balanced', 'extreme'].includes(mode) ? mode : null;
 }
 
-function delegationModeResult(dataDir, conversationId, workspacePaths) {
-  const workstreamDir = activeWorkstreamDir(dataDir, conversationId, workspacePaths);
+function delegationModeResult(dataDir, conversationId, workstreamDir) {
   if (!workstreamDir) return {};
 
   const mode = readMode(workstreamDir) ?? readMode(dataDir) ?? 'default';
@@ -112,48 +110,44 @@ function delegationModeResult(dataDir, conversationId, workspacePaths) {
   return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 
-async function main() {
-  let result = {};
-  try {
-    const raw = await readStdin();
-    const payload = raw.trim() ? JSON.parse(raw) : {};
-    const conversationId =
-      typeof payload?.conversationId === 'string' && payload.conversationId
-        ? payload.conversationId
-        : null;
-    const workspacePaths = Array.isArray(payload?.workspacePaths)
-      ? payload.workspacePaths.filter((p) => typeof p === 'string' && p.length > 0)
-      : [];
+function trackWorkspace(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
+  const { conversationId = null, workspacePaths = [], invocationNum = 0 } = payload;
+  if (conversationId !== null && (typeof conversationId !== 'string' || !conversationId.trim())) return {};
+  // Invalid explicit paths must never fall back to another project's registration.
+  if (!Array.isArray(workspacePaths) || !workspacePaths.every(isWorkspacePath)) return {};
 
-    const dataDir = pluginDataDir();
-    const activeContextPath = path.join(dataDir, 'active-context.json');
-    const convMapPath = path.join(dataDir, 'conversation-workspaces.json');
+  const dataDir = pluginDataDir();
+  const activeContextPath = path.join(dataDir, 'active-context.json');
+  let workspaceRoot = workspacePaths[0] ?? null;
+  if (!workspaceRoot && conversationId) {
+    const mapped = readJsonSafe(path.join(dataDir, 'conversation-workspaces.json'), null)?.[conversationId];
+    if (mapped !== undefined && !isWorkspacePath(mapped)) return {};
+    workspaceRoot = mapped ?? null;
+  }
 
-    let workspaceRoot = null;
-    if (workspacePaths.length > 0) {
-      workspaceRoot = path.resolve(workspacePaths[0]);
-    } else if (conversationId) {
-      const map = readJsonSafe(convMapPath, {});
-      const mapped = map && typeof map === 'object' ? map[conversationId] : null;
-      if (typeof mapped === 'string' && mapped) {
-        workspaceRoot = path.resolve(mapped);
-      }
-    }
-
+  // Discovery also runs for inactive conversations. Clear a previous binding
+  // explicitly on unbind so the server cannot reuse a different project.
+  if (workspaceRoot || fs.existsSync(activeContextPath)) {
     writeJsonAtomic(activeContextPath, {
-      workspaceRoot,
+      workspaceRoot: workspaceRoot ? path.resolve(workspaceRoot) : null,
       conversationId,
       updatedAt: new Date().toISOString(),
     });
+  }
 
-    // protojson may omit zero values, so a missing invocationNum means 0.
-    if (
-      payload?.hookEventName === 'PreInvocation' &&
-      (payload.invocationNum ?? 0) === 0 &&
-      conversationId
-    ) {
-      result = delegationModeResult(dataDir, conversationId, workspacePaths);
-    }
+  // protojson may omit zero values, so a missing invocationNum means 0.
+  if (payload.hookEventName === 'PreInvocation' && invocationNum === 0 && conversationId) {
+    const dir = activeWorkstreamDir(dataDir, conversationId, workspacePaths, workspaceRoot);
+    return delegationModeResult(dataDir, conversationId, dir);
+  }
+  return {};
+}
+
+async function main() {
+  let result = {};
+  try {
+    result = trackWorkspace(JSON.parse(await readStdin()));
   } catch {
     // Fail-open: never block the host.
   }

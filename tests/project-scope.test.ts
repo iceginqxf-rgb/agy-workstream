@@ -569,17 +569,49 @@ describe('track-workspace hook', () => {
     }
   });
 
-  it('fails open on malformed input', () => {
-    const tmp = makeTempDir('ws-hook-bad-');
-    try {
-      const result = spawnSync('node', [hookPath], {
-        input: 'not-json{{{',
-        encoding: 'utf8',
-        env: { ...process.env, WORKSTREAM_DATA_DIR: path.join(tmp, 'data') },
-        timeout: 10000,
-      });
+  it('ignores invalid workspace paths even when the conversation has a stored binding', (t) => {
+    const tmp = makeTempDir('ws-hook-invalid-');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const dataDir = path.join(tmp, 'data');
+    const store = new WorkstreamStore({ workspaceRoot: path.join(tmp, 'project'), pluginDataDir: dataDir });
+    store.initializeProject();
+    store.saveState({ active: true, orchestratorConversationId: 'conv-orch' });
+    store.updateProfiles({ delegationMode: 'balanced' });
+    const ctxPath = path.join(dataDir, 'active-context.json');
+    const before = JSON.stringify({ workspaceRoot: store.workspaceRoot, conversationId: 'previous' });
+    fs.writeFileSync(ctxPath, before);
+    function assertIgnored(workspacePaths: unknown) {
+      const result = runHook('hooks/track-workspace.mjs', {
+        hookEventName: 'PreInvocation', conversationId: 'conv-orch', workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
       assert.equal(result.status, 0);
       assert.equal(result.stdout.trim(), '{}');
+      assert.equal(fs.readFileSync(ctxPath, 'utf8'), before);
+      assert.equal(fs.existsSync(path.join(dataDir, 'mode-inject-state.json')), false);
+    }
+    const missing = path.join(tmp, 'missing');
+    for (const paths of ['bad', [null], [''], ['relative'], [missing], [hookPath], [path.parse(tmp).root]]) {
+      assertIgnored(paths);
+    }
+    fs.writeFileSync(path.join(dataDir, 'conversation-workspaces.json'), JSON.stringify({ 'conv-orch': missing }));
+    assertIgnored([]);
+  });
+
+  it('does not create a context on malformed input or without a workspace', () => {
+    const tmp = makeTempDir('ws-hook-bad-');
+    try {
+      const dataDir = path.join(tmp, 'data');
+      for (const input of ['not-json{{{', '', 'null', '{}', '{"conversationId":"unbound","workspacePaths":[]}']) {
+        const result = spawnSync('node', [hookPath], {
+          input,
+          encoding: 'utf8',
+          env: { ...process.env, WORKSTREAM_DATA_DIR: dataDir },
+          timeout: 10000,
+        });
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout.trim(), '{}');
+        assert.equal(fs.existsSync(path.join(dataDir, 'active-context.json')), false);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
