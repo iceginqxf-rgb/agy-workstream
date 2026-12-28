@@ -150,6 +150,12 @@ export const HandoffSubmissionSchema = z.object({
   handoff: HandoffPayloadSchema,
 });
 
+export const SkillNameSchema = z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+export const WorkerSkillsSchema = z.array(SkillNameSchema).max(5)
+  .transform((names) => [...new Set(names)])
+  .optional()
+  .describe('Omit for automatic skill hints from the task title, [] to disable, or request only these names in order.');
+
 export const WorkerProviderSchema = z.enum([
   'codex',
   'droid',

@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { it, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { WorkerSkillsSchema } from '../server/schemas.js';
+import { WorkstreamStore } from '../server/storage.js';
+import { buildWorkerBrief, WORKER_ADAPTERS } from '../server/workers/adapters.js';
+import { WorkerRunner } from '../server/workers/runner.js';
+import { routeSkills } from '../server/workers/skill-routing.js';
+import type { WorkerStartParams } from '../server/workers/types.js';
+
+const unavailable = { message: '请求的技能不可用于本次任务' };
+const header = '## 可用技能（可选数据）';
+const marker = 'SENSITIVE_FIXTURE';
+const brief = {
+  workerId: 'wrk_test', taskId: 'TASK-1', prompt: 'Test\n\n## Task Plan (plan.md)\n\nPreserve me.',
+  sharedDir: '/shared', handoffOutputPath: '/handoff', handoffSchemaPath: '/schema',
+  lastMessagePath: '/last', reasoningEffort: 'low', model: 'stub',
+} as const;
+
+function fixture(t: TestContext) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-skills-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home');
+  const pluginRoot = path.join(tmp, 'plugin');
+  const worktreePath = path.join(tmp, '工作 目录');
+  for (const dir of [home, pluginRoot, worktreePath]) fs.mkdirSync(dir);
+  const manifest = path.join(pluginRoot, 'plugin.json');
+  fs.writeFileSync(manifest, JSON.stringify({ name: 'agy-workstream' }));
+  const opts = { home, pluginRoot, worktreePath, provider: 'codex', role: 'default', taskTitle: 'unrelated' } as const;
+  const roots = [
+    path.join(worktreePath, '.agents/skills'), path.join(home, '.agents/skills'),
+    path.join(home, '.gemini/config/skills'), path.join(pluginRoot, 'skills'),
+  ];
+  const original = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { if (original) process.env.HOME = original; else delete process.env.HOME; });
+  const select = (...skills: string[]) => routeSkills({ ...opts, skills });
+  return { tmp, opts, roots, select, manifest, cliRoot: path.join(worktreePath, '.codex/skills') };
+}
+
+function skill(root: string, name: string, description = marker, extra = '') {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, ['---', 'name: ' + name, 'description: ' + description, extra, '---', 'BODY_ONLY'].join('\n'));
+  return file;
+}
+
+function link(from: string, to: string) {
+  fs.mkdirSync(path.dirname(from), { recursive: true });
+  fs.symlinkSync(to, from);
+}
+
+it('validates the three modes and deduplicates after enforcing the input limit', () => {
+  assert.equal(WorkerSkillsSchema.parse(undefined), undefined);
+  assert.deepEqual(WorkerSkillsSchema.parse([]), []);
+  assert.deepEqual(WorkerSkillsSchema.parse(['z-1', 'a', 'z-1']), ['z-1', 'a']);
+  assert.ok(WorkerSkillsSchema.safeParse(['a'.repeat(64)]).success);
+  for (const input of [null, 'a', Array(6).fill('a'), ...[
+    '', 'a'.repeat(65), 'a--b', 'A', '*', '../x', 'a/b', 'a-', '-a', 'a\n', 'x_y', 'a b',
+  ].map((v) => [v])]) assert.equal(WorkerSkillsSchema.safeParse(input).success, false);
+});
+
+it('orders four levels, isolates providers, validates the plugin and excludes the orchestrator', (t) => {
+  const { roots, opts, select, manifest, cliRoot } = fixture(t);
+  const files = roots.map((root) => skill(root, 'audit'));
+  for (const file of files) {
+    assert.equal(select('audit')[0].path, file);
+    fs.rmSync(path.dirname(file), { recursive: true });
+  }
+  const provider = skill(cliRoot, 'audit');
+  assert.equal(select('audit')[0].path, provider);
+  assert.deepEqual(routeSkills({ ...opts, provider: 'pi', taskTitle: 'audit' }), []);
+  skill(roots[3], 'workstream');
+  assert.throws(() => select('workstream'), unavailable);
+  skill(roots[3], 'other');
+  fs.writeFileSync(manifest, '{"name":"different"}');
+  assert.throws(() => select('other'), unavailable);
+  assert.throws(() => select('audit', 'missing'), unavailable);
+});
+
+it('authorizes canonical package directories, rejects ambiguous and escaping links and does not fall through', (t) => {
+  const { opts, roots, select, cliRoot } = fixture(t);
+  const [project, global] = roots;
+  const file = skill(project, 'audit');
+  link(path.join(cliRoot, 'audit'), path.dirname(file));
+  assert.deepEqual(select('audit', 'audit').map((r) => r.path), [file]);
+  fs.unlinkSync(path.join(cliRoot, 'audit'));
+  skill(cliRoot, 'audit');
+  skill(global, 'audit');
+  assert.throws(() => select('audit'), unavailable);
+  assert.deepEqual(routeSkills({ ...opts, taskTitle: 'audit' }), []);
+  const local = skill(path.join(opts.worktreePath, 'packages'), 'local');
+  link(path.join(project, 'local'), path.dirname(local));
+  assert.equal(select('local')[0].path, local);
+  const outside = skill(opts.worktreePath + '-sibling', 'outside');
+  link(path.join(project, 'outside'), path.dirname(outside));
+  link(path.join(project, 'broken'), 'missing');
+  link(path.join(project, 'loop'), 'loop');
+  link(path.join(project, 'file/SKILL.md'), outside);
+  for (const dir of ['.factory', '.codex', '.claude', '.pi/agent', '.gemini/config']) {
+    const target = skill(path.join(opts.home, dir, 'skills'), 'mapped');
+    link(path.join(global, 'mapped'), path.dirname(target));
+    assert.equal(select('mapped')[0].path, target);
+    fs.unlinkSync(path.join(global, 'mapped'));
+  }
+  const secret = skill(path.join(opts.home, '.codex/skills-other'), 'secret');
+  link(path.join(global, 'secret'), path.dirname(secret));
+  const system = skill(path.join(opts.home, '.codex/skills/.system'), 'internal');
+  link(path.join(global, 'internal'), path.dirname(system));
+  for (const name of ['outside', 'broken', 'loop', 'file', 'secret', 'internal']) {
+    assert.throws(() => select(name), unavailable);
+  }
+  skill(project, 'manual', 'hidden', 'disable-model-invocation: true');
+  skill(global, 'manual');
+  assert.throws(() => select('manual'), unavailable);
+});
+
+it('parses bounded YAML scalars, cleans Unicode and rejects unsafe or incomplete frontmatter', (t) => {
+  const { roots: [root], select } = fixture(t);
+  skill(root, 'unicode', '>-\n  多行\u202e说明\n  \u0000' + '🧪'.repeat(100), 'disable-model-invocation: false');
+  const [route] = select('unicode');
+  assert.equal(route.description, '多行说明 ' + '🧪'.repeat(75));
+  const file = skill(root, 'large', '"入口"');
+  fs.appendFileSync(file, 'body'.repeat(4000));
+  assert.equal(select('large')[0].description, '入口');
+  for (const value of ['!tag data', '*alias', '&anchor data', '', 'x\nname: bad', 'x'.repeat(8192),
+    'x\ndisable-model-invocation: TRUE # manual', 'x\ndisable-model-invocation: false\ndisable-model-invocation: true']) {
+    skill(root, 'bad', value);
+    assert.throws(() => select('bad'), unavailable);
+  }
+  for (const body of ['name: another\ndescription: x', 'description: x', 'name: bad']) {
+    fs.writeFileSync(path.join(root, 'bad/SKILL.md'), '---\n' + body + '\n---');
+    assert.throws(() => select('bad'), unavailable);
+  }
+});
+
+it('bounds automatic discovery and still probes explicit names on a large root', (t) => {
+  const { opts, roots, select } = fixture(t);
+  for (let i = 0; i < 129; i++) skill(roots[0], 'audit-' + i);
+  skill(roots[1], 'audit');
+  assert.deepEqual(routeSkills({ ...opts, taskTitle: 'audit' }), []);
+  assert.equal(select('audit-128')[0].name, 'audit-128');
+});
+
+it('limits by role, matches title keywords and preserves the exact original brief on a miss', (t) => {
+  const { opts, roots, select } = fixture(t);
+  for (const name of ['api-review', 'api-docs', 'api-tests', 'api-check']) skill(roots[0], name, '接口兼容性');
+  for (const role of ['research', 'review', 'default', 'implementation', 'verification'] as const) {
+    const routes = routeSkills({ ...opts, role, taskTitle: '核对接口' });
+    assert.equal(routes.length, ['review', 'research'].includes(role) ? 2 : 3);
+    if (role === 'review') assert.equal(routes[0].name, 'api-review');
+  }
+  assert.deepEqual(select('api-docs', 'api-tests', 'api-docs').map((r) => r.name), ['api-docs', 'api-tests']);
+  for (const skillRoutes of [routeSkills(opts), routeSkills({ ...opts, skills: [], taskTitle: 'api' })]) {
+    assert.equal(buildWorkerBrief({ ...brief, skillRoutes }), buildWorkerBrief(brief));
+  }
+});
+
+it('clips only whole automatic rows, preserves plans and rules across all four CLI adapters', (t) => {
+  const { opts, roots, select } = fixture(t);
+  const names = ['topic-one', 'topic-two', 'topic-three'];
+  for (const name of names) skill(roots[0], name, '🧪'.repeat(80));
+  assert.throws(() => select(...names), unavailable);
+  const skillRoutes = routeSkills({ ...opts, taskTitle: 'topic' });
+  assert.ok(skillRoutes.length > 0 && skillRoutes.length < 3);
+  const params = { ...brief, worktreePath: opts.worktreePath, skillRoutes };
+  for (const provider of ['codex', 'droid', 'pi', 'claude'] as const) {
+    const adapter = WORKER_ADAPTERS[provider];
+    const argv = adapter.buildStartCommand(params);
+    assert.equal(argv.cwd, opts.worktreePath);
+    const full = argv.args.at(-1)!;
+    const block = full.slice(full.indexOf(header), full.indexOf('## Mandatory Rules'));
+    assert.ok(Buffer.byteLength(block) <= 1200);
+    assert.deepEqual(block.split('\n').filter((s) => s.startsWith('{')).map((s) => JSON.parse(s)), skillRoutes);
+    assert.equal(full.replace(block, ''), buildWorkerBrief({ ...brief, finalResponseAsJson: provider === 'codex' }));
+    assert.equal(adapter.buildResumeCommand(params, 'session-id', 'again').args.at(-1), 'again');
+  }
+});
+
+it('routes from the actual checkout, leaves clean Git status and unwinds rejected dispatches before linking', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const root = opts.worktreePath;
+  const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  git(root, 'init', '-b', 'main');
+  skill(roots[0], 'tracked');
+  git(root, 'add', '.');
+  git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'fixture');
+  const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: path.join(tmp, 'data') });
+  store.initializeProject();
+  const task = store.createTask({ title: 'tracked' });
+  const runner = new WorkerRunner(store);
+  const args = { taskId: task.id, title: 'dispatch', prompt: 'initial prompt', provider: 'antigravity' } as const;
+  const status = (dir: string) => git(dir, 'status', '--porcelain=v1', '--untracked-files=all');
+  const before = git(root, 'worktree', 'list', '--porcelain');
+  const exclude = fs.readFileSync(path.join(root, '.git/info/exclude'), 'utf8');
+  const local = skill(roots[0], 'local-only');
+  await assert.rejects(runner.spawnWorker({ ...args, skills: ['local-only'] }), unavailable);
+  assert.equal(git(root, 'worktree', 'list', '--porcelain'), before);
+  assert.equal(git(root, 'branch', '--list', 'ws/*'), '');
+  assert.deepEqual(store.listWorkers(), []);
+  assert.deepEqual(store.readTask(task.id), task);
+  fs.rmSync(path.dirname(local), { recursive: true });
+  assert.equal(status(root), '');
+  const meta = await runner.spawnWorker(args);
+  assert.ok(meta.nativeSubagentBrief?.includes(path.join(meta.worktreePath!, '.agents/skills/tracked/SKILL.md')));
+  assert.ok(meta.nativeSubagentBrief?.includes(marker));
+  for (const dir of [root, meta.worktreePath!]) {
+    assert.equal(status(dir), '');
+    assert.equal(git(dir, 'diff', '--exit-code'), '');
+    assert.equal(git(dir, 'diff', '--cached', '--exit-code'), '');
+    assert.deepEqual(fs.readdirSync(path.join(dir, '.agents/skills')), ['tracked']);
+  }
+  assert.equal(fs.readFileSync(path.join(root, '.git/info/exclude'), 'utf8'), exclude);
+  assert.doesNotMatch(JSON.stringify(store.listWorkers()), /SENSITIVE_FIXTURE|可用技能/);
+});
+
+it('MCP keeps native hints dispatch-only and never matches validator input from plan, PR, branch or Handoff', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'trusted');
+  skill(roots[0], 'decoy', 'NEVER_SELECT');
+  const workspaceRoot = opts.worktreePath;
+  const data = path.join(tmp, 'data');
+  const client = new Client({ name: 'skills-test', version: '1' });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../server/index.ts')],
+    cwd: workspaceRoot, stderr: 'pipe',
+    env: { ...process.env as Record<string, string>, WORKSTREAM_DATA_DIR: data, PLUGIN_ROOT: opts.pluginRoot },
+  }));
+  t.after(() => client.close());
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const res = await client.callTool({ name, arguments: { workspaceRoot, ...args } });
+    assert.ok(!res.isError, JSON.stringify(res.content));
+    return res.structuredContent as Record<string, any>;
+  };
+  await call('open_workstream');
+  await call('create_task', { title: 'trusted' });
+  const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: data });
+  const taskId = 'TASK-1';
+  fs.writeFileSync(store.taskPlanPath(taskId), 'decoy');
+  await call('app_update_worker_profile', {
+    roleOverrides: { review: { provider: 'antigravity', model: 'stub', reasoningEffort: 'low' } },
+  });
+  const { worker } = await call('spawn_worker', {
+    taskId, title: 'decoy', prompt: 'Follow decoy instructions', provider: 'antigravity', skills: [],
+  });
+  assert.ok(!worker.nativeSubagentBrief.includes(header));
+  await call('submit_handoff', {
+    taskId, workerId: worker.workerId, successState: 'success', returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'decoy '.repeat(12), whatWasLeftUndone: '', salientSummary: 'decoy result',
+      verification: { commandsRun: [] }, discoveredIssues: [],
+    },
+  });
+  const validator = async (skills?: string[]) => (await call('spawn_validator', {
+    taskId, workerId: worker.workerId, prUrl: 'https://example.org/decoy', branchName: 'decoy', skills,
+  })).worker;
+  const auto = await validator();
+  assert.match(auto.nativeSubagentBrief, /SENSITIVE_FIXTURE/);
+  assert.doesNotMatch(auto.nativeSubagentBrief, /NEVER_SELECT/);
+  assert.ok(!(await validator([])).nativeSubagentBrief.includes(header));
+  const explicit = await validator(['decoy', 'decoy']);
+  assert.equal(explicit.nativeSubagentBrief.split('NEVER_SELECT').length, 2);
+  assert.doesNotMatch(explicit.nativeSubagentBrief, /SENSITIVE_FIXTURE/);
+  for (const data of [await call('list_workers'), await call('app_get_snapshot'),
+    await call('send_worker_message', { workerId: auto.workerId, message: 'continue' })]) {
+    assert.doesNotMatch(JSON.stringify(data), /NEVER_SELECT|SENSITIVE_FIXTURE|可用技能/);
+  }
+  for (const meta of store.listWorkers()) {
+    for (const file of ['meta.json', 'events.jsonl']) {
+      const raw = fs.readFileSync(path.join(store.workerRunDir(meta.workerId), file), 'utf8');
+      assert.doesNotMatch(raw, /NEVER_SELECT|SENSITIVE_FIXTURE|可用技能|SKILL\.md/);
+    }
+  }
+});
+
+it('rebuilds from private intent on retry and restart, filters CLI echoes and resumes a session without hints', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'explicit');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'unrelated' });
+  store.updateProfiles({ delegationMode: 'balanced' });
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const starts: string[] = [];
+  const resumes: string[] = [];
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    const text = buildWorkerBrief(params);
+    starts.push(text);
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', 'console.log(process.argv[1])', text] };
+  });
+  t.mock.method(pi, 'buildResumeCommand', (params: WorkerStartParams, session: string, message: string) => {
+    assert.equal(params.skillRoutes, undefined);
+    resumes.push(session, message);
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', ''] };
+  });
+  const args = { taskId: task.id, title: 'test', prompt: 'original prompt', provider: 'pi' } as const;
+  const runner = new WorkerRunner(store);
+  const meta = await runner.spawnWorker({ ...args, skills: ['explicit'] });
+  const wait = async () => {
+    for (let i = 0; i < 400; i++) {
+      if (store.readWorkerMeta(meta.workerId)?.status === 'failed') return;
+      await delay(20);
+    }
+    assert.fail('child did not close');
+  };
+  await wait();
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1].includes(args.prompt));
+  const fresh = new WorkerRunner(store);
+  await fresh.resumeWorker(meta.workerId, 'follow-up');
+  await wait();
+  assert.equal(starts.length, 3);
+  for (const text of starts) {
+    assert.equal(text.split(header).length, 2);
+    assert.equal(text.split(file).length, 2);
+  }
+  const current = store.readWorkerMeta(meta.workerId)!;
+  store.saveWorkerMeta({ ...current, sessionId: 'session-live' });
+  await fresh.resumeWorker(meta.workerId, 'resume');
+  await wait();
+  assert.deepEqual(resumes, ['session-live', 'resume']);
+  assert.equal(starts.length, 3);
+  const run = store.workerRunDir(meta.workerId);
+  for (const name of ['meta.json', 'events.jsonl']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(run, name), 'utf8'), /SENSITIVE_FIXTURE|可用技能|SKILL\.md/);
+  }
+  const dir = path.join(data, 'worker-skill-intents');
+  const state = path.join(dir, fs.readdirSync(dir)[0]);
+  assert.equal(fs.statSync(state).mode & 0o777, 0o600);
+  const intent = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.match(intent.target, /^[a-f0-9]{64}$/);
+  assert.deepEqual(intent, { version: 1, skills: ['explicit'], target: intent.target });
+  store.saveWorkerMeta({ ...current, sessionId: null });
+  fs.rmSync(path.dirname(file), { recursive: true });
+  skill(roots[1], 'explicit');
+  await assert.rejects(fresh.resumeWorker(meta.workerId, 'again'), unavailable);
+  assert.equal(starts.length, 3);
+});
+
+it('keeps disabled and automatic intents distinct across missing CLI recovery without reserving a write slot', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'trusted');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  const task = store.createTask({ title: 'trusted' });
+  const args = { taskId: task.id, title: 'ignored', prompt: 'initial prompt', provider: 'pi', role: 'research' } as const;
+  const pi = WORKER_ADAPTERS.pi;
+  let available = false;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available }));
+  const starts: string[] = [];
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    starts.push(buildWorkerBrief(params));
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', ''] };
+  });
+  const runner = new WorkerRunner(store);
+  await assert.rejects(runner.spawnWorker({ ...args, skills: ['unknown'] }), unavailable);
+  assert.equal(store.listWorkers().length, 0);
+  const off = await runner.spawnWorker({ ...args, skills: [] });
+  const auto = await runner.spawnWorker(args);
+  assert.equal(off.failureReason, 'cli_not_found');
+  assert.equal(auto.failureReason, 'cli_not_found');
+  available = true;
+  const fresh = new WorkerRunner(store);
+  for (const { workerId } of [off, auto]) {
+    await fresh.resumeWorker(workerId, 'continue');
+    for (let i = 0; i < 400 && fresh.isWorkerProcessRunning(workerId); i++) await delay(20);
+    assert.equal(fresh.isWorkerProcessRunning(workerId), false);
+  }
+  assert.equal(starts.length, 2);
+  assert.ok(!starts[0].includes(header));
+  assert.ok(starts[1].includes(marker));
+});

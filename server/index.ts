@@ -22,6 +22,7 @@ import {
   WorkerProfileSelectionSchema,
   WorkerProviderSchema,
   WorkerRoleSchema,
+  WorkerSkillsSchema,
 } from './schemas.js';
 import {
   defaultGitHubProjectConfig,
@@ -737,6 +738,7 @@ server.registerTool(
       model: z.string().optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
       includePlan: z.boolean().optional(),
+      skills: WorkerSkillsSchema,
       workspaceRoot: z.string().optional(),
     },
   },
@@ -753,6 +755,7 @@ server.registerTool(
       model: args.model,
       reasoningEffort: args.reasoningEffort,
       includePlan: args.includePlan,
+      skills: args.skills,
     });
     // A missing CLI returns failed. A process that could not spawn has no
     // PID even before its asynchronous error handler changes the status.
@@ -781,13 +784,14 @@ server.registerTool(
       'Dispatch a read-only review worker (role "review", using the review role profile) for a task. It receives plan.md, the implementation worker handoff summary, and the branch/PR (or, without a Git worktree, the files listed in the Handoff), and reports VERDICT: PASS or REJECT.',
     inputSchema: {
       taskId: TaskIdSchema,
+      skills: WorkerSkillsSchema,
       workerId: z.string().optional(),
       prUrl: z.string().url().optional(),
       branchName: z.string().optional(),
       workspaceRoot: z.string().optional(),
     },
   },
-  async ({ taskId, workerId, prUrl, branchName, workspaceRoot }) => {
+  async ({ taskId, workerId, prUrl, branchName, skills, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     const task = store.requireActiveTask(taskId);
@@ -831,6 +835,7 @@ server.registerTool(
           : null,
       }),
       role: 'review',
+      skills,
       includePlan: false,
     });
     const text =

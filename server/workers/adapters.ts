@@ -5,6 +5,7 @@ import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { ReasoningEffortSchema } from '../schemas.js';
 import type { DetectedCliInfo, WorkerProfileSelection, WorkerProvider } from '../types.js';
+import { renderSkillRoutes } from './skill-routing.js';
 import type { ParsedCliEvent, WorkerCliAdapter, WorkerCommandSpec, WorkerStartParams } from './types.js';
 
 const HOME = os.homedir();
@@ -579,6 +580,7 @@ export const HANDOFF_EXAMPLE = JSON.stringify({
 }, null, 2);
 
 export function buildWorkerBrief(params: {
+  skillRoutes?: WorkerStartParams['skillRoutes'];
   workerId: string;
   taskId: string;
   prompt: string;
@@ -612,6 +614,7 @@ export function buildWorkerBrief(params: {
     '## Task Brief',
     params.prompt,
     '',
+    ...renderSkillRoutes(params.skillRoutes),
     '## Mandatory Rules',
     '1. Stay focused strictly on this deliverable. Save cross-agent findings or artifacts in the Shared Folder above.',
     '2. Run concrete checks/tests covering your change and capture exact command outputs and exit codes.',
