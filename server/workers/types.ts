@@ -8,7 +8,14 @@ export interface WorkerCommandSpec {
   stdinPrompt?: string;
 }
 
+export interface SkillRoute {
+  name: string;
+  description: string;
+  path: string;
+}
+
 export interface WorkerStartParams {
+  skillRoutes?: SkillRoute[];
   workerId: string;
   taskId: string;
   prompt: string;

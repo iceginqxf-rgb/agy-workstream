@@ -22,6 +22,7 @@ import {
   WorkerProfileSelectionSchema,
   WorkerProviderSchema,
   WorkerRoleSchema,
+  WorkerSkillsSchema,
 } from './schemas.js';
 import {
   defaultGitHubProjectConfig,
@@ -387,7 +388,9 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     waitingTaskIds,
     ledger: store.getLedger(),
     workers,
-    handoffs,
+    handoffs: Object.fromEntries(Object.entries(handoffs)
+      .filter(([, record]) => record.workerId)
+      .map(([id, record]) => [id, runtime.runner.publicHandoff(id, record)])),
     pendingQuestions,
     attentionItems,
     threads,
@@ -737,6 +740,7 @@ server.registerTool(
       model: z.string().optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
       includePlan: z.boolean().optional(),
+      skills: WorkerSkillsSchema,
       workspaceRoot: z.string().optional(),
     },
   },
@@ -753,6 +757,7 @@ server.registerTool(
       model: args.model,
       reasoningEffort: args.reasoningEffort,
       includePlan: args.includePlan,
+      skills: args.skills,
     });
     // A missing CLI returns failed. A process that could not spawn has no
     // PID even before its asynchronous error handler changes the status.
@@ -781,13 +786,14 @@ server.registerTool(
       'Dispatch a read-only review worker (role "review", using the review role profile) for a task. It receives plan.md, the implementation worker handoff summary, and the branch/PR (or, without a Git worktree, the files listed in the Handoff), and reports VERDICT: PASS or REJECT.',
     inputSchema: {
       taskId: TaskIdSchema,
+      skills: WorkerSkillsSchema,
       workerId: z.string().optional(),
       prUrl: z.string().url().optional(),
       branchName: z.string().optional(),
       workspaceRoot: z.string().optional(),
     },
   },
-  async ({ taskId, workerId, prUrl, branchName, workspaceRoot }) => {
+  async ({ taskId, workerId, prUrl, branchName, skills, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     const task = store.requireActiveTask(taskId);
@@ -803,7 +809,7 @@ server.registerTool(
         .filter((w) => w.taskId === taskId && (w.role === 'implementation' || w.role === 'default'));
       implementer = candidates.find((w) => store.readHandoff(w.workerId)) ?? candidates[0] ?? null;
     }
-    const handoff = implementer ? store.readHandoff(implementer.workerId) : null;
+    const handoff = implementer ? runtime.runner.publicHandoff(implementer.workerId, store.readHandoff(implementer.workerId)) : null;
     const linkedPr = task.links.flatMap((link) => ('pr_url' in link ? [link.pr_url] : [])).at(-1);
     const planPath = store.taskPlanPath(taskId);
     const { hasGitWorktree, defaultBranch } = detectWorkspaceCapabilities(store.workspaceRoot);
@@ -831,6 +837,7 @@ server.registerTool(
           : null,
       }),
       role: 'review',
+      skills,
       includePlan: false,
     });
     const text =
@@ -855,7 +862,7 @@ server.registerTool(
     },
   },
   async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }) => {
-    const { store } = await resolveRuntime(workspaceRoot);
+    const { store, runner } = await resolveRuntime(workspaceRoot);
     if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
     const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
@@ -864,7 +871,7 @@ server.registerTool(
     if (workerId || includeHandoffs) {
       for (const w of workers) {
         const handoff = store.readHandoff(w.workerId);
-        if (handoff) handoffs[w.workerId] = handoff;
+        if (handoff) handoffs[w.workerId] = runner.publicHandoff(w.workerId, handoff);
       }
     }
     const summary =
@@ -926,10 +933,10 @@ server.registerTool(
     },
   },
   async ({ workerId, tail, workspaceRoot }) => {
-    const { store } = await resolveRuntime(workspaceRoot);
+    const { store, runner } = await resolveRuntime(workspaceRoot);
     if (store.readWorkerMeta(workerId)) store.ackTerminalWorker(workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
-    const handoff = store.readHandoff(workerId);
+    const handoff = runner.publicHandoff(workerId, store.readHandoff(workerId));
     return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
   }
 );
@@ -951,12 +958,12 @@ server.registerTool(
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    const { file, deferFailure } = runtime.runner.submitHandoff(handoffRecord);
+    const { file, deferFailure, record } = runtime.runner.submitHandoff(handoffRecord);
     return jsonResult(
       deferFailure
         ? `Handoff recorded for ${args.workerId} (failure); worker stays running for automatic retry on exit.`
         : `Handoff recorded for ${args.workerId} (${args.successState}).`,
-      { handoff: handoffRecord, path: file, deferredForAutoRetry: deferFailure }
+      { handoff: record, path: file, deferredForAutoRetry: deferFailure }
     );
   }
 );
@@ -1462,7 +1469,7 @@ server.registerTool(
       store.workspaceRoot,
       worker.provider
     );
-    const handoff = store.readHandoff(workerId);
+    const handoff = runtime.runner.publicHandoff(workerId, store.readHandoff(workerId));
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
       worker,
       handoff,
