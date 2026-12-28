@@ -409,17 +409,12 @@ export class SkillRedactor {
         this.pendingRoute = true;
       }
       const masked = line.replace(this.paths, REDACTED);
-      // A handoff can quote a truncated stream. Never infer an incomplete
-      // path from a repository identifier, file name or command.
-      if (['command', 'repoPath', 'file', 'prUrl'].includes(field) ||
-          (!streamed && !['whatWasImplemented', 'whatWasLeftUndone', 'salientSummary', 'observation'].includes(field))) {
-        return masked;
-      }
+      if (!streamed || ['command', 'repoPath', 'file', 'prUrl'].includes(field)) return masked;
       for (const { path: file } of this.routes) {
         const root = path.dirname(path.dirname(file)) + path.sep;
         const at = masked.lastIndexOf(root);
         if (at !== -1 && masked.length > at + root.length && file.startsWith(masked.slice(at).replace(/["']$/, ''))) {
-          if (streamed) this.pendingRoute = true;
+          this.pendingRoute = true;
           return masked.slice(0, at) + REDACTED;
         }
       }
@@ -428,9 +423,7 @@ export class SkillRedactor {
   }
 
   private serialize(value: unknown, streamed: boolean, embedded = false): string {
-    return JSON.stringify(value, (key, item) => {
-      if (this.isRoute(item)) return REDACTED;
-      if (typeof item !== 'string') return item;
+    const redactString = (item: string, key: string) => {
       // Some CLIs wrap an entire handoff in a string. Decode the envelope
       // before looking for JSON objects embedded in the individual fields.
       if (!embedded && item.includes('"whatWasImplemented"') && item.trimStart().startsWith('{')) {
@@ -440,6 +433,26 @@ export class SkillRedactor {
         } catch { /* Incomplete messages are handled by the stream guard. */ }
       }
       return this.text(item, streamed, key);
+    };
+    return JSON.stringify(value, (key, item) => {
+      if (this.isRoute(item)) return REDACTED;
+      if (typeof item === 'string') return redactString(item, key);
+      if (!Array.isArray(item)) return item;
+
+      // Match extractPiMessageText before the adapter truncates activity.
+      const isText = (b: { type?: unknown; text?: unknown } | null) => b?.type === 'text' && typeof b.text === 'string';
+      const blocks = item.filter(isText);
+      if (blocks.length < 2) return item;
+      const parts = blocks.map((b) => b.text);
+      const joined = parts.join('\n');
+      let clean = redactString(joined, 'text');
+      // A block boundary inside a quoted JSON value isn't a real newline.
+      if (joined.includes('{') && this.objects(joined, false) === joined) {
+        const contiguous = parts.join('');
+        if (this.objects(contiguous, false) !== contiguous) clean = redactString(contiguous, 'text');
+      }
+      if (clean === joined) return item;
+      return item.map((b) => isText(b) ? { ...b, text: b === blocks[0] ? clean : '' } : b);
     });
   }
 

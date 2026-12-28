@@ -635,7 +635,7 @@ export class WorkerRunner {
       addLinks: [{ session_id: workerId }],
     });
 
-    const publicPrompt = new SkillRedactor(skillRoutes).text(prompt);
+    const publicPrompt = skillRoutes.length ? new SkillRedactor(skillRoutes).text(prompt) : prompt;
     if (provider === 'antigravity') {
       meta.status = 'running';
       meta.latestActivity = 'Prepared native Antigravity subagent brief (call invoke_subagent).';
@@ -1034,8 +1034,9 @@ export class WorkerRunner {
       const publicLine = redactor.event(line);
       // Preserve the original session and handoff for protocol processing.
       // Derive public activity from the same sanitized event as the transcript.
-      const activity = publicLine === null ? undefined
+      const publicActivity = publicLine === null ? undefined
         : (publicLine === line ? parsed : adapter.parseEventLine(publicLine)).activity;
+      const activity = publicActivity && redactor.text(publicActivity);
       if (publicLine !== null) this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(publicLine) });
 
       let changed = false;

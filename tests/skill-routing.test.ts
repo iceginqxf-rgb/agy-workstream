@@ -288,6 +288,36 @@ it('MCP keeps native hints dispatch-only and never matches validator input from 
   }
 });
 
+it('preserves the original JSON example on sessionless retry when disabled or unmatched', async (t) => {
+  const { tmp, opts } = fixture(t);
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  store.initializeProject();
+  store.updateProfiles({ delegationMode: 'balanced' });
+  const runner = new WorkerRunner(store);
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const starts: string[] = [];
+  t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    assert.equal(params.skillRoutes?.length, 0);
+    starts.push(params.prompt);
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', ''] };
+  });
+  const prompt = 'Check this example:\n{"name":"demo","description":"Sample","path":"/tmp/demo/SKILL.md"}\nDone.';
+  for (const skills of [[], undefined]) {
+    starts.length = 0;
+    const task = store.createTask({ title: 'unrelated' });
+    const { workerId } = await runner.spawnWorker({ taskId: task.id, title: 'test', prompt, provider: 'pi', skills });
+    await waitUntil(() => store.readWorkerMeta(workerId)?.status === 'failed');
+    assert.equal(starts.length, 2);
+    assert.ok(starts[0].includes(prompt));
+    const original = store.readWorkerLogs(workerId, 100).map((line) => JSON.parse(line))
+      .find((event) => event.type === 'orchestrator_brief');
+    assert.equal(original.text, starts[0]);
+    assert.ok(starts[1].endsWith(starts[0]));
+  }
+});
+
 it('rebuilds from private intent on retry and restart, filters CLI echoes and resumes a session without hints', async (t) => {
   const { tmp, opts, roots } = fixture(t);
   const file = skill(roots[0], 'explicit');
@@ -601,7 +631,7 @@ it('keeps split pi updates private before and after message_end, including a par
     ];
     const handoff = echoedHandoff(buildWorkerBrief(params));
     handoff.handoff.salientSummary = 'VERDICT: PASS ' + route.path + ' ' + row;
-    handoff.handoff.whatWasLeftUndone = 'partial ' + roots[1] + '/priv';
+    handoff.handoff.whatWasLeftUndone = 'read ' + path.dirname(route.path);
     handoff.handoff.verification.commandsRun.push({ command, exitCode: 0, observation: 'ok' });
     const final = message('message_end', JSON.stringify(handoff));
     return { command: process.execPath, cwd: params.worktreePath, args: ['-e', [
@@ -785,6 +815,21 @@ it('keeps repository and command paths that are only prefixes of injected direct
   assert.deepEqual(JSON.parse(redactor.event(JSON.stringify(update))!), update);
 });
 
+it('preserves complete handoff path prefixes but withholds them in incremental text', () => {
+  const redactor = new SkillRedactor([{ name: 'github', description: 'test', path: '/tmp/github/SKILL.md' }]);
+  const text = 'Verified /tmp/git';
+  const record = namedHandoff('wrk_test', 'TASK-1', text);
+  record.handoff.whatWasImplemented += '\n' + text;
+  record.handoff.whatWasLeftUndone = text;
+  record.handoff.verification.commandsRun[0].observation = text;
+  assert.deepEqual(redactor.handoff(record), record);
+  for (const type of ['message_update', 'content_block_delta']) {
+    assert.equal(redactor.event(JSON.stringify({ type, text })), null);
+    const end = JSON.stringify({ type: 'message_end', text });
+    assert.equal(redactor.event(end), end);
+  }
+});
+
 it('recognizes only matching three-string routes in prose, nested structures and escaped handoffs', () => {
   const route = { path: '/tmp/jira/SKILL.md', description: 'Tickets', name: 'jira' };
   const redactor = new SkillRedactor([route]);
@@ -840,6 +885,23 @@ it('withholds split route prefixes until the complete pi message without masking
   }
 });
 
+it('redacts Pi text split inside a JSON value and preserves unrelated blocks', () => {
+  const route = { name: 'jira', description: 'Tickets', path: '/tmp/jira/SKILL.md' };
+  const redactor = new SkillRedactor([route]);
+  const tool = { type: 'toolCall', name: 'read', id: 'call-1' };
+  const event = (a: string, b: string) => JSON.stringify({
+    type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: a }, tool, { type: 'text', text: b }] },
+  });
+  const ordinary = event('Verified /tmp/ji', 'tests/core.test.ts');
+  assert.equal(redactor.event(ordinary), ordinary);
+  const text = 'VERDICT: PASS\n' + JSON.stringify(route, null, 2);
+  const split = text.indexOf('Tickets') + 2;
+  const clean = redactor.event(event(text.slice(0, split), text.slice(split)))!;
+  assert.doesNotMatch(clean, /jira|Tickets|SKILL\.md/);
+  assert.deepEqual(JSON.parse(clean).message.content[1], tool);
+  assert.equal(WORKER_ADAPTERS.pi.parseEventLine(clean).activity, publicSummary);
+});
+
 it('redacts pretty routes and preserves repository evidence across all CLIs, native submissions and lists', async (t) => {
   const { tmp, opts, roots } = fixture(t);
   skill(roots[0], 'github', 'test');
@@ -858,7 +920,9 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
     codex: { type: 'item.completed', item: { type: 'agent_message', text: privateSummary } },
     droid: { type: 'completion', finalText: privateSummary },
     claude: { type: 'result', result: privateSummary },
-    pi: { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: privateSummary }] } },
+    pi: { type: 'message_end', message: {
+      role: 'assistant', content: privateSummary.split('\n').map((text) => ({ type: 'text', text })),
+    } },
   };
   for (const provider of ['codex', 'droid', 'claude', 'pi'] as const) {
     const adapter = WORKER_ADAPTERS[provider];
