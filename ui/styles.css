@@ -1303,11 +1303,10 @@ pre, code { font-family: var(--ws-mono); }
 .ws-round {
   display: flex;
   flex-direction: column;
+  gap: 14px;
 }
-.ws-round { gap: 14px; }
 .ws-round:empty { display: none; }
 .ws-flow {
-  gap: 28px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
