@@ -1,5 +1,5 @@
 import {
-  answerText, approvedPrNumbers, isHoldAnswer, isMergeApprovalAnswer, isQuestionLikeAnswer, mergeClause, resolvePrApproval,
+  answerText, approvedPrNumbers, hasMergeAction, isHoldAnswer, isMergeApprovalAnswer, isQuestionLikeAnswer, mergeClause, resolvePrApproval,
 } from '../../server/github/pr-approval';
 import { normalizeQuestionAnswers } from '../../server/question-answers';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
@@ -7,7 +7,7 @@ import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabiliti
 export { isMergeApprovalAnswer };
 
 type Question = PendingQuestionSet['questions'][number];
-type Answer = { header: string; question: string; answer: string | string[] };
+type Answer = { header: string; question: string; answer: string | string[]; custom?: boolean };
 
 // A merge is hard to undo, so a bare "#N" counts only when it sits right next to a PR or merge word.
 const PR_HEAD_RE =
@@ -50,6 +50,7 @@ function questionPrNumbers(q: Question): number[] {
 
 /** Mentions for display and routing only. They do not authorize a merge. */
 export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRecord[]): number[] {
+  if (hasMergeAction(set)) return unique(set.questions.flatMap(q => q.mergeAction?.prNumbers ?? []));
   const mergeOptions = set.questions.flatMap((q) => q.options.filter(isMergeApprovalAnswer));
   const perOption = mergeOptions.map(findPrNumbers);
   // Options outrank prose, but only if none of them is an open-ended "merge all".
@@ -169,6 +170,7 @@ export function resolveBackendAction(
     return { kind: 'pr', ...approval };
   }
   // An ambiguous PR approval must not fall through to local delivery.
+  if (hasMergeAction(set)) return null;
   if (!capabilities || !normalizeQuestionAnswers(set, answers) || answers.some(a => isHoldAnswer(a.answer))) return null;
   if (extractMergeablePrNumbers(set, []).length || answers.some(a => findPrNumbers(answerText(a.answer)).length)) return null;
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
@@ -212,6 +214,7 @@ export function unhandledAnswers<T extends Answer>(
   answers: T[],
   capabilities?: WorkspaceCapabilities
 ): T[] {
+  if (action.kind === 'pr' && hasMergeAction(set)) return [];
   return answers.filter((a, i) => {
     if (action.kind === 'accept') return !isAcceptanceAnswer(a.answer);
     if (action.kind === 'pr') return !isMergeApprovalAnswer(a.answer);

@@ -220,6 +220,7 @@ export interface AskQuestionItem {
   detailedContext?: string;
   options: string[];
   multiSelect?: boolean;
+  mergeAction?: { optionIndex: number; repo: string; prNumbers: number[] };
 }
 
 export type QuestionSetStatus = 'pending' | 'answered' | 'withdrawn' | 'dismissed';
@@ -233,7 +234,7 @@ export interface PendingQuestionSet {
   taskId?: string | null;
   status: QuestionSetStatus;
   questions: AskQuestionItem[];
-  answers?: Array<{ header: string; question: string; answer: string | string[] }>;
+  answers?: Array<{ header: string; question: string; answer: string | string[]; custom?: boolean }>;
   createdAt: string;
   resolvedAt?: string | null;
 }

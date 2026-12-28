@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { approvalRepository } from './github/pr-approval.js';
+import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
 import {
   AskQuestionItemSchema,
@@ -1087,7 +1087,7 @@ server.registerTool(
   {
     title: 'Queue Non-Blocking User Question',
     description:
-      'Queue 1-4 decision questions in the sidebar Inbox and return immediately so the Orchestrator can continue unrelated work.',
+      'Queue 1-4 decision questions in the sidebar Inbox and return immediately so the Orchestrator can continue unrelated work. For direct PR approval, set mergeAction on every single-select question with the zero-based approval optionIndex, same owner/repo and ordered unique prNumbers (1-20). No taskId required.',
     inputSchema: toolObject({
       questions: QuestionsSchema,
       threadId: z.string().optional(),
@@ -1212,6 +1212,7 @@ server.registerTool(
           header: z.string(),
           question: z.string(),
           answer: z.union([z.string(), z.array(z.string())]),
+          custom: z.boolean().optional(),
         })
       ),
       workspaceRoot: z.string().optional(),
@@ -1604,6 +1605,7 @@ server.registerTool(
             header: z.string(),
             question: z.string(),
             answer: z.union([z.string(), z.array(z.string())]),
+            custom: z.boolean().optional(),
           })
         )
         .optional(),
@@ -1613,9 +1615,19 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
+    // Validate the original card before the pipeline records any answers or runs gh.
+    const readCard = () => runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
+    let set = input.questionSetId ? readCard() : undefined;
+    if (set && hasMergeAction(set)) {
+      if (!input.prNumbers?.length) throw new Error('A mergeAction card requires PR targets.');
+      const current = await runtime.github.prRepo();
+      if (!current || `${current.owner}/${current.repo}`.toLowerCase() !== input.expectedRepo?.toLowerCase()) {
+        throw new Error('GitHub repository changed. Refresh before merging.');
+      }
+      // Another submission may have consumed the card while resolving origin.
+      set = readCard();
+    }
     if (input.prNumbers?.length) {
-      // Validate the original card before the pipeline records any answers or runs gh.
-      const set = runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
       const repo = set?.status === 'pending' && approvalRepository(set, input.prNumbers, input.answers);
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');

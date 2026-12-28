@@ -144,9 +144,16 @@ export function InboxTab({
 
   const buildAnswers = (set: PendingQuestionSet) =>
     set.questions.map((q, idx) => {
-      const c = custom[set.id]?.[idx]?.trim();
+      const raw = custom[set.id]?.[idx];
+      // Even a typed option label is free text. A blank draft disables submission.
+      if (q.mergeAction && raw) {
+        return { header: q.header, question: q.question, answer: raw.trim(), custom: true };
+      }
       const picks = selection(set, idx);
-      return { header: q.header, question: q.question, answer: c || (q.multiSelect === true ? picks : picks[0] ?? '') };
+      return {
+        header: q.header, question: q.question,
+        answer: raw?.trim() || (q.multiSelect === true ? picks : picks[0] ?? ''),
+      };
     });
 
   const mergeState = (set: PendingQuestionSet) => {
@@ -321,7 +328,8 @@ export function InboxTab({
           {set.questions.map((q, idx) => {
             const currentPick = selection(set, idx);
             const parsed = q.options.map((opt, i) => parseOption(opt, i));
-            const hasCustom = !!custom[set.id]?.[idx]?.trim();
+            const draft = custom[set.id]?.[idx];
+            const hasCustom = !!(q.mergeAction ? draft : draft?.trim());
             return (
               <div key={idx} className="ws-decision-options">
                 {parsed.map((opt) => {

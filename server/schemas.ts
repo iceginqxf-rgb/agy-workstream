@@ -317,7 +317,22 @@ export const AskQuestionItemSchema = toolObject({
   detailedContext: z.string().optional(),
   options: typedLength(z.array(NonEmptyStringSchema).min(1)),
   multiSelect: z.boolean().optional(),
-});
+  mergeAction: toolObject({
+    optionIndex: z.int().nonnegative(),
+    repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+    prNumbers: boundedArray(z.array(z.int().positive()).min(1), 20)
+      .refine(numbers => new Set(numbers).size === numbers.length, 'Duplicate PR numbers')
+      .meta({ uniqueItems: true }),
+  }).optional(),
+}).superRefine(({ mergeAction, options, multiSelect }, ctx) => {
+  if (!mergeAction) return;
+  if (multiSelect) {
+    ctx.addIssue({ code: 'custom', path: ['multiSelect'], message: 'mergeAction requires single selection' });
+  }
+  if (mergeAction.optionIndex >= options.length) {
+    ctx.addIssue({ code: 'custom', path: ['mergeAction', 'optionIndex'], message: 'Option index out of range' });
+  }
+}).meta({ additionalProperties: false });
 
 export const QuestionsSchema = boundedArray(z.array(AskQuestionItemSchema).min(1), 4);
 

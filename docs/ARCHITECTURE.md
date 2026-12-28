@@ -153,6 +153,7 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 ## 5. Non-Blocking AskUser Queue & Ownership
 
 - `queue_ask_user` appends 1–4 questions (each requiring `context`, options without `Other`, first option `(Recommended)`) to `pending-questions.json` and returns immediately so the Orchestrator can keep coordinating unrelated tasks.
+- For a PR wave without a `taskId`, each single-choice question can specify `mergeAction: { optionIndex: 0, repo: "org/repo", prNumbers: [178, 179] }`. The index is zero-based and each list contains 1–20 distinct positive integers. Once any question specifies an action, the entire card skips prose inference. Every question must authorize the same current repository through its designated option. Custom answers and mixed cards go to the Orchestrator. The server rechecks the stored choices and ordered targets before recording approval.
 - Inbox persists ordinary answers through `app_answer_question` and buffers them for delivery via `app.sendMessage()` when the queue clears. Recognized delivery approvals go through `app_merge_and_verify`.
 - `withdraw_ask_user` cancels stale questions; omitting `questionSetId` lists pending sets.
 

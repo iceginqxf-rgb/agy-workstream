@@ -189,12 +189,45 @@ function approvedSelections(set: Card, answers: Answer[]): Selection[] {
   return picked;
 }
 
+/** A single explicit action opts the entire card out of prose interpretation. */
+export function hasMergeAction(set: Card): boolean {
+  return set.questions.some(q => q.mergeAction !== undefined);
+}
+
+function structuredApproval(set: Card, answers: Answer[]) {
+  const normalized = normalizeQuestionAnswers(set, answers);
+  if (!normalized) return null;
+  const numbers = new Set<number>();
+  let expectedRepo: string | undefined;
+  for (const [i, q] of set.questions.entries()) {
+    const action = q.mergeAction;
+    const { answer, custom } = normalized[i];
+    if (!action || q.multiSelect || custom || typeof action.repo !== 'string') return null;
+    const { optionIndex, prNumbers } = action;
+    const choice = Array.isArray(answer) ? answer[0] : answer;
+    // Replies carry labels. A repeated approval label cannot identify a unique option.
+    if (!Number.isInteger(optionIndex) || q.options[optionIndex] !== choice ||
+        q.options.indexOf(choice) !== q.options.lastIndexOf(choice)) return null;
+    const repo = action.repo.toLowerCase();
+    expectedRepo ??= repo;
+    if (repo !== expectedRepo || !Array.isArray(prNumbers) || !prNumbers.length || prNumbers.length > 20 ||
+        new Set(prNumbers).size !== prNumbers.length) return null;
+    for (const n of prNumbers) {
+      if (!Number.isSafeInteger(n) || n <= 0) return null;
+      numbers.add(n);
+    }
+  }
+  return expectedRepo ? { expectedRepo, prNumbers: [...numbers] } : null;
+}
+
 /** Number-only scope for display and tests. Dispatch requires resolvePrApproval. */
 export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
+  if (hasMergeAction(set)) return structuredApproval(set, answers)?.prNumbers ?? [];
   return [...new Set(approvedSelections(set, answers).flatMap(p => p.numbers))];
 }
 
 export function resolvePrApproval(set: Card, answers: Answer[]) {
+  if (hasMergeAction(set)) return structuredApproval(set, answers);
   const approved = approvedSelections(set, answers);
   const prNumbers = new Set<number>();
   let expectedRepo: string | undefined;

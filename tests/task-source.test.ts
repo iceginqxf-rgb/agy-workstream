@@ -813,6 +813,68 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
     }, home);
   });
 
+  it('queues and verifies a structured PR wave over stdio before recording any answers', async () => {
+    const home = tmpDir();
+    const origin = tmpDir();
+    const workspaceRoot = tmpDir();
+    execFileSync('git', ['init', '-q', '-b', 'main', origin]);
+    execFileSync('git', ['-C', origin, 'commit', '-qm', 'initial', '--allow-empty']);
+    execFileSync('git', ['clone', '-q', origin, workspaceRoot]);
+    const store = newStore(workspaceRoot);
+    const bind = (repo: string) => store.saveState({
+      githubProject: { ...store.getState().githubProject, owner: 'org', repo },
+    });
+    bind('one');
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"MERGED"}'; fi
+`, { mode: 0o755 });
+    const mergeAction = { optionIndex: 1, repo: 'Org/ONE', prNumbers: [178, 179] };
+    const q = { header: '审批', question: '如何处理本波次？', context: '另有 PR #7 待审', options: ['合并 org/one#7', '执行'], mergeAction };
+    await withServer(async call => {
+      const queue = (patch = {}) => call({ name: 'queue_ask_user', arguments: {
+        workspaceRoot, questions: [{ ...q, ...patch }],
+      } });
+      for (const patch of [{ multiSelect: true }, { mergeAction: { ...mergeAction, optionIndex: 2 } },
+        { mergeAction: { ...mergeAction, prNumbers: [178, 178] } }]) {
+        assert.equal((await queue(patch)).isError, true);
+      }
+      assert.deepEqual(store.listQuestionSets(), []);
+      const queued = await queue();
+      assert.notEqual(queued.isError, true);
+      const [card] = store.listQuestionSets();
+      assert.deepEqual(card.questions, [q]);
+      assert.equal(card.taskId, null);
+      const answer = { header: q.header, question: q.question, answer: '执行' };
+      const submit = (patch = {}) => call({ name: 'app_merge_and_verify', arguments: {
+        workspaceRoot, expectedRepo: 'ORG/one', questionSetId: card.id, prNumbers: [178, 179],
+        answers: [answer], deleteBranch: false, verify: false, ...patch,
+      } });
+      for (const value of [q.options[0], '执行 ', '合并 org/one#178', ['执行', '执行']]) {
+        assert.equal((await submit({ answers: [{ ...answer, answer: value }] })).isError, true);
+      }
+      assert.equal((await submit({ answers: [{ ...answer, custom: true }] })).isError, true);
+      assert.equal((await submit({ prNumbers: [179, 178] })).isError, true);
+      assert.equal((await submit({ prNumbers: [], taskId: 'TASK-1', action: 'accept' })).isError, true);
+      bind('two');
+      assert.equal((await submit()).isError, true);
+      assert.equal((await submit({ expectedRepo: 'org/two' })).isError, true);
+      assert.deepEqual(store.listQuestionSets(), [card]);
+      assert.equal(fs.existsSync(log), false);
+      bind('one');
+      const result = await submit();
+      const wave = result.structuredContent as { ok: boolean; mergedPrs: number[] };
+      assert.equal(wave.ok, true, JSON.stringify(result.content));
+      assert.deepEqual(wave.mergedPrs, [178, 179]);
+      assert.deepEqual(store.listQuestionSets()[0].answers, [answer]);
+      assert.deepEqual(fs.readFileSync(log, 'utf8').match(/^pr merge .+$/gm), [
+        'pr merge 178 -R org/one --squash', 'pr merge 179 -R org/one --squash',
+      ]);
+      assert.equal((await submit()).isError, true);
+    }, home);
+  });
+
   it('rejects old clients substituting a new binding for a persisted PR approval', async () => {
     const home = tmpDir();
     const store = newStore();

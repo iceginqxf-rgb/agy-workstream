@@ -149,6 +149,7 @@ export interface PendingQuestionSet {
     detailedContext?: string;
     options: string[];
     multiSelect?: boolean;
+    mergeAction?: { optionIndex: number; repo: string; prNumbers: number[] };
   }>;
   createdAt: string;
 }
