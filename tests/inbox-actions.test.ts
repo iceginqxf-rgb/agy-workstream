@@ -263,6 +263,38 @@ describe('structured Inbox PR approvals', () => {
     assert.equal(resolveBackendAction(card, picks, { ...context, state: { githubProject: { owner: 'org', repo: 'two' } } }), null);
   });
 
+  for (const [taskId, number, prompt] of [
+    ['TASK-92', 189, 'PR #189 已在 Mac Studio 自托管 runner 实跑通过 620 项测试并获独立审查 PASS，是否合并到 main？'],
+    ['TASK-93', 191, 'PR #191 已通过 gates 必需检查和独立审查 PASS，是否合并到 main？'],
+  ] as const) {
+    it(`requires mergeAction for the status-prefixed approval of PR #${number}`, () => {
+      const repo = 'iceginqxf-rgb/agy-workstream';
+      const current = { ...context, state: { githubProject: { owner: 'iceginqxf-rgb', repo: 'agy-workstream' } } };
+      const original = {
+        question: prompt, context: `https://github.com/${repo}/pull/${number}（目标分支 main）`,
+        options: [`合并 PR #${number} (Recommended)`, '暂缓'],
+      };
+      const legacy = set([original], taskId);
+      const picks = answers(legacy);
+      assert.equal(resolveBackendAction(legacy, picks, current), null);
+      assert.equal(approvalRepository(legacy, [number], picks), null);
+
+      const action = { kind: 'pr', expectedRepo: repo, prNumbers: [number] };
+      const simple = set([{ ...original, question: `是否合并 PR #${number}？` }], taskId);
+      assert.deepEqual(resolveBackendAction(simple, answers(simple), current), action);
+
+      const card = set([{ ...original, mergeAction: { optionIndex: 0, repo, prNumbers: [number] } }], taskId);
+      assert.deepEqual(resolveBackendAction(card, picks, current), action);
+      assert.equal(approvalRepository(card, [number], picks), repo);
+      assert.equal(resolveBackendAction(card, picks, context), null);
+      assert.equal(approvalRepository(card, [number + 1], picks), null);
+      for (const rejected of [answers(card, '暂缓'), [{ ...picks[0], custom: true }]]) {
+        assert.equal(resolveBackendAction(card, rejected, current), null);
+        assert.equal(approvalRepository(card, [number], rejected), null);
+      }
+    });
+  }
+
   it('never falls back to prose on rejected, ambiguous, mixed or cross-repository cards', () => {
     const card = set([q]);
     const exact = answers(card, label);
