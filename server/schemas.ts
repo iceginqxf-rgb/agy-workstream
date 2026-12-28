@@ -8,6 +8,19 @@ export function toolObject<T extends z.core.$ZodShape>(shape: T) {
   return z.object(shape).meta({ additionalProperties: false });
 }
 
+// Zod 4 can run min/max on any value with a length even after a type error.
+// Stop at the field boundary so siblings still report their own errors.
+function typedLength<T extends z.ZodString | z.ZodArray>(schema: T) {
+  return z.preprocess((input: z.input<T>, ctx) => {
+    if (schema.type === 'string' ? typeof input === 'string' : Array.isArray(input)) return input;
+    ctx.addIssue({ code: 'invalid_type', expected: schema.type });
+    return z.NEVER;
+  }, schema);
+}
+
+export const NonEmptyStringSchema = typedLength(z.string().min(1));
+export const WorkerPromptSchema = typedLength(z.string().min(10));
+
 // v4's int() adds safe-integer limits and url() rewrites the supplied string.
 export const IntegerSchema = z.number()
   .refine(Number.isInteger, 'Expected integer, received float')
@@ -64,11 +77,11 @@ export const StageSchema = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'Stage must be alphanumeric with _ or -, max 64 chars');
 
 const taskLinkVariants = z.union([
-  z.strictObject({ session_id: z.string().min(1) }),
+  z.strictObject({ session_id: NonEmptyStringSchema }),
   z.strictObject({ pr_url: UrlSchema }),
   z.strictObject({
     document: toolObject({
-      path: z.string().min(1),
+      path: NonEmptyStringSchema,
       label: z.string().optional(),
     }),
   }),
@@ -80,7 +93,7 @@ const taskLinkVariants = z.union([
   }),
   z.strictObject({
     experiment: toolObject({
-      path: z.string().min(1),
+      path: NonEmptyStringSchema,
       label: z.string().optional(),
     }),
   }),
@@ -111,8 +124,8 @@ export const FieldValueSchema = z.union([
 ]);
 
 export const GitHubIssueRefSchema = toolObject({
-  owner: z.string().min(1),
-  repo: z.string().min(1),
+  owner: NonEmptyStringSchema,
+  repo: NonEmptyStringSchema,
   number: IntegerSchema.positive(),
   url: UrlSchema,
   nodeId: z.string().optional(),
@@ -128,14 +141,14 @@ function nullishField<T extends z.ZodType>(schema: T) {
 }
 
 export const HandoffCommandRunSchema = toolObject({
-  command: z.string().min(1),
+  command: NonEmptyStringSchema,
   exitCode: IntegerSchema,
-  observation: z.string().min(1),
+  observation: NonEmptyStringSchema,
 });
 
 export const HandoffInteractiveCheckSchema = toolObject({
-  action: z.string().min(1),
-  observed: z.string().min(1),
+  action: NonEmptyStringSchema,
+  observed: NonEmptyStringSchema,
 });
 
 // OpenAI Structured Outputs strict mode requires every property key to appear
@@ -144,14 +157,14 @@ export const HandoffInteractiveCheckSchema = toolObject({
 // so JSON generated against that schema still validates.
 export const HandoffDiscoveredIssueSchema = toolObject({
   severity: z.enum(['blocking', 'non_blocking', 'suggestion']),
-  description: z.string().min(1),
+  description: NonEmptyStringSchema,
   suggestedFix: nullishField(z.string()),
 });
 
 export const HandoffPayloadSchema = toolObject({
-  whatWasImplemented: z
-    .string()
-    .min(50, 'whatWasImplemented must be at least 50 characters describing concrete work done'),
+  whatWasImplemented: typedLength(
+    z.string().min(50, 'whatWasImplemented must be at least 50 characters describing concrete work done')
+  ),
   whatWasLeftUndone: z.string(),
   verification: toolObject({
     commandsRun: z.array(HandoffCommandRunSchema),
@@ -161,11 +174,11 @@ export const HandoffPayloadSchema = toolObject({
     added: z
       .array(
         toolObject({
-          file: z.string().min(1),
+          file: NonEmptyStringSchema,
           cases: z.array(
             toolObject({
-              name: z.string().min(1),
-              verifies: z.string().min(1),
+              name: NonEmptyStringSchema,
+              verifies: NonEmptyStringSchema,
             })
           ),
         })
@@ -179,18 +192,18 @@ export const HandoffPayloadSchema = toolObject({
     followedProcedure: z.boolean(),
     deviations: z.array(
       toolObject({
-        step: z.string().min(1),
-        whatIDidInstead: z.string().min(1),
-        why: z.string().min(1),
+        step: NonEmptyStringSchema,
+        whatIDidInstead: NonEmptyStringSchema,
+        why: NonEmptyStringSchema,
       })
     ),
     suggestedChanges: z.string().optional(),
   }).optional(),
-  salientSummary: z.string().min(10, 'salientSummary must be at least 10 characters'),
+  salientSummary: typedLength(z.string().min(10, 'salientSummary must be at least 10 characters')),
 });
 
 export const HandoffSubmissionSchema = toolObject({
-  workerId: z.string().min(1),
+  workerId: NonEmptyStringSchema,
   taskId: TaskIdSchema,
   successState: z.enum(['success', 'partial', 'failure']),
   returnToOrchestrator: z.boolean(),
@@ -211,10 +224,10 @@ function boundedArray<T extends z.ZodType>(items: z.ZodArray<T>, max: number) {
       for (const issue of prefix.error.issues) ctx.addIssue({ ...issue });
     }
     return z.NEVER;
-  }, items.max(max));
+  }, typedLength(items.max(max)));
 }
 
-export const SkillNameSchema = z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+export const SkillNameSchema = typedLength(z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/));
 export const WorkerSkillsSchema = boundedArray(z.array(SkillNameSchema), 5)
   .transform((names) => [...new Set(names)])
   .optional()
@@ -272,7 +285,7 @@ export const DelegationModeSchema = z.enum(['default', 'balanced', 'extreme']);
 
 export const WorkerProfileSelectionSchema = toolObject({
   provider: WorkerProviderSchema,
-  model: z.string().min(1),
+  model: NonEmptyStringSchema,
   reasoningEffort: ReasoningEffortSchema,
 });
 
@@ -298,11 +311,11 @@ export const RoleOverridePatchSchema = z.preprocess((input, ctx) => {
 }, rolePatch);
 
 export const AskQuestionItemSchema = toolObject({
-  header: z.string().min(1).max(20),
-  question: z.string().min(1),
-  context: z.string().min(5, 'Each question MUST include context explaining why you are asking'),
+  header: typedLength(z.string().min(1).max(20)),
+  question: NonEmptyStringSchema,
+  context: typedLength(z.string().min(5, 'Each question MUST include context explaining why you are asking')),
   detailedContext: z.string().optional(),
-  options: z.array(z.string().min(1)).min(1),
+  options: typedLength(z.array(NonEmptyStringSchema).min(1)),
   multiSelect: z.boolean().optional(),
 });
 

@@ -247,6 +247,40 @@ it('matches compound stdio diagnostics captured from cd1d10c (Zod 3)', async () 
   });
 });
 
+it('matches cd1d10c stdio responses when strings and arrays are interchanged', async () => {
+  await withServer({}, async ({ call }) => {
+    const question = { header: 'a', question: 'q', context: 'context', options: ['a'] };
+    for (const [name, args, lines] of [
+      ['create_task', { title: [] }, ['Expected string, received array at title']],
+      ['queue_ask_user', { questions: '' }, ['Expected array, received string at questions']],
+      ['queue_ask_user', { questions: '12345' }, ['Expected array, received string at questions']],
+      ['spawn_validator', { taskId: 'missing', skills: 'abcdef' }, ['Expected array, received string at skills']],
+      ['queue_ask_user', { questions: [{ ...question, header: Array(21).fill('a'), context: [], options: '' }] }, [
+        'Expected string, received array at questions[0].header',
+        'Expected string, received array at questions[0].context',
+        'Expected array, received string at questions[0].options',
+      ]],
+      ['queue_ask_user', { questions: [
+        { ...question, options: ['', []] }, question, question, question, { ...question, header: [] },
+      ] }, [
+        'Array must contain at most 4 element(s) at questions',
+        'String must contain at least 1 character(s) at questions[0].options[0]',
+        'Expected string, received array at questions[0].options[1]',
+        'Expected string, received array at questions[4].header',
+      ]],
+    ] as const) {
+      const result = await call({ name, arguments: args });
+      assert.deepEqual(result, {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: ${lines.join('\n')}`,
+        }],
+      });
+    }
+  });
+});
+
 it('never inspects array elements beyond the first excess skill or question', () => {
   for (const [schema, max] of [[WorkerSkillsSchema, 5], [QuestionsSchema, 4]] as const) {
     const input = new Array(100_000);

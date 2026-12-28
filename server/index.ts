@@ -13,6 +13,7 @@ import {
   FieldValueSchema,
   HandoffSubmissionSchema,
   IntegerSchema,
+  NonEmptyStringSchema,
   QuestionsSchema,
   ReasoningEffortSchema,
   RoleOverridePatchSchema,
@@ -26,6 +27,7 @@ import {
   UiLanguagePreferenceSchema,
   UrlSchema,
   WorkerProfileSelectionSchema,
+  WorkerPromptSchema,
   WorkerProviderSchema,
   WorkerRoleSchema,
   WorkerSkillsSchema,
@@ -598,7 +600,7 @@ server.registerTool(
     title: 'Create Workstream Task',
     description: 'Create a deliverable task (TASK-N) with task.json and plan.md BEFORE spawning any worker.',
     inputSchema: toolObject({
-      title: z.string().min(1),
+      title: NonEmptyStringSchema,
       notes: z.string().optional(),
       status: TaskStatusSchema.optional(),
       stage: StageSchema.nullable().optional(),
@@ -680,7 +682,7 @@ server.registerTool(
     description: 'Update task title, notes, status, stage, priority, parentTaskId, fields, or links.',
     inputSchema: toolObject({
       taskId: TaskIdSchema,
-      title: z.string().min(1).optional(),
+      title: NonEmptyStringSchema.optional(),
       notes: z.string().optional(),
       status: TaskStatusSchema.optional(),
       stage: StageSchema.nullable().optional(),
@@ -742,9 +744,9 @@ server.registerTool(
       'Dispatch a non-blocking worker for an existing taskId using the configured CLI (codex, droid, pi, claude) or native antigravity fallback. Delivery instructions (PR, local branch, or direct edits) are added to the brief from the live Git capabilities. Without a Git worktree only one writing worker may run at a time; use role research or review for read-only work.',
     inputSchema: toolObject({
       taskId: TaskIdSchema,
-      title: z.string().min(1),
-      prompt: z.string().min(10),
-      reviewedWorkerId: z.string().min(1).optional().describe('Acknowledge this successful research or review handoff for the same task once dispatch succeeds.'),
+      title: NonEmptyStringSchema,
+      prompt: WorkerPromptSchema,
+      reviewedWorkerId: NonEmptyStringSchema.optional().describe('Acknowledge this successful research or review handoff for the same task once dispatch succeeds.'),
       role: WorkerRoleSchema.optional(),
       provider: WorkerProviderSchema.optional(),
       model: z.string().optional(),
@@ -902,8 +904,8 @@ server.registerTool(
     description:
       'Send a message to a worker. If the worker is currently running, this steers it mid-run: the active turn is gracefully interrupted and the same CLI session resumes with the updated direction. If the worker is finished, failed, or interrupted, this resumes its session with follow-up instructions.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
-      message: z.string().min(1),
+      workerId: NonEmptyStringSchema,
+      message: NonEmptyStringSchema,
       workspaceRoot: z.string().optional(),
     }),
   },
@@ -920,7 +922,7 @@ server.registerTool(
     title: 'Interrupt Worker',
     description: 'Stop a running worker process while keeping its worktree and session record.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
+      workerId: NonEmptyStringSchema,
       workspaceRoot: z.string().optional(),
     }),
   },
@@ -937,7 +939,7 @@ server.registerTool(
     title: 'Get Worker Logs',
     description: 'Fetch the tail of normalized JSONL logs for a worker run.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
+      workerId: NonEmptyStringSchema,
       tail: IntegerSchema.min(1).max(500).optional(),
       workspaceRoot: z.string().optional(),
     }),
@@ -987,7 +989,7 @@ server.registerTool(
     inputSchema: toolObject({
       taskId: TaskIdSchema,
       prUrl: UrlSchema.optional(),
-      summary: z.string().min(1),
+      summary: NonEmptyStringSchema,
       ledgerCurrent: z.string().optional(),
       ledgerHistoryEntry: z.string().optional(),
       progressEstimate: z.number().min(0).max(100).optional(),
@@ -1046,7 +1048,7 @@ server.registerTool(
     title: 'Post Thread Update',
     description: 'Post a concise user-facing update to the Workstream sidebar Threads feed.',
     inputSchema: toolObject({
-      text: z.string().min(1),
+      text: NonEmptyStringSchema,
       threadId: z.string().optional(),
       attachments: z.array(z.string()).optional(),
       workspaceRoot: z.string().optional(),
@@ -1065,8 +1067,8 @@ server.registerTool(
     title: 'Request Human Document Review',
     description: 'Flag a plan.md or shared document in the sidebar Inbox for human review.',
     inputSchema: toolObject({
-      note: z.string().min(1),
-      target: z.string().min(1),
+      note: NonEmptyStringSchema,
+      target: NonEmptyStringSchema,
       threadId: z.string().optional(),
       taskId: TaskIdSchema.optional(),
       workspaceRoot: z.string().optional(),
@@ -1204,7 +1206,7 @@ server.registerTool(
     title: 'Answer Queued Question',
     description: 'Persist user answers to a pending AskUser question set.',
     inputSchema: toolObject({
-      questionSetId: z.string().min(1),
+      questionSetId: NonEmptyStringSchema,
       answers: z.array(
         toolObject({
           header: z.string(),
@@ -1228,7 +1230,7 @@ server.registerTool(
   {
     title: 'Dismiss Attention Item',
     description: 'Mark a RequestAttention document review item as dismissed.',
-    inputSchema: toolObject({ id: z.string().min(1), workspaceRoot: z.string().optional() }),
+    inputSchema: toolObject({ id: NonEmptyStringSchema, workspaceRoot: z.string().optional() }),
     _meta: APP_ONLY_META,
   },
   async ({ id, workspaceRoot }) => {
@@ -1368,7 +1370,7 @@ server.registerTool(
   {
     title: 'Interrupt Worker (UI)',
     description: 'Interrupt a running worker from the sidebar Agents tab.',
-    inputSchema: toolObject({ workerId: z.string().min(1), workspaceRoot: z.string().optional() }),
+    inputSchema: toolObject({ workerId: NonEmptyStringSchema, workspaceRoot: z.string().optional() }),
     _meta: APP_ONLY_META,
   },
   async ({ workerId, workspaceRoot }) => {
@@ -1384,7 +1386,7 @@ server.registerTool(
     title: 'Acknowledge Worker Completion Notification',
     description: 'Mark a completed/failed worker as notified to the Orchestrator.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
+      workerId: NonEmptyStringSchema,
       finishedAt: z.string().nullable().optional(),
       workspaceRoot: z.string().optional(),
     }),
@@ -1462,7 +1464,7 @@ server.registerTool(
   {
     title: 'Get Worker Transcript',
     description: 'Parse a worker JSONL event stream into structured chat entries, action groups, and produced files.',
-    inputSchema: toolObject({ workerId: z.string().min(1), workspaceRoot: z.string().optional() }),
+    inputSchema: toolObject({ workerId: NonEmptyStringSchema, workspaceRoot: z.string().optional() }),
     _meta: APP_ONLY_META,
   },
   async ({ workerId, workspaceRoot }) => {
@@ -1493,8 +1495,8 @@ server.registerTool(
     description:
       'Send a message to a worker from the sidebar Agent Session tab. If the worker is running, it is steered mid-run (the active turn is interrupted and the same CLI session resumes with the new direction); otherwise its session is resumed with the follow-up.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
-      message: z.string().min(1),
+      workerId: NonEmptyStringSchema,
+      message: NonEmptyStringSchema,
       model: z.string().optional(),
       reasoningEffort: ReasoningEffortSchema.optional(),
       workspaceRoot: z.string().optional(),
@@ -1518,7 +1520,7 @@ server.registerTool(
     title: 'Archive or Unarchive Worker',
     description: 'Toggle the archived flag on a worker from the sidebar Agents roster.',
     inputSchema: toolObject({
-      workerId: z.string().min(1),
+      workerId: NonEmptyStringSchema,
       archived: z.boolean(),
       workspaceRoot: z.string().optional(),
     }),
@@ -1557,7 +1559,7 @@ server.registerTool(
       'Merge an open pull request via gh pr merge with a scoped GH_TOKEN, then mark the linked local task done, sync its GitHub Project v2 status to Done, and close the backing issue.',
     inputSchema: toolObject({
       prNumber: IntegerSchema.positive(),
-      expectedRepo: z.string().min(1),
+      expectedRepo: NonEmptyStringSchema,
       method: z.enum(['squash', 'merge', 'rebase']).optional(),
       deleteBranch: z.boolean().optional(),
       workspaceRoot: z.string().optional(),
@@ -1588,7 +1590,7 @@ server.registerTool(
       'Deliver an approved result without spending Orchestrator tokens. With prNumbers: require a pending questionSetId and its answers, merge the approved PRs in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
     inputSchema: toolObject({
       prNumbers: z.array(IntegerSchema.positive()).optional(),
-      expectedRepo: z.string().min(1).optional(),
+      expectedRepo: NonEmptyStringSchema.optional(),
       taskId: TaskIdSchema.optional(),
       action: z.enum(['local_merge', 'accept']).optional(),
       workerId: z.string().optional(),
@@ -1667,7 +1669,7 @@ server.registerTool(
     description:
       'Create .workstream/ inside the given workspace root, register the project, and return a fresh snapshot.',
     inputSchema: toolObject({
-      workspaceRoot: z.string().min(1),
+      workspaceRoot: NonEmptyStringSchema,
       title: z.string().optional(),
     }),
     _meta: APP_ONLY_META,
