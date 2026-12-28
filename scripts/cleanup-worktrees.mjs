@@ -1,0 +1,372 @@
+#!/usr/bin/env node
+/**
+ * node scripts/cleanup-worktrees.mjs [--workspace <primary checkout>] [--dry-run | --apply] [--json] [--no-github]
+ *
+ * Run --apply only with exclusive access. Rechecking cannot lock out editors
+ * or a runner resuming a worker. --no-github disables gh, not the live Git
+ * comparison required to retire local origin/ws tracking refs.
+ */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+
+const heads = 'refs/heads/ws/';
+const tracking = 'refs/remotes/origin/ws/';
+const backups = 'refs/workstream-backup/ws/';
+const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const env = {
+  ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1',
+  GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1',
+};
+// Do not let a caller's checkout/index override cwd, or an ambient token
+// override the per-owner account selection.
+for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GH_TOKEN', 'GITHUB_TOKEN']) delete env[key];
+
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function run(command, args, options = {}) {
+  try {
+    return execFileSync(command, args, {
+      env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
+      maxBuffer: 16 * 1024 * 1024, ...options,
+    });
+  } catch (error) {
+    // Remote URLs and gh error output may contain credentials.
+    const failure = new Error(`${command} ${args[0]} failed (${error.status ?? error.code ?? 'unknown'})`);
+    failure.status = error.status;
+    throw failure;
+  }
+}
+
+function git(cwd, ...args) {
+  return run('git', args, { cwd });
+}
+
+function registry(root) {
+  return git(root, 'worktree', 'list', '--porcelain', '-z').split('\0\0').filter(Boolean).map(record => {
+    const [first, ...fields] = record.split('\0');
+    check(first.startsWith('worktree '), 'Invalid worktree record');
+    return { dir: first.slice(9), fields };
+  });
+}
+
+function refs(root, ...prefixes) {
+  const result = new Map();
+  for (const line of git(root, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)', ...prefixes).split('\n')) {
+    if (!line) continue;
+    const [name, sha, symref] = line.split(' ');
+    check(oid.test(sha), 'Invalid ref object ID');
+    result.set(name, { sha, symref });
+  }
+  return result;
+}
+
+function ancestor(root, tip, target) {
+  check(oid.test(tip) && oid.test(target), 'Invalid commit ID');
+  try {
+    git(root, 'merge-base', '--is-ancestor', tip, target);
+    return true;
+  } catch (error) {
+    if (error.status === 1) return false;
+    throw error;
+  }
+}
+
+function mergedPulls(root) {
+  const url = git(root, 'remote', 'get-url', 'origin').trim();
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+)\/([\w.-]+?)(?:\.git)?$/i.exec(url);
+  check(match, 'Cannot verify GitHub origin');
+  const [, owner, name] = match;
+  const repo = `${owner}/${name}`;
+  let token;
+  try {
+    token = run('gh', ['auth', 'token', '-u', owner]).trim();
+  } catch {
+    token = run('gh', ['auth', 'token']).trim();
+  }
+  check(token, 'Missing GitHub token');
+  const output = run('gh', ['api', '--hostname', 'github.com', '--paginate',
+    `repos/${repo}/pulls?state=closed&base=main&per_page=100`, '--jq',
+    '.[] | select(.merged_at != null) | [.number,.head.repo.full_name,.head.ref,.head.sha,.base.repo.full_name,.base.ref,.merge_commit_sha] | @tsv'],
+    { env: { ...env, GH_TOKEN: token } });
+  const sameRepo = value => value?.toLowerCase() === repo.toLowerCase();
+  return output.split('\n').map(line => line.split('\t'))
+    .filter(([, headRepo, , , baseRepo, base]) => sameRepo(headRepo) && sameRepo(baseRepo) && base === 'main');
+}
+
+function deliveryVerifier(root, noGithub) {
+  let pulls, queryError;
+  return (branch, sha, base) => {
+    const main = git(root, 'rev-parse', '--verify', 'refs/heads/main^{commit}').trim();
+    if (ancestor(root, sha, main)) return base === sha ? 'baseCommit protected by main' : 'ancestor of main';
+    check(!noGithub, 'Not on main and GitHub disabled');
+    if (!pulls && !queryError) {
+      try { pulls = mergedPulls(root); } catch (error) { queryError = error; }
+    }
+    if (queryError) throw queryError;
+    const matches = pulls.filter(([, , ref, head]) => ref === branch && head === sha);
+    check(matches.length === 1 && ancestor(root, matches[0][6], main), 'No unique merged PR for this tip on main');
+    return `merged PR #${matches[0][0]}`;
+  };
+}
+
+function stat(file) {
+  return fs.lstatSync(file, { throwIfNoEntry: false });
+}
+
+function directory(dir) {
+  check(stat(dir)?.isDirectory() && fs.realpathSync(dir) === dir, 'Missing or redirected directory');
+}
+
+function worker(root, id, dir) {
+  const data = path.join(root, '.workstream');
+  const file = path.join(data, 'runs', id, 'meta.json');
+  check(stat(file)?.isFile() && fs.realpathSync(file) === file, 'Missing or redirected worker metadata');
+  const raw = fs.readFileSync(file, 'utf8');
+  const meta = JSON.parse(raw);
+  check(meta.workerId === id && meta.branchName === `ws/${id}` && meta.worktreePath === dir,
+    'Worker identity mismatch');
+  check(['completed', 'failed', 'interrupted'].includes(meta.status), `Worker status: ${meta.status}`);
+  if (meta.pid != null) {
+    check(Number.isSafeInteger(meta.pid) && meta.pid > 0, 'Invalid worker PID');
+    try {
+      process.kill(meta.pid, 0);
+      throw new Error('Live worker PID');
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
+  }
+  check(oid.test(meta.baseCommit), 'Missing baseCommit: manual review required');
+  const state = path.join(data, 'state.json');
+  if (stat(state)) {
+    const source = JSON.parse(fs.readFileSync(state, 'utf8')).taskSource;
+    check(source && meta.taskSource === source, 'Worker source mismatch');
+  }
+  return { raw, base: meta.baseCommit };
+}
+
+// Git can skip unreadable directories with a warning, and does not track
+// empty directories. Reject anything outside the ordinary tracked file set.
+function inspectFiles(dir, entries) {
+  const files = new Set();
+  for (const entry of entries) {
+    if (!entry) continue;
+    check(/^H 100(644|755) /.test(entry), 'Special index entry, symlink or submodule');
+    const file = path.join(dir, entry.slice(entry.indexOf('\t') + 1));
+    files.add(file);
+  }
+  const device = stat(dir).dev;
+  function walk(parent) {
+    const names = fs.readdirSync(parent);
+    check(names.length, 'Untracked empty directory');
+    for (const name of names) {
+      if (parent === dir && name === '.git') continue;
+      const file = path.join(parent, name);
+      const info = stat(file);
+      check(info?.dev === device, 'Missing path or mount boundary');
+      if (info.isDirectory()) walk(file);
+      else check(info.isFile() && files.delete(file), 'Unexpected worktree entry');
+    }
+  }
+  walk(dir);
+  check(!files.size, 'Missing tracked file');
+}
+
+function inspectTree(root, dir, ref, sha, records) {
+  const registered = records.filter(r => r.dir === dir || r.fields.includes(`branch ${ref}`));
+  check(registered.length === 1 && registered[0].dir === dir &&
+    registered[0].fields.includes(`branch ${ref}`) && registered[0].fields.includes(`HEAD ${sha}`) &&
+    !registered[0].fields.some(f => /^(locked|prunable|detached)/.test(f)), 'Locked, missing or mismatched registration');
+  directory(dir);
+  check(stat(dir).dev === stat(root).dev, 'Worktree crosses mount boundary');
+  const common = git(root, 'rev-parse', '--absolute-git-dir').trim();
+  const admin = git(dir, 'rev-parse', '--absolute-git-dir').trim();
+  directory(admin);
+  check(dir !== root && stat(path.join(dir, '.git'))?.isFile() &&
+    git(dir, 'rev-parse', '--show-toplevel').trim() === dir &&
+    git(dir, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim() === common &&
+    path.dirname(admin) === path.join(common, 'worktrees') &&
+    path.resolve(admin, fs.readFileSync(path.join(admin, 'gitdir'), 'utf8').trim()) === path.join(dir, '.git') &&
+    git(dir, 'symbolic-ref', 'HEAD').trim() === ref && git(dir, 'rev-parse', 'HEAD').trim() === sha,
+    'Worktree identity mismatch');
+  const operations = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply',
+    'sequencer', 'index.lock', 'BISECT_START', 'info/sparse-checkout'];
+  check(!operations.some(name => stat(path.join(admin, name))), 'Git operation or sparse checkout');
+  check(!git(dir, '-c', 'core.fsmonitor=false', 'status', '--porcelain=v2', '-z',
+    '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'), 'Dirty, untracked or ignored files');
+  inspectFiles(dir, git(dir, 'ls-files', '-v', '--stage', '-z').split('\0'));
+}
+
+function verifyTip(root, ref, sha) {
+  const current = refs(root, ref).get(ref);
+  check(current?.sha === sha && !current.symref, 'Ref changed or symbolic');
+}
+
+function removeRef(root, ref, sha) {
+  git(root, 'update-ref', '--no-deref', '-d', ref, sha);
+  check(!refs(root, ref).has(ref), 'Ref removal not confirmed');
+}
+
+function processWorker(root, id, sha, verify, apply, results) {
+  const ref = heads + id;
+  const backup = backups + id;
+  const container = path.join(root, '.workstream', 'worktrees');
+  const dir = path.join(container, id);
+  const branch = { kind: 'branch', name: ref, sha, backup, status: 'blocked' };
+  results.push(branch);
+  let tree, writing = false;
+  try {
+    check(/^wrk_[\w-]+$/.test(id) && path.relative(container, dir) === id, 'Not a managed worker ID');
+    const initial = registry(root);
+    if (stat(dir) || initial.some(r => r.dir === dir)) {
+      tree = { kind: 'worktree', name: dir, sha, status: 'blocked' };
+      results.push(tree);
+    }
+    const meta = worker(root, id, dir);
+    const validate = (expectTree) => {
+      verifyTip(root, ref, sha);
+      const records = registry(root);
+      if (expectTree) inspectTree(root, dir, ref, sha, records);
+      else check(!stat(dir) && !records.some(r => r.dir === dir || r.fields.includes(`branch ${ref}`)),
+        'Branch checked out or worktree still present');
+      check(worker(root, id, dir).raw === meta.raw, 'Worker changed');
+    };
+    validate(Boolean(tree));
+    const evidence = verify(`ws/${id}`, sha, meta.base);
+    const existing = refs(root, backup).get(backup);
+    check(!existing || (!existing.symref && existing.sha === sha), 'Conflicting backup');
+    branch.reason = evidence;
+    if (tree) tree.reason = evidence;
+    if (!apply) {
+      branch.status = 'eligible';
+      if (tree) tree.status = 'eligible';
+      return;
+    }
+
+    writing = true;
+    if (!existing) git(root, 'update-ref', '--no-deref', backup, sha, '0'.repeat(sha.length));
+    const verifyBackup = () => {
+      verifyTip(root, backup, sha);
+      check(git(root, 'rev-parse', '--verify', backup + '^{commit}').trim() === sha, 'Backup not recoverable');
+    };
+    verifyBackup();
+    if (tree) {
+      verify(`ws/${id}`, sha, meta.base);
+      validate(true);
+      git(root, 'worktree', 'remove', dir);
+      check(!stat(dir) && !registry(root).some(r => r.dir === dir), 'Worktree removal not confirmed');
+      tree.status = 'removed';
+    }
+    verify(`ws/${id}`, sha, meta.base);
+    verifyBackup();
+    validate(false);
+    removeRef(root, ref, sha);
+    branch.status = 'removed';
+  } catch (error) {
+    branch.reason = error.message;
+    if (tree && tree.status !== 'removed') tree.reason = error.message;
+    if (writing) {
+      if (tree?.status === 'blocked') tree.status = 'failed';
+      else branch.status = 'failed';
+    }
+  }
+}
+
+function remoteHeads(root) {
+  const spec = git(root, 'config', '--get-all', 'remote.origin.fetch').trim();
+  check(/^\+?refs\/heads\/(ws\/)?\*:refs\/remotes\/origin\/\1\*$/.test(spec), 'Unexpected origin refspec');
+  const live = new Set();
+  const output = git(root, 'ls-remote', '--heads', 'origin', 'ws/*');
+  for (const line of output.split('\n')) {
+    if (!line) continue;
+    const [sha, ref, extra] = line.split('\t');
+    check(oid.test(sha) && ref?.startsWith(heads) && !/\s/.test(ref) && extra === undefined,
+      'Invalid remote response');
+    live.add(ref.slice(heads.length));
+  }
+  return live;
+}
+
+function processTracking(root, items, apply) {
+  if (!items.length) return;
+  let live;
+  try {
+    live = remoteHeads(root);
+    if (apply) for (const id of remoteHeads(root)) live.add(id);
+  } catch (error) {
+    for (const item of items) item.reason = error.message;
+    return;
+  }
+  for (const item of items) {
+    if (live.has(item.name.slice(tracking.length))) {
+      item.reason = 'Still present on origin';
+      continue;
+    }
+    try {
+      verifyTip(root, item.name, item.sha);
+    } catch (error) {
+      item.reason = error.message;
+      continue;
+    }
+    try {
+      item.reason = 'Absent from live origin heads';
+      if (apply) removeRef(root, item.name, item.sha);
+      item.status = apply ? 'removed' : 'eligible';
+    } catch (error) {
+      item.status = 'failed';
+      item.reason = error.message;
+    }
+  }
+}
+
+function main() {
+  const { values } = parseArgs({ options: {
+    workspace: { type: 'string', default: process.cwd() }, 'dry-run': { type: 'boolean' },
+    apply: { type: 'boolean' }, json: { type: 'boolean' }, 'no-github': { type: 'boolean' },
+  } });
+  check(!(values.apply && values['dry-run']), 'Choose either --apply or --dry-run');
+  const root = fs.realpathSync(values.workspace);
+  const records = registry(root);
+  check(records[0]?.dir === root && git(root, 'rev-parse', '--show-toplevel').trim() === root,
+    'Use --workspace with the primary checkout');
+  const results = [];
+  const verify = deliveryVerifier(root, values['no-github']);
+  const cache = [];
+  const inventory = refs(root, heads, tracking);
+  for (const [name, { sha }] of inventory) {
+    if (name.startsWith(heads)) processWorker(root, name.slice(heads.length), sha, verify, values.apply, results);
+    if (name.startsWith(tracking)) cache.push({ kind: 'tracking', name, sha, status: 'blocked' });
+  }
+  const container = path.join(root, '.workstream', 'worktrees');
+  const paths = new Set(records.slice(1).map(r => r.dir));
+  if (stat(container)?.isDirectory() && fs.realpathSync(container) === container) {
+    for (const id of fs.readdirSync(container)) paths.add(path.join(container, id));
+  }
+  for (const name of paths) {
+    if (!results.some(item => item.kind === 'worktree' && item.name === name)) {
+      results.push({ kind: 'worktree', name, status: 'blocked', reason: 'Outside workspace or no matching ws branch' });
+    }
+  }
+  processTracking(root, cache, values.apply);
+  results.push(...cache);
+  const mode = values.apply ? 'apply' : 'dry-run';
+  if (values.json) console.log(JSON.stringify({ mode, results }, null, 2));
+  else {
+    console.log(mode);
+    for (const item of results) {
+      const tip = item.sha ? ' ' + item.sha : '';
+      const backup = item.backup && item.status !== 'blocked' ? ' → ' + item.backup : '';
+      console.log(`[${item.status}] ${item.kind} ${item.name}${tip} — ${item.reason}${backup}`);
+    }
+  }
+  if (results.some(item => item.status === 'failed')) process.exitCode = 1;
+}
+
+try { main(); } catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}
