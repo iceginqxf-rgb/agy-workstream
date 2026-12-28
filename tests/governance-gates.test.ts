@@ -24,9 +24,31 @@ it('pins every CI action to a full commit SHA', () => {
   for (const [, action] of actions) assert.match(action, /^[^@]+@[0-9a-f]{40}$/);
 });
 
-it('runs all gates in order for main PRs and pushes including docs', () => {
+it('allows only private, trusted events to use configured runner labels', () => {
+  const trusted = "github.event.repository.private && (github.event_name != 'pull_request' || " +
+    "github.event.pull_request.head.repo.full_name == github.repository)";
+  const labels = 'vars.WORKSTREAM_CI_RUNNER_LABELS';
+  const route = "${{ fromJSON((" + trusted + " && " + labels + " != '') && " +
+    labels + " || '[\"ubuntu-latest\"]') }}";
+  // Allow only the repository variable and the hosted fallback, including on new jobs.
+  const routes = [...workflow.matchAll(/^\s*runs-on:\s*(.+)$/gm)].map(match => match[1]);
+  assert.deepEqual(routes, [route]);
+  const profile = read('docs/workflow-profile.md');
+  assert.ok(profile.includes(labels.slice('vars.'.length)));
+  for (const source of [workflow, profile]) {
+    assert.doesNotMatch(source, /\b[\w.-]+-ci\b/i);
+  }
+});
+
+it('limits permissions, cancels superseded PR runs and bounds job duration', () => {
+  assert.match(workflow, /^permissions:\n  contents: read\n\n/m);
+  assert.ok(workflow.includes('concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}\n  cancel-in-progress: true'));
+  assert.match(workflow, /^    timeout-minutes: 20$/m);
+});
+
+it('runs all gates in order for manual runs, main PRs and pushes including docs', () => {
   assert.match(workflow, /^on:\n  pull_request:\n    branches: \[main\]\n  push:\n    branches: \[main\]$/m);
-  assert.match(workflow, /^    runs-on: ubuntu-latest$/m);
+  assert.match(workflow, /^  workflow_dispatch:$/m);
   assert.doesNotMatch(workflow, /^\s*(?:paths(?:-ignore)?|continue-on-error|if):/m);
 
   // Check executable lines, so a step name or comment cannot stand in for a gate.
@@ -34,7 +56,9 @@ it('runs all gates in order for main PRs and pushes including docs', () => {
   let previous = -1;
   for (const command of [
     'pnpm install --frozen-lockfile', 'pnpm typecheck', 'pnpm build',
-    'export CHROME_BIN', 'pnpm test',
+    'if ! CHROME_BIN="$(command -v google-chrome)"; then',
+    'npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"',
+    'test -x "$CHROME_BIN"', 'export CHROME_BIN', 'pnpm test',
     "const manifest = require('./plugin.json');",
     "assert.deepEqual(fs.readdirSync('dist/ui'), ['index.html']);",
     "const file = fs.lstatSync('dist/ui/index.html');",

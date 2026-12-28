@@ -5,13 +5,18 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   gates:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event.repository.private && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.WORKSTREAM_CI_RUNNER_LABELS != '') && vars.WORKSTREAM_CI_RUNNER_LABELS || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -21,7 +26,10 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - run: npm install --global pnpm@12.30.1
+      - name: Install pnpm for this job
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@12.30.1
+          echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build
@@ -33,7 +41,12 @@ jobs:
           GIT_COMMITTER_NAME: CI
           GIT_COMMITTER_EMAIL: ci@example.invalid
         run: |
-          CHROME_BIN="$(command -v google-chrome)"
+          if ! CHROME_BIN="$(command -v google-chrome)"; then
+            npx --yes @puppeteer/browsers@2.10.10 install chrome@stable --path "$RUNNER_TEMP/browser"
+            chrome=("$RUNNER_TEMP"/browser/chrome/*/chrome-linux64/chrome)
+            CHROME_BIN="${chrome[0]}"
+          fi
+          test -x "$CHROME_BIN"
           export CHROME_BIN
           pnpm test
       - name: Check plugin.json top-level keys
