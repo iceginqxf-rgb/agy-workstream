@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pluginDataDir } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -24,16 +25,8 @@ function readStdin() {
     process.stdin.on('data', (chunk) => { data += chunk; });
     process.stdin.on('end', () => resolve(data));
     process.stdin.on('error', () => resolve(''));
-    setTimeout(() => resolve(data || '{}'), 4000).unref();
+    setTimeout(() => resolve(data), 4000).unref();
   });
-}
-
-function pluginDataDir() {
-  return (
-    process.env.WORKSTREAM_DATA_DIR ||
-    process.env.PLUGIN_DATA ||
-    path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'agy-workstream')
-  );
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -65,15 +58,69 @@ const MODE_MESSAGES = {
   ].join('\n'),
 };
 
-function activeWorkstreamDir(dataDir, conversationId, workspacePaths) {
+// Standalone hook: keep this guard aligned with server/storage.ts.
+const SYSTEM_DIRS = [
+  '/tmp',
+  '/private',
+  '/private/tmp',
+  '/var',
+  '/var/tmp',
+  '/private/var',
+  '/private/var/tmp',
+  '/etc',
+  '/private/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/opt',
+  '/dev',
+  '/home',
+  '/Users',
+  '/Volumes',
+  '/System',
+  '/Library',
+  '/Applications',
+];
+
+function canonicalPath(dir) {
+  try {
+    // The native variant also restores on-disk casing on case-insensitive volumes.
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * Returns true when `dir` is a home, filesystem root, temp or system directory
+ * that must never become a workstream project. Only the directory itself is
+ * rejected: projects living underneath it stay valid.
+ */
+function isDisallowedWorkspaceRoot(dir) {
+  const resolved = path.resolve(dir);
+  const real = canonicalPath(resolved);
+  if (real === path.parse(real).root) return true;
+  return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
+    const candidate = path.resolve(blocked);
+    return resolved === candidate || real === canonicalPath(candidate);
+  });
+}
+
+function isWorkspacePath(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
+  const root = path.resolve(value);
+  if (isDisallowedWorkspaceRoot(root)) return false;
+  return fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+function activeWorkstreamDir(dataDir, conversationId, workspacePaths, workspaceRoot) {
   // Explicit host paths constrain the search. Stale registrations outside
   // that set must never supply a different project's instructions.
   const candidates = new Set(workspacePaths.map((ws) => path.resolve(ws, '.workstream')));
   if (!candidates.size) {
-    const mapped = readJsonSafe(path.join(dataDir, 'conversation-workspaces.json'), null)?.[conversationId];
     const registered = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null)?.[conversationId];
-    if (typeof mapped === 'string' && mapped) candidates.add(path.resolve(mapped, '.workstream'));
-    if (typeof registered === 'string' && registered) candidates.add(path.resolve(registered));
+    if (workspaceRoot) candidates.add(path.resolve(workspaceRoot, '.workstream'));
+    if (isWorkspacePath(registered)) candidates.add(path.resolve(registered));
   }
   const matches = [...candidates].filter((dir) => {
     const state = readJsonSafe(path.join(dir, 'state.json'), null);
@@ -87,8 +134,7 @@ function readMode(dir) {
   return ['default', 'balanced', 'extreme'].includes(mode) ? mode : null;
 }
 
-function delegationModeResult(dataDir, conversationId, workspacePaths) {
-  const workstreamDir = activeWorkstreamDir(dataDir, conversationId, workspacePaths);
+function delegationModeResult(dataDir, conversationId, workstreamDir) {
   if (!workstreamDir) return {};
 
   const mode = readMode(workstreamDir) ?? readMode(dataDir) ?? 'default';
@@ -112,48 +158,44 @@ function delegationModeResult(dataDir, conversationId, workspacePaths) {
   return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 
-async function main() {
-  let result = {};
-  try {
-    const raw = await readStdin();
-    const payload = raw.trim() ? JSON.parse(raw) : {};
-    const conversationId =
-      typeof payload?.conversationId === 'string' && payload.conversationId
-        ? payload.conversationId
-        : null;
-    const workspacePaths = Array.isArray(payload?.workspacePaths)
-      ? payload.workspacePaths.filter((p) => typeof p === 'string' && p.length > 0)
-      : [];
+function trackWorkspace(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
+  const { conversationId = null, workspacePaths = [], invocationNum = 0 } = payload;
+  if (conversationId !== null && (typeof conversationId !== 'string' || !conversationId.trim())) return {};
+  // Invalid explicit paths must never fall back to another project's registration.
+  if (!Array.isArray(workspacePaths) || !workspacePaths.every(isWorkspacePath)) return {};
 
-    const dataDir = pluginDataDir();
-    const activeContextPath = path.join(dataDir, 'active-context.json');
-    const convMapPath = path.join(dataDir, 'conversation-workspaces.json');
+  const dataDir = pluginDataDir();
+  const activeContextPath = path.join(dataDir, 'active-context.json');
+  let workspaceRoot = workspacePaths[0] ?? null;
+  if (!workspaceRoot && conversationId) {
+    const mapped = readJsonSafe(path.join(dataDir, 'conversation-workspaces.json'), null)?.[conversationId];
+    if (mapped !== undefined && !isWorkspacePath(mapped)) return {};
+    workspaceRoot = mapped ?? null;
+  }
 
-    let workspaceRoot = null;
-    if (workspacePaths.length > 0) {
-      workspaceRoot = path.resolve(workspacePaths[0]);
-    } else if (conversationId) {
-      const map = readJsonSafe(convMapPath, {});
-      const mapped = map && typeof map === 'object' ? map[conversationId] : null;
-      if (typeof mapped === 'string' && mapped) {
-        workspaceRoot = path.resolve(mapped);
-      }
-    }
-
+  // Even a first conversation needs an explicit null root when unbound.
+  // A missing context lets model-side tools fall back to the server's cwd.
+  if (workspaceRoot || conversationId || fs.existsSync(activeContextPath)) {
     writeJsonAtomic(activeContextPath, {
-      workspaceRoot,
+      workspaceRoot: workspaceRoot ? path.resolve(workspaceRoot) : null,
       conversationId,
       updatedAt: new Date().toISOString(),
     });
+  }
 
-    // protojson may omit zero values, so a missing invocationNum means 0.
-    if (
-      payload?.hookEventName === 'PreInvocation' &&
-      (payload.invocationNum ?? 0) === 0 &&
-      conversationId
-    ) {
-      result = delegationModeResult(dataDir, conversationId, workspacePaths);
-    }
+  // protojson may omit zero values, so a missing invocationNum means 0.
+  if (payload.hookEventName === 'PreInvocation' && invocationNum === 0 && conversationId) {
+    const dir = activeWorkstreamDir(dataDir, conversationId, workspacePaths, workspaceRoot);
+    return delegationModeResult(dataDir, conversationId, dir);
+  }
+  return {};
+}
+
+async function main() {
+  let result = {};
+  try {
+    result = trackWorkspace(JSON.parse(await readStdin()));
   } catch {
     // Fail-open: never block the host.
   }

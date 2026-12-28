@@ -569,17 +569,104 @@ describe('track-workspace hook', () => {
     }
   });
 
-  it('fails open on malformed input', () => {
-    const tmp = makeTempDir('ws-hook-bad-');
-    try {
-      const result = spawnSync('node', [hookPath], {
-        input: 'not-json{{{',
-        encoding: 'utf8',
-        env: { ...process.env, WORKSTREAM_DATA_DIR: path.join(tmp, 'data') },
-        timeout: 10000,
-      });
+  it('ignores invalid workspace paths even when the conversation has a stored binding', (t) => {
+    const tmp = makeTempDir('ws-hook-invalid-');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const dataDir = path.join(tmp, 'data');
+    const store = new WorkstreamStore({ workspaceRoot: path.join(tmp, 'project'), pluginDataDir: dataDir });
+    store.initializeProject();
+    store.saveState({ active: true, orchestratorConversationId: 'conv-orch' });
+    store.updateProfiles({ delegationMode: 'balanced' });
+    const ctxPath = path.join(dataDir, 'active-context.json');
+    const before = JSON.stringify({ workspaceRoot: store.workspaceRoot, conversationId: 'previous' });
+    fs.writeFileSync(ctxPath, before);
+    function assertIgnored(workspacePaths: unknown) {
+      const result = runHook('hooks/track-workspace.mjs', {
+        hookEventName: 'PreInvocation', conversationId: 'conv-orch', workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
       assert.equal(result.status, 0);
       assert.equal(result.stdout.trim(), '{}');
+      assert.equal(fs.readFileSync(ctxPath, 'utf8'), before);
+      assert.equal(fs.existsSync(path.join(dataDir, 'mode-inject-state.json')), false);
+    }
+    const missing = path.join(tmp, 'missing');
+    for (const paths of ['bad', [null], [''], ['relative'], [missing], [hookPath], [path.parse(tmp).root]]) {
+      assertIgnored(paths);
+    }
+    fs.writeFileSync(path.join(dataDir, 'conversation-workspaces.json'), JSON.stringify({ 'conv-orch': missing }));
+    assertIgnored([]);
+  });
+
+  it('preserves a valid project binding for restricted roots and their symlinks', (t) => {
+    const project = makeTempDir('ws-hook-roots-');
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+    const dataDir = path.join(project, 'data');
+    const ctxPath = path.join(dataDir, 'active-context.json');
+    function track(conversationId: string, workspacePaths: string[]) {
+      const result = runHook('hooks/track-workspace.mjs', {
+        hookEventName: 'PreInvocation', conversationId, workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout.trim(), '{}');
+    }
+
+    // A project directly under os.tmpdir() is allowed even though its parent is blocked.
+    assert.equal(isDisallowedWorkspaceRoot(project), false);
+    track('previous', [project]);
+    const before = fs.readFileSync(ctxPath, 'utf8');
+    assert.equal(JSON.parse(before).workspaceRoot, project);
+
+    const link = path.join(project, 'var-link');
+    fs.symlinkSync('/var', link, 'dir');
+    const tempLink = path.join(project, 'temp-link');
+    fs.symlinkSync(fs.realpathSync.native(os.tmpdir()), tempLink, 'dir');
+    for (const root of ['/var', '/etc', '/usr', '/tmp', os.homedir(), os.tmpdir(), link, tempLink]) {
+      assert.equal(isDisallowedWorkspaceRoot(root), true, root);
+      track('other', [root]);
+      assert.equal(fs.readFileSync(ctxPath, 'utf8'), before, root);
+    }
+    fs.writeFileSync(path.join(dataDir, 'conversation-workspaces.json'), JSON.stringify({ other: link }));
+    track('other', []);
+    assert.equal(fs.readFileSync(ctxPath, 'utf8'), before);
+
+    const child = path.join(tempLink, path.basename(project));
+    assert.equal(isDisallowedWorkspaceRoot(child), false);
+    track('child', [child]);
+    assert.equal(JSON.parse(fs.readFileSync(ctxPath, 'utf8')).workspaceRoot, child);
+  });
+
+  it('marks a first conversation without a workspace as unbound instead of allowing cwd fallback', (t) => {
+    const tmp = makeTempDir('ws-hook-unbound-');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    for (const workspacePaths of [[], undefined]) {
+      const dataDir = path.join(tmp, workspacePaths ? 'empty' : 'omitted');
+      const result = runHook('hooks/track-workspace.mjs', {
+        conversationId: 'unbound', workspacePaths,
+      }, { WORKSTREAM_DATA_DIR: dataDir });
+      assert.equal(result.status, 0);
+      assert.equal(result.stdout.trim(), '{}');
+      const context = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-context.json'), 'utf8'));
+      assert.equal(context.workspaceRoot, null);
+      assert.equal(context.conversationId, 'unbound');
+      assert.deepEqual(resolveWorkspaceFromActiveContext(readActiveWorkspaceContext(dataDir)), { kind: 'unbound' });
+    }
+  });
+
+  it('does not create a context on malformed or empty input', () => {
+    const tmp = makeTempDir('ws-hook-bad-');
+    try {
+      const dataDir = path.join(tmp, 'data');
+      for (const input of ['not-json{{{', '', 'null', '{}', '{"conversationId":" "}', '{"conversationId":0}']) {
+        const result = spawnSync('node', [hookPath], {
+          input,
+          encoding: 'utf8',
+          env: { ...process.env, WORKSTREAM_DATA_DIR: dataDir },
+          timeout: 10000,
+        });
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout.trim(), '{}');
+        assert.equal(fs.existsSync(path.join(dataDir, 'active-context.json')), false);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
