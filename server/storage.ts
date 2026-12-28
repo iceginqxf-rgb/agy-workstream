@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { normalizeQuestionAnswers } from './question-answers.js';
 import {
-  DelegationModeSchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema, WorkerRoleSchema,
+  DelegationModeSchema, RoleOverrideKeySchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema,
 } from './schemas.js';
 import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import crypto from 'node:crypto';
@@ -506,7 +506,7 @@ interface ProfilePatch {
   delegationMode?: DelegationMode;
 }
 
-const roleOverridesSchema = z.record(WorkerRoleSchema.exclude(['default']), WorkerProfileSelectionSchema);
+const roleOverridesSchema = z.partialRecord(RoleOverrideKeySchema, WorkerProfileSelectionSchema);
 
 // Select each field independently. An empty role table explicitly clears the template.
 function projectFields(raw: Partial<WorkerProfilesConfig> | null, fallback: WorkerProfilesConfig) {

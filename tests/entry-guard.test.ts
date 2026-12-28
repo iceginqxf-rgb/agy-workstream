@@ -123,6 +123,69 @@ it('open_workstream hides the floating composer in the auxiliary pane', async ()
   });
 });
 
+it('publishes closed tool inputs and keeps transformed arguments usable over stdio', async () => {
+  await withServer({}, async ({ listTools, call }) => {
+    const { tools } = await listTools();
+    assert.ok(tools.length >= 43);
+    const schemas = new Map(tools.map(tool => [tool.name, tool.inputSchema]));
+    for (const { name, inputSchema } of tools) {
+      assert.equal(inputSchema.type, 'object', name);
+      if (Object.keys(inputSchema.properties ?? {}).length) {
+        assert.equal(inputSchema.additionalProperties, false, name);
+      }
+      if (inputSchema.required?.length) {
+        const result = await call({ name, arguments: {} });
+        assert.equal(result.isError, true, name);
+        assert.match(JSON.stringify(result.content), /Input validation error/);
+      }
+    }
+    const handoff = schemas.get('submit_handoff')!;
+    assert.deepEqual(handoff.required, ['workerId', 'taskId', 'successState', 'returnToOrchestrator', 'handoff']);
+    assert.deepEqual(handoff.properties?.commitId, { type: ['string', 'null'] });
+    assert.equal((schemas.get('spawn_worker')!.properties?.skills as { maxItems: number }).maxItems, 5);
+    assert.deepEqual(schemas.get('get_worker_logs')!.properties?.tail, { type: 'integer', minimum: 1, maximum: 500 });
+  });
+});
+
+it('validates task maps, sparse role overrides and error paths through the SDK', async () => {
+  await withServer({}, async ({ fx, call }) => {
+    const workspaceRoot = fx.cwdProject;
+    const invoke = (name: string, args: Record<string, unknown>) =>
+      call({ name, arguments: { workspaceRoot, ...args } });
+    const fields = { label: 'one', count: 2, enabled: false, tags: ['a'] };
+    const created = await invoke('create_task', { title: 'test', fields });
+    assert.notEqual(created.isError, true, JSON.stringify(created.content));
+    const { task } = created.structuredContent as { task: { id: string; fields: typeof fields } };
+    assert.deepEqual(task.fields, fields);
+    const updated = await invoke('update_task', { taskId: task.id, fields: { count: null, enabled: true } });
+    assert.notEqual(updated.isError, true, JSON.stringify(updated.content));
+    assert.deepEqual((updated.structuredContent as { task: { fields: unknown } }).task.fields,
+      { label: 'one', enabled: true, tags: ['a'] });
+
+    const profile = { provider: 'codex', model: 'custom', reasoningEffort: 'high' };
+    const patch = (roleOverrides: object) => invoke('app_update_worker_profile', { roleOverrides });
+    assert.notEqual((await patch({ review: profile, research: profile })).isError, true);
+    const cleared = await patch({ review: null });
+    assert.notEqual(cleared.isError, true, JSON.stringify(cleared.content));
+    assert.deepEqual((cleared.structuredContent as WorkstreamSnapshot).profiles.roleOverrides,
+      { research: profile });
+
+    for (const [name, args, message] of [
+      ['create_task', {}, 'Required at title'],
+      ['create_task', { title: '' }, 'String must contain at least 1 character(s) at title'],
+      ['create_task', { title: 'test', fields: { count: null } }, 'Invalid input at fields.count'],
+      ['get_worker_logs', { workerId: 'w', tail: 1.5 }, 'Expected integer, received float at tail'],
+      ['app_update_worker_profile', { roleOverrides: { default: null } }, "received 'default' at roleOverrides.default"],
+      ['submit_handoff', { handoff: { salientSummary: 'short' } },
+        'salientSummary must be at least 10 characters at handoff.salientSummary'],
+    ] as const) {
+      const result = await invoke(name, args);
+      assert.equal(result.isError, true, name);
+      assert.ok(JSON.stringify(result.content).includes(message), JSON.stringify(result.content));
+    }
+  });
+});
+
 describe('sidebar profile writes', () => {
   const name = 'app_update_worker_profile';
   const file = (root: string) => path.join(root, '.workstream', 'profiles.json');

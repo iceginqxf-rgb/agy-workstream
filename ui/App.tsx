@@ -431,7 +431,7 @@ export function App() {
           method: 'com.google.antigravity/toggle-aux-pane',
           params: { tabType: 'fileView', uri },
         } as unknown as Parameters<McpApp['request']>[0],
-        z.object({ isError: z.boolean().optional() }).passthrough()
+        z.looseObject({ isError: z.boolean().optional() })
       );
     } catch {
       flashNotice(`File: ${absPath}`);
