@@ -63,6 +63,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - Native statuses are `backlog`, `todo`, `in_progress`, `in_review`, `staging`, `done`, `canceled`. Check available columns before writing. Preserve custom `gh:<project>:<option>` keys. Unset and missing columns are read-only. Waiting is a derived group.
 7. **Non-blocking human interaction:**
    - Use `queue_ask_user` for decisions you genuinely cannot make yourself (1–4 questions per card, every question MUST include `context`, put the `(Recommended)` option first, never include an `Other` option).
+   - For direct PR approval, set `questions[i].mergeAction` on every question in the card. Use single-select questions for the same repository. For example, if the first option approves PR #12, include `"mergeAction":{"optionIndex":0,"repo":"acme/widgets","prNumbers":[12]}`.
    - Continue unrelated work while questions remain queued. Pending sets live in `.workstream/pending-questions.json`. Inbox reports answers to the main conversation.
    - Use `withdraw_ask_user` for obsolete questions.
    - Use `post_update` for backend thread history and the main conversation for visible summaries. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. There is no ThreadsTab.
@@ -83,10 +84,11 @@ Git capabilities are probed live and apply in every orchestration mode. The back
 
 | Workspace | Worker delivers | Inbox approval the sidebar can execute |
 | --- | --- | --- |
-| GitHub remote | Pushed `ws/<workerId>` branch and a PR | Name the PR, e.g. "Merge PR #12" |
+| GitHub remote | Pushed `ws/<workerId>` branch and a PR | Bind "Merge PR #12" to the target with `mergeAction` |
 | Git, no GitHub remote | Commits on local `ws/<workerId>` | "Merge into main" / "合并到 main": local squash merge of one branch into the default branch |
 | No Git, or no commit yet | Direct edits, listed in the Handoff | "Accept and mark done" / "验收通过": marks the task done |
 
+- For GitHub, use the zero-based index of the approval option and list 1–20 distinct PR numbers in merge order. If the host schema lacks `mergeAction`, ask `是否合并 PR #12？` with `合并 PR #12 (Recommended)` as the approval option. Put the full URL (`https://github.com/acme/widgets/pull/12`), check results and target branch in `context`. A number in a status preamble like “PR #12 已通过检查，是否合并到 main？” does not identify the approved target.
 - For the last two rows, queue the card with the task's `taskId` while the task is `in_review`. The sidebar leaves anything conditional, partial, sequential ("fix X, then merge"), or unclear to you.
 - A local merge option must contain only delivery words; name the default branch in it ("合并到 main"). "合并章节" or "merge the two helpers" is a design answer and comes back to you.
 - When a task has more than one worker branch (for example after a `REJECT` and a redo), name the approved one in the option ("Merge ws/wrk_1a2b into main"). The sidebar reads the branch only from the chosen answer, never from the question; without it, it refuses to merge and reports back to you.
@@ -105,4 +107,4 @@ Settings stores mode and Worker selections in `.workstream/profiles.json`. Globa
 In every mode:
 - `spawn_worker` inlines the task's `plan.md` by default. Avoid duplicating the spec. If you explicitly pass `includePlan=false`, supply the full assignment in `prompt`.
 - `list_workers` returns a compact result by default.
-- Prefer `finalize_task_review` to close out a reviewed deliverable in one call.
+- Prefer `finalize_task_review` to close out a reviewed deliverable in one call. For direct PR approval, set `question.mergeAction` (e.g. `{"optionIndex":0,"repo":"acme/widgets","prNumbers":[12]}` for “Merge PR #12” first). Supplying `prUrl` alone only links the PR.

@@ -985,7 +985,7 @@ server.registerTool(
   {
     title: 'Finalize Task Review',
     description:
-      'One-call wrap-up after accepting a worker handoff: move the task to in_review (linking prUrl), post a thread update, optionally update the ledger, and optionally queue one user question.',
+      'One-call wrap-up after accepting a worker handoff: move the task to in_review (linking prUrl), post a thread update, optionally update the ledger, and optionally queue one user question. For direct PR approval, set question.mergeAction on a single-select question with the zero-based approval optionIndex, target repo (owner/repo) and ordered unique prNumbers (1-20 PRs).',
     inputSchema: toolObject({
       taskId: TaskIdSchema,
       prUrl: UrlSchema.optional(),

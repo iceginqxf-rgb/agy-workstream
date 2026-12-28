@@ -148,6 +148,39 @@ it('publishes closed tool inputs and keeps transformed arguments usable over std
   });
 });
 
+it('publishes mergeAction on both Inbox tools and persists it through finalize_task_review', async () => {
+  await withServer({}, async ({ fx, listTools, call }) => {
+    const { tools } = await listTools();
+    const queue = tools.find(tool => tool.name === 'queue_ask_user')!;
+    const finalize = tools.find(tool => tool.name === 'finalize_task_review')!;
+    assert.match(finalize.description ?? '', /question\.mergeAction/);
+    type QuestionSchema = { properties: { mergeAction: { properties: Record<string, unknown>; required: string[] } } };
+    const questions = queue.inputSchema.properties?.questions as { items: QuestionSchema };
+    const question = finalize.inputSchema.properties?.question as QuestionSchema;
+    for (const schema of [questions.items, question]) {
+      const action = schema.properties.mergeAction;
+      for (const field of ['optionIndex', 'repo', 'prNumbers']) {
+        assert.ok(action.properties[field], field);
+        assert.ok(action.required.includes(field), field);
+      }
+    }
+
+    const workspaceRoot = fx.cwdProject;
+    const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: fx.dataDir });
+    const taskId = store.createTask({ title: 'review' }).id;
+    const prUrl = 'https://github.com/acme/widgets/pull/12';
+    const mergeAction = { optionIndex: 0, repo: 'acme/widgets', prNumbers: [12] };
+    const result = await call({ name: 'finalize_task_review', arguments: {
+      workspaceRoot, taskId, summary: 'review', prUrl,
+      question: { header: '审批', question: '是否合并 PR #12？', context: prUrl, options: ['合并', '暂缓'], mergeAction },
+    } });
+    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    const [card] = store.listQuestionSets();
+    assert.equal(card.taskId, taskId);
+    assert.deepEqual(card.questions[0].mergeAction, mergeAction);
+  });
+});
+
 it('validates task maps, sparse role overrides and error paths through the SDK', async () => {
   await withServer({}, async ({ fx, call }) => {
     const workspaceRoot = fx.cwdProject;
