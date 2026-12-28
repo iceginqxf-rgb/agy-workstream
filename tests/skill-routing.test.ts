@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +7,7 @@ import { it, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { WorkerSkillsSchema } from '../server/schemas.js';
+import { HandoffSubmissionSchema, WorkerSkillsSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import { buildWorkerBrief, WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import { WorkerRunner } from '../server/workers/runner.js';
@@ -223,18 +223,13 @@ it('routes from the actual checkout, leaves clean Git status and unwinds rejecte
   assert.doesNotMatch(JSON.stringify(store.listWorkers()), /SENSITIVE_FIXTURE|可用技能/);
 });
 
-it('MCP keeps native hints dispatch-only and never matches validator input from plan, PR, branch or Handoff', async (t) => {
-  const { tmp, opts, roots } = fixture(t);
-  skill(roots[0], 'trusted');
-  skill(roots[0], 'decoy', 'NEVER_SELECT');
-  const workspaceRoot = opts.worktreePath;
-  const data = path.join(tmp, 'data');
+async function connectMcp(t: TestContext, workspaceRoot: string, data: string, pluginRoot: string) {
   const client = new Client({ name: 'skills-test', version: '1' });
   await client.connect(new StdioClientTransport({
     command: process.execPath,
     args: ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../server/index.ts')],
     cwd: workspaceRoot, stderr: 'pipe',
-    env: { ...process.env as Record<string, string>, WORKSTREAM_DATA_DIR: data, PLUGIN_ROOT: opts.pluginRoot },
+    env: { ...process.env as Record<string, string>, WORKSTREAM_DATA_DIR: data, PLUGIN_ROOT: pluginRoot },
   }));
   t.after(() => client.close());
   const call = async (name: string, args: Record<string, unknown> = {}) => {
@@ -242,6 +237,16 @@ it('MCP keeps native hints dispatch-only and never matches validator input from 
     assert.ok(!res.isError, JSON.stringify(res.content));
     return res.structuredContent as Record<string, any>;
   };
+  return call;
+}
+
+it('MCP keeps native hints dispatch-only and never matches validator input from plan, PR, branch or Handoff', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'trusted');
+  skill(roots[0], 'decoy', 'NEVER_SELECT');
+  const workspaceRoot = opts.worktreePath;
+  const data = path.join(tmp, 'data');
+  const call = await connectMcp(t, workspaceRoot, data, opts.pluginRoot);
   await call('open_workstream');
   await call('create_task', { title: 'trusted' });
   const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: data });
@@ -328,6 +333,7 @@ it('rebuilds from private intent on retry and restart, filters CLI echoes and re
     assert.equal(text.split(file).length, 2);
   }
   const current = store.readWorkerMeta(meta.workerId)!;
+  fs.rmSync(path.dirname(file), { recursive: true });
   store.saveWorkerMeta({ ...current, sessionId: 'session-live' });
   await fresh.resumeWorker(meta.workerId, 'resume');
   await wait();
@@ -344,7 +350,7 @@ it('rebuilds from private intent on retry and restart, filters CLI echoes and re
   assert.match(intent.target, /^[a-f0-9]{64}$/);
   assert.deepEqual(intent, { version: 1, skills: ['explicit'], target: intent.target });
   store.saveWorkerMeta({ ...current, sessionId: null });
-  fs.rmSync(path.dirname(file), { recursive: true });
+  await assert.rejects(fresh.resumeWorker(meta.workerId, 'missing'), unavailable);
   skill(roots[1], 'explicit');
   await assert.rejects(fresh.resumeWorker(meta.workerId, 'again'), unavailable);
   assert.equal(starts.length, 3);
@@ -382,4 +388,173 @@ it('keeps disabled and automatic intents distinct across missing CLI recovery wi
   assert.equal(starts.length, 2);
   assert.ok(!starts[0].includes(header));
   assert.ok(starts[1].includes(marker));
+});
+
+function echoedHandoff(brief: string) {
+  const row = brief.split('\n').find((line) => line.startsWith('{"name":'))!;
+  const file: string = JSON.parse(row).path;
+  return {
+    successState: 'success', returnToOrchestrator: true,
+    handoff: {
+      salientSummary: 'VERDICT: PASS\n' + row,
+      whatWasImplemented: row,
+      whatWasLeftUndone: 'No changes left.',
+      verification: {
+        commandsRun: [{ command: 'inspect ' + file, exitCode: 0, observation: row }],
+        interactiveChecks: [{ action: 'read', observed: file }],
+      },
+      discoveredIssues: [{ severity: 'suggestion', description: row, suggestedFix: file }],
+    },
+  };
+}
+
+function assertPrivate(value: unknown) {
+  assert.doesNotMatch(JSON.stringify(value), /private-echo|SENSITIVE_FIXTURE|可用技能|SKILL\.md/);
+}
+
+async function waitUntil(condition: () => boolean) {
+  for (let i = 0; i < 400; i++) {
+    if (condition()) return;
+    await delay(20);
+  }
+  assert.fail('worker did not reach expected state');
+}
+
+it('redacts actual route echoes from CLI JSON, handoff files and last messages before publishing', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'private-echo');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'test' });
+  const runner = new WorkerRunner(store);
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  for (const source of ['stdout', 'handoffOutputPath', 'lastMessagePath'] as const) {
+    const mock = t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+      const text = JSON.stringify(echoedHandoff(buildWorkerBrief(params)));
+      const event = { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } };
+      const args = source === 'stdout'
+        ? ['-e', 'console.log(process.argv[1])', JSON.stringify(event)]
+        : ['-e', 'require("node:fs").writeFileSync(process.argv[1], process.argv[2])', params[source], text];
+      return { command: process.execPath, cwd: params.worktreePath, args };
+    });
+    const { workerId } = await runner.spawnWorker({
+      taskId: task.id, title: 'worker', prompt: 'check output', provider: 'pi', skills: ['private-echo'],
+    });
+    mock.mock.restore();
+    await waitUntil(() => !runner.isWorkerProcessRunning(workerId));
+    const worker = store.requireActiveWorker(workerId);
+    assert.equal(worker.status, 'completed', source);
+    assertPrivate(fs.readFileSync(path.join(store.workerRunDir(workerId), 'meta.json'), 'utf8'));
+    assertPrivate(store.readWorkerLogs(workerId, 100));
+    assertPrivate(store.readHandoff(workerId));
+    const listed = await call('list_workers', { workerId });
+    assertPrivate(listed);
+    assert.equal(listed.handoffs[workerId].handoff.whatWasLeftUndone, 'No changes left.');
+    assert.match(listed.workers[0].latestActivity, /VERDICT: PASS/);
+    HandoffSubmissionSchema.parse(listed.handoffs[workerId]);
+  }
+});
+
+it('redacts native submissions and public reads even if the CLI rewrites the handoff before exit', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'private-echo');
+  const data = path.join(tmp, 'data');
+  const call = await connectMcp(t, opts.worktreePath, data, opts.pluginRoot);
+  await call('open_workstream');
+  await call('create_task', { title: 'test' });
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  const taskId = 'TASK-1';
+  const { worker } = await call('spawn_worker', {
+    taskId, title: 'test', prompt: 'check output', provider: 'antigravity', skills: ['private-echo'],
+  });
+  const { workerId } = worker;
+  const submission = { workerId, taskId, ...echoedHandoff(worker.nativeSubagentBrief) };
+  fs.unlinkSync(file);
+  const result = await call('submit_handoff', submission);
+  assertPrivate(result);
+  assertPrivate(store.requireActiveWorker(workerId));
+  assertPrivate(store.readHandoff(workerId));
+  assert.deepEqual(result.handoff, store.readHandoff(workerId));
+  const rawRoute = JSON.parse(submission.handoff.whatWasImplemented);
+  fs.writeFileSync(result.path, JSON.stringify({ ...submission, routes: [rawRoute] }));
+  for (const [name, args] of [
+    ['list_workers', { includeHandoffs: true }], ['list_workers', { workerId }],
+    ['app_get_snapshot', {}], ['app_get_worker_transcript', { workerId }], ['get_worker_logs', { workerId }],
+  ] as const) assertPrivate(await call(name, args));
+});
+
+it('steers after explicit removal even when the original session header arrives during drain', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'private-echo');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  const task = store.createTask({ title: 'test' });
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const ready = path.join(tmp, 'ready');
+  const runner = new WorkerRunner(store);
+  const starts = t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => ({
+    command: process.execPath, cwd: params.worktreePath, args: ['-e', [
+      "const fs = require('node:fs');",
+      "fs.writeSync(1, JSON.stringify({ type: 'session', id: 'late-session' }) + '\\n');",
+      "fs.writeFileSync(process.argv[1], 'ready');",
+      "setTimeout(() => {}, 30000);",
+    ].join('\n'), ready],
+  }));
+  const resumes: string[][] = [];
+  t.mock.method(pi, 'buildResumeCommand', (params: WorkerStartParams, session: string, message: string) => {
+    assert.equal(params.skillRoutes, undefined);
+    resumes.push([session, message]);
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', 'setTimeout(() => {}, 30000)'] };
+  });
+  const { workerId } = await runner.spawnWorker({
+    taskId: task.id, title: 'test', prompt: 'check session', provider: 'pi', skills: ['private-echo'],
+  });
+  const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
+  const child = processes.get(workerId)!;
+  try {
+    child.stdout.pause();
+    await waitUntil(() => fs.existsSync(ready));
+    assert.equal(store.requireActiveWorker(workerId).sessionId, null);
+    fs.unlinkSync(file);
+    const steering = runner.resumeWorker(workerId, 'late');
+    child.stdout.resume();
+    await steering;
+    await runner.resumeWorker(workerId, 'again');
+    assert.equal(starts.mock.callCount(), 1);
+    assert.deepEqual(resumes, [['late-session', 'late'], ['late-session', 'again']]);
+  } finally {
+    if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
+  }
+});
+
+it('releases the write slot when steering cannot restart a sessionless child after removal', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[0], 'private-echo');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  const task = store.createTask({ title: 'test' });
+  const runner = new WorkerRunner(store);
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const starts = t.mock.method(pi, 'buildStartCommand', () => ({
+    command: process.execPath, cwd: opts.worktreePath, args: ['-e', 'setTimeout(() => {}, 30000)'],
+  }));
+  const args = { taskId: task.id, title: 'writer', prompt: 'check write slot' };
+  const { workerId } = await runner.spawnWorker({ ...args, provider: 'pi', skills: ['private-echo'] });
+  try {
+    fs.unlinkSync(file);
+    await assert.rejects(runner.resumeWorker(workerId, 'redirect'), unavailable);
+    assert.equal(starts.mock.callCount(), 1);
+    assert.equal(store.requireActiveWorker(workerId).status, 'failed');
+    assert.equal(runner.isWorkerProcessRunning(workerId), false);
+    const next = await runner.spawnWorker({ ...args, provider: 'antigravity', skills: [] });
+    assert.equal(next.status, 'running');
+  } finally {
+    if (runner.isWorkerProcessRunning(workerId)) runner.interruptWorker(workerId);
+  }
 });

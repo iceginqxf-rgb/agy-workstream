@@ -25,7 +25,9 @@ import {
   WORKER_ADAPTERS,
 } from './adapters.js';
 import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
-import { isSkillEcho, readSkillIntent, routeSkills, saveSkillIntent, SKILLS_UNAVAILABLE } from './skill-routing.js';
+import {
+  isSkillEcho, readSkillIntent, redactHandoff, routeSkills, saveSkillIntent, SKILLS_UNAVAILABLE,
+} from './skill-routing.js';
 import type { SkillRoute } from './types.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 
@@ -408,7 +410,8 @@ export class WorkerRunner {
     return this.processes.has(workerId);
   }
 
-  submitHandoff(record: HandoffRecord) {
+  submitHandoff(submission: HandoffRecord) {
+    const record = redactHandoff(submission);
     this.store.requireActiveTask(record.taskId);
     const meta = this.store.requireActiveWorker(record.workerId);
     if (meta.taskId !== record.taskId) {
@@ -435,7 +438,7 @@ export class WorkerRunner {
     if (!deferFailure && (record.returnToOrchestrator || record.successState !== 'success')) {
       this.store.requestTaskReview(record.taskId);
     }
-    return { file, deferFailure };
+    return { file, deferFailure, record };
   }
 
   private prepareWorktree(workerId: string, capabilities: WorkspaceCapabilities): {
@@ -666,7 +669,7 @@ export class WorkerRunner {
     await opts.onStatusChange?.(meta);
 
     this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: prompt });
-    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, skillRoutes, opts.onStatusChange);
+    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
     return meta;
   }
 
@@ -719,26 +722,6 @@ export class WorkerRunner {
       throw new Error(meta.latestActivity);
     }
 
-    // Revalidate before interrupting a live child so a rejected request leaves
-    // the current turn intact. Only a fresh start gets a new index below.
-    let skillRoutes: SkillRoute[] = [];
-    if (!native) {
-      const intent = readSkillIntent(this.intentFile(workerId));
-      const taskTitle = task?.title ?? '';
-      if (!meta.worktreePath && meta.failureReason === 'cli_not_found') {
-        const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
-        this.assertWriteSlot(workerId, meta.role, capabilities);
-        const dispatch = this.prepareDispatch(workerId, capabilities, meta.provider, meta.role, taskTitle, intent.skills, true);
-        Object.assign(meta, dispatch.tree);
-        skillRoutes = dispatch.skillRoutes;
-      } else {
-        skillRoutes = routeSkills({
-          worktreePath: meta.worktreePath || this.store.workspaceRoot,
-          provider: meta.provider, role: meta.role, taskTitle, ...intent,
-        });
-      }
-    }
-
     const previous = stopping?.child ?? this.processes.get(workerId);
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
@@ -755,6 +738,40 @@ export class WorkerRunner {
       meta = current;
       // An interrupted worker releases its write slot while the old CLI drains.
       if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+    }
+
+    // A drained child can supply a late session ID. Only a new CLI start
+    // needs the private intent or access to the original skill files.
+    let skillRoutes: SkillRoute[] = [];
+    if (!native && !meta.sessionId) {
+      try {
+        const intent = readSkillIntent(this.intentFile(workerId));
+        const taskTitle = task?.title ?? '';
+        if (!meta.worktreePath && meta.failureReason === 'cli_not_found') {
+          const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
+          this.assertWriteSlot(workerId, meta.role, capabilities);
+          const dispatch = this.prepareDispatch(workerId, capabilities, meta.provider, meta.role, taskTitle, intent.skills, true);
+          Object.assign(meta, dispatch.tree);
+          skillRoutes = dispatch.skillRoutes;
+        } else {
+          skillRoutes = routeSkills({
+            worktreePath: meta.worktreePath || this.store.workspaceRoot,
+            provider: meta.provider, role: meta.role, taskTitle, ...intent,
+          });
+        }
+      } catch (error) {
+        // A steer may have stopped the old process before discovering there
+        // was no session. Do not leave a dead worker holding the write slot.
+        if (previous && meta.status === 'running') {
+          meta.status = 'failed';
+          meta.failureReason = 'process_error';
+          meta.pid = null;
+          meta.latestActivity = SKILLS_UNAVAILABLE;
+          meta.finishedAt = nowIso();
+          this.store.saveWorkerMeta(meta);
+        }
+        throw error;
+      }
     }
 
     if (options.model) meta.model = options.model;
@@ -843,7 +860,7 @@ export class WorkerRunner {
       if (!isCurrent()) return this.store.requireActiveWorker(workerId);
       if (spec) {
         this.launchChildProcess(
-          meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, skillRoutes, onStatusChange, rollback
+          meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, onStatusChange, rollback
         );
       }
       return meta;
@@ -948,7 +965,6 @@ export class WorkerRunner {
     provider: WorkerProvider,
     lastMessagePath: string,
     handoffOutputPath: string,
-    skillRoutes: SkillRoute[],
     onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>,
     rollbackStart?: () => void
   ): void {
@@ -987,7 +1003,8 @@ export class WorkerRunner {
       }
       if (this.processes.get(meta.workerId) !== child) return;
       const parsed = adapter.parseEventLine(line);
-      const echo = isSkillEcho(line, skillRoutes) || (parsed.activity && isSkillEcho(parsed.activity, skillRoutes));
+      const echo = [line, parsed.activity, parsed.textChunk, parsed.candidateHandoffJson]
+        .some((text) => text && isSkillEcho(text));
       if (!echo) this.store.appendWorkerEvent(meta.workerId, { stream, raw: compactEventLine(line) });
 
       let changed = false;
@@ -1189,10 +1206,7 @@ export class WorkerRunner {
       };
       const checked = HandoffSubmissionSchema.safeParse(candidate);
       if (checked.success) {
-        return {
-          ...checked.data,
-          timestamp: nowIso(),
-        };
+        return redactHandoff({ ...checked.data, timestamp: nowIso() });
       }
     }
     return null;

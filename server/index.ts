@@ -53,6 +53,7 @@ import {
   selectWorkersForListing,
   WorkerRunner,
 } from './workers/runner.js';
+import { redactHandoff } from './workers/skill-routing.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -388,7 +389,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     waitingTaskIds,
     ledger: store.getLedger(),
     workers,
-    handoffs,
+    handoffs: Object.fromEntries(Object.entries(handoffs).map(([id, record]) => [id, redactHandoff(record)])),
     pendingQuestions,
     attentionItems,
     threads,
@@ -807,7 +808,7 @@ server.registerTool(
         .filter((w) => w.taskId === taskId && (w.role === 'implementation' || w.role === 'default'));
       implementer = candidates.find((w) => store.readHandoff(w.workerId)) ?? candidates[0] ?? null;
     }
-    const handoff = implementer ? store.readHandoff(implementer.workerId) : null;
+    const handoff = implementer ? redactHandoff(store.readHandoff(implementer.workerId)) : null;
     const linkedPr = task.links.flatMap((link) => ('pr_url' in link ? [link.pr_url] : [])).at(-1);
     const planPath = store.taskPlanPath(taskId);
     const { hasGitWorktree, defaultBranch } = detectWorkspaceCapabilities(store.workspaceRoot);
@@ -869,7 +870,7 @@ server.registerTool(
     if (workerId || includeHandoffs) {
       for (const w of workers) {
         const handoff = store.readHandoff(w.workerId);
-        if (handoff) handoffs[w.workerId] = handoff;
+        if (handoff) handoffs[w.workerId] = redactHandoff(handoff);
       }
     }
     const summary =
@@ -934,7 +935,7 @@ server.registerTool(
     const { store } = await resolveRuntime(workspaceRoot);
     if (store.readWorkerMeta(workerId)) store.ackTerminalWorker(workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
-    const handoff = store.readHandoff(workerId);
+    const handoff = redactHandoff(store.readHandoff(workerId));
     return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
   }
 );
@@ -956,12 +957,12 @@ server.registerTool(
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    const { file, deferFailure } = runtime.runner.submitHandoff(handoffRecord);
+    const { file, deferFailure, record } = runtime.runner.submitHandoff(handoffRecord);
     return jsonResult(
       deferFailure
         ? `Handoff recorded for ${args.workerId} (failure); worker stays running for automatic retry on exit.`
         : `Handoff recorded for ${args.workerId} (${args.successState}).`,
-      { handoff: handoffRecord, path: file, deferredForAutoRetry: deferFailure }
+      { handoff: record, path: file, deferredForAutoRetry: deferFailure }
     );
   }
 );
@@ -1467,7 +1468,7 @@ server.registerTool(
       store.workspaceRoot,
       worker.provider
     );
-    const handoff = store.readHandoff(workerId);
+    const handoff = redactHandoff(store.readHandoff(workerId));
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
       worker,
       handoff,
