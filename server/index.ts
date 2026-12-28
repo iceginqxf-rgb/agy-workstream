@@ -25,6 +25,7 @@ import {
 import {
   defaultGitHubProjectConfig,
   defaultLedger,
+  hasProjectFields,
   isDisallowedWorkspaceRoot,
   isPluginInstallDir,
   listKnownProjects,
@@ -1168,14 +1169,14 @@ server.registerTool(
       return jsonResult('No workstream project is bound yet.', snap);
     }
     if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
-    const stateFile = path.join(resolved, '.workstream', 'state.json');
-    if (!fs.existsSync(stateFile)) {
-      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-      const snap = buildSnapshot(runtime);
-      return jsonResult('Workspace is not initialized yet.', snap);
+    const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
+    const snap = buildSnapshot(runtime);
+    // A fresh shared context can still belong to another panel, even if
+    // another window initializes this project before the next poll.
+    if (!workspaceRoot && !server.server.getClientCapabilities()?.roots) {
+      snap.requiresProjectConfirmation = true;
     }
-    const snap = buildSnapshot(getOrCreateRuntime(resolved));
-    return jsonResult('Snapshot loaded.', snap);
+    return jsonResult(snap.state.initialized ? 'Snapshot loaded.' : 'Workspace is not initialized yet.', snap);
   }
 );
 
@@ -1223,11 +1224,11 @@ server.registerTool(
   'app_update_worker_profile',
   {
     title: 'Update Worker Profile Settings',
-    description: 'Save selected Coding Agent CLI, model, reasoning effort, and auto-notify preference.',
+    description: 'Save the global UI language or settings for an explicitly bound, initialized project.',
     inputSchema: {
       defaultProfile: WorkerProfileSelectionSchema.optional(),
       roleOverrides: z
-        .record(WorkerProfileSelectionSchema.nullable())
+        .record(WorkerRoleSchema.exclude(['default']), WorkerProfileSelectionSchema.nullable())
         .optional(),
       autoNotifyOrchestrator: z.boolean().optional(),
       uiLanguage: UiLanguagePreferenceSchema.optional(),
@@ -1237,28 +1238,21 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (patch) => {
-    const { workspaceRoot: _ws, ...profilePatch } = patch;
-    const resolved = await resolveSidebarWorkspace(patch.workspaceRoot);
+    const { workspaceRoot, ...profilePatch } = patch;
     let profiles;
-    if (resolved && !isDisallowedWorkspaceRoot(resolved)) {
-      const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-      profiles = runtime.store.updateProfiles({
-        defaultProfile: profilePatch.defaultProfile,
-        roleOverrides: profilePatch.roleOverrides as Parameters<WorkstreamStore['updateProfiles']>[0]['roleOverrides'],
-        autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
-        uiLanguage: profilePatch.uiLanguage,
-        delegationMode: profilePatch.delegationMode,
-      });
+    if (hasProjectFields(profilePatch)) {
+      const root = workspaceRoot && path.isAbsolute(workspaceRoot) ? path.resolve(workspaceRoot) : null;
+      if (!root || isDisallowedWorkspaceRoot(root) ||
+          !fs.statSync(path.join(root, '.workstream', 'state.json'), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error('Select an initialized project before saving worker settings.');
+      }
+      profiles = getOrCreateRuntime(root, { createIfMissing: false }).store.updateProfiles(profilePatch);
     } else {
-      // No bound project (e.g. Settings opened before connecting): persist
-      // machine-global profiles so the language still takes effect.
-      profiles = updateGlobalProfiles(pluginDataDir(), {
-        defaultProfile: profilePatch.defaultProfile,
-        roleOverrides: profilePatch.roleOverrides as Parameters<typeof updateGlobalProfiles>[1]['roleOverrides'],
-        autoNotifyOrchestrator: profilePatch.autoNotifyOrchestrator,
-        uiLanguage: profilePatch.uiLanguage,
-        delegationMode: profilePatch.delegationMode,
-      });
+      // Opening a runtime can create layout directories. Language-only writes
+      // and empty patches must leave the project completely untouched.
+      profiles = patch.uiLanguage === undefined
+        ? readGlobalProfiles(pluginDataDir())
+        : updateGlobalProfiles(pluginDataDir(), { uiLanguage: patch.uiLanguage });
     }
     return jsonResult('Worker profile updated.', { profiles });
   }

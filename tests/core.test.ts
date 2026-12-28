@@ -106,6 +106,7 @@ describe('WorkstreamStore', () => {
       ]);
       assert.equal(answered.status, 'answered');
 
+      store.initializeProject();
       const profiles = store.updateProfiles({
         defaultProfile: { provider: 'droid', model: 'claude-sonnet-4-5', reasoningEffort: 'medium' },
         autoNotifyOrchestrator: false,

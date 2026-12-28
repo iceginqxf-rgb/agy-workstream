@@ -30,8 +30,8 @@ function readStdin() {
 
 function pluginDataDir() {
   return (
-    process.env.PLUGIN_DATA ||
     process.env.WORKSTREAM_DATA_DIR ||
+    process.env.PLUGIN_DATA ||
     path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'agy-workstream')
   );
 }
@@ -65,26 +65,37 @@ const MODE_MESSAGES = {
   ].join('\n'),
 };
 
-function isActiveOrchestrator(dataDir, conversationId, workspacePaths) {
-  const candidates = workspacePaths.map((ws) => path.join(ws, '.workstream', 'state.json'));
-  const registry = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null);
-  if (typeof registry?.[conversationId] === 'string') {
-    candidates.push(path.join(registry[conversationId], 'state.json'));
+function activeWorkstreamDir(dataDir, conversationId, workspacePaths) {
+  // Explicit host paths constrain the search. Stale registrations outside
+  // that set must never supply a different project's instructions.
+  const candidates = new Set(workspacePaths.map((ws) => path.resolve(ws, '.workstream')));
+  if (!candidates.size) {
+    const mapped = readJsonSafe(path.join(dataDir, 'conversation-workspaces.json'), null)?.[conversationId];
+    const registered = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null)?.[conversationId];
+    if (typeof mapped === 'string' && mapped) candidates.add(path.resolve(mapped, '.workstream'));
+    if (typeof registered === 'string' && registered) candidates.add(path.resolve(registered));
   }
-  return candidates.some((file) => {
-    const state = readJsonSafe(file, null);
+  const matches = [...candidates].filter((dir) => {
+    const state = readJsonSafe(path.join(dir, 'state.json'), null);
     return state?.active === true && state.orchestratorConversationId === conversationId;
   });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function readMode(dir) {
+  const mode = readJsonSafe(path.join(dir, 'profiles.json'), null)?.delegationMode;
+  return ['default', 'balanced', 'extreme'].includes(mode) ? mode : null;
 }
 
 function delegationModeResult(dataDir, conversationId, workspacePaths) {
-  if (!isActiveOrchestrator(dataDir, conversationId, workspacePaths)) return {};
+  const workstreamDir = activeWorkstreamDir(dataDir, conversationId, workspacePaths);
+  if (!workstreamDir) return {};
 
-  const mode = readJsonSafe(path.join(dataDir, 'profiles.json'), null)?.delegationMode;
+  const mode = readMode(workstreamDir) ?? readMode(dataDir) ?? 'default';
   const message = mode === 'balanced' || mode === 'extreme' ? MODE_MESSAGES[mode] : null;
   const statePath = path.join(dataDir, 'mode-inject-state.json');
   const stored = readJsonSafe(statePath, {});
-  const injected = stored && typeof stored === 'object' ? stored : {};
+  const injected = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
 
   if (!message) {
     if (conversationId in injected) {
@@ -93,8 +104,10 @@ function delegationModeResult(dataDir, conversationId, workspacePaths) {
     }
     return {};
   }
-  if (injected[conversationId] === mode) return {};
-  injected[conversationId] = mode;
+  // A legacy mode string has no directory, so re-inject once to establish it.
+  const previous = injected[conversationId];
+  if (previous?.workstreamDir === workstreamDir && previous.mode === mode) return {};
+  injected[conversationId] = { workstreamDir, mode };
   writeJsonAtomic(statePath, injected);
   return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }

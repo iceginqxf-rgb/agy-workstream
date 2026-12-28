@@ -295,10 +295,14 @@ export function SettingsTab({
     snapshot.profiles.defaultProfile.reasoningEffort,
   ]);
 
+  const hasWorkspace = Boolean(snapshot.state.workspaceRoot);
+  const initialized = snapshot.state.initialized === true && hasWorkspace;
+  const editable = initialized && !snapshot.requiresProjectConfirmation;
+
   // Silently refresh CLI detection once when the Settings tab mounts so
   // versions / install states are fresh without a manual click. Also kick a
   // throttled background GitHub sync when a project is already bound.
-  const ghEnabledRef = useRef(snapshot.state.githubProject.enabled);
+  const ghEnabledRef = useRef(editable && snapshot.state.githubProject.enabled);
   useEffect(() => {
     if (cliScanRef.current) return;
     cliScanRef.current = true;
@@ -316,8 +320,6 @@ export function SettingsTab({
   const [selectedProject, setSelectedProject] = useState<string>('');
   const [syncRetrying, setSyncRetrying] = useState(false);
 
-  const hasWorkspace = Boolean(snapshot.state.workspaceRoot);
-  const initialized = snapshot.state.initialized !== false && hasWorkspace;
   const bound = snapshot.state.githubProject.enabled && snapshot.state.taskSource === 'github_project';
   const busyCount = snapshot.workers.filter(
     (w) => w.status === 'running' || w.status === 'pending'
@@ -325,7 +327,7 @@ export function SettingsTab({
 
   const loadProjects = useCallback(async () => {
     // Listing boards for an uninitialized project would create .workstream/ there.
-    if (!initialized) return;
+    if (!editable) return;
     setProjectsLoading(true);
     try {
       const res = await onListGitHubProjects();
@@ -342,7 +344,7 @@ export function SettingsTab({
     } finally {
       setProjectsLoading(false);
     }
-  }, [initialized, onListGitHubProjects, snapshot.state.githubProject.projectNumber]);
+  }, [editable, onListGitHubProjects, snapshot.state.githubProject.projectNumber]);
 
   useEffect(() => {
     void loadProjects();
@@ -505,6 +507,11 @@ export function SettingsTab({
             {workspaceRoot ||
               t(snapshot.workspaceBlockedReason ? 'app.nonProjectTitle' : 'settings.waitingContext')}
           </div>
+          {snapshot.requiresProjectConfirmation && onSelectKnownProject && (
+            <button type="button" className="ws-btn" onClick={() => onSelectKnownProject(workspaceRoot)}>
+              {t('app.connectTitle')}
+            </button>
+          )}
           {!workspaceRoot &&
             onSelectKnownProject &&
             (snapshot.knownProjects?.length ?? 0) > 0 && (
@@ -551,6 +558,8 @@ export function SettingsTab({
         </div>
       </div>
 
+      {!initialized && <div className="ws-description">{t('settings.initFirst')}</div>}
+      <fieldset disabled={!editable} style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
       <div className="ws-section">
         <div className="ws-section-title">
           <span>{t('settings.mode.title')}</span>
@@ -926,9 +935,9 @@ export function SettingsTab({
                 </button>
               </div>
             </>
-          ) : !initialized ? (
+          ) : !editable ? (
             <div className="ws-description">
-              {t(hasWorkspace ? 'settings.taskSource.initFirst' : 'settings.waitingContext')}
+              {t(hasWorkspace && !initialized ? 'settings.taskSource.initFirst' : 'settings.waitingContext')}
             </div>
           ) : projects.length === 0 ? (
             <div className="ws-description">
@@ -978,6 +987,7 @@ export function SettingsTab({
           )}
         </div>
       </div>
+      </fieldset>
       {confirming && (
         <TaskSourceConfirmDialog
           action={confirming}

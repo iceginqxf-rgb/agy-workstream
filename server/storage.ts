@@ -1,3 +1,7 @@
+import { z } from 'zod';
+import {
+  DelegationModeSchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema, WorkerRoleSchema,
+} from './schemas.js';
 import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -77,6 +81,8 @@ export function defaultWorkerProfiles(): WorkerProfilesConfig {
       reasoningEffort: 'high',
     },
     roleOverrides: {},
+    delegationMode: 'default',
+    uiLanguage: 'auto',
     autoNotifyOrchestrator: true,
     updatedAt: nowIso(),
   };
@@ -491,55 +497,73 @@ export function readConversationWorkspace(
   }
 }
 
-export function readGlobalProfiles(pluginDataDir: string): WorkerProfilesConfig {
-  const profiles = readJsonSafe<WorkerProfilesConfig | null>(globalProfilesPath(pluginDataDir), null);
-  if (profiles && typeof profiles === 'object' && profiles.defaultProfile) {
-    return profiles;
-  }
-  return defaultWorkerProfiles();
+interface ProfilePatch {
+  defaultProfile?: WorkerProfileSelection;
+  roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
+  autoNotifyOrchestrator?: boolean;
+  uiLanguage?: UiLanguagePreference;
+  delegationMode?: DelegationMode;
 }
 
-/**
- * Persist a machine-global profile patch to profiles.json without a bound
- * project. Used by Settings when no workspace is resolved (unbound state),
- * and by tests. Only the provided fields are merged; omitted fields keep
- * their current values.
- */
-export function updateGlobalProfiles(
-  pluginDataDir: string,
-  patch: {
-    defaultProfile?: WorkerProfileSelection;
-    roleOverrides?: Partial<
-      Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>
-    >;
-    autoNotifyOrchestrator?: boolean;
-    uiLanguage?: UiLanguagePreference;
-    delegationMode?: DelegationMode;
-  }
-): WorkerProfilesConfig {
-  const current = readGlobalProfiles(pluginDataDir);
+const roleOverridesSchema = z.record(WorkerRoleSchema.exclude(['default']), WorkerProfileSelectionSchema);
+
+// Select each field independently. An empty role table explicitly clears the template.
+function projectFields(raw: Partial<WorkerProfilesConfig> | null, fallback: WorkerProfilesConfig) {
+  return {
+    defaultProfile: WorkerProfileSelectionSchema.safeParse(raw?.defaultProfile).data ?? fallback.defaultProfile,
+    roleOverrides: roleOverridesSchema.safeParse(raw?.roleOverrides).data ?? fallback.roleOverrides,
+    autoNotifyOrchestrator: typeof raw?.autoNotifyOrchestrator === 'boolean'
+      ? raw.autoNotifyOrchestrator : fallback.autoNotifyOrchestrator,
+    delegationMode: DelegationModeSchema.safeParse(raw?.delegationMode).data ?? fallback.delegationMode,
+    updatedAt: typeof raw?.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt))
+      ? raw.updatedAt : fallback.updatedAt,
+  };
+}
+
+export function readGlobalProfiles(pluginDataDir: string): WorkerProfilesConfig {
+  const raw = readJsonSafe<Partial<WorkerProfilesConfig> | null>(globalProfilesPath(pluginDataDir), null);
+  return {
+    ...projectFields(raw, defaultWorkerProfiles()),
+    uiLanguage: UiLanguagePreferenceSchema.safeParse(raw?.uiLanguage).data ?? 'auto',
+  };
+}
+
+export function hasProjectFields(patch: ProfilePatch): boolean {
+  return patch.defaultProfile !== undefined || patch.roleOverrides !== undefined ||
+    patch.delegationMode !== undefined || patch.autoNotifyOrchestrator !== undefined;
+}
+
+function patchProjectFields(current: WorkerProfilesConfig, patch: ProfilePatch) {
   const roleOverrides = { ...current.roleOverrides };
-  if (patch.roleOverrides) {
-    for (const [role, selection] of Object.entries(patch.roleOverrides)) {
-      const key = role as Exclude<WorkerRole, 'default'>;
-      if (selection === null) delete roleOverrides[key];
-      else if (selection) roleOverrides[key] = selection;
-    }
+  for (const [role, selection] of Object.entries(patch.roleOverrides ?? {})) {
+    const key = role as Exclude<WorkerRole, 'default'>;
+    if (selection === null) delete roleOverrides[key];
+    else if (selection) roleOverrides[key] = selection;
   }
-  const next: WorkerProfilesConfig = {
-    defaultProfile: patch.defaultProfile || current.defaultProfile,
+  return {
+    defaultProfile: patch.defaultProfile ?? current.defaultProfile,
     roleOverrides,
-    autoNotifyOrchestrator:
-      patch.autoNotifyOrchestrator !== undefined
-        ? patch.autoNotifyOrchestrator
-        : current.autoNotifyOrchestrator,
-    uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
-    delegationMode:
-      patch.delegationMode !== undefined ? patch.delegationMode : current.delegationMode,
+    autoNotifyOrchestrator: patch.autoNotifyOrchestrator ?? current.autoNotifyOrchestrator,
+    delegationMode: patch.delegationMode ?? current.delegationMode ?? 'default',
     updatedAt: nowIso(),
   };
-  writeJsonAtomic(globalProfilesPath(pluginDataDir), next);
-  return next;
+}
+
+// Settings only passes uiLanguage. Preserve the original template verbatim,
+// including missing fields, and never overwrite an unreadable global file.
+export function updateGlobalProfiles(pluginDataDir: string, patch: ProfilePatch): WorkerProfilesConfig {
+  const file = globalProfilesPath(pluginDataDir);
+  const raw = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid global profiles.json');
+  if (hasProjectFields(patch)) {
+    Object.assign(raw, patchProjectFields(readGlobalProfiles(pluginDataDir), patch));
+  }
+  if (patch.uiLanguage !== undefined) {
+    raw.uiLanguage = patch.uiLanguage;
+    raw.updatedAt = nowIso();
+  }
+  if (hasProjectFields(patch) || patch.uiLanguage !== undefined) writeJsonAtomic(file, raw);
+  return readGlobalProfiles(pluginDataDir);
 }
 
 export interface CreateTaskInput {
@@ -580,7 +604,6 @@ export class WorkstreamStore {
   readonly workstreamDir: string;
   readonly pluginDataDir: string;
   readonly createIfMissing: boolean;
-  private readonly globalProfilesFile: string;
 
   constructor(options: {
     workspaceRoot?: string;
@@ -593,7 +616,6 @@ export class WorkstreamStore {
       process.env.PLUGIN_DATA ||
       path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'agy-workstream');
     this.createIfMissing = options.createIfMissing !== false;
-    this.globalProfilesFile = globalProfilesPath(this.pluginDataDir);
 
     if (options.workspaceRoot) {
       this.workspaceRoot = path.resolve(options.workspaceRoot);
@@ -693,7 +715,7 @@ export class WorkstreamStore {
   get threadsPath(): string { return path.join(this.workstreamDir, 'threads.jsonl'); }
   get questionsPath(): string { return path.join(this.workstreamDir, 'pending-questions.json'); }
   get attentionPath(): string { return path.join(this.workstreamDir, 'attention-requests.json'); }
-  get profilesPath(): string { return path.join(this.workstreamDir, 'worker-profiles.json'); }
+  get profilesPath(): string { return path.join(this.workstreamDir, 'profiles.json'); }
 
   getState(): WorkstreamState {
     const existing = readJsonSafe<WorkstreamState | null>(this.statePath, null);
@@ -1276,111 +1298,22 @@ export class WorkstreamStore {
   }
 
   getProfiles(): WorkerProfilesConfig {
-    const hasProjectFile = fs.existsSync(this.profilesPath);
-    const hasGlobalFile = fs.existsSync(this.globalProfilesFile);
-    if (hasProjectFile && hasGlobalFile) {
-      const projectProfiles = readJsonSafe<WorkerProfilesConfig | null>(
-        this.profilesPath,
-        null
-      );
-      const globalProfiles = readJsonSafe<WorkerProfilesConfig | null>(
-        this.globalProfilesFile,
-        null
-      );
-      const projectValid =
-        projectProfiles && typeof projectProfiles === 'object' && projectProfiles.defaultProfile;
-      const globalValid =
-        globalProfiles && typeof globalProfiles === 'object' && globalProfiles.defaultProfile;
-      if (projectValid || globalValid) {
-        const base =
-          projectValid && globalValid
-            ? this.isNewerProfiles(globalProfiles, projectProfiles)
-              ? globalProfiles
-              : projectProfiles
-            : projectValid
-              ? projectProfiles
-              : globalProfiles!;
-        // uiLanguage and delegationMode are machine-global (set from unbound
-        // Settings too): when the global file records one, it always wins so a
-        // change made in project A immediately applies to project B even if
-        // B's worker-profiles.json is stale.
-        if (!globalValid) return base;
-        const merged: WorkerProfilesConfig = { ...base };
-        if (globalProfiles.uiLanguage !== undefined) {
-          merged.uiLanguage = globalProfiles.uiLanguage;
-        }
-        if (globalProfiles.delegationMode !== undefined) {
-          merged.delegationMode = globalProfiles.delegationMode;
-        }
-        return merged;
-      }
-    }
-    if (hasProjectFile) {
-      const profiles = readJsonSafe<WorkerProfilesConfig | null>(this.profilesPath, null);
-      if (profiles && typeof profiles === 'object' && profiles.defaultProfile) {
-        if (!hasGlobalFile) {
-          try {
-            writeJsonAtomicIfChanged(this.globalProfilesFile, profiles);
-          } catch {
-            // Non-fatal global profile seed
-          }
-        }
-        return profiles;
-      }
-    }
-    if (hasGlobalFile) {
-      return readGlobalProfiles(this.pluginDataDir);
-    }
-    return defaultWorkerProfiles();
+    const template = readGlobalProfiles(this.pluginDataDir);
+    if (!this.isInitialized()) return template;
+    const project = readJsonSafe<Partial<WorkerProfilesConfig> | null>(this.profilesPath, null);
+    return { ...projectFields(project, template), uiLanguage: template.uiLanguage };
   }
 
-  private isNewerProfiles(
-    a: WorkerProfilesConfig,
-    b: WorkerProfilesConfig
-  ): boolean {
-    const ta = Date.parse(a.updatedAt);
-    const tb = Date.parse(b.updatedAt);
-    const timeA = Number.isNaN(ta) ? 0 : ta;
-    const timeB = Number.isNaN(tb) ? 0 : tb;
-    return timeA > timeB;
-  }
-
-  updateProfiles(patch: {
-    defaultProfile?: WorkerProfileSelection;
-    roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
-    autoNotifyOrchestrator?: boolean;
-    uiLanguage?: UiLanguagePreference;
-    delegationMode?: DelegationMode;
-  }): WorkerProfilesConfig {
-    const current = this.getProfiles();
-    const roleOverrides = { ...current.roleOverrides };
-    if (patch.roleOverrides) {
-      for (const [role, selection] of Object.entries(patch.roleOverrides)) {
-        const key = role as Exclude<WorkerRole, 'default'>;
-        if (selection === null) delete roleOverrides[key];
-        else if (selection) roleOverrides[key] = selection;
-      }
+  updateProfiles(patch: ProfilePatch): WorkerProfilesConfig {
+    const projectChange = hasProjectFields(patch);
+    if (projectChange && !this.isInitialized()) throw new Error('Initialize the project before saving profiles.');
+    if (patch.uiLanguage !== undefined) {
+      updateGlobalProfiles(this.pluginDataDir, { uiLanguage: patch.uiLanguage });
     }
-    const next: WorkerProfilesConfig = {
-      defaultProfile: patch.defaultProfile || current.defaultProfile,
-      roleOverrides,
-      autoNotifyOrchestrator:
-        patch.autoNotifyOrchestrator !== undefined
-          ? patch.autoNotifyOrchestrator
-          : current.autoNotifyOrchestrator,
-      uiLanguage: patch.uiLanguage !== undefined ? patch.uiLanguage : current.uiLanguage,
-      delegationMode:
-        patch.delegationMode !== undefined ? patch.delegationMode : current.delegationMode,
-      updatedAt: nowIso(),
-    };
-    // Worker CLI profiles are machine-global: always persist to profiles.json,
-    // and mirror into the project-scoped file when one already exists (or when
-    // the project is initialized) so older readers keep working.
-    writeJsonAtomic(this.globalProfilesFile, next);
-    if (fs.existsSync(this.profilesPath) || this.isInitialized()) {
-      writeJsonAtomic(this.profilesPath, next);
+    if (projectChange) {
+      writeJsonAtomic(this.profilesPath, patchProjectFields(this.getProfiles(), patch));
     }
-    return next;
+    return this.getProfiles();
   }
 
   resolveProfileForRole(role: WorkerRole): WorkerProfileSelection {
