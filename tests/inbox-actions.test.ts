@@ -200,13 +200,13 @@ describe('shouldRunBackendMerge', () => {
     }
   });
 
-  it('does not merge a PR held back by another question in the same set', () => {
+  it('requires approval without a hold anywhere in the set', () => {
     const s = set([
       { question: '合并 PR #104？', options: ['合并', '暂缓'] },
       { question: '合并 PR #105？', options: ['合并', '暂缓'] },
     ]);
-    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并', '暂缓'), []), [104]);
-    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '暂缓', '合并'), []), [105]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并', '暂缓'), []), []);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '暂缓', '合并'), []), []);
     assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并 PR #104', '合并'), []), [104, 105]);
   });
 
@@ -308,7 +308,7 @@ describe('Inbox approval repository identity', () => {
   it('requires the exact ordered scope and matches each answer to its stored question', () => {
     const card = set([
       { question: '合并 org/one#7 和 org/one#8？', options: ['全部合并', '仅合并 PR #7'] },
-      { question: 'Merge org/one#9?', options: ['Hold', 'Merge'] },
+      { question: '下一步做哪个？', options: ['TASK-9', 'TASK-10'] },
     ]);
     const selected = answers(card);
     assert.equal(approvalRepository(card, [7, 8], selected), 'org/one');
@@ -363,16 +363,20 @@ describe('Inbox approval repository identity', () => {
     assert.deepEqual(route(set([{ ...q, context: url, options: [bare, '合并 org/two#7'] }]), 'one', bare), allowed);
   });
 
-  it('vetoes overlapping and global holds across answers in either order, but respects a separate PR', () => {
+  it('vetoes the entire card even when a hold names another PR', () => {
     const first = { question: '合并 org/one#7？', options: ['合并'] };
     const hold = '暂缓合并 org/one#7';
     const second = { question: '还有其他要求？', options: ['继续', hold] };
     const card = set([first, second]);
     for (const reply of [
+      '暂缓合并所有 PR，等 PR #8 审完', 'Hold all PR merges until PR #8 is reviewed',
       hold, '暂缓合并 #7', '挂起 PR 7', '拒绝 https://github.com/org/one/pull/7', '先暂缓合并',
       '不同意 org/one#7', '反对 PR #7', 'Not #7', 'No to #7', '暂缓合并',
       '不要合并', '别合并', '先不合并', '取消合并', 'do not merge', "don't merge", 'hold merge',
       'cancel merge', 'skip merge', 'hold #8 and #7',
+      ...['暂缓', '先不', '不要', '别', '取消', '拒绝', '跳过', '暂不', '等', '推迟', '稍后',
+        'defer', 'hold', 'wait', 'skip', 'cancel', 'reject', 'pause', 'stop', 'do not', "don't",
+        'not yet', 'later'].map(word => word + ' PR #8'),
     ]) {
       assert.equal(route(card, 'one', '合并', reply), null, reply);
       assert.equal(approvalRepository(card, [7], answers(card, '合并', reply)), null, reply);
@@ -383,13 +387,17 @@ describe('Inbox approval repository identity', () => {
     assert.equal(route(set([first, { ...second, context: 'PR #7' }]), 'one', '合并', '暂缓'), null);
     assert.equal(route(set([first, { ...second, context: 'PR #7' }]), 'one', '合并', '否'), null);
     assert.equal(route(set([first, { ...second, question: 'PR #7 怎么处理？' }]), 'one', '合并', '取消'), null);
-    const separate = { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] };
-    assert.deepEqual(route(card, 'one', '合并', '暂缓合并 org/one#8'), separate);
-    assert.deepEqual(route(set([first, first]), 'one', '合并', '暂缓合并 #8'), separate);
-    assert.deepEqual(route(set([first, { ...second, context: 'PR #8' }]), 'one', '合并', '暂缓'), separate);
+    const other = '暂缓合并 org/one#8';
+    assert.equal(route(card, 'one', '合并', other), null);
+    assert.equal(route(set([first, first]), 'one', '合并', '暂缓合并 #8'), null);
+    assert.equal(route(set([first, { ...second, context: 'PR #8' }]), 'one', '合并', '暂缓'), null);
+    assert.equal(route(set([second, first]), 'one', other, '合并'), null);
+    const multi = set([first, { ...second, multiSelect: true, options: ['继续', other] }]);
+    assert.equal(route(multi, 'one', '合并', ['继续', other]), null);
+    assert.equal(approvalRepository(multi, [7], answers(multi, '合并', ['继续', other])), null);
   });
 
-  it('never narrows a global veto to a background PR, but keeps a plain hold scoped', () => {
+  it('never narrows a veto to a PR in a question or its context', () => {
     const first = { question: '合并 org/one#7？', options: ['合并'] };
     const card = set([first, { question: '还有其他要求？', context: '另有 PR #8 待审查', options: ['继续'] }]);
     for (const reply of ['暂缓合并所有 PR', '挂起全部', '取消所有', 'hold all', '暂缓合并', '不要合并',
@@ -399,8 +407,8 @@ describe('Inbox approval repository identity', () => {
     }
     const scoped = set([first, { question: '是否合并 org/one#8？', options: ['暂缓', '跳过'] }]);
     for (const reply of ['暂缓', '跳过']) {
-      assert.deepEqual(route(scoped, 'one', '合并', reply), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
-      assert.equal(approvalRepository(scoped, [7], answers(scoped, '合并', reply)), 'org/one');
+      assert.equal(route(scoped, 'one', '合并', reply), null);
+      assert.equal(approvalRepository(scoped, [7], answers(scoped, '合并', reply)), null);
     }
   });
 

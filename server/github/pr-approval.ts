@@ -19,8 +19,15 @@ export function answerText(answer: string | string[]): string {
   return Array.isArray(answer) ? answer.join('\n') : answer;
 }
 
-export function isHoldAnswer(text: string): boolean {
+function hasHoldWording(text: string): boolean {
   return DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text);
+}
+
+// These markers apply only to replies. In particular, "分别合并" is affirmative.
+export function isHoldAnswer(text: string | string[]): boolean {
+  if (Array.isArray(text)) return text.some(isHoldAnswer);
+  return hasHoldWording(text) ||
+    /不|勿|(?<!分)别|等|停止|延后|^\s*否\s*$|\b(?:no|not|never|deny|disapprove|stop)\b/i.test(text);
 }
 
 // Check the raw answer before removing punctuation or interpreting a merge verb.
@@ -78,7 +85,7 @@ function targetList(text: string): number[] | null {
 export function mergeClause(raw: string, source: 'question' | 'answer'): number[] | null {
   if (source === 'answer' && isQuestionLikeAnswer(raw)) return null;
   const text = raw.trim().replace(/[？?！!.。]+$/, '').replace(/\s*[(（](?:Recommended|推荐)[)）]$/i, '').trim();
-  if (isHoldAnswer(text)) return null;
+  if (source === 'answer' ? isHoldAnswer(text) : hasHoldWording(text)) return null;
   const verb = source === 'answer'
     ? /^(?:(?:可以|请|确认|同意|全部|仅|只)\s*|(?:please|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i
     : /^(?:(?:是否|能否|可以|请|确认|同意|全部|仅|只)\s*|(?:please|should we|can we|only)\s+)?(?:合并|合入|merge\b)\s*(?:(?:the|both)\s+)?/i;
@@ -110,21 +117,10 @@ export function mergeClause(raw: string, source: 'question' | 'answer'): number[
   return targets;
 }
 
-// A veto may name a PR anywhere in prose. Never use this broad matcher to grant approval.
+// Only used to reject ambiguous fallback links, never to grant approval.
 function mentionedNumbers(text: string): number[] {
   const reference = /(?:[#＃]|\/pull\/|\b(?:PRs?|pull\s+requests?)\s*[:：]?)\s*(\d+)/gi;
   return Array.from(text.matchAll(reference), m => Number(m[1]));
-}
-
-// Only a plain reply such as "暂缓" inherits the prompt's scope. Background
-// references must never narrow an explicit merge veto or a global hold.
-function vetoScope(choice: string, q: Card['questions'][number]): number[] | null {
-  const named = mentionedNumbers(choice);
-  if (named.length) return named;
-  if (APPROVE_RE.test(choice) || /所有|全部|\ball\b/i.test(choice)) return null;
-  const implied = [...mentionedNumbers(q.question), ...mentionedNumbers(q.context)];
-  if (implied.length) return implied;
-  return APPROVE_RE.test(q.question) ? null : [];
 }
 
 type Selection = { numbers: number[]; sources: string[] };
@@ -134,19 +130,17 @@ type Selection = { numbers: number[]; sources: string[] };
 function approvedSelections(set: Card, answers: Answer[]): Selection[] {
   const normalized = normalizeQuestionAnswers(set, answers);
   if (!normalized) return [];
+  // A veto applies to the whole card. Check every chosen reply before parsing
+  // any targets so a PR mentioned in a hold can never restrict its scope.
+  if (normalized.some(({ answer }) => isHoldAnswer(answer))) return [];
+
   const picked: Selection[] = [];
-  const held = new Set<number>();
   for (const [i, q] of set.questions.entries()) {
     const { answer } = normalized[i];
     const choices = Array.isArray(answer) ? answer : [answer];
     const asked = mergeClause(q.question, 'question');
     if (!isMergeApprovalAnswer(answer)) {
-      for (const choice of choices) {
-        const negative = isHoldAnswer(choice) || /^(?:否|不行|不可以)$|\b(?:no|not|never|deny|disapprove)\b/i.test(choice.trim());
-        const scope = negative ? vetoScope(choice, q) : asked ?? [];
-        if (scope === null) return [];
-        for (const n of scope) held.add(n);
-      }
+      if (asked?.length) return [];
       continue;
     }
     // A free-form reply to a multi-select question cannot introduce new choices.
@@ -161,7 +155,7 @@ function approvedSelections(set: Card, answers: Answer[]): Selection[] {
         // option may supply the scope when the question doesn't name a PR.
         if (asked?.length) {
           if (selected.some(n => !asked.includes(n))) return [];
-        } else if (!q.options.includes(choice) || /#\d+|\/pull\/\d+/i.test(q.question) || isHoldAnswer(q.question)) {
+        } else if (!q.options.includes(choice) || /#\d+|\/pull\/\d+/i.test(q.question) || hasHoldWording(q.question)) {
           return [];
         }
         numbers = selected;
@@ -180,7 +174,7 @@ function approvedSelections(set: Card, answers: Answer[]): Selection[] {
       picked.push({ numbers, sources: [choice, q.question, q.context] });
     }
   }
-  return picked.some(p => p.numbers.some(n => held.has(n))) ? [] : picked;
+  return picked;
 }
 
 /** Number-only scope for display and tests. Dispatch requires resolvePrApproval. */

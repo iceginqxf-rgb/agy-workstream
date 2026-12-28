@@ -209,7 +209,10 @@ const probe = `
     const first = { ...choice, question: '合并 org/one#7？', options: ['合并'] };
     const veto = '暂缓合并 org/one#7';
     const second = { ...choice, question: '还有其他要求？', options: ['继续'] };
-    for (const [id, reply] of [['custom-hold', veto], ['option-hold', null], ['global', '先暂缓合并']]) {
+    for (const [id, reply] of [
+      ['custom-hold', veto], ['option-hold', null], ['global', '先暂缓合并'],
+      ['hold-zh', '暂缓合并所有 PR，等 PR #8 审完'], ['hold-en', 'Hold all PR merges until PR #8 is reviewed'],
+    ]) {
       await present(id, first, reply ? second : { ...second, options: [veto] });
       if (reply) await typeReply(reply, 1);
       await click('.ws-decision-confirm');
@@ -228,9 +231,13 @@ const probe = `
       'frozen link overrode a different PR in context');
     await present('separate', first, { ...second, options: ['暂缓合并 org/one#8'] });
     await click('.ws-decision-confirm');
-    const separate = window.inboxMerges.at(-1);
-    check(window.inboxMerges.length === 6 && separate.questionSetId === 'separate' &&
-      separate.expectedRepo === 'org/one' && separate.prNumbers.join() === '7', 'unrelated hold blocked PR #7');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'separate',
+      'hold on another PR did not veto the card');
+    await present('all-approved', first, { ...first, question: '合并 org/one#8？' });
+    await click('.ws-decision-confirm');
+    const approved = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 6 && approved.questionSetId === 'all-approved' &&
+      approved.expectedRepo === 'org/one' && approved.prNumbers.join() === '7,8', 'lost unanimous approval');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');

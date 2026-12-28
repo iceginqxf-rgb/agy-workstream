@@ -782,10 +782,13 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
       assert.equal((await submit(selected)).isError, true);
       assert.equal((await submit(custom, '先暂缓合并')).isError, true);
       assert.equal((await submit(background, '暂缓合并所有 PR')).isError, true);
+      assert.equal((await submit(custom, '暂缓合并所有 PR，等 PR #8 审完')).isError, true);
+      assert.equal((await submit(custom, 'Hold all PR merges until PR #8 is reviewed')).isError, true);
+      assert.equal((await submit(other)).isError, true);
       assert.equal((await submit(conflicting)).isError, true);
       assert.ok(store.listQuestionSets().every(c => c.status === 'pending' && !c.answers));
       assert.equal(fs.existsSync(log), false);
-      assert.notEqual((await submit(other)).isError, true);
+      assert.notEqual((await submit(custom)).isError, true);
       assert.deepEqual(fs.readFileSync(log, 'utf8').match(/^pr merge \d+/gm), ['pr merge 7']);
     }, home);
   });
