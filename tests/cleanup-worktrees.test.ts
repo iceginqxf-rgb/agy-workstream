@@ -212,6 +212,29 @@ test('backs up merged branches for recovery and never overwrites a conflicting b
   assert.equal(git('rev-parse', 'main'), main);
 });
 
+test('preserves case-colliding branches and the checkout of ws/WRK_abcdef01', t => {
+  const { tmp, git, base, add, run, snapshot } = fixture(t);
+  add('wrk_abcdef01', {}, false);
+  git('pack-refs', '--all');
+  const other = path.join(tmp, 'other');
+  const upper = 'refs/heads/ws/WRK_abcdef01';
+  git('update-ref', upper, base);
+  git('worktree', 'add', '-q', other, 'ws/WRK_abcdef01');
+  for (const attached of [true, false]) {
+    if (!attached) git('-C', other, 'switch', '-q', '--detach');
+    const before = snapshot();
+    const reports = [run('--dry-run'), run('--apply')];
+    assert.deepEqual(snapshot(), before);
+    assert.equal(git('-C', other, 'rev-parse', 'HEAD'), base);
+    if (attached) assert.equal(git('-C', other, 'symbolic-ref', 'HEAD'), upper);
+    for (const report of reports) {
+      const branches = report.filter(i => i.kind === 'branch');
+      assert.equal(branches.length, 2);
+      assert.ok(branches.every(i => i.status === 'blocked'));
+    }
+  }
+});
+
 test('protects a branch while another worktree has detached HEAD for a paused rebase', t => {
   const { tmp, git, add, run, snapshot } = fixture(t);
   git('commit', '-qm', 'delivered', '--allow-empty');
@@ -299,6 +322,29 @@ exec "${real}" "$@"
     assert.deepEqual(snapshot(), before);
   }
   assert.ok(!fs.existsSync(log), 'unexpected gh or ls-remote invocation');
+});
+
+test('preserves case-colliding tracking refs and differently cased live remote heads', t => {
+  const { tmp, git, base, run, snapshot } = fixture(t);
+  const remote = path.join(tmp, 'origin.git');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  const prefix = 'refs/remotes/origin/ws/';
+  for (const id of ['live', 'gone', 'remoteonly']) git('update-ref', prefix + id, base);
+  git('pack-refs', '--all');
+  git('push', '-q', 'origin', 'HEAD:refs/heads/ws/Live');
+  git('update-ref', prefix + 'Gone', base);
+  git('-C', remote, 'update-ref', 'refs/heads/WS/RemoteOnly', base);
+  const before = snapshot();
+  const live = git('ls-remote', '--heads', 'origin');
+  assert.match(live, /refs\/heads\/ws\/Live/);
+  const reports = [run('--dry-run'), run('--apply')];
+  assert.deepEqual(snapshot(), before);
+  assert.equal(git('ls-remote', '--heads', 'origin'), live);
+  for (const report of reports) {
+    assert.equal(report.length, 5);
+    assert.ok(report.every(i => i.status === 'blocked'));
+  }
 });
 
 test('only drops stale origin/ws tracking refs after a successful live comparison', t => {

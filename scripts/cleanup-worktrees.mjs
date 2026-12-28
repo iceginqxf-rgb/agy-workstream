@@ -54,12 +54,18 @@ function registry(root) {
   });
 }
 
+// Keep every collision blocked for the entire run, including later tip checks.
+const caseConflicts = new Set();
 function refs(root, ...prefixes) {
   const result = new Map();
-  for (const line of git(root, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)', ...prefixes).split('\n')) {
+  const seen = new Set();
+  for (const line of git(root, 'for-each-ref', '--ignore-case', '--format=%(refname) %(objectname) %(symref)', ...prefixes).split('\n')) {
     if (!line) continue;
     const [name, sha, symref] = line.split(' ');
     check(oid.test(sha), 'Invalid ref object ID');
+    const key = name.toLowerCase();
+    if (seen.has(key)) caseConflicts.add(key);
+    seen.add(key);
     result.set(name, { sha, symref });
   }
   return result;
@@ -164,7 +170,7 @@ function checkOperations(root, records, ref) {
     check(attached || (oid.test(head) && fields.includes('detached') && fields.includes(`HEAD ${head}`)),
       'Unreadable or changed worktree HEAD');
 
-    checkOperationState(admin, ref);
+    checkOperationState(admin, ref.toLowerCase());
   }
   check(!admins.size, 'Incomplete worktree registry');
 }
@@ -174,7 +180,7 @@ function checkOperationState(admin, ref) {
     const state = path.join(admin, operation);
     if (!stat(state)) continue;
     directory(state);
-    const original = readState(path.join(state, 'head-name'));
+    const original = readState(path.join(state, 'head-name')).toLowerCase();
     check(/^refs\/heads\/\S+$/.test(original) && original !== ref, `Branch in use or unknown during ${operation}`);
     // --update-refs can also rewrite branches other than head-name.
     check(!stat(path.join(state, 'update-refs')), 'Pending rebase ref updates');
@@ -184,7 +190,7 @@ function checkOperationState(admin, ref) {
   const hasLog = stat(log);
   if (hasLog || stat(start)) {
     if (hasLog) readState(log);
-    const original = readState(start);
+    const original = readState(start).toLowerCase();
     check(!/\s/.test(original) && original !== ref && `refs/heads/${original}` !== ref, 'Branch in use during bisect');
   }
   // These operations do not reliably record an original branch name.
@@ -247,8 +253,12 @@ function inspectFiles(dir, entries) {
   check(!files.size, 'Missing tracked file');
 }
 
+function usesBranch(record, ref) {
+  return record.fields.some(field => field.toLowerCase() === `branch ${ref.toLowerCase()}`);
+}
+
 function inspectTree(root, dir, ref, sha, records) {
-  const registered = records.filter(r => r.dir === dir || r.fields.includes(`branch ${ref}`));
+  const registered = records.filter(r => r.dir === dir || usesBranch(r, ref));
   check(registered.length === 1 && registered[0].dir === dir &&
     registered[0].fields.includes(`branch ${ref}`) && registered[0].fields.includes(`HEAD ${sha}`) &&
     !registered[0].fields.some(f => /^(locked|prunable|detached)/.test(f)), 'Locked, missing or mismatched registration');
@@ -273,6 +283,7 @@ function inspectTree(root, dir, ref, sha, records) {
 
 function verifyTip(root, ref, sha) {
   const current = refs(root, ref).get(ref);
+  check(!caseConflicts.has(ref.toLowerCase()), 'Case-colliding refs');
   check(current?.sha === sha && !current.symref, 'Ref changed or symbolic');
 }
 
@@ -301,7 +312,7 @@ function processWorker(root, id, sha, verify, apply, results) {
       verifyTip(root, ref, sha);
       const records = registry(root);
       if (expectTree) inspectTree(root, dir, ref, sha, records);
-      else check(!stat(dir) && !records.some(r => r.dir === dir || r.fields.includes(`branch ${ref}`)),
+      else check(!stat(dir) && !records.some(r => r.dir === dir || usesBranch(r, ref)),
         'Branch checked out or worktree still present');
       checkOperations(root, records, ref);
       check(worker(root, id, dir).raw === meta.raw, 'Worker changed');
@@ -351,13 +362,14 @@ function remoteHeads(root) {
   const spec = git(root, 'config', '--get-all', 'remote.origin.fetch').trim();
   check(/^\+?refs\/heads\/(ws\/)?\*:refs\/remotes\/origin\/\1\*$/.test(spec), 'Unexpected origin refspec');
   const live = new Set();
-  const output = git(root, 'ls-remote', '--heads', 'origin', 'ws/*');
+  const output = git(root, 'ls-remote', '--heads', 'origin');
   for (const line of output.split('\n')) {
     if (!line) continue;
     const [sha, ref, extra] = line.split('\t');
-    check(oid.test(sha) && ref?.startsWith(heads) && !/\s/.test(ref) && extra === undefined,
+    check(oid.test(sha) && ref?.startsWith('refs/heads/') && !/\s/.test(ref) && extra === undefined,
       'Invalid remote response');
-    live.add(ref.slice(heads.length));
+    const key = ref.toLowerCase();
+    if (key.startsWith(heads)) live.add(key.slice(heads.length));
   }
   return live;
 }
@@ -377,7 +389,7 @@ function processTracking(root, items, apply, noGithub) {
     return;
   }
   for (const item of items) {
-    if (live.has(item.name.slice(tracking.length))) {
+    if (live.has(item.name.slice(tracking.length).toLowerCase())) {
       item.reason = 'Still present on origin';
       continue;
     }
