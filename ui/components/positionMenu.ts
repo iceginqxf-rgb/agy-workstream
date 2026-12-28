@@ -42,20 +42,30 @@ export function positionMenu(menu: HTMLDivElement | null, onDismiss: () => void)
     return false;
   };
 
+  // Composer menus keep their trigger's horizontal alignment, but clear the
+  // entire draft and status area. All other menus retain automatic flipping.
+  const preferUp = menu.classList.contains('up');
+  const verticalAnchor = preferUp ? menu.closest('.ws-composer-wrap') : null;
+  const viewport = verticalAnchor?.parentElement?.querySelector('.ws-session-scroll');
   const place = () => {
     if (!stillOpen()) return;
     const rect = anchor.getBoundingClientRect();
     const margin = 8;
     const gap = 4;
     const below = window.innerHeight - Math.max(0, rect.bottom) - margin - gap;
-    const above = Math.min(window.innerHeight, rect.top) - margin - gap;
-    const preferUp = menu.classList.contains('up');
+    const top = verticalAnchor?.getBoundingClientRect().top ?? rect.top;
+    // Reserve two lines of transcript where possible. In short panes keep
+    // enough room for the search field and at least one complete option.
+    const limit = viewport
+      ? Math.min(viewport.getBoundingClientRect().top + 64, Math.max(margin, top - gap - 84))
+      : margin;
+    const above = Math.min(window.innerHeight, top) - limit - gap;
     const height = menu.scrollHeight;
-    const up = preferUp ? above >= height || above > below : below < height && above > below;
+    const up = !!verticalAnchor || (preferUp ? above >= height || above > below : below < height && above > below);
     const style = menu.style;
     style.position = 'fixed';
     style.top = up ? 'auto' : `${Math.max(0, rect.bottom) + gap}px`;
-    style.bottom = up ? `${Math.max(0, window.innerHeight - rect.top) + gap}px` : 'auto';
+    style.bottom = up ? `${Math.max(0, window.innerHeight - top) + gap}px` : 'auto';
     style.setProperty('--menu-space', `${Math.max(0, up ? above : below)}px`);
     style.setProperty('--anchor-width', `${rect.width}px`);
     style.right = 'auto';
@@ -78,6 +88,8 @@ export function positionMenu(menu: HTMLDivElement | null, onDismiss: () => void)
   const observer = new ResizeObserver(place);
   observer.observe(anchor);
   observer.observe(menu);
+  if (verticalAnchor) observer.observe(verticalAnchor, { box: 'border-box' });
+  if (viewport) observer.observe(viewport, { box: 'border-box' });
   window.addEventListener('resize', place);
   document.addEventListener('scroll', onScroll, true);
   return () => {

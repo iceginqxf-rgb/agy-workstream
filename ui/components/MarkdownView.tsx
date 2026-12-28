@@ -1,235 +1,132 @@
 import React from 'react';
+import { marked, type MarkedToken, type Token, type Tokens } from 'marked';
 
 interface MarkdownViewProps {
   text: string;
+  variant?: 'prompt' | 'reply';
   onTaskClick?: (taskId: string) => void;
   onLinkClick?: (url: string) => void;
 }
 
-function renderInline(
-  line: string,
-  onTaskClick?: (taskId: string) => void,
-  onLinkClick?: (url: string) => void
-): React.ReactNode[] {
-  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s)<>]+)/g;
-  const parts: React.ReactNode[] = [];
-  let last = 0;
-  let m: RegExpExecArray | null;
-  let key = 0;
-
-  while ((m = tokenRe.exec(line)) !== null) {
-    if (m.index > last) parts.push(line.slice(last, m.index));
-    const tok = m[0];
-    if (tok.startsWith('**') && tok.endsWith('**')) {
-      parts.push(
-        <strong key={key++}>
-          {renderInline(tok.slice(2, -2), onTaskClick, onLinkClick)}
-        </strong>
-      );
-    } else if (tok.startsWith('`') && tok.endsWith('`')) {
-      const inner = tok.slice(1, -1);
-      if (/^TASK-[1-9][0-9]*$/.test(inner) && onTaskClick) {
-        parts.push(
-          <button
-            key={key++}
-            className="ws-inline-task"
-            onClick={() => onTaskClick(inner)}
-          >
-            {inner}
-          </button>
-        );
-      } else {
-        parts.push(
-          <code key={key++} className="ws-inline-code">
-            {inner}
-          </code>
-        );
-      }
-    } else if (tok.startsWith('[')) {
-      const lm = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(tok);
-      if (lm) {
-        const [, label, url] = lm;
-        parts.push(
-          <a
-            key={key++}
-            href={url}
-            className="ws-link"
-            onClick={(e) => {
-              e.preventDefault();
-              onLinkClick?.(url);
-            }}
-          >
-            {label}
-          </a>
-        );
-      } else {
-        parts.push(tok);
-      }
-    } else if (tok.startsWith('http://') || tok.startsWith('https://')) {
-      parts.push(
-        <a
-          key={key++}
-          href={tok}
-          className="ws-link"
-          onClick={(e) => {
-            e.preventDefault();
-            onLinkClick?.(tok);
-          }}
-        >
-          {tok}
-        </a>
-      );
-    }
-    last = m.index + tok.length;
+function validUrl(value: string) {
+  if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s\p{Cc}\\<>"`]/u.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !!url.hostname;
+  } catch {
+    return false;
   }
-  if (last < line.length) parts.push(line.slice(last));
-  return parts;
 }
 
-export function MarkdownView({ text, onTaskClick, onLinkClick }: MarkdownViewProps) {
-  const blocks: React.ReactNode[] = [];
-  const lines = text.split('\n');
-  let i = 0;
-  let bKey = 0;
+const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const;
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Fenced code block
-    if (line.trim().startsWith('```')) {
-      const lang = line.trim().slice(3).trim();
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      i += 1;
-      // Hide raw handoff JSON blocks from main prose to keep reading crisp
-      const body = codeLines.join('\n');
-      if (lang === 'json' && body.includes('"whatWasImplemented"')) {
-        continue;
-      }
-      blocks.push(
-        <pre key={bKey++} className="ws-pre">
-          <code>{body}</code>
-        </pre>
-      );
-      continue;
+// Older transcripts put flush-left notes between numbered steps. Only
+// combine adjacent list tokens; a blank line produces a separate space token.
+function joinSteps(tokens: Token[]) {
+  const result: MarkedToken[] = [];
+  for (const token of tokens as MarkedToken[]) {
+    const notes = result.at(-1);
+    const steps = result.at(-2);
+    if (token.type === 'list' && token.ordered && notes?.type === 'list' && !notes.ordered &&
+        steps?.type === 'list' && steps.ordered) {
+      steps.items.at(-1)!.tokens.push(notes);
+      steps.items.push(...token.items);
+      result.pop();
+    } else {
+      result.push(token);
     }
+  }
+  return result;
+}
 
-    if (!line.trim()) {
-      i += 1;
-      continue;
-    }
+export function MarkdownView({ text, variant = 'reply', onTaskClick, onLinkClick }: MarkdownViewProps) {
+  const tokens = marked.lexer(text, { gfm: true, breaks: true });
 
-    const headingMatch = /^(#{1,4})\s+(.*)$/.exec(line);
-    if (headingMatch) {
-      const lvl = headingMatch[1].length;
-      blocks.push(
-        <div key={bKey++} className={`ws-md-h ws-md-h${lvl}`}>
-          {renderInline(headingMatch[2], onTaskClick, onLinkClick)}
-        </div>
-      );
-      i += 1;
-      continue;
-    }
-
-    if (/^[-*]\s+/.test(line.trim())) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*]\s+/, ''));
-        i += 1;
-      }
-      blocks.push(
-        <ul key={bKey++} className="ws-md-ul">
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item, onTaskClick, onLinkClick)}</li>
-          ))}
-        </ul>
-      );
-      continue;
-    }
-
-    if (/^\d+\.\s+/.test(line.trim())) {
-      // Preserve the real starting number so `3.` doesn't render as `1.`.
-      const firstMatch = /^(\d+)\.\s+/.exec(line.trim());
-      const startNum = firstMatch ? parseInt(firstMatch[1], 10) : 1;
-      // Each entry is the ordered item's inline content plus any nested
-      // content (bullet sub-lists) that follows it before the next numbered
-      // item, so numbering never resets to 1.
-      const entries: { inline: React.ReactNode; nested: React.ReactNode[] }[] = [];
-      const curEntry = () => entries[entries.length - 1];
-      while (i < lines.length) {
-        const cur = lines[i].trim();
-        const numMatch = /^(\d+)\.\s+(.*)$/.exec(cur);
-        if (numMatch) {
-          entries.push({
-            inline: renderInline(numMatch[2], onTaskClick, onLinkClick),
-            nested: [],
-          });
-          i += 1;
-          continue;
+  function render(input: Token[], inLink = false, depth = 0): React.ReactNode[] {
+    const children = (items: Token[]) => render(items, inLink, depth);
+    return joinSteps(input).map((token, key, siblings) => {
+      switch (token.type) {
+        case 'space':
+        case 'def':
+          return null;
+        case 'text':
+          return token.tokens ? children(token.tokens) : token.text;
+        case 'escape':
+        case 'html':
+        case 'image':
+          return token.raw;
+        case 'paragraph':
+          return <p key={key} className="ws-md-p">{children(token.tokens)}</p>;
+        case 'heading': {
+          const Heading = headings[token.depth - 1];
+          return <Heading key={key} className={`ws-md-h ws-md-${Heading}`}>{children(token.tokens)}</Heading>;
         }
-        if (/^[-*]\s+/.test(cur)) {
-          const target = entries.length > 0 ? curEntry() : null;
-          const subItems: string[] = [];
-          while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-            subItems.push(lines[i].trim().replace(/^[-*]\s+/, ''));
-            i += 1;
+        case 'strong':
+        case 'em':
+        case 'del':
+        case 'blockquote': {
+          const Tag = token.type;
+          return <Tag key={key}>{children(token.tokens)}</Tag>;
+        }
+        case 'br':
+          return <br key={key} />;
+        case 'hr':
+          return <hr key={key} />;
+        case 'link': {
+          const { href } = token;
+          // Do not activate a partial GFM autolink inside a malformed destination.
+          if (inLink || !validUrl(href) || (token.autolink && siblings[key - 1]?.raw.endsWith(']('))) {
+            return token.raw;
           }
-          const bulletList = (
-            <ul className="ws-md-ul ws-md-sub">
-              {subItems.map((sub, idx) => (
-                <li key={idx}>{renderInline(sub, onTaskClick, onLinkClick)}</li>
-              ))}
-            </ul>
+          const label = render(token.tokens, true, depth);
+          if (!onLinkClick) return <React.Fragment key={key}>{label}</React.Fragment>;
+          return (
+            <a key={key} href={href} className="ws-link" onClick={(event) => {
+              event.preventDefault();
+              onLinkClick(href);
+            }}>{label}</a>
           );
-          if (target) {
-            target.nested.push(bulletList);
-          } else {
-            blocks.push(
-              <ul key={bKey++} className="ws-md-ul">
-                {subItems.map((sub, idx) => (
-                  <li key={idx}>{renderInline(sub, onTaskClick, onLinkClick)}</li>
-                ))}
-              </ul>
-            );
-          }
-          continue;
         }
-        if (cur === '') {
-          // Lookahead: if the next non-empty line is another numbered item,
-          // keep the ordered list open; otherwise the list is done.
-          let j = i + 1;
-          while (j < lines.length && lines[j].trim() === '') j += 1;
-          if (j < lines.length && /^\d+\.\s+/.test(lines[j].trim())) {
-            i = j;
-            continue;
+        case 'codespan': {
+          const code = token.text;
+          if (!inLink && onTaskClick && /^TASK-[1-9][0-9]*$/.test(code)) {
+            return <button key={key} type="button" className="ws-inline-task" onClick={() => onTaskClick(code)}>{code}</button>;
           }
+          return <code key={key} className="ws-inline-code">{code}</code>;
         }
-        break;
+        case 'code':
+          if (variant !== 'prompt' && token.lang === 'json' && token.text.includes('"whatWasImplemented"')) return null;
+          return <pre key={key} className="ws-pre"><code>{token.text}</code></pre>;
+        case 'list': {
+          const Tag = token.ordered ? 'ol' : 'ul';
+          return (
+            <Tag key={key} start={token.ordered ? Number(token.start) : undefined}
+              className={`ws-md-${Tag}${depth ? ' ws-md-sub' : ''}`}>
+              {render(token.items, inLink, depth + 1)}
+            </Tag>
+          );
+        }
+        case 'list_item':
+          return <li key={key}>{children(token.tokens)}</li>;
+        case 'checkbox':
+          return <input key={key} type="checkbox" checked={token.checked} disabled />;
+        case 'table': {
+          const cells = (row: Tokens.TableCell[]) => row.map((cell, i) => {
+            const Cell = cell.header ? 'th' : 'td';
+            return <Cell key={i} style={{ textAlign: cell.align ?? undefined }}>{children(cell.tokens)}</Cell>;
+          });
+          return (
+            <div key={key} className="ws-md-table-wrap">
+              <table>
+                <thead><tr>{cells(token.header)}</tr></thead>
+                <tbody>{token.rows.map((row, i) => <tr key={i}>{cells(row)}</tr>)}</tbody>
+              </table>
+            </div>
+          );
+        }
       }
-      blocks.push(
-        <ol key={bKey++} start={startNum} className="ws-md-ol">
-          {entries.map((entry, idx) => (
-            <li key={idx}>
-              {entry.inline}
-              {entry.nested}
-            </li>
-          ))}
-        </ol>
-      );
-      continue;
-    }
-
-    blocks.push(
-      <p key={bKey++} className="ws-md-p">
-        {renderInline(line, onTaskClick, onLinkClick)}
-      </p>
-    );
-    i += 1;
+    });
   }
 
-  return <div className="ws-md">{blocks}</div>;
+  return <div className="ws-md">{render(tokens)}</div>;
 }

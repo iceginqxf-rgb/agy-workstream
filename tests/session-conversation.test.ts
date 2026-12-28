@@ -430,19 +430,20 @@ describe('conversation view', () => {
     assert.doesNotMatch(styles, /\.ws-(?:flow|round|msg|reply|reply-summary|system-line)\s*\{[^}]*border(?:-top|-bottom)?:/);
   });
 
-  it('preserves single line breaks and separates prompt paragraphs without parsing markup', () => {
+  it('preserves single line breaks and separates prompt paragraphs while rendering emphasis', () => {
     const { rounds } = parse([brief(0, 'First\n**literal**\n\nSecond')], 'droid');
     const html = render(rounds, worker('running'));
-    assert.ok(html.includes('<p>First\n**literal**</p><p>Second</p>'), html);
+    assert.ok(html.includes('<p class="ws-md-p">First<br/><strong>literal</strong></p><p class="ws-md-p">Second</p>'), html);
+    assert.doesNotMatch(html, /\*\*/);
   });
 
-  it('limits inline code to one line and keeps backslashes literal in prompts and unfinished items', () => {
-    const text = '*保留* \\`TASK-74\\` 和 `未闭合\n路径 `C:\\dir\\` 后接 `ok`';
+  it('keeps unmatched ticks local to a paragraph and preserves Windows paths in prompts and unfinished items', () => {
+    const text = '*保留* \\`TASK-74\\` 和 `未闭合\n\n路径 `C:\\dir\\` 后接 `ok`';
     const { rounds } = parse([brief(0, text)], 'droid');
     const receipt = handoff(at(20));
     receipt.handoff.whatWasLeftUndone = text;
     const html = render(rounds, worker('completed'), receipt);
-    const expected = '<p>*保留* \\`TASK-74\\` 和 `未闭合\n路径 ' +
+    const expected = '<p class="ws-md-p"><em>保留</em> \\`TASK-74\\` 和 `未闭合</p><p class="ws-md-p">路径 ' +
       '<code class="ws-inline-code">C:\\dir\\</code> 后接 <code class="ws-inline-code">ok</code></p>';
     assert.equal(html.split(expected).length - 1, 2, html);
   });
@@ -544,6 +545,79 @@ describe('expanded task sessions', () => {
   });
 });
 
+// Set CHROME_BIN to run the layout regression with an isolated headless profile.
+const chrome = process.env.CHROME_BIN;
+if (chrome) it('clamps long tables and isolates links beyond either edge until expanded', async () => {
+  const { build } = await import('vite');
+  const { execFileSync } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+  const entry = path.resolve(import.meta.dirname, 'table-probe.tsx');
+  const source = `
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { flushSync } from 'react-dom';
+    import { I18nProvider } from '../ui/i18n';
+    import { SessionConversation } from '../ui/components/AgentSessionTab';
+    const row = cells => '|' + cells.join('|') + '|';
+    const table = (rows, cols) => [
+      row(Array(cols).fill('列')), row(Array(cols).fill('---')),
+      ...Array(rows).fill(row([...Array(cols - 1).fill('字'), '[末](https://example.org)']))
+    ].join('\\n');
+    const rounds = [table(14, 2), table(1, 16)].map((text, index) => ({
+      index, prompt: { kind: 'orchestrator', text }, segments: [], producedFiles: []
+    }));
+    const root = createRoot(document.getElementById('root'));
+    flushSync(() => root.render(<I18nProvider rawLocale="zh-CN">
+      <SessionConversation rounds={rounds} worker={${JSON.stringify(worker('completed'))}}
+        handoff={null} onOpenExternal={() => {}} />
+    </I18nProvider>));
+    const snapshots = [...document.querySelectorAll('.ws-msg-body')].map(body => {
+      const button = body.nextElementSibling;
+      const link = [...body.querySelectorAll('a')].at(-1);
+      const snapshot = () => {
+        link.focus();
+        return [body.clientHeight, body.scrollHeight, body.scrollLeft, document.activeElement === link,
+          button?.ariaExpanded, body.classList.contains('faded')];
+      };
+      const closed = snapshot();
+      flushSync(() => button?.click());
+      const open = snapshot();
+      // Native focus may reveal the last column. Hide it again before closing.
+      body.querySelector('.ws-md-table-wrap').scrollLeft = 0;
+      flushSync(() => button?.click());
+      return [closed, open, snapshot()];
+    });
+    document.body.textContent = JSON.stringify(snapshots);
+  `;
+  const output = await build({
+    configFile: false, logLevel: 'silent', define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{ name: 'table-probe', resolveId: id => id === entry ? id : null, load: id => id === entry ? source : null }],
+    build: { write: false, lib: { entry, formats: ['iife'], name: 'TableProbe' } },
+  });
+  assert.ok(Array.isArray(output));
+  fs.writeFileSync(path.join(tmp, 'probe.js'), output[0].output[0].code);
+  fs.copyFileSync(path.resolve(import.meta.dirname, '../ui/styles.css'), path.join(tmp, 'styles.css'));
+  const page = path.join(tmp, 'probe.html');
+  fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
+    '<div id="root" style="width:234px"></div><script src="probe.js"></script>');
+  const html = execFileSync(chrome, [
+    '--headless=new', '--no-first-run', '--disable-background-networking',
+    '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
+  ], { encoding: 'utf8', timeout: 20000, stdio: 'pipe' });
+  const result = /<body>(\[.*?\])<\/body>/.exec(html);
+  assert.ok(result, html.slice(0, 500));
+  const [long, wide] = JSON.parse(result[1]);
+  for (const [closed, open, collapsed] of [long, wide]) {
+    assert.deepEqual(closed.slice(2, 5), [0, false, 'false']);
+    assert.deepEqual(open.slice(2), [0, true, 'true', false]);
+    assert.equal(open[0], open[1]);
+    assert.deepEqual(collapsed, closed);
+  }
+  assert.equal(long[0][0], 105);
+  assert.ok(long[0][1] > 105 && long[0][5]);
+  assert.ok(wide[0][1] < 105);
+});
+
 describe('session typography and reading width', () => {
   const css = fs.readFileSync(path.join(import.meta.dirname, '../ui/styles.css'), 'utf8');
 
@@ -572,11 +646,18 @@ describe('session typography and reading width', () => {
   it('shares prose metrics across prompts, commentary and conclusions with quieter disclosures', () => {
     for (const selector of ['.ws-msg-body', '.ws-md']) {
       const prose = declarations(selector);
-      assert.equal(prose.get('font-size'), '13.5px');
-      assert.equal(prose.get('line-height'), '1.65');
+      assert.equal(prose.get('font-size'), 'var(--text-title-size)');
+      assert.equal(prose.get('font-weight'), 'var(--weight-medium)');
+      assert.equal(prose.get('line-height'), '21px');
     }
     assert.equal(declarations('.ws-commentary .ws-md').has('font-size'), false);
-    assert.equal(declarations('.ws-msg-body p').get('margin'), '10px 0');
+    for (const selector of ['.ws-msg-time', '.ws-session-row-head', '.ws-session-row-label', '.ws-session-row-summary']) {
+      assert.equal(declarations(selector).get('font-weight'), 'var(--weight-regular)');
+    }
+    for (const selector of ['.ws-md strong', '.ws-md-h', '.ws-md strong .ws-inline-code']) {
+      assert.equal(declarations(selector).get('font-weight'), 'var(--weight-strong)');
+    }
+    assert.equal(declarations('.ws-md-p').get('white-space'), 'pre-wrap');
     assert.equal(declarations('.ws-md-p').get('margin'), '10px 0');
     const head = declarations('.ws-session-row-head');
     assert.equal(head.get('font-size'), '12.5px');
@@ -587,10 +668,21 @@ describe('session typography and reading width', () => {
     const code = declarations('.ws-inline-code');
     assert.equal(code.get('font-family'), 'var(--ws-mono)');
     assert.equal(code.get('font-size'), '12.5px');
-    assert.equal(code.get('padding'), '1px 5px');
-    assert.equal(code.get('background'), 'var(--bg-hover)');
-    assert.equal(code.get('border-radius'), '5px');
+    assert.equal(code.get('padding'), '1px 3px');
+    assert.equal(code.get('font-weight'), 'var(--weight-regular)');
+    assert.equal(code.get('background'), 'light-dark(#eef2f6, #282e37)');
+    assert.equal(code.get('border-radius'), '4px');
     assert.equal(declarations('.ws-pre').get('white-space'), 'pre-wrap');
+  });
+
+  it('limits clamped blocks to five lines and confines wide tables to their own scrollport', () => {
+    const clamp = declarations('.ws-msg-body.clamped');
+    assert.equal(clamp.get('max-height'), '5lh');
+    assert.equal(clamp.get('overflow'), 'hidden');
+    assert.equal(declarations('.ws-msg-body').has('max-height'), false);
+    const table = declarations('.ws-md-table-wrap');
+    assert.equal(table.get('max-width'), '100%');
+    assert.equal(table.get('overflow-x'), 'auto');
   });
 
   it('centers the conversation and composer while using the available sidebar width', () => {
@@ -600,6 +692,22 @@ describe('session typography and reading width', () => {
       assert.equal(box.get('max-width'), '760px');
       assert.equal(box.get('margin-inline'), 'auto');
     }
+  });
+
+  it('reserves space for the entire floating composer and passes clicks through its margins', () => {
+    const wrap = declarations('.ws-composer-wrap');
+    assert.equal(wrap.get('position'), 'absolute');
+    assert.equal(wrap.get('background'), 'transparent');
+    assert.equal(wrap.get('pointer-events'), 'none');
+    assert.equal(declarations('.ws-composer').get('border'), '0');
+    const card = declarations('.ws-composer-box');
+    assert.equal(card.get('pointer-events'), 'auto');
+    assert.equal(card.get('border-radius'), '16px');
+    assert.equal(card.get('box-shadow'), 'var(--shadow-floating-card)');
+    const scroll = declarations('.ws-session-scroll');
+    assert.match(scroll.get('--clear')!, /--overlay-h.*\+ 12px/);
+    assert.equal(scroll.get('scroll-padding-block-end'), 'var(--clear)');
+    assert.match(scroll.get('padding')!, /var\(--clear\)/);
   });
 
   it('lets the effort anchor grow to the menu width next to short model names', () => {
