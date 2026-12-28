@@ -4,7 +4,8 @@ import type { PendingQuestionSet } from '../types.js';
 type Card = Pick<PendingQuestionSet, 'questions' | 'prUrls'>;
 type Answer = NonNullable<PendingQuestionSet['answers']>[number];
 
-const DECLINE_RE = /暂缓|不要|取消|拒绝|跳过|稍后|先等|先审查|hold|defer|reject|skip|cancel|wait|don't|later/i;
+const DECLINE_RE =
+  /暂缓|暂停|挂起|搁置|推迟|否决|反对|不同意|不批准|不通过|不要|取消|拒绝|跳过|稍后|先等|先审查|hold|defer|reject|decline|pause|postpone|suspend|skip|cancel|wait|don't|later/i;
 // Refusals that contain the approval word itself ("不合并", "do not merge").
 const NEGATED_MERGE_RE =
   /[暂先]不|(?<!分)[不别勿][^，。；,.;!?！？]{0,4}(?:合并|合入)|无需|禁止|don’t|\bdo\s+not\b|\b(?:not|never|without)\s+merg|\bnot\s+yet\b|^\s*no\b/i;
@@ -109,27 +110,51 @@ export function mergeClause(raw: string, source: 'question' | 'answer'): number[
   return targets;
 }
 
-/** Reconstruct scope per question from the stored prompt and its actual answer.
- * Unselected options, context, and other questions cannot add targets. */
-export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
+// A veto may name a PR anywhere in prose. Never use this broad matcher to grant approval.
+function mentionedNumbers(text: string): number[] {
+  const reference = /(?:[#＃]|\/pull\/|\b(?:PRs?|pull\s+requests?)\s*[:：]?)\s*(\d+)/gi;
+  return Array.from(text.matchAll(reference), m => Number(m[1]));
+}
+
+// A named veto overrides the prompt. Only an unnumbered veto inherits the
+// prompt's scope. null means an unscoped merge veto that blocks the whole card.
+function vetoScope(choice: string, q: Card['questions'][number]): number[] | null {
+  const named = mentionedNumbers(choice);
+  if (named.length) return named;
+  const implied = [...mentionedNumbers(q.question), ...mentionedNumbers(q.context)];
+  if (implied.length) return implied;
+  return APPROVE_RE.test(choice) || APPROVE_RE.test(q.question) ? null : [];
+}
+
+type Selection = { numbers: number[]; sources: string[] };
+
+/** Keep each selected answer's evidence separate until every target is verified.
+ * A second approval for the same number cannot repair an ambiguous first one. */
+function approvedSelections(set: Card, answers: Answer[]): Selection[] {
   const normalized = normalizeQuestionAnswers(set, answers);
   if (!normalized) return [];
-  const picked = new Set<number>();
+  const picked: Selection[] = [];
   const held = new Set<number>();
   for (const [i, q] of set.questions.entries()) {
-    const a = normalized[i];
+    const { answer } = normalized[i];
+    const choices = Array.isArray(answer) ? answer : [answer];
     const asked = mergeClause(q.question, 'question');
-    if (!isMergeApprovalAnswer(a.answer)) {
-      for (const n of asked ?? []) held.add(n);
+    if (!isMergeApprovalAnswer(answer)) {
+      for (const choice of choices) {
+        const negative = isHoldAnswer(choice) || /^(?:否|不行|不可以)$|\b(?:no|not|never|deny|disapprove)\b/i.test(choice.trim());
+        const scope = negative ? vetoScope(choice, q) : asked ?? [];
+        if (scope === null) return [];
+        for (const n of scope) held.add(n);
+      }
       continue;
     }
-    const choices = Array.isArray(a.answer) ? a.answer : [a.answer];
     // A free-form reply to a multi-select question cannot introduce new choices.
     if (q.multiSelect === true && choices.some(choice => !q.options.includes(choice))) return [];
     if (choices.length > 1 && choices.some(c => /只|仅|\bonly\b/i.test(c))) return [];
     for (const choice of choices) {
       const selected = mergeClause(choice, 'answer');
       if (!selected) return [];
+      let numbers: number[];
       if (selected.length) {
         // Custom answers may narrow a question. Only an actual numbered
         // option may supply the scope when the question doesn't name a PR.
@@ -138,10 +163,10 @@ export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
         } else if (!q.options.includes(choice) || /#\d+|\/pull\/\d+/i.test(q.question) || isHoldAnswer(q.question)) {
           return [];
         }
-        for (const n of selected) picked.add(n);
+        numbers = selected;
       } else if (asked?.length) {
         if (choices.length > 1) return [];
-        for (const n of asked) picked.add(n);
+        numbers = asked;
       } else {
         // A bare approval can use one frozen task link, never a batch of links.
         const otherText = [q.header, q.context, q.detailedContext ?? '', ...q.options];
@@ -149,36 +174,40 @@ export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
             otherText.some(text => /#\d+|\/pull\/\d+/i.test(text))) return [];
         const linked = targetList(set.prUrls[0]);
         if (linked?.length !== 1) return [];
-        picked.add(linked[0]);
+        numbers = linked;
       }
+      picked.push({ numbers, sources: [choice, q.question, q.context] });
     }
   }
-  return [...picked].some(n => held.has(n)) ? [] : [...picked];
+  return picked.some(p => p.numbers.some(n => held.has(n))) ? [] : picked;
+}
+
+/** Number-only scope for display and tests. Dispatch requires resolvePrApproval. */
+export function approvedPrNumbers(set: Card, answers: Answer[]): number[] {
+  return [...new Set(approvedSelections(set, answers).flatMap(p => p.numbers))];
 }
 
 export function resolvePrApproval(set: Card, answers: Answer[]) {
-  const numbers = approvedPrNumbers(set, answers);
-  if (!numbers.length) return null;
-  const sources = [
-    ...set.questions.flatMap((q, i) => isMergeApprovalAnswer(answers[i].answer)
-      ? [q.header, q.question, q.context, q.detailedContext ?? '', ...q.options.filter(isMergeApprovalAnswer)]
-      : []),
-    ...(set.prUrls ?? []),
-  ];
-  const targets = sources.flatMap(prReferences).filter(ref => numbers.includes(ref.number));
-  // An unrecognized URL must not inherit identity from a same-number task link.
-  const answerTexts = answers.flatMap(a => a.answer);
-  for (const text of [...sources, ...answerTexts]) {
-    const unknown = text.replace(PR_REFERENCE, '');
-    if (Array.from(unknown.matchAll(/\/pull\/(\d+)/gi)).some(m => numbers.includes(Number(m[1])))) return null;
+  const approved = approvedSelections(set, answers);
+  const prNumbers = new Set<number>();
+  let expectedRepo: string | undefined;
+  for (const { numbers, sources } of approved) {
+    const evidence = [...sources, ...(set.prUrls ?? [])];
+    // An unrecognized URL must not inherit identity from a same-number task link.
+    for (const text of evidence) {
+      const unknown = text.replace(PR_REFERENCE, '');
+      if (Array.from(unknown.matchAll(/\/pull\/(\d+)/gi)).some(m => numbers.includes(Number(m[1])))) return null;
+    }
+    const refs = evidence.flatMap(prReferences);
+    for (const number of numbers) {
+      const matches = refs.filter(ref => ref.number === number);
+      if (!matches.length) return null;
+      expectedRepo ??= matches[0].repo;
+      if (matches.some(ref => ref.repo !== expectedRepo)) return null;
+      prNumbers.add(number);
+    }
   }
-  const repo = targets[0]?.repo;
-  if (!repo || targets.some(ref => ref.repo !== repo)) return null;
-  if (!numbers.every(n => targets.some(ref => ref.number === n))) return null;
-  // Free-form answers can narrow an approval, never substitute another repository.
-  const supplied = answerTexts.flatMap(prReferences);
-  if (supplied.some(ref => numbers.includes(ref.number) && ref.repo !== repo)) return null;
-  return { expectedRepo: repo, prNumbers: numbers };
+  return expectedRepo ? { expectedRepo, prNumbers: [...prNumbers] } : null;
 }
 
 /** Require the exact approved sequence before recording answers or touching GitHub. */

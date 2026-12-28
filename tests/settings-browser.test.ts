@@ -141,8 +141,8 @@ const probe = `
     const card = { id: 'q_1', owner: 'orchestrator', status: 'pending', questions: [
       { header: 'Review', question: 'Merge PR #7?', context: 'https://github.com/org/one/pull/7', options: ['Merge'] }
     ] };
-    const bind = async repo => {
-      window.snapshot = { ...window.snapshot, pendingQuestions: [card],
+    const bind = async (repo, pending = card) => {
+      window.snapshot = { ...window.snapshot, pendingQuestions: [pending],
         state: { ...window.snapshot.state, githubProject: { enabled: true, owner: 'org', repo } } };
       window.bridge.ontoolresult({ structuredContent: window.snapshot });
       await tick();
@@ -168,17 +168,16 @@ const probe = `
     check(window.inboxMerges.length === 2 && window.inboxMerges[1].questionSetId === 'q_2' &&
       window.inboxMerges[1].prNumbers.join() === '7' && window.inboxMerges[1].answers[0].answer === '合并',
       'unreviewed background PR sent for merge');
-    const present = async (id, question) => {
-      window.snapshot = { ...window.snapshot, pendingQuestions: [{ ...card, id, questions: [question] }] };
-      window.bridge.ontoolresult({ structuredContent: window.snapshot });
+    const present = (id, ...questions) => bind('one', { ...card, id, questions });
+    const typeReply = async (reply, index = 0) => {
+      const input = all('.ws-decision-input')[index];
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, reply);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       await tick();
     };
     for (const reply of ['可以合并吗', 'PR #7 是否合并']) {
       await present('custom-' + reply, card.questions[0]);
-      const input = document.querySelector('.ws-decision-input');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, reply);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      await tick();
+      await typeReply(reply);
       await click('.ws-decision-confirm');
       check(window.inboxMerges.length === 2 && window.recordedAnswer.answers[0].answer === reply,
         'question treated as approval: ' + reply);
@@ -200,6 +199,28 @@ const probe = `
     const multi = window.inboxMerges.at(-1);
     check(window.inboxMerges.length === 5 && multi.questionSetId === 'multi' && multi.prNumbers.join() === '7,8' &&
       multi.answers[0].answer.join() === choice.options.join(), 'wrong multi-select scope');
+    const stale = { ...card, id: 'stale', questions: [{ ...choice, options: ['合并 PR #7', '合并 org/one#7'] }] };
+    await bind('two', stale);
+    await click('.ws-decision-option', 0);
+    await bind('one', stale);
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'stale',
+      'unselected option supplied a repository after rebinding');
+    const first = { ...choice, question: '合并 org/one#7？', options: ['合并'] };
+    const veto = '暂缓合并 org/one#7';
+    const second = { ...choice, question: '还有其他要求？', options: ['继续'] };
+    for (const [id, reply] of [['custom-hold', veto], ['option-hold', null], ['global', '先暂缓合并']]) {
+      await present(id, first, reply ? second : { ...second, options: [veto] });
+      if (reply) await typeReply(reply, 1);
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === id &&
+        window.recordedAnswer.answers[1].answer === (reply || veto), 'missed veto ' + id);
+    }
+    await present('separate', first, { ...second, options: ['暂缓合并 org/one#8'] });
+    await click('.ws-decision-confirm');
+    const separate = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 6 && separate.questionSetId === 'separate' &&
+      separate.expectedRepo === 'org/one' && separate.prNumbers.join() === '7', 'unrelated hold blocked PR #7');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
@@ -269,7 +290,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=5200',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=6200',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

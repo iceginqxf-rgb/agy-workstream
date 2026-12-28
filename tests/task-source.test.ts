@@ -736,6 +736,51 @@ esac
     }, home);
   });
 
+  it('rejects borrowed repository identity and cross-question vetoes before any write or gh call', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    const bind = (repo: string) => store.saveState({
+      githubProject: { ...store.getState().githubProject, owner: 'org', repo },
+    });
+    bind('two');
+    const first = { header: '审批', question: '合并 org/one#7？', context: '', options: ['合并'] };
+    const stale = store.queueQuestions({ questions: [
+      { ...first, question: '是否合并？', options: ['合并 PR #7', '合并 org/one#7'] },
+    ] });
+    bind('one');
+    const hold = '暂缓合并 org/one#7';
+    const pair = (options: string[]) => store.queueQuestions({ questions: [
+      first, { header: '补充', question: '还有其他要求？', context: '', options },
+    ] });
+    const custom = pair(['继续']);
+    const selected = pair([hold, '继续']);
+    const other = pair(['暂缓合并 org/one#8']);
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (card: typeof stale, reply?: string) => call({
+        name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo: 'org/one', prNumbers: [7], questionSetId: card.id,
+          answers: card.questions.map(({ header, question, options }, i) => ({
+            header, question, answer: i === 1 && reply ? reply : options[0],
+          })),
+        },
+      });
+      assert.equal((await submit(stale)).isError, true);
+      assert.equal((await submit(custom, hold)).isError, true);
+      assert.equal((await submit(selected)).isError, true);
+      assert.equal((await submit(custom, '先暂缓合并')).isError, true);
+      assert.ok(store.listQuestionSets().every(c => c.status === 'pending' && !c.answers));
+      assert.equal(fs.existsSync(log), false);
+      assert.notEqual((await submit(other)).isError, true);
+      assert.deepEqual(fs.readFileSync(log, 'utf8').match(/^pr merge \d+/gm), ['pr merge 7']);
+    }, home);
+  });
+
   it('rejects old clients substituting a new binding for a persisted PR approval', async () => {
     const home = tmpDir();
     const store = newStore();
