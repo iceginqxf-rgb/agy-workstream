@@ -330,7 +330,7 @@ describe('GitHub sync and task source', () => {
   it('still merges and links pull requests in native mode without touching Issues', async () => {
     const { store, sync, calls, native } = await bothSources();
     store.updateTask(native.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
-    const res = await sync.mergePullRequest({ prNumber: 7 });
+    const res = await sync.mergePullRequest({ prNumber: 7, expectedRepo: 'acme/widgets' });
     assert.equal(res.taskId, native.id);
     assert.equal(store.readTask(native.id)!.status, 'done');
     assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
@@ -339,7 +339,7 @@ describe('GitHub sync and task source', () => {
   it('does not move a hidden task when its pull request is merged', async () => {
     const { store, sync, calls, board } = await bothSources();
     store.updateTask(board.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
-    const res = await sync.mergePullRequest({ prNumber: 7 });
+    const res = await sync.mergePullRequest({ prNumber: 7, expectedRepo: 'acme/widgets' });
     assert.equal(res.taskId, null);
     assert.equal(store.readTask(board.id)!.status, 'todo');
     assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
@@ -608,6 +608,250 @@ echo '{}'
       }
     });
     assert.deepEqual(fs.readdirSync(workspaceRoot), []);
+  });
+
+  it('requires the displayed repo and returns unconfirmed merges through both MCP entry points', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'acme', repo: 'widgets' } });
+    const task = store.createTask({ title: 'PR', status: 'in_review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const merge = (expectedRepo: string) => call({
+        name: 'app_merge_pr', arguments: { workspaceRoot, prNumber: 7, expectedRepo },
+      });
+      assert.equal((await merge('other/widgets')).isError, true);
+      assert.equal(fs.existsSync(path.join(home, 'calls')), false);
+      const single = await merge('acme/widgets');
+      assert.equal(single.isError, true);
+      assert.equal((single.structuredContent as { merged: boolean }).merged, false);
+      const q = { header: 'PR', question: 'Merge acme/widgets#7 and acme/widgets#8?', context: '', options: ['Merge'] };
+      const set = store.queueQuestions({ taskId: task.id, questions: [q] });
+      const batch = await call({ name: 'app_merge_and_verify', arguments: {
+        workspaceRoot, expectedRepo: 'acme/widgets', prNumbers: [7, 8],
+        questionSetId: set.id, answers: [{ header: q.header, question: q.question, answer: 'Merge' }],
+      } });
+      assert.deepEqual((batch.structuredContent as { mergedPrs: number[] }).mergedPrs, []);
+      assert.equal(store.readTask(task.id)?.status, 'in_review');
+      assert.doesNotMatch(fs.readFileSync(path.join(home, 'calls'), 'utf8'), /issue|merge 8|delete-branch|DELETE/);
+    }, home);
+  });
+
+  it('rejects an inflated approval before recording answers or invoking gh, even for the same repo', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'org', repo: 'one' } });
+    const task = store.createTask({ title: 'review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/one/pull/7' }] });
+    const question = 'org/one#8 尚未审查，是否合并 PR #7？';
+    const card = store.queueQuestions({ taskId: task.id, questions: [
+      { header: '审批', question, context: '', options: ['合并', '暂缓'] },
+    ] });
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (prNumbers: number[], patch: Record<string, unknown> = {}) => call({
+        name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, prNumbers, expectedRepo: 'org/one', questionSetId: card.id,
+          answers: [{ header: '审批', question, answer: '合并' }], ...patch,
+        },
+      });
+      for (const numbers of [[8, 7], [7, 8], [8], [7, 7]]) {
+        assert.equal((await submit(numbers)).isError, true);
+      }
+      assert.equal((await submit([7], { answers: [] })).isError, true);
+      assert.equal((await submit([7], { questionSetId: undefined })).isError, true);
+      assert.equal((await submit([7], { answers: [{ header: '审批', question, answer: '暂缓' }] })).isError, true);
+      assert.equal((await submit([8], { answers: [{ header: '审批', question: '合并 PR #8？', answer: '合并' }] })).isError, true);
+      assert.equal(store.listQuestionSets()[0].status, 'pending');
+      assert.equal(fs.existsSync(log), false);
+      assert.notEqual((await submit([7])).isError, true);
+      const calls = fs.readFileSync(log, 'utf8');
+      assert.match(calls, /^pr merge 7 -R org\/one/m);
+      assert.doesNotMatch(calls, /pr (merge|view) 8|pulls\/8/);
+      assert.equal((await submit([7])).isError, true);
+    }, home);
+  });
+
+  it('checks question wording and persisted selection limits before recording or merging', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'org', repo: 'one' } });
+    const options = ['合并 org/one#7', '合并 org/one#8'];
+    const q = { header: '审批', question: '是否合并？', context: '', options };
+    const custom = store.queueQuestions({ questions: [{
+      ...q, question: 'PR #7 是否合并？', context: 'https://github.com/org/one/pull/7', options: ['合并', '暂缓'],
+    }] });
+    const single = store.queueQuestions({ questions: [{ ...q, multiSelect: false }] });
+    const implicit = store.queueQuestions({ questions: [q] });
+    const multi = store.queueQuestions({ questions: [{ ...q, multiSelect: true }] });
+    const first = { ...q, question: '合并 org/one#7？', options: ['合并'] };
+    const confirm = store.queueQuestions({ questions: [
+      first, { ...q, question: '确认现在执行以上操作？', options: ['否 (Recommended)', '是'] },
+    ] });
+    const both = store.queueQuestions({ questions: [first, { ...q, question: '合并 org/one#8？' }] });
+    const recommended = '合并 PR #174 和 PR #175 (Recommended)';
+    const batch = store.queueQuestions({ questions: [{
+      ...q, question: '是否合并 org/one#174 和 org/one#175？', options: [recommended],
+    }] });
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+case "$1 $2 $3" in
+  auth*) echo fake ;;
+  "pr view 7"|"pr view 174") echo '{"state":"MERGED"}' ;;
+  *) echo '{"state":"OPEN"}' ;;
+esac
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (card: typeof single, prNumbers: number[], ...replies: (string | string[])[]) => {
+        return call({ name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo: 'org/one', questionSetId: card.id, prNumbers,
+          answers: replies.map((answer, i) => {
+            const { header, question } = card.questions[i] ?? card.questions[0];
+            return { header, question, answer };
+          }),
+        } });
+      };
+      for (const reply of ['可以合并吗', 'PR #7 是否合并', 'Can we merge', '合并？']) {
+        assert.equal((await submit(custom, [7], reply)).isError, true, reply);
+      }
+      for (const card of [single, implicit]) {
+        assert.equal((await submit(card, [7, 8], options)).isError, true);
+        assert.equal((await submit(card, [7], [options[0], options[0]])).isError, true);
+        assert.equal((await submit(card, [7], ...options)).isError, true);
+        assert.equal((await call({ name: 'app_answer_question', arguments: {
+          workspaceRoot, questionSetId: card.id, answers: [{ header: q.header, question: q.question, answer: options }],
+        } })).isError, true);
+      }
+      assert.equal((await submit(multi, [7, 8], [options[0], '合并 PR #8'])).isError, true);
+      assert.equal((await submit(multi, [7], options)).isError, true);
+      for (const reply of ['否 (Recommended)', '否。', 'No.', '继续', '是']) {
+        assert.equal((await submit(confirm, [7], '合并', reply)).isError, true, reply);
+      }
+      assert.equal((await submit(both, [7, 8], '仅合并 PR #7', '合并 org/one#8')).isError, true);
+      assert.equal((await submit(both, [7, 8], 'Merge only PR #7', 'Merge org/one#8')).isError, true);
+      assert.ok(store.listQuestionSets().every(card => card.status === 'pending' && !card.answers));
+      assert.equal(fs.existsSync(log), false);
+
+      const result = await submit(multi, [7, 8], [...options, options[0]]);
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(store.listQuestionSets().find(c => c.id === multi.id)?.answers?.[0].answer, options);
+      assert.notEqual((await submit(both, [7, 8], '合并', '合并 org/one#8')).isError, true);
+      assert.notEqual((await submit(batch, [174, 175], recommended)).isError, true);
+      assert.equal(store.listQuestionSets().find(c => c.id === batch.id)?.answers?.[0].answer, recommended);
+      const calls = fs.readFileSync(log, 'utf8');
+      assert.deepEqual(calls.match(/^pr merge \d+/gm), [
+        'pr merge 7', 'pr merge 8', 'pr merge 7', 'pr merge 8', 'pr merge 174', 'pr merge 175',
+      ]);
+    }, home);
+  });
+
+  it('rejects borrowed repository identity and cross-question vetoes before any write or gh call', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    const bind = (repo: string) => store.saveState({
+      githubProject: { ...store.getState().githubProject, owner: 'org', repo },
+    });
+    bind('two');
+    const first = { header: '审批', question: '合并 org/one#7？', context: '', options: ['合并'] };
+    const stale = store.queueQuestions({ questions: [
+      { ...first, question: '是否合并？', options: ['合并 PR #7', '合并 org/one#7'] },
+    ] });
+    bind('one');
+    const hold = '暂缓合并 org/one#7';
+    const pair = (options: string[], context = '') => store.queueQuestions({ questions: [
+      first, { header: '补充', question: '还有其他要求？', context, options },
+    ] });
+    const custom = pair(['继续']);
+    const selected = pair([hold, '继续']);
+    const other = pair(['暂缓合并 org/one#8']);
+    const background = pair(['继续'], '另有 PR #8 待审查');
+    const task = store.createTask({ title: 'review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/one/pull/7' }] });
+    const conflicting = store.queueQuestions({ taskId: task.id, questions: [
+      { ...first, question: '是否合并？', context: 'PR 8 已通过评审' },
+    ] });
+    assert.deepEqual(conflicting.prUrls, ['https://github.com/org/one/pull/7']);
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (card: typeof stale, reply?: string) => call({
+        name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo: 'org/one', prNumbers: [7], questionSetId: card.id,
+          answers: card.questions.map(({ header, question, options }, i) => ({
+            header, question, answer: i === 1 && reply ? reply : options[0],
+          })),
+        },
+      });
+      assert.equal((await submit(stale)).isError, true);
+      assert.equal((await submit(custom, hold)).isError, true);
+      assert.equal((await submit(selected)).isError, true);
+      assert.equal((await submit(custom, '先暂缓合并')).isError, true);
+      assert.equal((await submit(background, '暂缓合并所有 PR')).isError, true);
+      assert.equal((await submit(custom, '暂缓合并所有 PR，等 PR #8 审完')).isError, true);
+      assert.equal((await submit(custom, 'Hold all PR merges until PR #8 is reviewed')).isError, true);
+      assert.equal((await submit(other)).isError, true);
+      assert.equal((await submit(conflicting)).isError, true);
+      assert.equal((await submit(custom)).isError, true);
+      assert.ok(store.listQuestionSets().every(c => c.status === 'pending' && !c.answers));
+      assert.equal(fs.existsSync(log), false);
+    }, home);
+  });
+
+  it('rejects old clients substituting a new binding for a persisted PR approval', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    const bind = (repo: string) => store.saveState({
+      githubProject: { ...store.getState().githubProject, owner: 'org', repo },
+    });
+    bind('one');
+    const task = store.createTask({ title: 'review' });
+    const url = 'https://github.com/org/one/pull/7';
+    store.updateTask(task.id, { addLinks: [{ pr_url: url }] });
+    const question = { header: 'PR', question: 'Merge PR #7?', context: '', options: ['Merge'] };
+    const linked = store.queueQuestions({ taskId: task.id, questions: [question] });
+    const explicit = store.queueQuestions({ questions: [{ ...question, context: url }] });
+    const unclear = store.queueQuestions({ questions: [question] });
+    bind('two');
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/two/pull/7' }] });
+    assert.deepEqual(store.listQuestionSets()[0].prUrls, [url]);
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (questionSetId: string, expectedRepo: string, prNumber = 7) =>
+        call({ name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, expectedRepo, prNumbers: [prNumber], questionSetId,
+          answers: [{ header: 'PR', question: question.question, answer: 'Merge' }],
+        } });
+      for (const card of [linked, explicit, unclear]) {
+        assert.equal((await submit(card.id, 'org/two')).isError, true);
+      }
+      assert.equal((await submit(linked.id, 'org/one', 8)).isError, true);
+      assert.ok(store.listQuestionSets().every(q => q.status === 'pending'));
+      assert.ok(!fs.existsSync(path.join(home, 'calls')));
+      bind('one');
+      const valid = await submit(linked.id, 'org/one');
+      assert.notEqual(valid.isError, true);
+      assert.match(fs.readFileSync(path.join(home, 'calls'), 'utf8'), /pr merge 7 -R org\/one/);
+    }, home);
   });
 
   it('skips gh and all workspace writes until state.json exists, even on forced PR refresh', async () => {

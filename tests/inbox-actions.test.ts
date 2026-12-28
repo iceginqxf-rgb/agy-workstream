@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   extractMergeablePrNumbers,
   isMergeApprovalAnswer,
+  resolveBackendAction,
   shouldRunBackendMerge,
 } from '../ui/utils/inbox-actions';
+import { approvalRepository, isHoldAnswer } from '../server/github/pr-approval';
 import type { PendingQuestionSet, TaskRecord } from '../ui/types';
 
 type Question = PendingQuestionSet['questions'][number];
@@ -198,27 +200,291 @@ describe('shouldRunBackendMerge', () => {
     }
   });
 
-  it('does not merge a PR held back by another question in the same set', () => {
+  it('requires approval without a hold anywhere in the set', () => {
     const s = set([
       { question: '合并 PR #104？', options: ['合并', '暂缓'] },
       { question: '合并 PR #105？', options: ['合并', '暂缓'] },
     ]);
-    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并', '暂缓'), []), [104]);
-    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '暂缓', '合并'), []), [105]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并', '暂缓'), []), []);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s, '暂缓', '合并'), []), []);
     assert.deepEqual(shouldRunBackendMerge(s, answers(s, '合并 PR #104', '合并'), []), [104, 105]);
   });
 
-  it('keeps working when an unrelated question sits next to the merge one', () => {
+  it('leaves a mixed merge and unrelated question card to the Orchestrator', () => {
     const s = set([
       { question: '合并 PR #104？', options: ['合并', '暂缓'] },
       { question: '下一步做哪个？', options: ['TASK-9', 'TASK-10'] },
     ]);
-    assert.deepEqual(shouldRunBackendMerge(s, answers(s), []), [104]);
+    assert.deepEqual(shouldRunBackendMerge(s, answers(s), []), []);
   });
 
   it('uses the task link fallback', () => {
     const tasks = [task('TASK-2', [{ pr_url: 'https://github.com/o/r/pull/42' }])];
     const s = set([{ question: '验收通过，是否合并？', options: ['合并', '暂缓'] }], 'TASK-2');
     assert.deepEqual(shouldRunBackendMerge(s, answers(s), tasks), [42]);
+  });
+});
+
+describe('Inbox approval repository identity', () => {
+  function route(card: PendingQuestionSet, repo?: string, answer: string | string[] = '合并', ...rest: (string | string[])[]) {
+    return resolveBackendAction(card, answers(card, answer, ...rest), {
+      state: { githubProject: { owner: repo ? 'org' : undefined, repo } },
+      tasks: [task('TASK-1', [{ pr_url: 'https://github.com/org/two/pull/7' }])],
+      workers: [],
+    });
+  }
+
+  it('distinguishes questions without punctuation from affirmative answers', () => {
+    const card = set([{ question: 'PR #7 是否合并？', context: 'https://github.com/org/one/pull/7', options: ['合并', '暂缓'] }]);
+    for (const reply of [
+      '可以合并吗', 'PR #7 是否合并', '合并呢', '合并么', '能否合并', '能不能合并', '可不可以合并',
+      '要不要合并', '合并行不行', '合并?', '合并？', '也许可以合并', 'Maybe merge',
+      ...'Can Could Should Would Is Are Do Does Will May'.split(' ').map(word => word + ' we merge PR #7'),
+    ]) {
+      assert.equal(isMergeApprovalAnswer(reply), false, reply);
+      assert.equal(route(card, 'one', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, reply)), null, reply);
+    }
+    for (const reply of ['可以合并', 'PR #7 可以合并', 'Merge now']) {
+      assert.deepEqual(route(card, 'one', reply), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    }
+  });
+
+  it('checks raw single-choice counts and limits multiple selection to persisted options', () => {
+    const options = ['合并 org/one#7', '合并 org/one#8'];
+    const q = { question: '是否合并？', options };
+    for (const card of [set([q]), set([{ ...q, multiSelect: false }])]) {
+      for (const picks of [options, [options[0], options[0]], []]) {
+        assert.equal(route(card, 'one', picks), null);
+        assert.equal(approvalRepository(card, picks === options ? [7, 8] : [7], answers(card, picks)), null);
+      }
+      const extra = [...answers(card, options[0]), ...answers(card, options[1])];
+      assert.deepEqual(shouldRunBackendMerge(card, extra, []), []);
+      assert.equal(approvalRepository(card, [7, 8], extra), null);
+    }
+    const multi = set([{ ...q, multiSelect: true }]);
+    const picks = [...options, options[0]];
+    assert.deepEqual(route(multi, 'one', picks), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7, 8] });
+    assert.equal(approvalRepository(multi, [7, 8], answers(multi, picks)), 'org/one');
+    assert.equal(approvalRepository(multi, [7], answers(multi, picks)), null);
+    assert.equal(route(multi, 'one', [options[0], '合并 org/one#9']), null);
+    const scoped = set([{ ...q, multiSelect: true, question: '是否合并 org/one#7？' }]);
+    assert.equal(route(scoped, 'one', options), null);
+    assert.equal(route(scoped, 'one', '可以合并'), null);
+  });
+
+  it('never adds an unreviewed background reference to the explicit merge request', () => {
+    for (const background of ['org/one#8', 'PR #8', 'https://github.com/org/one/pull/8']) {
+      const card = set([{ question: background + ' 尚未审查，是否合并 PR #7？', options: ['合并', '暂缓'] }]);
+      card.prUrls = ['https://github.com/org/one/pull/7'];
+      const selected = answers(card, '合并');
+      assert.deepEqual(extractMergeablePrNumbers(card, []), [7]);
+      assert.deepEqual(shouldRunBackendMerge(card, selected, []), [7]);
+      assert.deepEqual(route(card, 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+      assert.equal(approvalRepository(card, [7], selected), 'org/one');
+      assert.equal(approvalRepository(card, [8, 7], selected), null);
+      assert.equal(approvalRepository(card, [8], answers(card, '合并 PR #8')), null);
+    }
+  });
+
+  it('does not use incidental mentions, ambiguous lists or unselected options as approvals', () => {
+    for (const question of [
+      'Merge PR #7, org/one#8', 'org/one#8 尚未审查，是否合并？', '是否合并 PR #7，org/one#8 尚未审查？',
+      '合并 PR #7 或 org/one#8？', 'Merge PR #7, org/one#8 is pending review',
+      '合并 PR #8，是否合并 PR #7？', 'Should we merge PR #7 or #8?',
+    ]) {
+      const card = set([{ question, options: ['合并', '暂缓'] }]);
+      card.prUrls = ['https://github.com/org/one/pull/7'];
+      assert.equal(route(card, 'one'), null, question);
+      assert.equal(approvalRepository(card, [7], answers(card)), null, question);
+    }
+    const options = set([{ question: '是否合并？', options: ['合并 org/one#7', '合并 org/one#8'] }]);
+    assert.equal(route(options, 'one'), null);
+    assert.deepEqual(route(options, 'one', '合并 org/one#7'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    assert.equal(approvalRepository(options, [7, 8], answers(options)), null);
+    assert.equal(approvalRepository(options, [8], answers(options)), null);
+  });
+
+  it('requires the exact ordered scope and matches each answer to its stored question', () => {
+    const card = set([
+      { question: '合并 org/one#7 和 org/one#8？', options: ['全部合并', '仅合并 PR #7'] },
+      { question: '是否合并 org/one#7？', options: ['合并'] },
+    ]);
+    const selected = answers(card);
+    assert.equal(approvalRepository(card, [7, 8], selected), 'org/one');
+    for (const request of [[7], [8, 7], [7, 8, 9], [7, 8, 8]]) {
+      assert.equal(approvalRepository(card, request, selected), null);
+    }
+    assert.equal(approvalRepository(card, [7, 8], selected.slice().reverse()), null);
+    assert.equal(approvalRepository(card, [7, 8], selected.slice(0, 1)), null);
+    assert.equal(approvalRepository(card, [7, 8], answers(card, '仅合并 PR #7')), null);
+    assert.equal(approvalRepository(card, [7], answers(card, '仅合并 PR #7')), 'org/one');
+    assert.equal(approvalRepository(card, [9], answers(card, '合并 PR #9')), null);
+    assert.equal(approvalRepository(card, [7, 8], answers(card, ['全部合并', '仅合并 PR #7'])), null);
+    assert.equal(approvalRepository(card, [7], answers(card, '是否合并 PR #7？')), null);
+  });
+
+  it('requires a positive PR authorization for every reply, including confirmation questions', () => {
+    const card = set([
+      { question: '合并 org/one#7？', options: ['合并'] },
+      { question: '确认现在执行以上操作？', options: ['否 (Recommended)', '是'] },
+    ]);
+    for (const reply of ['否 (Recommended)', '否。', 'No.', ' ；否！ (rEcOmMeNdEd), ']) {
+      assert.equal(isHoldAnswer(reply), true, reply);
+    }
+    for (const reply of ['否 (Recommended)', '否。', 'No.', '是', 'TASK-9', '继续', 'Yes', 'Read the merge notes']) {
+      assert.equal(route(card, 'one', '合并', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, '合并', reply)), null, reply);
+    }
+  });
+
+  it('checks every exclusive answer against all approved PRs regardless of question order', () => {
+    const first = { question: '合并 org/one#7？', options: ['合并'] };
+    const second = { question: '合并 org/one#8？', options: ['合并'] };
+    const card = set([first, second]);
+    for (const only of ['仅合并 PR #7', '只合并 PR #7', '只要合并 PR #7', 'Merge only PR #7', 'Just merge PR #7']) {
+      const other = /merge/i.test(only) ? 'Merge org/one#8' : '合并 org/one#8';
+      assert.equal(route(card, 'one', only, other), null, only);
+      assert.equal(approvalRepository(card, [7, 8], answers(card, only, other)), null, only);
+      assert.equal(route(set([second, first]), 'one', other, only), null, only);
+      assert.deepEqual(route(set([first, first]), 'one', only, '合并'),
+        { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    }
+    assert.deepEqual(route(card, 'one', '合并', 'Merge org/one#8'),
+      { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7, 8] });
+    const batch = set([{ question: '合并 org/one#7 和 org/one#8？' }, second]);
+    assert.deepEqual(route(batch, 'one', '仅合并 PR #7 和 PR #8', '合并'),
+      { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7, 8] });
+    assert.equal(route(batch, 'one', '仅合并 PR #7 和 PR #8', 'Merge only PR #8'), null);
+  });
+
+  it('normalizes punctuation and recommendation suffixes without changing the submitted text', () => {
+    const card = set([{ question: '是否合并 org/one#174 和 org/one#175？', options: ['合并'] }]);
+    for (const reply of ['合并 PR #174 和 PR #175 (Recommended)', ' ；合并 PR #174 和 PR #175！(recommended)， ']) {
+      const raw = answers(card, reply);
+      assert.deepEqual(route(card, 'one', reply), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [174, 175] });
+      assert.equal(approvalRepository(card, [174, 175], raw), 'org/one');
+      assert.equal(raw[0].answer, reply);
+    }
+  });
+
+  it('retains the repository from the card when the binding or task link changes', () => {
+    const url = 'https://github.com/Org/One/pull/7';
+    for (const q of [
+      { question: '合并 ' + url + '？' },
+      { question: '合并 PR #7？', context: url },
+      { question: '合并 org/one#7？' },
+    ]) {
+      const card = set([q], 'TASK-1');
+      assert.deepEqual(route(card, 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+      assert.equal(route(card, 'two'), null);
+      assert.equal(route(card), null);
+      assert.equal(route(card, 'one', '合并 org/two#7'), null);
+      assert.equal(route(card, 'one', '合并 https://other.example/org/two/pull/7'), null);
+    }
+    const linked = { ...set([{ question: '是否合并？' }], 'TASK-1'), prUrls: [url] };
+    assert.deepEqual(route(linked, 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+    assert.equal(route(linked, 'two'), null);
+  });
+
+  it('binds each approval to its own selected text, question, context and matching frozen links only', () => {
+    const url = 'https://github.com/org/one/pull/7';
+    const bare = '合并 PR #7';
+    const qualified = '合并 org/one#7';
+    const q = { question: '合并 PR #7？', options: [bare, qualified] };
+    const card = set([q]);
+    assert.equal(route(card, 'two', bare), null);
+    assert.equal(route(card, 'one', bare), null);
+    assert.equal(approvalRepository(card, [7], answers(card, bare)), null);
+    assert.equal(route(set([{ ...q, header: url, detailedContext: url }]), 'one', bare), null);
+    assert.equal(route(set([q, { question: '合并 org/one#7？' }]), 'one', bare, '合并'), null);
+    assert.equal(route(set([{ ...q, multiSelect: true }]), 'one', [bare, qualified]), null);
+    const allowed = { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] };
+    assert.deepEqual(route(card, 'one', qualified), allowed);
+    assert.deepEqual(route(set([{ ...q, options: [bare] }]), 'one', qualified), allowed);
+    assert.deepEqual(route({ ...card, prUrls: [url] }, 'one', bare), allowed);
+    assert.equal(route({ ...card, prUrls: ['https://github.com/org/two/pull/7'] }, 'one', qualified), null);
+    assert.deepEqual(route(set([{ ...q, context: url, options: [bare, '合并 org/two#7'] }]), 'one', bare), allowed);
+  });
+
+  it('vetoes the entire card even when a hold names another PR', () => {
+    const first = { question: '合并 org/one#7？', options: ['合并'] };
+    const hold = '暂缓合并 org/one#7';
+    const second = { question: '还有其他要求？', options: ['继续', hold] };
+    const card = set([first, second]);
+    for (const reply of [
+      '暂缓合并所有 PR，等 PR #8 审完', 'Hold all PR merges until PR #8 is reviewed',
+      hold, '暂缓合并 #7', '挂起 PR 7', '拒绝 https://github.com/org/one/pull/7', '先暂缓合并',
+      '不同意 org/one#7', '反对 PR #7', 'Not #7', 'No to #7', '暂缓合并',
+      '不要合并', '别合并', '先不合并', '取消合并', 'do not merge', "don't merge", 'hold merge',
+      'cancel merge', 'skip merge', 'hold #8 and #7',
+      ...['暂缓', '先不', '不要', '别', '取消', '拒绝', '跳过', '暂不', '等', '推迟', '稍后',
+        'defer', 'hold', 'wait', 'skip', 'cancel', 'reject', 'pause', 'stop', 'do not', "don't",
+        'not yet', 'later'].map(word => word + ' PR #8'),
+    ]) {
+      assert.equal(route(card, 'one', '合并', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, '合并', reply)), null, reply);
+    }
+    assert.equal(route(set([second, first]), 'one', hold, '合并'), null);
+    assert.equal(route(set([first, { ...second, options: ['继续'] }]), 'one', '合并', hold), null);
+    assert.equal(route(set([first, { ...second, multiSelect: true }]), 'one', '合并', ['继续', hold]), null);
+    assert.equal(route(set([first, { ...second, context: 'PR #7' }]), 'one', '合并', '暂缓'), null);
+    assert.equal(route(set([first, { ...second, context: 'PR #7' }]), 'one', '合并', '否'), null);
+    assert.equal(route(set([first, { ...second, question: 'PR #7 怎么处理？' }]), 'one', '合并', '取消'), null);
+    const other = '暂缓合并 org/one#8';
+    assert.equal(route(card, 'one', '合并', other), null);
+    assert.equal(route(set([first, first]), 'one', '合并', '暂缓合并 #8'), null);
+    assert.equal(route(set([first, { ...second, context: 'PR #8' }]), 'one', '合并', '暂缓'), null);
+    assert.equal(route(set([second, first]), 'one', other, '合并'), null);
+    const multi = set([first, { ...second, multiSelect: true, options: ['继续', other] }]);
+    assert.equal(route(multi, 'one', '合并', ['继续', other]), null);
+    assert.equal(approvalRepository(multi, [7], answers(multi, '合并', ['继续', other])), null);
+  });
+
+  it('never narrows a veto to a PR in a question or its context', () => {
+    const first = { question: '合并 org/one#7？', options: ['合并'] };
+    const card = set([first, { question: '还有其他要求？', context: '另有 PR #8 待审查', options: ['继续'] }]);
+    for (const reply of ['暂缓合并所有 PR', '挂起全部', '取消所有', 'hold all', '暂缓合并', '不要合并',
+      '先不合并', '取消合并', 'do not merge', 'hold merge']) {
+      assert.equal(route(card, 'one', '合并', reply), null, reply);
+      assert.equal(approvalRepository(card, [7], answers(card, '合并', reply)), null, reply);
+    }
+    const scoped = set([first, { question: '是否合并 org/one#8？', options: ['暂缓', '跳过'] }]);
+    for (const reply of ['暂缓', '跳过']) {
+      assert.equal(route(scoped, 'one', '合并', reply), null);
+      assert.equal(approvalRepository(scoped, [7], answers(scoped, '合并', reply)), null);
+    }
+  });
+
+  it('rejects conflicting PR mentions before falling back to a single frozen link', () => {
+    const linked = (context: string) => ({
+      ...set([{ question: '是否合并？', context, options: ['合并'] }]),
+      prUrls: ['https://github.com/org/one/pull/7'],
+    });
+    for (const ref of ['PR 8', 'PR #8', '#8', 'pull request 8', '/pull/8', 'org/one#8']) {
+      const card = linked(ref + ' 已通过评审');
+      assert.equal(route(card, 'one'), null, ref);
+      assert.equal(approvalRepository(card, [7], answers(card)), null, ref);
+    }
+    assert.deepEqual(route(linked('PR 7 已通过评审'), 'one'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
+  });
+
+  it('requires unambiguous evidence for each approved number, even after rebinding', () => {
+    for (const context of [
+      '', 'https://example.com/org/two/pull/7', 'https://github.com/org/two/pull/8',
+      'https://github.com/org/one/pull/7 https://github.com/org/two/pull/7',
+    ]) {
+      const card = set([{ question: '合并 PR #7？', context }], 'TASK-1');
+      assert.equal(route(card, 'two'), null, context);
+    }
+    assert.equal(route(set([{ question: '合并 org/one#7 和 org/two#8？' }]), 'one'), null);
+    const foreign = set([{ question: '合并 https://other.example/org/one/pull/7？' }]);
+    foreign.prUrls = ['https://github.com/org/two/pull/7'];
+    assert.equal(route(foreign, 'two'), null);
+    const batch = set([{ question: '合并 PR #7 和 #8？', context: 'https://github.com/org/one/pull/7' }]);
+    assert.equal(route(batch, 'one'), null);
+    batch.questions[0].context += ' https://github.com/org/two/pull/8';
+    assert.equal(route(batch, 'one'), null);
+    assert.deepEqual(route(batch, 'one', '仅合并 PR #7'), { kind: 'pr', expectedRepo: 'org/one', prNumbers: [7] });
   });
 });

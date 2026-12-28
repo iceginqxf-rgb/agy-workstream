@@ -97,6 +97,7 @@ export interface WorkspaceCapabilities {
   hasGitWorktree: boolean;
   defaultBranch: string | null;
   hasGitHubRemote: boolean;
+  githubOrigin?: string;
 }
 
 export interface MergeAndVerifyResult {
@@ -134,6 +135,8 @@ export interface HandoffRecord {
 }
 
 export interface PendingQuestionSet {
+  /** Task PR links captured when this card was queued. */
+  prUrls?: string[];
   id: string;
   owner: string;
   threadId?: string | null;

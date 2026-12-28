@@ -486,8 +486,8 @@ describe('task delivery without pull requests', () => {
     assert.ok(!fs.existsSync(path.join(f.root, 'junk.txt')));
     assert.deepEqual(result.verifyResults, [{ command: 'npm run test', exitCode: 0, summary: 'suite ok' }]);
     assert.equal(f.status(), 'done');
-    // Merged and empty branches are gone; the unmerged failed attempt survives.
-    assert.deepEqual(f.branches(), ['elsewhere', 'master', 'ws/wrk_failed']);
+    // Only the delivered branch is gone, including when a sibling has no commits.
+    assert.deepEqual(f.branches(), ['elsewhere', 'master', 'ws/wrk_failed', 'ws/wrk_review']);
     assert.ok(!fs.existsSync(first.worktreePath));
     assert.ok(fs.existsSync(path.join(f.store.worktreesDir, 'wrk_failed')));
     assert.deepEqual(f.ghCalls, []);
@@ -644,9 +644,9 @@ describe('task delivery without pull requests', () => {
     const deps = createDefaultMergePipelineDeps({
       store,
       runner: new WorkerRunner(store),
-      github: { mergePullRequest: async () => ({ taskId: null }) } as never,
+      github: { mergePullRequest: async () => ({ merged: true, taskId: null }) } as never,
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, true, result.error ?? '');
     assert.equal(result.baseBranch, 'develop');
     assert.ok(fs.existsSync(path.join(work, 'merged.txt')));
@@ -833,17 +833,17 @@ describe('Inbox routing', () => {
     assert.equal(route('验收通过', LOCAL), null);
     assert.equal(route('合并', REMOTE), null);
     assert.equal(route('合并', undefined), null);
-    assert.deepEqual(route('Merge PR #4', REMOTE), { kind: 'pr', prNumbers: [4] });
+    assert.equal(route('Merge PR #4', REMOTE), null);
+    assert.deepEqual(route('Merge PR #4', { ...REMOTE, githubOrigin: 'o/r' }, {
+      question: 'Merge https://github.com/o/r/pull/4?',
+    }), { kind: 'pr', prNumbers: [4], expectedRepo: 'o/r' });
   });
 
   it('leaves anything unclear to the Orchestrator', () => {
     assert.equal(route('验收通过', NO_GIT, { taskId: null }), null);
     assert.equal(route('验收通过', NO_GIT, { task: { status: 'in_progress' } }), null);
-    // A task delivered as a PR keeps the pull request path.
-    assert.deepEqual(route('合并', LOCAL, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), {
-      kind: 'pr',
-      prNumbers: [1],
-    });
+    // A mutable task link alone cannot establish what an old approval card meant.
+    assert.equal(route('合并', LOCAL, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), null);
     assert.equal(route('验收通过', NO_GIT, { task: { links: [{ pr_url: 'https://github.com/o/r/pull/1' }] } }), null);
     assert.equal(route('合并', LOCAL, { workers: [worker({ branchName: null })] }), null);
     assert.equal(route('合并', LOCAL, { workers: [worker({ role: 'research' })] }), null);

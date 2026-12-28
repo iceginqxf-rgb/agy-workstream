@@ -500,30 +500,29 @@ export function App() {
     async (forceRefresh = false): Promise<{ repo: string | null; prs: PullRequestSummary[] }> => {
       const app = appRef.current;
       if (!app) return { repo: null, prs: [] };
-      try {
-        const res = await app.callServerTool({
-          name: 'app_list_prs',
-          arguments: { forceRefresh, ...wsArg() },
-        });
-        if (res.structuredContent && typeof res.structuredContent === 'object') {
-          return res.structuredContent as unknown as { repo: string | null; prs: PullRequestSummary[] };
-        }
-      } catch {
-        // Ignore
+      const res = await app.callServerTool({
+        name: 'app_list_prs',
+        arguments: { forceRefresh, ...wsArg() },
+      });
+      if (res.isError || !Array.isArray(res.structuredContent?.prs)) {
+        throw new Error(res.content?.map((c) => c.type === 'text' ? c.text : '').join(' ') || 'PR list unavailable');
       }
-      return { repo: null, prs: [] };
+      return res.structuredContent as unknown as { repo: string | null; prs: PullRequestSummary[] };
     },
     [wsArg]
   );
 
   const handleMergePr = useCallback(
-    async (prNumber: number, method: MergeMethodUi, deleteBranch: boolean) => {
+    async (prNumber: number, method: MergeMethodUi, deleteBranch: boolean, expectedRepo: string) => {
       const app = appRef.current;
       if (!app) return;
       const res = await app.callServerTool({
         name: 'app_merge_pr',
-        arguments: { prNumber, method, deleteBranch, ...wsArg() },
+        arguments: { prNumber, method, deleteBranch, expectedRepo, ...wsArg() },
       });
+      if (res.isError || res.structuredContent?.merged !== true) {
+        throw new Error(res.content?.map((c) => c.type === 'text' ? c.text : '').join(' ') || 'Merge not confirmed');
+      }
       await refreshSnapshot();
       return res.structuredContent;
     },
@@ -617,7 +616,7 @@ export function App() {
     const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
     let target: Record<string, unknown>;
     if (action.kind === 'pr') {
-      target = { prNumbers: action.prNumbers };
+      target = { prNumbers: action.prNumbers, expectedRepo: action.expectedRepo };
     } else {
       const { kind, ...rest } = action;
       target = { ...rest, action: kind };
@@ -705,10 +704,15 @@ export function App() {
       await runBackendMerge(set, answers, action);
       return;
     }
-    await app.callServerTool({
+    const result = await app.callServerTool({
       name: 'app_answer_question',
       arguments: { questionSetId: set.id, answers, ...wsArg() },
     });
+    if (result.isError) {
+      flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
+      await refreshSnapshot();
+      return;
+    }
     const remainingPending = snapshot.pendingQuestions.filter(
       (q) => q.status === 'pending' && q.id !== set.id
     ).length;
@@ -1146,7 +1150,13 @@ export function App() {
             onOpenSettings={() => openBuiltinTab('settings', t('tab.settings'))}
           />
         ) : activeTab.id === 'prs' ? (
-          <PrsTab loadPrs={loadPrs} onOpenExternal={handleOpenExternal} onMergePr={handleMergePr} />
+          <PrsTab
+            key={JSON.stringify([binding, snapshot.state.workspaceRoot, snapshot.state.githubProject.owner,
+              snapshot.state.githubProject.repo, snapshot.state.githubProject.projectId, snapshot.capabilities?.githubOrigin])}
+            loadPrs={loadPrs}
+            onOpenExternal={handleOpenExternal}
+            onMergePr={handleMergePr}
+          />
         ) : activeTab.id === 'files' ? (
           <FilesTab snapshot={snapshot} onOpenFile={handleOpenFile} />
         ) : activeTab.id === 'inbox' ? (

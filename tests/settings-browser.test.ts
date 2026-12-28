@@ -13,6 +13,19 @@ const bridge = `
     async connect() { window.bridge = this; window.dispatchEvent(new Event("bridge-ready")); }
     getHostContext() { return { locale: 'en' }; }
     callServerTool({ name, arguments: args }) {
+      if (name === 'app_list_prs') {
+        return args.forceRefresh ? { isError: true, content: [{ type: 'text', text: 'list offline' }] }
+          : { structuredContent: { repo: 'org/one', prs: [{ number: 7, title: 'one', state: 'OPEN', repo: 'one' }] } };
+      }
+      if (name === 'app_merge_pr') {
+        window.mergeArgs = args;
+        return { isError: true, content: [{ type: 'text', text: 'merge queued' }] };
+      }
+      if (name === 'app_merge_and_verify') {
+        window.inboxMerges.push(args);
+        return { structuredContent: { ok: true, mergedPrs: [7] } };
+      }
+      if (name === 'app_answer_question') window.recordedAnswer = args;
       if (name === 'app_update_worker_profile') {
         return new Promise(resolve => window.saves.push({ args, resolve }));
       }
@@ -117,6 +130,134 @@ const probe = `
     const failed = () => document.querySelector('.ws-toast')?.textContent.includes('Could not save');
     check(document.documentElement.lang === 'en' && failed(), 'language rollback');
     await show('/a', true);
+    await click('.ws-plus-wrap > button');
+    await click('.ws-popover-item', 2);
+    await click('.ws-pr-split button');
+    check(window.mergeArgs.expectedRepo === 'org/one' && window.mergeArgs.prNumber === 7 &&
+      document.body.innerText.includes('merge queued'), 'merge error or repository missing');
+    await click('.ws-toolbar .ws-icon-btn');
+    check(!all('.ws-pr-row').length && document.body.innerText.includes('list offline'), 'stale list on error');
+    window.inboxMerges = [];
+    const card = { id: 'q_1', owner: 'orchestrator', status: 'pending', questions: [
+      { header: 'Review', question: 'Merge PR #7?', context: 'https://github.com/org/one/pull/7', options: ['Merge'] }
+    ] };
+    const bind = async (repo, pending = card) => {
+      window.snapshot = { ...window.snapshot, pendingQuestions: [pending],
+        state: { ...window.snapshot.state, githubProject: { enabled: true, owner: 'org', repo } } };
+      window.bridge.ontoolresult({ structuredContent: window.snapshot });
+      await tick();
+    };
+    await bind('one');
+    await click('.ws-dtab', 2);
+    check(document.body.innerText.includes('org/one #7'), 'approval target absent');
+    await bind('two');
+    await click('.ws-decision-confirm');
+    check(!window.inboxMerges.length && window.recordedAnswer?.questionSetId === 'q_1', 'cross-repo approval');
+    await bind('one');
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 1 && window.inboxMerges[0].expectedRepo === 'org/one' &&
+      window.inboxMerges[0].prNumbers.join() === '7', 'approval identity lost');
+    const background = { ...card, id: 'q_2', prUrls: ['https://github.com/org/one/pull/7'], questions: [
+      { header: '审批', question: 'org/one#8 尚未审查，是否合并 PR #7？', context: '', options: ['合并', '暂缓'] }
+    ] };
+    window.snapshot = { ...window.snapshot, pendingQuestions: [background] };
+    window.bridge.ontoolresult({ structuredContent: window.snapshot });
+    await tick();
+    check(document.querySelector('.ws-decision-evidence')?.textContent.trim() === 'org/one #7', 'wrong approval preview');
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 2 && window.inboxMerges[1].questionSetId === 'q_2' &&
+      window.inboxMerges[1].prNumbers.join() === '7' && window.inboxMerges[1].answers[0].answer === '合并',
+      'unreviewed background PR sent for merge');
+    const present = (id, ...questions) => bind('one', { ...card, id, questions });
+    const typeReply = async (reply, index = 0) => {
+      const input = all('.ws-decision-input')[index];
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, reply);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+    };
+    for (const reply of ['可以合并吗', 'PR #7 是否合并']) {
+      await present('custom-' + reply, card.questions[0]);
+      await typeReply(reply);
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 2 && window.recordedAnswer.answers[0].answer === reply,
+        'question treated as approval: ' + reply);
+    }
+    const choice = { header: '审批', question: '是否合并？', context: '', options: ['合并 org/one#7', '合并 org/one#8'] };
+    for (const multiSelect of [undefined, false]) {
+      await present('single-' + multiSelect, { ...choice, multiSelect });
+      await click('.ws-decision-option', 0);
+      await click('.ws-decision-option', 1);
+      await click('.ws-decision-confirm');
+      const last = window.inboxMerges.at(-1);
+      check(last.questionSetId === 'single-' + multiSelect && last.prNumbers.join() === '8' &&
+        last.answers[0].answer === choice.options[1], 'single choice accumulated selections');
+    }
+    await present('multi', { ...choice, multiSelect: true });
+    check(document.querySelector('.ws-decision-confirm').disabled, 'implicit multi-select approval');
+    for (const index of [0, 1, 1, 1]) await click('.ws-decision-option[role="checkbox"]', index);
+    await click('.ws-decision-confirm');
+    const multi = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 5 && multi.questionSetId === 'multi' && multi.prNumbers.join() === '7,8' &&
+      multi.answers[0].answer.join() === choice.options.join(), 'wrong multi-select scope');
+    const stale = { ...card, id: 'stale', questions: [{ ...choice, options: ['合并 PR #7', '合并 org/one#7'] }] };
+    await bind('two', stale);
+    await click('.ws-decision-option', 0);
+    await bind('one', stale);
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'stale',
+      'unselected option supplied a repository after rebinding');
+    const first = { ...choice, question: '合并 org/one#7？', options: ['合并'] };
+    const veto = '暂缓合并 org/one#7';
+    const second = { ...choice, question: '还有其他要求？', options: ['继续'] };
+    for (const [id, reply] of [
+      ['custom-hold', veto], ['option-hold', null], ['global', '先暂缓合并'],
+      ['hold-zh', '暂缓合并所有 PR，等 PR #8 审完'], ['hold-en', 'Hold all PR merges until PR #8 is reviewed'],
+    ]) {
+      await present(id, first, reply ? second : { ...second, options: [veto] });
+      if (reply) await typeReply(reply, 1);
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === id &&
+        window.recordedAnswer.answers[1].answer === (reply || veto), 'missed veto ' + id);
+    }
+    await present('global-background', first, { ...second, context: '另有 PR #8 待审查' });
+    await typeReply('暂缓合并所有 PR', 1);
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'global-background',
+      'background PR narrowed a global veto');
+    await bind('one', { ...card, id: 'conflicting-link', prUrls: ['https://github.com/org/one/pull/7'],
+      questions: [{ ...first, question: '是否合并？', context: 'PR 8 已通过评审' }] });
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'conflicting-link',
+      'frozen link overrode a different PR in context');
+    await present('separate', first, { ...second, options: ['暂缓合并 org/one#8'] });
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === 'separate',
+      'hold on another PR did not veto the card');
+    for (const reply of ['否 (Recommended)', '否。', 'No.', '继续']) {
+      const id = 'confirm-' + reply;
+      await present(id, first, { ...second, question: '确认现在执行以上操作？', options: [reply, '是'] });
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === id &&
+        window.recordedAnswer.answers[1].answer === reply, 'mixed card or changed confirmation: ' + reply);
+    }
+    for (const [only, other] of [['仅合并 PR #7', '合并 org/one#8'], ['Merge only PR #7', 'Merge org/one#8']]) {
+      await present(only, { ...first, options: [only] }, { ...second, question: '合并 org/one#8？', options: [other] });
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 5 && window.recordedAnswer.questionSetId === only,
+        'expanded exclusive answer: ' + only);
+    }
+    await present('all-approved', first, { ...first, question: '合并 org/one#8？' });
+    await click('.ws-decision-confirm');
+    const approved = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 6 && approved.questionSetId === 'all-approved' &&
+      approved.expectedRepo === 'org/one' && approved.prNumbers.join() === '7,8', 'lost unanimous approval');
+    const recommended = '合并 PR #174 和 PR #175 (Recommended)';
+    await present('recommended', { ...first, question: '是否合并 org/one#174 和 org/one#175？', options: [recommended] });
+    await click('.ws-decision-confirm');
+    const batch = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 7 && batch.questionSetId === 'recommended' &&
+      batch.prNumbers.join() === '174,175' && batch.answers[0].answer === recommended, 'lost recommended batch');
+    await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
@@ -185,7 +326,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=2800',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=7400',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

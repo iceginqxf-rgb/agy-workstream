@@ -1,17 +1,13 @@
+import {
+  answerText, approvedPrNumbers, isHoldAnswer, isMergeApprovalAnswer, isQuestionLikeAnswer, mergeClause, resolvePrApproval,
+} from '../../server/github/pr-approval';
+import { normalizeQuestionAnswers } from '../../server/question-answers';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types';
+
+export { isMergeApprovalAnswer };
 
 type Question = PendingQuestionSet['questions'][number];
 type Answer = { header: string; question: string; answer: string | string[] };
-
-const DECLINE_RE = /暂缓|不要|取消|拒绝|跳过|稍后|先等|先审查|hold|defer|reject|skip|cancel|wait|don't|later/i;
-// Refusals that contain the approval word itself ("不合并", "do not merge").
-const NEGATED_MERGE_RE =
-  /[暂先]不|(?<!分)[不别勿][^，。；,.;!?！？]{0,4}(?:合并|合入)|无需|禁止|don’t|\bdo\s+not\b|\b(?:not|never|without)\s+merg|\bnot\s+yet\b|^\s*no\b/i;
-// Conditional or partial approvals need judgment, so they are not for the backend.
-const CONDITIONAL_RE =
-  /[后再才](?:合并|合入)|合并前|但|除|如果|冲突|\b(?:if|unless|except|but|after|once|until|before|when)\b|\bthen\b[^.;!?]{0,30}\bmerg|conflict/i;
-// The lookbehind keeps "emergency" from counting as "merge".
-const APPROVE_RE = /合并|合入|(?<![a-z])merge/i;
 
 // A merge is hard to undo, so a bare "#N" counts only when it sits right next to a PR or merge word.
 const PR_HEAD_RE =
@@ -27,6 +23,8 @@ function unique(numbers: number[]): number[] {
 
 /** PR numbers referenced by one piece of text, in order of appearance. */
 function findPrNumbers(text: string): number[] {
+  const explicit = mergeClause(text, 'question');
+  if (explicit?.length) return unique(explicit);
   const found: Array<{ at: number; n: number }> = [];
   for (const head of text.matchAll(PR_HEAD_RE)) {
     found.push({ at: head.index, n: Number(head[1]) });
@@ -43,10 +41,6 @@ function findPrNumbers(text: string): number[] {
   return unique(found.sort((a, b) => a.at - b.at).map((f) => f.n));
 }
 
-function answerText(answer: string | string[]): string {
-  return Array.isArray(answer) ? answer.join('\n') : answer;
-}
-
 // `context` often mentions other PRs in passing, so it only counts when the ask itself names none.
 function questionPrNumbers(q: Question): number[] {
   const asked = [q.question, ...q.options.filter(isMergeApprovalAnswer)];
@@ -54,6 +48,7 @@ function questionPrNumbers(q: Question): number[] {
   return named.length > 0 ? named : findPrNumbers(q.context ?? '');
 }
 
+/** Mentions for display and routing only. They do not authorize a merge. */
 export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRecord[]): number[] {
   const mergeOptions = set.questions.flatMap((q) => q.options.filter(isMergeApprovalAnswer));
   const perOption = mergeOptions.map(findPrNumbers);
@@ -68,19 +63,11 @@ export function extractMergeablePrNumbers(set: PendingQuestionSet, tasks: TaskRe
   const fromDetails = unique(set.questions.flatMap((q) => findPrNumbers(q.detailedContext ?? '')));
   if (fromDetails.length > 0) return fromDetails;
 
+  if (set.prUrls) return unique(set.prUrls.flatMap(findPrNumbers));
   const task = set.taskId ? tasks.find((t) => t.id === set.taskId) : undefined;
   return unique(
     (task?.links ?? []).flatMap((link) => ('pr_url' in link ? findPrNumbers(link.pr_url) : []))
   );
-}
-
-function isHoldAnswer(text: string): boolean {
-  return DECLINE_RE.test(text) || NEGATED_MERGE_RE.test(text) || CONDITIONAL_RE.test(text);
-}
-
-export function isMergeApprovalAnswer(answer: string | string[]): boolean {
-  const text = answerText(answer);
-  return !isHoldAnswer(text) && APPROVE_RE.test(text);
 }
 
 // Acceptance needs explicit wording: a bare "approve" also answers plan approval cards.
@@ -91,7 +78,7 @@ const NOT_ACCEPT_RE =
 
 export function isAcceptanceAnswer(answer: string | string[]): boolean {
   const text = answerText(answer);
-  return !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
+  return !isQuestionLikeAnswer(text) && !isHoldAnswer(text) && !NOT_ACCEPT_RE.test(text) && ACCEPT_RE.test(text);
 }
 
 // A local merge has no pull request to name its target, and design answers also say "merge"
@@ -150,12 +137,13 @@ function isDeliveryMergeAnswer(
 }
 
 export type BackendAction =
-  | { kind: 'pr'; prNumbers: number[] }
+  | { kind: 'pr'; prNumbers: number[]; expectedRepo: string }
   | { kind: 'accept'; taskId: string }
   /** `workerId` is set when the card names the branch to merge. */
   | { kind: 'local_merge'; taskId: string; workerId?: string };
 
 export interface BackendActionContext {
+  state?: { githubProject: { owner?: string; repo?: string } };
   tasks: TaskRecord[];
   workers: WorkerRunMeta[];
   capabilities?: WorkspaceCapabilities;
@@ -169,11 +157,20 @@ export interface BackendActionContext {
 export function resolveBackendAction(
   set: PendingQuestionSet,
   answers: Answer[],
-  { tasks, workers, capabilities }: BackendActionContext
+  { tasks, workers, capabilities, state }: BackendActionContext
 ): BackendAction | null {
-  const prNumbers = shouldRunBackendMerge(set, answers, tasks);
-  if (prNumbers.length > 0) return { kind: 'pr', prNumbers };
-  if (!capabilities) return null;
+  const approval = resolvePrApproval(set, answers);
+  if (approval) {
+    const project = state?.githubProject;
+    const current = project?.owner && project.repo
+      ? `${project.owner}/${project.repo}`
+      : capabilities?.githubOrigin;
+    if (current?.toLowerCase() !== approval.expectedRepo) return null;
+    return { kind: 'pr', ...approval };
+  }
+  // An ambiguous PR approval must not fall through to local delivery.
+  if (!capabilities || !normalizeQuestionAnswers(set, answers) || answers.some(a => isHoldAnswer(a.answer))) return null;
+  if (extractMergeablePrNumbers(set, []).length || answers.some(a => findPrNumbers(answerText(a.answer)).length)) return null;
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
   const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
 
@@ -187,9 +184,8 @@ export function resolveBackendAction(
 
   const texts = answers.map((a) => answerText(a.answer));
   const unclear = (text: string) =>
-    isHoldAnswer(text) ||
     SEQUENCE_RE.test(text) ||
-    /只|仅|僅|\bonly\b/i.test(text) ||
+    /只|仅|僅|\b(?:only|just)\b/i.test(text) ||
     (text.match(/TASK-\d+/gi) ?? []).some((id) => id.toUpperCase() !== task.id);
   if (texts.some(unclear)) return null;
   if (kind === 'accept') return texts.some(isAcceptanceAnswer) ? { kind, taskId: task.id } : null;
@@ -232,34 +228,7 @@ export function shouldRunBackendMerge(
   answers: Answer[],
   tasks: TaskRecord[]
 ): number[] {
-  const approved = answers.map((a) => isMergeApprovalAnswer(a.answer));
-  if (!approved.includes(true)) return [];
-  const all = extractMergeablePrNumbers(set, tasks);
-  if (all.length === 0) return [];
-
-  // Merge only what was approved: PRs the answer names, else those of the approved question.
-  const known = new Set([...all, ...set.questions.flatMap(questionPrNumbers)]);
-  const picked: number[] = [];
-  for (const [i, a] of answers.entries()) {
-    if (!approved[i]) continue;
-    const text = answerText(a.answer);
-    const named = findPrNumbers(text);
-    // A number or "only" that cannot be tied to a known PR means the scope is unclear.
-    const loose = (text.match(/(?<![\w.-])\d+(?![\d.]|\s*个)/g) ?? []).map(Number);
-    if ([...named, ...loose].some((n) => !known.has(n) || !named.includes(n))) return [];
-    if (named.length > 0) {
-      picked.push(...named);
-      continue;
-    }
-    if (/只|仅|\bonly\b/i.test(text)) return [];
-    const q = set.questions[i];
-    const asked = new Set(q ? questionPrNumbers(q) : []);
-    picked.push(...all.filter((n) => asked.has(n)));
-  }
-  if (picked.length > 0) return unique(picked);
-
-  const held = new Set(
-    set.questions.flatMap((q, i) => (approved[i] ? [] : questionPrNumbers(q)))
-  );
-  return all.filter((n) => !held.has(n));
+  const task = tasks.find(t => t.id === set.taskId);
+  const prUrls = set.prUrls ?? task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []);
+  return approvedPrNumbers({ ...set, prUrls }, answers);
 }

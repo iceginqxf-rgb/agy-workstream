@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { normalizeQuestionAnswers } from './question-answers.js';
 import {
   DelegationModeSchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema, WorkerRoleSchema,
 } from './schemas.js';
@@ -1335,7 +1336,9 @@ export class WorkstreamStore {
     questions: AskQuestionItem[];
   }): PendingQuestionSet {
     const sets = this.listQuestionSets();
+    const task = input.taskId ? this.readTask(input.taskId) : null;
     const created: PendingQuestionSet = {
+      prUrls: task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []) ?? [],
       id: `q_${crypto.randomBytes(4).toString('hex')}`,
       owner: input.owner || 'orchestrator',
       threadId: input.threadId ?? null,
@@ -1357,8 +1360,10 @@ export class WorkstreamStore {
     const sets = this.listQuestionSets();
     const target = sets.find((s) => s.id === questionSetId);
     if (!target) throw new Error(`Question set ${questionSetId} not found`);
+    const normalized = normalizeQuestionAnswers(target, answers);
+    if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
     target.status = 'answered';
-    target.answers = answers;
+    target.answers = normalized;
     target.resolvedAt = nowIso();
     writeJsonAtomic(this.questionsPath, sets);
     return target;

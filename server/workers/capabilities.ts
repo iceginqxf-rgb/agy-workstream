@@ -54,14 +54,22 @@ export function detectWorkspaceCapabilities(
 ): WorkspaceCapabilities {
   if (!root || git(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return { ...NO_GIT };
   const remotes = git(root, ['remote', '-v']) ?? '';
+  let githubOrigin: string | undefined;
+  let hasGitHubRemote = false;
+  for (const line of remotes.split(/\r?\n/)) {
+    // Keep spaces and parentheses in the URL. Git may append a partial clone filter after (fetch).
+    const match = /^(\S+)\s+(.+) \((fetch|push)\)(?:\s+\[[^\]]+\])?$/.exec(line);
+    if (!match) continue;
+    const parsed = parseGitHubRemote(match[2], resolveSshHost);
+    if (!parsed) continue;
+    hasGitHubRemote = true;
+    if (match[1] === 'origin' && match[3] === 'fetch') githubOrigin = `${parsed.owner}/${parsed.repo}`;
+  }
   return {
     hasGitRepo: true,
     hasGitWorktree: hasRef(root, 'HEAD'),
     defaultBranch: detectDefaultBranch(root),
-    hasGitHubRemote: remotes.split(/\r?\n/).some((line) => {
-      // Keep spaces and parentheses in the URL. Git may append a partial clone filter after (fetch).
-      const url = /^\S+\s+(.+) \((?:fetch|push)\)(?:\s+\[[^\]]+\])?$/.exec(line)?.[1];
-      return url && parseGitHubRemote(url, resolveSshHost);
-    }),
+    hasGitHubRemote,
+    ...(githubOrigin && { githubOrigin }),
   };
 }

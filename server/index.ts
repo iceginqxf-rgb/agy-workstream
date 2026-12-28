@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { approvalRepository } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
 import {
   AskQuestionItemSchema,
@@ -1541,31 +1542,26 @@ server.registerTool(
       'Merge an open pull request via gh pr merge with a scoped GH_TOKEN, then mark the linked local task done, sync its GitHub Project v2 status to Done, and close the backing issue.',
     inputSchema: {
       prNumber: z.number().int().positive(),
+      expectedRepo: z.string().min(1),
       method: z.enum(['squash', 'merge', 'rebase']).optional(),
       deleteBranch: z.boolean().optional(),
       workspaceRoot: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ prNumber, method, deleteBranch, workspaceRoot }) => {
+  async ({ prNumber, expectedRepo, method, deleteBranch, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const result = await runtime.github.mergePullRequest({
       prNumber,
+      expectedRepo,
       method: method ?? 'squash',
       deleteBranch: deleteBranch ?? true,
     });
-    if (result.taskId) {
-      try {
-        runtime.runner.cleanupWorktreesForTask(result.taskId);
-      } catch {
-        // The merge already succeeded; leftover worktrees are harmless.
-      }
-    }
-    return jsonResult(
-      `Merged PR #${result.prNumber} via ${result.method}.` +
-        (result.taskId ? ` Linked task ${result.taskId} marked done.` : ' No linked task found.'),
-      result
-    );
+    if (result.merged !== true) return { ...jsonResult(result.reason, result), isError: true };
+    const cleanup = result.taskId && deleteBranch !== false
+      ? runtime.runner.cleanupWorktreesForTask(result.taskId, result)
+      : undefined;
+    return jsonResult(`Merged PR #${result.prNumber} via ${result.method}.`, { ...result, cleanup });
   }
 );
 
@@ -1574,9 +1570,10 @@ server.registerTool(
   {
     title: 'Merge and Verify (UI)',
     description:
-      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: merge them in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
+      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: require a pending questionSetId and its answers, merge the approved PRs in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
     inputSchema: {
       prNumbers: z.array(z.number().int().positive()).optional(),
+      expectedRepo: z.string().min(1).optional(),
       taskId: TaskIdSchema.optional(),
       action: z.enum(['local_merge', 'accept']).optional(),
       workerId: z.string().optional(),
@@ -1599,6 +1596,14 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
+    if (input.prNumbers?.length) {
+      // Validate the original card before the pipeline records any answers or runs gh.
+      const set = runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
+      const repo = set?.status === 'pending' && approvalRepository(set, input.prNumbers, input.answers);
+      if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
+        throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
+      }
+    }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';

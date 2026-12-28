@@ -7,7 +7,7 @@ import { IconCheck, IconChevronDown, IconPr, IconRefresh, IconSearch } from './I
 interface PrsTabProps {
   loadPrs: (forceRefresh?: boolean) => Promise<{ repo: string | null; prs: PullRequestSummary[] }>;
   onOpenExternal: (url: string) => void;
-  onMergePr: (prNumber: number, method: MergeMethodUi, deleteBranch: boolean) => Promise<unknown>;
+  onMergePr: (prNumber: number, method: MergeMethodUi, deleteBranch: boolean, expectedRepo: string) => Promise<unknown>;
 }
 
 function relativeTime(iso: string): string {
@@ -165,14 +165,23 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
   const [mergeState, setMergeState] = useState<Record<number, MergeState>>({});
   const [mergeError, setMergeError] = useState<string | null>(null);
 
+  const request = useRef(0);
   const refresh = async (force = false) => {
+    const generation = ++request.current;
+    setMergeError(null);
     setLoading(true);
     try {
       const res = await loadPrs(force);
+      if (generation !== request.current) return;
       setRepo(res.repo);
       setPrs(res.prs);
+    } catch (err) {
+      if (generation !== request.current) return;
+      setRepo(null);
+      setPrs([]);
+      setMergeError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (generation === request.current) setLoading(false);
     }
   };
 
@@ -207,11 +216,11 @@ export function PrsTab({ loadPrs, onOpenExternal, onMergePr }: PrsTabProps) {
   };
 
   const handleMergeClick = async (prNumber: number, method: MergeMethodUi) => {
-    if (mergeState[prNumber]?.busy) return;
+    if (!repo || loading || mergeState[prNumber]?.busy) return;
     setMergeError(null);
     setMergeFor(prNumber, { busy: true });
     try {
-      await onMergePr(prNumber, method, true);
+      await onMergePr(prNumber, method, true, repo);
       await refresh(true);
     } catch (err) {
       setMergeError(err instanceof Error ? err.message : String(err));
