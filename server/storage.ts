@@ -1174,9 +1174,24 @@ export class WorkstreamStore {
     return path.join(this.runsDir, workerId);
   }
 
-  saveWorkerMeta(meta: WorkerRunMeta): void {
-    const next = { ...meta, updatedAt: nowIso() };
+  saveWorkerMeta(meta: WorkerRunMeta, options?: { preserveUpdatedAt?: boolean }): void {
+    const next = options?.preserveUpdatedAt ? meta : { ...meta, updatedAt: nowIso() };
     writeJsonAtomic(path.join(this.workerRunDir(meta.workerId), 'meta.json'), next);
+  }
+
+  // Acknowledgement is not worker activity. Advancing updatedAt here would
+  // let an older run displace the active run for the same task in Wave.
+  ackTerminalWorker(workerId: string, finishedAt?: string | null): WorkerRunMeta {
+    const meta = this.requireActiveWorker(workerId);
+    if (
+      (meta.status === 'completed' || meta.status === 'failed') &&
+      !meta.orchestratorNotified &&
+      (finishedAt === undefined || (meta.finishedAt ?? null) === finishedAt)
+    ) {
+      meta.orchestratorNotified = true;
+      this.saveWorkerMeta(meta, { preserveUpdatedAt: true });
+    }
+    return meta;
   }
 
   /** Reads a worker of either source; use `requireActiveWorker` for user and orchestrator actions. */

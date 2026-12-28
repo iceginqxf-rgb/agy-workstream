@@ -51,6 +51,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
      - `tail_grace` → at least one worker completed and the grace window expired while others still run. Review the finished workers' handoffs now, then re-watch only the remaining tail workers (`node scripts/watch-worker.mjs <remainingIds...> --workspace <workspaceRoot>`).
 5. **Structured Handoff review & Resume-first policy:**
    - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
+   - After consuming a completed research or review report, acknowledge that exact worker with `list_workers({workerId})` or `get_worker_logs`, or pass its `reviewedWorkerId` to the next `spawn_worker` for the same task to acknowledge a successful handoff on dispatch.
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
    - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
    - In `balanced` / `extreme` mode the backend first retries mechanical failures itself (see "Automatic retry" below); step in only once the worker is `failed`.

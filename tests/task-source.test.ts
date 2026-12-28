@@ -23,6 +23,8 @@ registerHooks({
   load: (url, context, next) =>
     url.endsWith('.svg') ? { format: 'module', source: 'export default ""', shortCircuit: true } : next(url, context),
 });
+const { getWaveState } = await import('../ui/components/MilestoneBar.js');
+const { countActiveAgents } = await import('../ui/components/AgentsTab.js');
 const { SettingsTab } = await import('../ui/components/SettingsTab.js');
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
@@ -345,12 +347,12 @@ describe('GitHub sync and task source', () => {
 });
 
 describe('task source over MCP', () => {
-  async function withServer(run: (call: Client['callTool']) => Promise<void>, home = tmpDir()) {
+  async function withServer(run: (call: Client['callTool']) => Promise<void>, home = tmpDir(), setup?: string) {
     const client = new Client({ name: 'task-source-test', version: '0.0.0' });
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
-        args: ['--import', import.meta.resolve('tsx'), path.join(repoRoot, 'server', 'index.ts')],
+        args: ['--import', import.meta.resolve('tsx'), ...(setup ? ['--import', setup] : []), path.join(repoRoot, 'server', 'index.ts')],
         cwd: home,
         env: { ...(process.env as Record<string, string>), HOME: home, PATH: home + path.delimiter + process.env.PATH, PLUGIN_DATA: tmpDir(), WORKSTREAM_DATA_DIR: tmpDir() },
       })
@@ -361,6 +363,167 @@ describe('task source over MCP', () => {
       await client.close();
     }
   }
+
+  const success = {
+    successState: 'success' as const, returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'Completed the predecessor research and verified the implementation plan.',
+      whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [],
+      salientSummary: 'Prepared research report.',
+    },
+  };
+  const dispatch = { title: 'follow-up', prompt: 'Prepare the next worker.', provider: 'antigravity' };
+  function seed(store: WorkstreamStore, task: TaskRecord, patch: Partial<WorkerRunMeta> = {}) {
+    const worker = meta(task, {
+      role: 'research', orchestratorNotified: false, finishedAt: task.createdAt, ...patch,
+    });
+    worker.handoffPath = store.saveHandoff({
+      ...success, workerId: worker.workerId, taskId: task.id, timestamp: task.createdAt,
+    });
+    store.saveWorkerMeta(worker);
+    return store.readWorkerMeta(worker.workerId)!;
+  }
+
+  it('adopts sole research after dispatch, preserves Wave and ignores late acknowledgements', async () => {
+    const store = newStore();
+    const taskId = store.createTask({ title: 'research to implementation' }).id;
+    await withServer(async call => {
+      const invoke = async (name: string, args: Record<string, unknown> = {}) => {
+        const res = await call({ name, arguments: { workspaceRoot: store.workspaceRoot, ...args } });
+        assert.notEqual(res.isError, true, name + JSON.stringify(res.content));
+        return res.structuredContent as Record<string, unknown>;
+      };
+      const spawn = async (role: string) => (await invoke('spawn_worker', { ...dispatch, taskId, role })).worker as WorkerRunMeta;
+      const { workerId } = await spawn('research');
+      const read = () => store.requireActiveWorker(workerId);
+      const submit = () => invoke('submit_handoff', { workerId, taskId, ...success });
+      await submit();
+      assert.equal(store.readTask(taskId)?.status, 'in_review');
+      await invoke('app_get_worker_transcript', { workerId });
+      await invoke('update_task', { taskId, status: 'in_progress', addLinks: [{ document: { path: 'research.md' } }] });
+      await invoke('update_ledger', { current: 'reviewed' });
+      const before = read();
+      assert.equal(before.orchestratorNotified, false);
+      const next = await spawn('implementation');
+      assert.equal(next.status, 'running');
+      assert.equal(next.orchestratorNotified, false);
+      assert.deepEqual(read(), { ...before, orchestratorNotified: true });
+      const snap = await invoke('app_get_snapshot') as unknown as UiSnapshot;
+      const wave = getWaveState(snap);
+      assert.equal(wave.visible, true);
+      assert.deepEqual(ids(wave.activeWorkers), [next.workerId]);
+      assert.deepEqual(countActiveAgents(snap), { waitingCount: 0, runningCount: 1 });
+
+      for (const name of ['app_ack_worker_event', 'list_workers', 'get_worker_logs', 'update_task', 'finalize_task_review']) {
+        const finishedAt = read().finishedAt;
+        await invoke('send_worker_message', { workerId, message: 'Check another case.' });
+        await invoke('app_ack_worker_event', { workerId });
+        assert.equal(read().orchestratorNotified, false);
+        await submit();
+        await invoke('list_workers', { workerId: next.workerId });
+        await invoke('app_ack_worker_event', { workerId, finishedAt });
+        const current = read();
+        assert.equal(current.orchestratorNotified, false);
+        const args = name === 'update_task' ? { taskId, status: 'in_review' }
+          : name === 'finalize_task_review' ? { taskId, summary: 'done', question: {
+            header: 'Review', context: 'Result ready', question: 'Accept?', options: ['Yes', 'No'],
+          } } : { workerId };
+        await invoke(name, args);
+        assert.deepEqual(read(), { ...current, orchestratorNotified: true });
+        assert.equal(store.requireActiveWorker(next.workerId).orchestratorNotified, false);
+      }
+      assert.deepEqual(countActiveAgents(await invoke('app_get_snapshot') as unknown as UiSnapshot),
+        { waitingCount: 2, runningCount: 0 });
+      await invoke('send_worker_message', { workerId, message: 'One more question.' });
+      await submit();
+      await invoke('app_archive_worker', { workerId, archived: true });
+      const archived = read();
+      assert.equal(archived.orchestratorNotified, false);
+      await invoke('list_workers');
+      assert.deepEqual(read(), { ...archived, orchestratorNotified: true });
+    });
+  });
+
+  it('validates an explicit predecessor before dispatch and acknowledges only that review', async () => {
+    const store = newStore();
+    const task = store.createTask({ title: 'review to rework' });
+    const other = store.createTask({ title: 'other' });
+    const review = seed(store, task, { role: 'review', archived: false });
+    const siblings = [
+      seed(store, other),
+      seed(store, task, { workerId: 'hidden', taskSource: 'github_project' }),
+      seed(store, task, { workerId: 'failed', status: 'failed' }),
+      seed(store, task, { workerId: 'live', status: 'running', finishedAt: null }),
+      seed(store, task, { workerId: 'writer', role: 'implementation' }),
+      seed(store, task, { workerId: 'partial' }),
+      seed(store, task, { workerId: 'mismatch' }),
+    ];
+    store.saveHandoff({ ...store.readHandoff('partial')!, successState: 'partial' });
+    store.saveHandoff({ ...store.readHandoff('mismatch')!, taskId: other.id });
+    await withServer(async call => {
+      const spawn = (reviewedWorkerId: string) => call({
+        name: 'spawn_worker', arguments: { ...dispatch, workspaceRoot: store.workspaceRoot, taskId: task.id, reviewedWorkerId },
+      });
+      for (const w of siblings) assert.equal((await spawn(w.workerId)).isError, true, w.workerId);
+      assert.equal(store.listAllWorkers().length, siblings.length + 1);
+      const result = await spawn(review.workerId);
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      assert.deepEqual(store.requireActiveWorker(review.workerId), { ...review, orchestratorNotified: true });
+      for (const w of siblings) assert.deepEqual(store.readWorkerMeta(w.workerId), w);
+      const fresh = seed(store, task, { workerId: 'another' });
+      assert.equal((await spawn(fresh.workerId)).isError, true); // occupied write slot
+      assert.deepEqual(store.requireActiveWorker(fresh.workerId), fresh);
+    });
+  });
+
+  it('never infers adoption for parallel, failed, partial, waiting or ambiguous handoffs', async () => {
+    await withServer(async call => {
+      for (const scenario of ['running', 'pending', 'failed', 'waiting', 'completed', 'partial', 'review', 'readOnly', 'default'] as const) {
+        const store = newStore();
+        const task = store.createTask({ title: scenario });
+        const old = seed(store, task, { role: scenario === 'review' ? 'review' : 'research' });
+        if (scenario === 'partial') store.saveHandoff({ ...store.readHandoff(old.workerId)!, successState: 'partial' });
+        if (scenario === 'running' || scenario === 'pending' || scenario === 'failed' || scenario === 'waiting' || scenario === 'completed') {
+          seed(store, task, { workerId: 'sibling', status: scenario });
+        }
+        const result = await call({ name: 'spawn_worker', arguments: {
+          ...dispatch, workspaceRoot: store.workspaceRoot, taskId: task.id, role: scenario === 'readOnly' ? 'review' : 'default',
+        } });
+        assert.notEqual(result.isError, true, scenario + JSON.stringify(result.content));
+        assert.deepEqual(ids(store.listWorkers().filter(w => w.orchestratorNotified)),
+          scenario === 'default' ? [old.workerId] : [], scenario);
+      }
+    });
+  });
+
+  it('leaves reviewed results pending on missing CLI and process launch errors', async () => {
+    const store = newStore();
+    const task = store.createTask({ title: 'launch errors' });
+    const old = seed(store, task);
+    const home = tmpDir();
+    // Override detection in the child so no installed CLI is ever invoked.
+    const setup = path.join(home, 'stub.mjs');
+    fs.writeFileSync(setup, `
+      import { WORKER_ADAPTERS } from '${import.meta.resolve('../server/workers/adapters.ts')}';
+      for (const provider of ['pi', 'droid']) {
+        const adapter = WORKER_ADAPTERS[provider];
+        adapter.detect = () => ({ provider, available: provider === 'pi', suggestedModels: [] });
+        adapter.buildStartCommand = () => ({ command: './missing-cli', cwd: process.cwd(), args: [] });
+      }
+    `);
+    await withServer(async call => {
+      for (const provider of ['droid', 'pi']) {
+        const result = await call({ name: 'spawn_worker', arguments: {
+          ...dispatch, provider, workspaceRoot: store.workspaceRoot, taskId: task.id, reviewedWorkerId: old.workerId,
+        } });
+        assert.notEqual(result.isError, true, JSON.stringify(result.content));
+        const started = (result.structuredContent as { worker: WorkerRunMeta }).worker;
+        assert.equal(started.pid, null);
+        if (provider === 'droid') assert.equal(started.failureReason, 'cli_not_found');
+        assert.deepEqual(store.requireActiveWorker(old.workerId), old);
+      }
+    }, home, setup);
+  });
 
   it('checks source, membership and read-only status keys at all four task endpoints', async () => {
     const store = newStore();

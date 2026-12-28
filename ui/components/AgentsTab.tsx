@@ -75,6 +75,45 @@ export function matchesTimeWindow(w: WorkerRunMeta, window: TimeWindow): boolean
   return Number.isFinite(ts) && Date.now() - ts <= TIME_WINDOW_CUTOFFS[window];
 }
 
+function agentGroupingContext({ tasks, pendingQuestions }: WorkstreamSnapshot) {
+  const taskStatusMap = new Map(tasks.map((task) => [task.id, task.status]));
+  const waitingTaskSet = new Set<string>();
+  for (const question of pendingQuestions) {
+    if (question.status === 'pending' && question.taskId) waitingTaskSet.add(question.taskId);
+  }
+  return { taskStatusMap, waitingTaskSet };
+}
+
+function bucketAgents(workers: WorkerRunMeta[], taskStatusMap: Map<string, string>, waitingTaskSet: Set<string>) {
+  const buckets: Record<'waiting' | 'running' | 'idle' | 'archived', WorkerRunMeta[]> = {
+    waiting: [], running: [], idle: [], archived: [],
+  };
+  for (const w of workers) {
+    if (w.archived) {
+      buckets.archived.push(w);
+    } else if (
+      w.status === 'waiting' ||
+      waitingTaskSet.has(w.taskId) ||
+      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
+    ) {
+      buckets.waiting.push(w);
+    } else if (w.status === 'running' || w.status === 'pending') {
+      buckets.running.push(w);
+    } else if (w.archived !== false && isTerminalStatus(taskStatusMap.get(w.taskId))) {
+      buckets.archived.push(w);
+    } else {
+      buckets.idle.push(w);
+    }
+  }
+  return buckets;
+}
+
+export function countActiveAgents(snapshot: WorkstreamSnapshot) {
+  const { taskStatusMap, waitingTaskSet } = agentGroupingContext(snapshot);
+  const { waiting, running } = bucketAgents(snapshot.workers, taskStatusMap, waitingTaskSet);
+  return { waitingCount: waiting.length, runningCount: running.length };
+}
+
 // Pure bucketing shared by the component and tests: splits the filtered worker
 // list into waiting/running/idle/archived groups, applying the per-group
 // time-window cutoffs. Groups keep their slot whenever the pre-filter pool is
@@ -88,39 +127,9 @@ export function computeAgentGroups(
   archivedWindow: TimeWindow,
   t?: (key: MessageKey) => string
 ) {
-  const isWaitingRaw = (w: WorkerRunMeta) =>
-    w.status === 'waiting' ||
-    waitingTaskSet.has(w.taskId) ||
-    ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified);
-
-  const isEffectivelyArchived = (w: WorkerRunMeta): boolean => {
-    if (w.archived === true) return true;
-    if (w.archived === false) return false;
-    const taskStatus = taskStatusMap.get(w.taskId);
-    return (
-      w.status !== 'running' &&
-      w.status !== 'pending' &&
-      !isWaitingRaw(w) &&
-      isTerminalStatus(taskStatus)
-    );
-  };
-
-  const waiting = workers.filter((w) => !isEffectivelyArchived(w) && isWaitingRaw(w));
-  const running = workers.filter(
-    (w) =>
-      !isEffectivelyArchived(w) &&
-      !isWaitingRaw(w) &&
-      (w.status === 'running' || w.status === 'pending')
-  );
-  const idleAll = workers.filter(
-    (w) =>
-      !isEffectivelyArchived(w) &&
-      !isWaitingRaw(w) &&
-      w.status !== 'running' &&
-      w.status !== 'pending'
-  );
+  const { waiting, running, idle: idleAll, archived: archivedAll } =
+    bucketAgents(workers, taskStatusMap, waitingTaskSet);
   const idle = idleAll.filter((w) => matchesTimeWindow(w, idleWindow));
-  const archivedAll = workers.filter((w) => isEffectivelyArchived(w));
   const archived = archivedAll.filter((w) => matchesTimeWindow(w, archivedWindow));
 
   const groups = [
@@ -258,10 +267,7 @@ export function AgentsTab({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [openFilterGroup, menuId]);
 
-  const taskStatusMap = useMemo(
-    () => new Map(snapshot.tasks.map((t) => [t.id, t.status])),
-    [snapshot.tasks]
-  );
+  const { taskStatusMap, waitingTaskSet } = useMemo(() => agentGroupingContext(snapshot), [snapshot]);
 
   const taskPrMap = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -277,14 +283,6 @@ export function AgentsTab({
     }
     return map;
   }, [snapshot.tasks]);
-
-  const waitingTaskSet = useMemo(() => {
-    const s = new Set<string>();
-    for (const q of snapshot.pendingQuestions) {
-      if (q.status === 'pending' && q.taskId) s.add(q.taskId);
-    }
-    return s;
-  }, [snapshot.pendingQuestions]);
 
   const groupsMemo = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -309,26 +307,6 @@ export function AgentsTab({
   ]);
 
   const { groups, idleAllCount, archivedAllCount } = groupsMemo;
-
-  // Local predicate for the per-row Archive/Unarchive menu. Mirrors the
-  // bucketing rule in computeAgentGroups: explicit archived flags win,
-  // undefined falls back to terminal task status + non-running worker.
-  const isWaitingRaw = (w: WorkerRunMeta) =>
-    w.status === 'waiting' ||
-    waitingTaskSet.has(w.taskId) ||
-    ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified);
-
-  const isEffectivelyArchived = (w: WorkerRunMeta): boolean => {
-    if (w.archived === true) return true;
-    if (w.archived === false) return false;
-    const taskStatus = taskStatusMap.get(w.taskId);
-    return (
-      w.status !== 'running' &&
-      w.status !== 'pending' &&
-      !isWaitingRaw(w) &&
-      isTerminalStatus(taskStatus)
-    );
-  };
 
   const handleFilterToggle = (groupKey: FilterGroup) =>
     setOpenFilterGroup((cur) => (cur === groupKey ? null : groupKey));
@@ -520,11 +498,11 @@ export function AgentsTab({
                                 className="ws-popover-item"
                                 onClick={() => {
                                   setMenuId(null);
-                                  onArchiveWorker(w.workerId, !isEffectivelyArchived(w));
+                                  onArchiveWorker(w.workerId, group.key !== 'archived');
                                 }}
                               >
                                 <span className="ws-popover-title">
-                                  {isEffectivelyArchived(w) ? t('agents.menu.unarchive') : t('agents.menu.archive')}
+                                  {group.key === 'archived' ? t('agents.menu.unarchive') : t('agents.menu.archive')}
                                 </span>
                               </button>
                             </div>

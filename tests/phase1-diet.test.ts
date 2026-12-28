@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { GitHubProjectSync } from '../server/github/github-sync.js';
+import { WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkerRunMeta } from '../server/types.js';
 import { mergePromptWithPlan, selectWorkersForListing, WorkerRunner } from '../server/workers/runner.js';
@@ -97,6 +98,41 @@ describe('selectWorkersForListing', () => {
 });
 
 describe('WorkerRunner plan inlining and worktree cleanup', () => {
+  it('keeps a submitted handoff acknowledged through late CLI activity and close', async (t) => {
+    await withTempDir(async (dir) => {
+      const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: path.join(dir, 'data') });
+      const task = store.createTask({ title: 'early handoff' });
+      const runner = new WorkerRunner(store);
+      t.mock.method(WORKER_ADAPTERS.pi, 'detect', () => ({ provider: 'pi', available: true, suggestedModels: [] }));
+      t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', () => ({
+        command: process.execPath, cwd: dir,
+        args: ['-e', 'console.log(JSON.stringify({type: "session", id: "late-session"}))'],
+      }));
+      const worker = await runner.spawnWorker({
+        taskId: task.id, title: 'research', prompt: 'Research this task.', provider: 'pi', role: 'research',
+      });
+      // submit_handoff can finish and be acknowledged before the CLI closes.
+      const { workerId } = worker;
+      const finishedAt = new Date().toISOString();
+      const handoffPath = store.saveHandoff({
+        workerId, taskId: task.id, timestamp: finishedAt, successState: 'success', returnToOrchestrator: true,
+        handoff: {
+          whatWasImplemented: 'Completed research and delivered the result before the CLI stopped.',
+          whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'Ready for implementation.',
+        },
+      });
+      store.saveWorkerMeta({ ...worker, status: 'completed', finishedAt, handoffPath });
+      const ack = store.ackTerminalWorker(workerId, finishedAt);
+      while (runner.isWorkerProcessRunning(workerId)) await new Promise(resolve => setTimeout(resolve, 10));
+      const closed = store.requireActiveWorker(workerId);
+      assert.equal(closed.orchestratorNotified, true);
+      assert.equal(closed.finishedAt, finishedAt);
+      assert.equal(closed.updatedAt, ack.updatedAt);
+      assert.equal(closed.exitCode, 0);
+      assert.equal(closed.sessionId, 'late-session');
+    });
+  });
+
   it('inlines plan.md into the worker brief unless includePlan is false', async () => {
     await withTempDir(async (dir) => {
       const store = new WorkstreamStore({ workspaceRoot: dir, pluginDataDir: path.join(dir, 'data') });

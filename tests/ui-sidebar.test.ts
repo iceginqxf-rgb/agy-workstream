@@ -167,3 +167,60 @@ it('uses matching GFM backtick runs and preserves literal ticks inside code', ()
   assert.ok(renderPrompt(text).includes('<p class="ws-md-p">' + expected + '</p>'));
   assert.ok(renderPrompt('`跨\n行`').includes('<code class="ws-inline-code">跨 行</code>'));
 });
+
+const { TabBar } = await import('../ui/components/TabBar.js');
+const { computeAgentGroups, countActiveAgents } = await import('../ui/components/AgentsTab.js');
+
+it('renders the combined agents badge, accessible breakdown and separate Inbox count', () => {
+  const running = { ...worker, workerId: 'b', status: 'running' as const };
+  const pending = { ...worker, workerId: 'c', status: 'pending' as const };
+  const snap = snapshot(worker, running, pending);
+  function check(waitingCount: number, runningCount: number, badge?: string) {
+    const counts = countActiveAgents(snap);
+    assert.deepEqual(counts, { waitingCount, runningCount });
+    const html = renderToStaticMarkup(createElement(I18nProvider, {
+      rawLocale: 'zh-CN',
+      children: createElement(TabBar, {
+        tabs: [{ kind: 'builtin', id: 'agents', title: '' }, { kind: 'builtin', id: 'inbox', title: '' }],
+        activeTabId: 'agents', ...counts, inboxCount: 5, onSelect: noop, onOpenBuiltin: noop, onCloseTab: noop,
+      }),
+    }));
+    const label = `智能体 · 等待你处理 ${waitingCount} · 运行中 ${runningCount}`;
+    assert.ok(html.includes(`aria-label="${label}"`) && html.includes(`title="${label}"`));
+    assert.deepEqual(Array.from(html.matchAll(/ws-badge (\w+)">(\d+)/g), m => m[1] + ' ' + m[2]),
+      badge ? [badge, 'warn 5'] : ['warn 5']);
+  }
+  check(1, 2, 'warn 3');
+  snap.workers[0] = { ...worker, orchestratorNotified: true };
+  check(0, 2, 'ok 2');
+  snap.pendingQuestions = ['q1', 'q2'].map(id => ({
+    id, owner: 'o', taskId: task.id, status: 'pending', questions: [], createdAt: timestamp,
+  }));
+  check(3, 0, 'warn 3');
+  snap.pendingQuestions.forEach(q => { q.status = 'answered'; });
+  check(0, 2, 'ok 2');
+  snap.workers = [{ ...worker, status: 'failed' }, { ...running, archived: true }];
+  check(1, 0, 'warn 1');
+  snap.workers = [{ ...worker, archived: true }, { ...worker, status: 'interrupted' }];
+  check(0, 0);
+});
+
+it('keeps agent groups exclusive with terminal tasks, explicit archive preferences and filters', () => {
+  const statuses = ['done', 'canceled', 'staging', 'in_review', 'gh:P:QA', 'done'];
+  const idle = statuses.map((_, i) => ({
+    ...worker, taskId: String(i), workerId: String(i), orchestratorNotified: true, archived: i === 5 ? false : undefined,
+  }));
+  const snap = snapshot(...idle, { ...worker, status: 'waiting' },
+    { ...worker, workerId: 'b', status: 'running' }, { ...worker, workerId: 'c', taskId: '0', status: 'pending' },
+    { ...worker, workerId: 'd', taskId: '0', status: 'failed' }, { ...worker, workerId: 'e', archived: true });
+  snap.waitingTaskIds = [task.id]; // One waiting worker must not mark its sibling waiting.
+  assert.deepEqual(countActiveAgents(snap), { waitingCount: 2, runningCount: 2 });
+  const map = new Map(statuses.map((status, i) => [String(i), status]));
+  const grouped = (workers: WorkerRunMeta[], window: 'all' | '1h') =>
+    computeAgentGroups(workers, map, new Set(), window, window).groups.map(g => [g.key, g.items.map(w => w.workerId)]);
+  assert.deepEqual(grouped(snap.workers, 'all'), [
+    ['waiting', ['a', 'd']], ['running', ['b', 'c']], ['idle', ['2', '3', '4', '5']], ['archived', ['0', '1', 'e']],
+  ]);
+  assert.deepEqual(grouped(snap.workers.slice(idle.length, -2), '1h'), [['waiting', ['a']], ['running', ['b', 'c']]]);
+  assert.deepEqual(countActiveAgents(snap), { waitingCount: 2, runningCount: 2 });
+});

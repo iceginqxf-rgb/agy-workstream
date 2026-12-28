@@ -913,6 +913,14 @@ export class WorkerRunner {
     }
     child.stdin.end();
 
+    // submit_handoff may have already finalized this child while its output
+    // drains. Never replay the captured running state over that submission.
+    const submittedTurn = () => {
+      const current = this.store.readWorkerMeta(meta.workerId);
+      return child.pid && current?.pid === child.pid && current.handoffPath === handoffOutputPath &&
+        (current.status === 'completed' || current.status === 'failed') ? current : null;
+    };
+
     const handleLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (!line.trim()) return;
       const stopping = this.stoppingWorkers.get(meta.workerId);
@@ -937,7 +945,7 @@ export class WorkerRunner {
       if (parsed.candidateHandoffJson) {
         candidateHandoffText = parsed.candidateHandoffJson;
       }
-      if (changed) {
+      if (changed && !submittedTurn()) {
         this.store.saveWorkerMeta(meta);
       }
     };
@@ -974,6 +982,15 @@ export class WorkerRunner {
       }
 
       const handoff = this.tryCollectHandoff(meta, handoffOutputPath, lastMessagePath, candidateHandoffText);
+      const submitted = submittedTurn();
+      if (submitted && handoff && handoff.workerId === meta.workerId && handoff.taskId === meta.taskId &&
+          submitted.status === (handoff.successState === 'failure' ? 'failed' : 'completed')) {
+        submitted.exitCode = code;
+        submitted.sessionId = meta.sessionId ?? submitted.sessionId;
+        this.store.saveWorkerMeta(submitted, { preserveUpdatedAt: true });
+        void onStatusChange?.(submitted, handoff);
+        return;
+      }
       const retryReason: WorkerFailureReason | null = handoff
         ? handoff.successState === 'failure'
           ? 'process_error'

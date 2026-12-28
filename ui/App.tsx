@@ -7,7 +7,7 @@ import {
 import { z } from 'zod';
 import { I18nProvider, resolveEffectiveLocale, translate, type UiLanguagePreference } from './i18n';
 import { AgentSessionTab } from './components/AgentSessionTab';
-import { AgentsTab } from './components/AgentsTab';
+import { AgentsTab, countActiveAgents } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { IconCheck } from './components/Icons';
@@ -258,7 +258,7 @@ export function App() {
         });
         await app.callServerTool({
           name: 'app_ack_worker_event',
-          arguments: { workerId: worker.workerId, ...wsArg() },
+          arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
         flashNotice(t('app.updateSent'));
       } catch {
@@ -951,12 +951,7 @@ export function App() {
   const inboxCount =
     snapshot.pendingQuestions.filter((q) => q.status === 'pending').length +
     snapshot.attentionItems.filter((a) => !a.dismissed).length;
-  const runningCount = snapshot.workers.filter((w) => w.status === 'running').length;
-  const waitingCount = snapshot.workers.filter(
-    (w) =>
-      w.status === 'waiting' ||
-      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
-  ).length;
+  const { runningCount, waitingCount } = useMemo(() => countActiveAgents(snapshot), [snapshot]);
 
   const workerMetaById = new Map(
     snapshot.workers.map((w) => [w.workerId, { provider: w.provider, running: w.status === 'running' }])
