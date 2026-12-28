@@ -1436,7 +1436,7 @@ export class GitHubProjectSync {
     this.prCache = null;
   }
 
-  private async prRepo() {
+  async prRepo() {
     const { owner, repo } = this.store.getState().githubProject;
     return owner && repo ? { owner, repo } : this.detectRepo();
   }

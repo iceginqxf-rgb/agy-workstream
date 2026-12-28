@@ -5,7 +5,9 @@ import {
   isMergeApprovalAnswer,
   resolveBackendAction,
   shouldRunBackendMerge,
+  unhandledAnswers,
 } from '../ui/utils/inbox-actions';
+import { AskQuestionItemSchema } from '../server/schemas';
 import { approvalRepository, isHoldAnswer } from '../server/github/pr-approval';
 import type { PendingQuestionSet, TaskRecord } from '../ui/types';
 
@@ -222,6 +224,66 @@ describe('shouldRunBackendMerge', () => {
     const tasks = [task('TASK-2', [{ pr_url: 'https://github.com/o/r/pull/42' }])];
     const s = set([{ question: '验收通过，是否合并？', options: ['合并', '暂缓'] }], 'TASK-2');
     assert.deepEqual(shouldRunBackendMerge(s, answers(s), tasks), [42]);
+  });
+});
+
+describe('structured Inbox PR approvals', () => {
+  const mergeAction = { optionIndex: 1, repo: 'Org/One', prNumbers: [178, 179] };
+  const label = '执行本波次 (Recommended)';
+  const q = { header: '审批', question: '是否合并 org/one#7？', context: '另有 PR #8', options: ['合并', label], mergeAction };
+  const context = { state: { githubProject: { owner: 'ORG', repo: 'one' } }, tasks: [], workers: [] };
+
+  it('validates bounds and unique positive PRs without rewriting the action', () => {
+    const max = Array.from({ length: 20 }, (_, i) => i + 1);
+    const valid = { ...q, multiSelect: false, mergeAction: { optionIndex: 0, repo: 'O.r_g-/a.b-c_d', prNumbers: max } };
+    assert.deepEqual(AskQuestionItemSchema.parse(valid), valid);
+    for (const patch of [
+      ...[-1, 0.5, 2].map(optionIndex => ({ optionIndex })),
+      ...['org', 'org/', '/one', 'org/one/two', 'org /one', 'org/one#7'].map(repo => ({ repo })),
+      ...[[], [0], [-1], [1.5], [1, 1], [...max, 21]].map(prNumbers => ({ prNumbers })),
+    ]) {
+      assert.equal(AskQuestionItemSchema.safeParse({ ...q, mergeAction: { ...mergeAction, ...patch } }).success, false);
+    }
+    assert.equal(AskQuestionItemSchema.safeParse({ ...q, multiSelect: true }).success, false);
+  });
+
+  it('uses only exact choices and ordered targets, including overlapping questions without taskId', () => {
+    const second = { ...q, question: '第二批？', mergeAction: { ...mergeAction, repo: 'org/ONE', prNumbers: [179, 4] } };
+    const card = { ...set([q, second]), prUrls: ['https://github.com/org/two/pull/178'] };
+    const picks = answers(card, label, [label]);
+    const numbers = [178, 179, 4];
+    assert.deepEqual(extractMergeablePrNumbers(card, []), numbers);
+    assert.deepEqual(shouldRunBackendMerge(card, picks, []), numbers);
+    const action = resolveBackendAction(card, picks, context);
+    assert.deepEqual(action, { kind: 'pr', expectedRepo: 'org/one', prNumbers: numbers });
+    assert.deepEqual(unhandledAnswers(action, card, picks), []);
+    assert.equal(approvalRepository(card, numbers, picks), 'org/one');
+    assert.equal(approvalRepository(card, [4, 178, 179], picks), null);
+    assert.equal(resolveBackendAction(card, picks, { ...context, state: undefined }), null);
+    assert.equal(resolveBackendAction(card, picks, { ...context, state: { githubProject: { owner: 'org', repo: 'two' } } }), null);
+  });
+
+  it('never falls back to prose on rejected, ambiguous, mixed or cross-repository cards', () => {
+    const card = set([q]);
+    const exact = answers(card, label);
+    function reject(s: PendingQuestionSet, picks: typeof exact) {
+      assert.equal(resolveBackendAction(s, picks, context), null);
+      assert.deepEqual(shouldRunBackendMerge(s, picks, []), []);
+      assert.equal(approvalRepository(s, [178, 179], picks), null);
+      assert.equal(approvalRepository(s, [7], picks), null);
+    }
+    for (const pick of ['合并', '合并 org/one#7', label + ' ', '执行本波次', [label, label], [label, '合并']]) {
+      reject(card, answers(card, pick));
+    }
+    reject(card, [...exact, ...exact]);
+    reject(card, []);
+    reject(card, [{ ...exact[0], question: 'other' }]);
+    reject(set([{ ...q, multiSelect: true }]), exact);
+    reject(set([{ ...q, options: [label, label] }]), exact);
+    const mixed = set([{ ...q, mergeAction: undefined }, q]);
+    reject(mixed, answers(mixed, '合并', label));
+    const cross = set([q, { ...q, mergeAction: { ...mergeAction, repo: 'org/two' } }]);
+    reject(cross, answers(cross, label, label));
   });
 });
 

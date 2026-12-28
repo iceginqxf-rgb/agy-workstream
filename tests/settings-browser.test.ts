@@ -257,6 +257,32 @@ const probe = `
     const batch = window.inboxMerges.at(-1);
     check(window.inboxMerges.length === 7 && batch.questionSetId === 'recommended' &&
       batch.prNumbers.join() === '174,175' && batch.answers[0].answer === recommended, 'lost recommended batch');
+    const wave = { ...first, options: ['执行本波次', '合并 org/one#7'],
+      mergeAction: { optionIndex: 0, repo: 'Org/ONE', prNumbers: [178, 179] } };
+    await present('wave', wave);
+    check(document.querySelector('.ws-decision-evidence')?.textContent.trim() === 'org/one #178, #179',
+      'structured approval preview');
+    await click('.ws-decision-confirm');
+    const merged = window.inboxMerges.at(-1);
+    check(window.inboxMerges.length === 8 && merged.questionSetId === 'wave' && !merged.taskId &&
+      merged.expectedRepo === 'org/one' && merged.prNumbers.join() === '178,179', 'structured wave without task');
+    const expectForwarded = async id => {
+      await click('.ws-decision-confirm');
+      check(window.inboxMerges.length === 8 && window.recordedAnswer.questionSetId === id, 'merged ' + id);
+    };
+    await present('other-option', wave);
+    await click('.ws-decision-option', 1);
+    await expectForwarded('other-option');
+    await present('typed-label', wave);
+    await typeReply('  ');
+    check(document.querySelector('.ws-decision-confirm').disabled, 'blank draft selected the default option');
+    await typeReply(wave.options[0]);
+    await expectForwarded('typed-label');
+    await present('mixed-wave', wave, first);
+    await expectForwarded('mixed-wave');
+    await present('rebound-wave', wave);
+    await bind('two', { ...card, id: 'rebound-wave', questions: [wave] });
+    await expectForwarded('rebound-wave');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
