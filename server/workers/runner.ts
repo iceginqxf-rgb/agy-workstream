@@ -985,6 +985,10 @@ export class WorkerRunner {
       const submitted = submittedTurn();
       if (submitted && handoff && handoff.workerId === meta.workerId && handoff.taskId === meta.taskId &&
           submitted.status === (handoff.successState === 'failure' ? 'failed' : 'completed')) {
+        // The CLI may have replaced the canonical record with bare output
+        // after submission. Persist the validated IDs without dating a new turn.
+        handoff.timestamp = this.store.readHandoff(meta.workerId)?.timestamp ?? submitted.finishedAt ?? handoff.timestamp;
+        this.store.saveHandoff(handoff);
         submitted.exitCode = code;
         submitted.sessionId = meta.sessionId ?? submitted.sessionId;
         this.store.saveWorkerMeta(submitted, { preserveUpdatedAt: true });

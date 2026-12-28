@@ -104,9 +104,22 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
       const task = store.createTask({ title: 'early handoff' });
       const runner = new WorkerRunner(store);
       t.mock.method(WORKER_ADAPTERS.pi, 'detect', () => ({ provider: 'pi', available: true, suggestedModels: [] }));
-      t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', () => ({
-        command: process.execPath, cwd: dir,
-        args: ['-e', 'console.log(JSON.stringify({type: "session", id: "late-session"}))'],
+      // A CLI can overwrite the MCP record with its final bare JSON payload.
+      const script = `
+        const fs = require('node:fs');
+        const file = process.argv[1];
+        const timeout = setTimeout(() => process.exit(1), 5000);
+        const timer = setInterval(() => {
+          if (!fs.existsSync(file)) return;
+          clearInterval(timer);
+          clearTimeout(timeout);
+          const { workerId, taskId, timestamp, ...payload } = JSON.parse(fs.readFileSync(file, 'utf8'));
+          fs.writeFileSync(file, JSON.stringify(payload));
+          console.log(JSON.stringify({type: 'session', id: 'late-session'}));
+        }, 10);
+      `;
+      t.mock.method(WORKER_ADAPTERS.pi, 'buildStartCommand', ({ handoffOutputPath }: { handoffOutputPath: string }) => ({
+        command: process.execPath, cwd: dir, args: ['-e', script, handoffOutputPath],
       }));
       const worker = await runner.spawnWorker({
         taskId: task.id, title: 'research', prompt: 'Research this task.', provider: 'pi', role: 'research',
@@ -130,6 +143,10 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
       assert.equal(closed.updatedAt, ack.updatedAt);
       assert.equal(closed.exitCode, 0);
       assert.equal(closed.sessionId, 'late-session');
+      const record = store.readActiveSourceView().handoffs[workerId];
+      assert.equal(record?.workerId, workerId);
+      assert.equal(record.taskId, task.id);
+      assert.equal(record.timestamp, finishedAt);
     });
   });
 
