@@ -36,7 +36,7 @@ import {
   writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
-import type { HandoffRecord, TaskRecord, WorkstreamSnapshot } from './types.js';
+import type { HandoffRecord, TaskRecord, WorkerRole, WorkerRunMeta, WorkstreamSnapshot } from './types.js';
 import {
   detectAllClis,
   invalidateCliCache,
@@ -48,7 +48,6 @@ import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './wor
 import {
   buildValidatorPrompt,
   selectWorkersForListing,
-  shouldDeferFailureInSubmitHandoff,
   WorkerRunner,
 } from './workers/runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
@@ -416,23 +415,42 @@ function jsonResult(text: string, data: unknown) {
   };
 }
 
-// Mark a terminal (completed/failed) worker as acknowledged by the Orchestrator
-// so it stops surfacing as a pending completion in the Inbox.
-function ackTerminalWorker(store: WorkstreamStore, workerId: string): void {
-  const meta = store.readWorkerMeta(workerId);
-  if (meta && (meta.status === 'completed' || meta.status === 'failed') && !meta.orchestratorNotified) {
-    meta.orchestratorNotified = true;
-    store.saveWorkerMeta(meta);
-  }
-}
-
 function ackTerminalWorkersForTask(store: WorkstreamStore, taskId: string): void {
   for (const meta of store.listWorkers()) {
     if (meta.taskId === taskId && (meta.status === 'completed' || meta.status === 'failed') && !meta.orchestratorNotified) {
-      meta.orchestratorNotified = true;
-      store.saveWorkerMeta(meta);
+      store.ackTerminalWorker(meta.workerId, meta.finishedAt ?? null);
     }
   }
+}
+
+function successfulPredecessor(store: WorkstreamStore, worker: WorkerRunMeta, taskId: string): boolean {
+  if (worker.taskId !== taskId || worker.status !== 'completed' || !worker.finishedAt ||
+      (worker.role !== 'research' && worker.role !== 'review')) return false;
+  const handoff = store.readHandoff(worker.workerId);
+  return handoff?.workerId === worker.workerId && handoff.taskId === taskId && handoff.successState === 'success';
+}
+
+// Only infer adoption for an unambiguous research -> implementation transition.
+function soleResearch(store: WorkstreamStore, taskId: string, excludeId?: string) {
+  const unresolved = store.listWorkers().filter(w =>
+    w.taskId === taskId && w.workerId !== excludeId &&
+    (w.status !== 'completed' || !w.orchestratorNotified)
+  );
+  if (unresolved.length !== 1 || unresolved[0].role !== 'research') return null;
+  return unresolved[0];
+}
+
+function reviewedPredecessor(store: WorkstreamStore, taskId: string, role: WorkerRole, reviewedWorkerId?: string) {
+  if (reviewedWorkerId) {
+    const worker = store.requireActiveWorker(reviewedWorkerId);
+    if (!successfulPredecessor(store, worker, taskId)) {
+      throw new Error(`Worker ${reviewedWorkerId} must have a successful, completed research or review handoff for ${taskId}.`);
+    }
+    return worker.orchestratorNotified ? null : worker;
+  }
+  if (role !== 'implementation' && role !== 'default') return null;
+  const worker = soleResearch(store, taskId);
+  return worker && successfulPredecessor(store, worker, taskId) ? worker : null;
 }
 
 const server = new McpServer({
@@ -711,6 +729,7 @@ server.registerTool(
       taskId: TaskIdSchema,
       title: z.string().min(1),
       prompt: z.string().min(10),
+      reviewedWorkerId: z.string().min(1).optional().describe('Acknowledge this successful research or review handoff for the same task once dispatch succeeds.'),
       role: WorkerRoleSchema.optional(),
       provider: WorkerProviderSchema.optional(),
       model: z.string().optional(),
@@ -722,6 +741,7 @@ server.registerTool(
   async (args) => {
     const runtime = await resolveRuntime(args.workspaceRoot);
     const { store } = runtime;
+    const predecessor = reviewedPredecessor(store, args.taskId, args.role ?? 'default', args.reviewedWorkerId);
     const meta = await runtime.runner.spawnWorker({
       taskId: args.taskId,
       title: args.title,
@@ -732,6 +752,17 @@ server.registerTool(
       reasoningEffort: args.reasoningEffort,
       includePlan: args.includePlan,
     });
+    // A missing CLI returns failed. A process that could not spawn has no
+    // PID even before its asynchronous error handler changes the status.
+    if (predecessor && meta.status === 'running' && (meta.provider === 'antigravity' || meta.pid)) {
+      const current = args.reviewedWorkerId
+        ? store.readWorkerMeta(predecessor.workerId)
+        : soleResearch(store, args.taskId, meta.workerId);
+      if (current?.workerId === predecessor.workerId && current.taskSource === meta.taskSource &&
+          current.finishedAt === predecessor.finishedAt && successfulPredecessor(store, current, args.taskId)) {
+        store.ackTerminalWorker(current.workerId, predecessor.finishedAt);
+      }
+    }
     const text =
       meta.provider === 'antigravity'
         ? `Prepared native subagent brief for ${meta.workerId} (${meta.taskId}). Call invoke_subagent with the returned nativeSubagentBrief.`
@@ -826,10 +857,7 @@ server.registerTool(
     if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
     const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
-    for (const w of selected) {
-      ackTerminalWorker(store, w.workerId);
-    }
-    const workers = selected.map((w) => store.readWorkerMeta(w.workerId) ?? w);
+    const workers = selected.map((w) => store.ackTerminalWorker(w.workerId, w.finishedAt ?? null));
     const handoffs: Record<string, HandoffRecord> = {};
     if (workerId || includeHandoffs) {
       for (const w of workers) {
@@ -897,8 +925,7 @@ server.registerTool(
   },
   async ({ workerId, tail, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    if (store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
-    ackTerminalWorker(store, workerId);
+    if (store.readWorkerMeta(workerId)) store.ackTerminalWorker(workerId);
     const lines = store.readWorkerLogs(workerId, tail ?? 80);
     const handoff = store.readHandoff(workerId);
     return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
@@ -918,34 +945,11 @@ server.registerTool(
   async (args) => {
     const { workspaceRoot, ...submission } = args;
     const runtime = await resolveRuntime(workspaceRoot);
-    const { store } = runtime;
     const handoffRecord = {
       ...submission,
       timestamp: new Date().toISOString(),
     };
-    store.requireActiveTask(args.taskId);
-    const meta = store.requireActiveWorker(args.workerId);
-    if (meta.taskId !== args.taskId) {
-      throw new Error(`Worker ${args.workerId} is not assigned to task ${args.taskId}.`);
-    }
-    const file = store.saveHandoff(handoffRecord);
-    const deferFailure = shouldDeferFailureInSubmitHandoff(
-      meta,
-      args.successState,
-      runtime.runner.isWorkerProcessRunning(args.workerId),
-      store.getProfiles().delegationMode
-    );
-    meta.handoffPath = file;
-    meta.latestActivity = args.handoff.salientSummary.slice(0, 180);
-    if (!deferFailure) {
-      meta.status = args.successState === 'failure' ? 'failed' : 'completed';
-      meta.failureReason = null;
-      meta.finishedAt = new Date().toISOString();
-    }
-    store.saveWorkerMeta(meta);
-    if (!deferFailure && (args.returnToOrchestrator || args.successState !== 'success')) {
-      store.requestTaskReview(args.taskId);
-    }
+    const { file, deferFailure } = runtime.runner.submitHandoff(handoffRecord);
     return jsonResult(
       deferFailure
         ? `Handoff recorded for ${args.workerId} (failure); worker stays running for automatic retry on exit.`
@@ -1369,15 +1373,18 @@ server.registerTool(
   {
     title: 'Acknowledge Worker Completion Notification',
     description: 'Mark a completed/failed worker as notified to the Orchestrator.',
-    inputSchema: { workerId: z.string().min(1), workspaceRoot: z.string().optional() },
+    inputSchema: {
+      workerId: z.string().min(1),
+      finishedAt: z.string().nullable().optional(),
+      workspaceRoot: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ workerId, workspaceRoot }) => {
+  async ({ workerId, finishedAt, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const meta = store.requireActiveWorker(workerId);
-    meta.orchestratorNotified = true;
-    store.saveWorkerMeta(meta);
-    return jsonResult(`Acknowledged ${workerId}.`, { worker: meta });
+    const meta = store.ackTerminalWorker(workerId, finishedAt);
+    const text = meta.orchestratorNotified ? `Acknowledged ${workerId}.` : `Skipped stale or active turn for ${workerId}.`;
+    return jsonResult(text, { worker: meta });
   }
 );
 

@@ -191,6 +191,25 @@ describe('WorkstreamStore', () => {
     store.saveWorkerMeta(meta as never);
   }
 
+  it('acknowledges only matching terminal turns without changing activity or archive preferences', () => {
+    const tmp = makeTempDir('ws-ack-');
+    try {
+      const store = new WorkstreamStore({ workspaceRoot: tmp, pluginDataDir: path.join(tmp, 'data') });
+      store.initializeProject('Ack test');
+      for (const status of ['pending', 'running', 'waiting', 'interrupted', 'completed', 'failed'] as const) {
+        writeWorkerMetaForTest(store, 'wrk_turn', 'TASK-1', status, false);
+        const before = store.requireActiveWorker('wrk_turn');
+        assert.deepEqual(store.ackTerminalWorker('wrk_turn', 'stale'), before);
+        const expected = { ...before, orchestratorNotified: status === 'completed' || status === 'failed' };
+        assert.deepEqual(store.ackTerminalWorker('wrk_turn'), expected);
+        assert.deepEqual(store.ackTerminalWorker('wrk_turn'), expected);
+        assert.deepEqual(store.requireActiveWorker('wrk_turn'), expected);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('archiveTerminalWorkersForTask archives terminal workers and leaves active/unrelated alone', () => {
     const tmp = makeTempDir('ws-archive-');
     try {

@@ -201,6 +201,8 @@ export interface WorkerRunMeta {
   latestActivity?: string | null;
   exitCode?: number | null;
   handoffPath?: string | null;
+  /** Identifies the validated MCP submission even if the CLI overwrites handoffPath. */
+  submittedHandoffDigest?: string;
   orchestratorNotified: boolean;
   archived?: boolean;
   directUserTurn?: boolean;

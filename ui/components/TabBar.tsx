@@ -76,6 +76,7 @@ export function TabBar({
     };
   }, [menuOpen]);
 
+  const total = waitingCount + runningCount;
   const openIds = new Set(tabs.map((t) => t.id));
 
   const tabTitle = (tab: DynamicTab): string => {
@@ -110,14 +111,16 @@ export function TabBar({
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const canClose = tab.id !== 'tasks' && tab.id !== 'agents' && tab.id !== 'inbox';
+          const title = tabTitle(tab);
+          const breakdown = tab.id === 'agents'
+            ? `${title} · ${t('agents.group.waiting')} ${waitingCount} · ${t('agents.group.running')} ${runningCount}`
+            : undefined;
           const badge =
-            tab.id === 'agents' && waitingCount > 0
-              ? { count: waitingCount, tone: 'warn' }
-              : tab.id === 'agents' && runningCount > 0
-                ? { count: runningCount, tone: 'ok' }
-                : tab.id === 'inbox' && inboxCount > 0
-                  ? { count: inboxCount, tone: 'warn' }
-                  : null;
+            tab.id === 'agents' && total > 0
+              ? { count: total, tone: waitingCount > 0 ? 'warn' : 'ok' }
+              : tab.id === 'inbox' && inboxCount > 0
+                ? { count: inboxCount, tone: 'warn' }
+                : null;
           return (
             <div
               key={tab.id}
@@ -125,10 +128,11 @@ export function TabBar({
               onClick={() => onSelect(tab.id)}
               role="tab"
               aria-selected={isActive}
-              title={tabTitle(tab)}
+              title={breakdown ?? title}
+              aria-label={breakdown}
             >
               <span className="ws-dtab-icon">{renderIcon(tab)}</span>
-              <span className="ws-dtab-label">{tabTitle(tab)}</span>
+              <span className="ws-dtab-label">{title}</span>
               {badge && <span className={`ws-badge ${badge.tone}`}>{badge.count}</span>}
               {canClose && (
                 <button

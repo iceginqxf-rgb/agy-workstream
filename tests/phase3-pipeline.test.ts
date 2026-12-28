@@ -175,7 +175,10 @@ process.exitCode = step === 'crash' ? 3 : 0;
     pi.buildResumeCommand = saved.resume;
   });
 
-  async function runWorker(mode: DelegationMode, plan: Step[], opts: { session?: string; onFirstExit?: () => void } = {}) {
+  async function runWorker(mode: DelegationMode, plan: Step[], opts: {
+    session?: string;
+    onFirstExit?: (store: WorkstreamStore, worker: WorkerRunMeta) => void;
+  } = {}) {
     steps = [...plan];
     sessionId = opts.session ?? 'sess-1';
     launches = [];
@@ -197,9 +200,9 @@ process.exitCode = step === 'crash' ? 3 : 0;
         statuses.push(m.status);
       },
     });
-    opts.onFirstExit?.();
+    opts.onFirstExit?.(store, spawned);
     const read = () => store.readWorkerMeta(spawned.workerId)!;
-    await waitFor(() => read().status !== 'running');
+    await waitFor(() => !runner.isWorkerProcessRunning(spawned.workerId) && read().status !== 'running');
     return { store, task, read, statuses, workerId: spawned.workerId };
   }
 
@@ -219,6 +222,31 @@ process.exitCode = step === 'crash' ? 3 : 0;
     );
     assert.ok(events.some((e) => e.type === 'orchestrator_rework'));
     assert.ok(!events.some((e) => e.type === 'orchestrator_steer'));
+  });
+
+  it('balanced: retries a failure submitted by another runner sharing the store', async () => {
+    const run = await runWorker('balanced', ['silent', 'success'], {
+      onFirstExit(store, { workerId, taskId }) {
+        const other = new WorkerRunner(store);
+        assert.equal(other.isWorkerProcessRunning(workerId), false);
+        const { deferFailure } = other.submitHandoff({
+          workerId, taskId, timestamp: new Date().toISOString(), successState: 'failure', returnToOrchestrator: true,
+          handoff: {
+            whatWasImplemented: 'The first attempt failed before the worker process could finish.',
+            whatWasLeftUndone: 'Retry the task.', verification: { commandsRun: [] }, discoveredIssues: [],
+            salientSummary: 'First attempt failed.',
+          },
+        });
+        assert.equal(deferFailure, false);
+        assert.equal(store.requireActiveWorker(workerId).status, 'failed');
+      },
+    });
+    assert.equal(run.read().autoRetryCount, 1);
+    assert.deepEqual(launches.map(l => l.kind), ['start', 'resume']);
+    assert.equal(run.read().submittedHandoffDigest, undefined);
+    assert.equal(run.read().status, 'completed');
+    assert.equal(run.read().orchestratorNotified, false);
+    assert.equal(run.store.readHandoff(run.workerId)?.successState, 'success');
   });
 
   it('extreme: retries failure handoffs twice, then fails with the last handoff', async () => {

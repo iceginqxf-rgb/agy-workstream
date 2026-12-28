@@ -161,7 +161,9 @@ describe('WorkerRunner mid-run steering', () => {
     });
 
     const { workerId } = await spawnPiWorker(runner, task.id);
-    t.after(() => interruptAndWait(runner, workerId));
+    t.after(async () => {
+      if (runner.isWorkerProcessRunning(workerId)) await interruptAndWait(runner, workerId);
+    });
     // Keep the header in the pipe until the test explicitly releases it.
     const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };
     const child = processes.get(workerId)!;
@@ -170,6 +172,47 @@ describe('WorkerRunner mid-run steering', () => {
     assert.equal(store.requireActiveWorker(workerId).sessionId, null);
     return { runner, child, workerId, launches };
   }
+
+  async function acknowledgedWithBufferedHeader(t: TestContext) {
+    const run = await bufferedSession(t);
+    const { workerId, runner } = run;
+    const { taskId } = store.requireActiveWorker(workerId);
+    runner.submitHandoff({
+      workerId, taskId, timestamp: new Date().toISOString(), successState: 'success', returnToOrchestrator: true,
+      handoff: {
+        whatWasImplemented: 'Submitted the completed work while the CLI session header was still buffered.',
+        whatWasLeftUndone: '', verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'Work completed.',
+      },
+    });
+    const ack = store.ackTerminalWorker(workerId);
+    assert.equal(ack.orchestratorNotified, true);
+    return { ...run, ack };
+  }
+
+  it('resumes a late session after handoff before the original child exits', async (t) => {
+    const { runner, child, workerId, launches, ack } = await acknowledgedWithBufferedHeader(t);
+    child.stdout.resume();
+    await waitFor(() => store.readWorkerLogs(workerId, 100).some(line => line.includes('stale activity')));
+    const beforeResume = store.requireActiveWorker(workerId);
+    assert.equal(child.exitCode, null);
+    const resumed = await runner.resumeWorker(workerId, 'continue');
+    assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'continue']]);
+    assert.deepEqual(beforeResume, { ...ack, sessionId: 'sess-pending' });
+    assert.equal(resumed.orchestratorNotified, false);
+  });
+
+  it('ignores a late session after handoff when another PID owns the worker', async (t) => {
+    const { child, workerId, ack } = await acknowledgedWithBufferedHeader(t);
+    store.saveWorkerMeta({ ...ack, pid: process.pid, sessionId: 'new-owner' });
+    const before = store.requireActiveWorker(workerId);
+    child.stdout.resume();
+    await waitFor(() => store.readWorkerLogs(workerId, 100).some(line => line.includes('stale activity')));
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+    const closed = once(child, 'close');
+    child.kill('SIGTERM');
+    await closed;
+    assert.deepEqual(store.requireActiveWorker(workerId), before);
+  });
 
   for (const phase of ['running', 'exited']) {
     it(`resumes the original session when its header is still buffered at steer time (${phase})`, async (t) => {
@@ -211,7 +254,7 @@ describe('WorkerRunner mid-run steering', () => {
 
     const after = store.requireActiveWorker(workerId);
     assert.equal(after.status, 'interrupted');
-    assert.deepEqual(after, { ...before, sessionId: 'sess-pending', updatedAt: after.updatedAt });
+    assert.deepEqual(after, { ...before, sessionId: 'sess-pending' });
     assert.equal(fs.readFileSync(handoffPath, 'utf8'), '{"saved":true}');
     assert.ok(!store.readWorkerLogs(workerId, 100).some((line) => line.includes('stale activity')));
     const resumed = await runner.resumeWorker(workerId, 'continue');
