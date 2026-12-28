@@ -315,6 +315,8 @@ export interface KnownProjectSummary {
 }
 
 export interface WorkstreamSnapshot {
+  /** Shared active-context discovery needs explicit confirmation before editing project settings. */
+  requiresProjectConfirmation?: boolean;
   workspaceBlockedReason?: 'non_project_dir';
   state: {
     active: boolean;

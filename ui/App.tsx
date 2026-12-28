@@ -89,6 +89,17 @@ function createFallbackSnapshot(): WorkstreamSnapshot {
   };
 }
 
+type WorkerSettingsPatch = {
+  defaultProfile?: WorkerProfileSelection;
+  roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
+  autoNotifyOrchestrator?: boolean;
+};
+
+type SettingsChange =
+  | { kind: 'language'; patch: { uiLanguage: UiLanguagePreference } }
+  | { kind: 'mode'; patch: { delegationMode: DelegationMode } }
+  | { kind: 'worker'; patch: WorkerSettingsPatch };
+
 type BufferedInboxAnswer = {
   setId: string;
   taskId?: string | null;
@@ -127,6 +138,14 @@ export function App() {
 
   const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  const bindingRef = useRef(0);
+  const [binding, setBinding] = useState(0);
+  const initializedRef = useRef(false);
+  const confirmationRef = useRef(false);
+  const selectingRef = useRef<number | null>(null);
+  const pollRef = useRef(0);
+  const appliedPollRef = useRef(0);
+  const saveRef = useRef({ language: 0, mode: 0, worker: 0 });
   // Timestamp gate for the server-side active-context.json fallback: only a
   // context written after this panel mounted (or the user clicked connect /
   // disconnect) may self-heal the binding, so a stale context left by a
@@ -187,8 +206,19 @@ export function App() {
     setBufferedAnswers([]);
   }, []);
 
+  // A root may be disconnected and reconnected before an old response arrives.
+  const advanceBinding = useCallback(() => {
+    selectingRef.current = null;
+    setBinding(++bindingRef.current);
+    setDelegationModeOverride(null);
+    setUiLanguageOverride(null);
+    setSaving(false);
+    setNotice(null);
+    return bindingRef.current;
+  }, []);
+
   const applySnapshot = useCallback(
-    (snap: WorkstreamSnapshot) => {
+    (snap: WorkstreamSnapshot, poll = false) => {
       const nextRoot = snap.state?.workspaceRoot || null;
       const prevRoot = boundWorkspaceRef.current;
       if (nextRoot && prevRoot && nextRoot !== prevRoot) {
@@ -212,26 +242,24 @@ export function App() {
         setHydrated(true);
         return;
       }
-      setDelegationModeOverride((prev) =>
-        prev !== null && (snap.profiles?.delegationMode ?? 'default') === prev ? null : prev
-      );
-      // Clear the optimistic language override once the server confirms the
-      // same value, avoiding a revert flash on the next 3s poll.
-      setUiLanguageOverride((prev) => {
-        if (prev !== null && (snap.profiles?.uiLanguage ?? 'auto') === prev) {
-          return null;
-        }
-        return prev;
-      });
+      const initialized = snap.state.initialized === true;
+      const requiresConfirmation = Boolean(snap.requiresProjectConfirmation ||
+        (poll && nextRoot === prevRoot && confirmationRef.current));
+      if (nextRoot !== prevRoot || initialized !== initializedRef.current ||
+          requiresConfirmation !== confirmationRef.current) {
+        advanceBinding();
+      }
+      initializedRef.current = initialized;
+      confirmationRef.current = requiresConfirmation;
       // A later rootless poll only says "unbound", which must not replace an
       // earlier rejection with the connect card.
       blockedReasonRef.current = nextRoot
         ? undefined
         : (snap.workspaceBlockedReason ?? blockedReasonRef.current);
       markHydrated();
-      setSnapshot({ ...snap, workspaceBlockedReason: blockedReasonRef.current });
+      setSnapshot({ ...snap, requiresProjectConfirmation: requiresConfirmation, workspaceBlockedReason: blockedReasonRef.current });
     },
-    [resetProjectScopedUi, markHydrated]
+    [resetProjectScopedUi, markHydrated, advanceBinding]
   );
 
   const flashNotice = useCallback((msg: string) => {
@@ -272,6 +300,9 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     try {
+      if (selectingRef.current !== null) return;
+      const generation = bindingRef.current;
+      const poll = ++pollRef.current;
       const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
       if (!args.workspaceRoot) {
         args.acceptActiveContextAfter = acceptAfterRef.current;
@@ -281,12 +312,15 @@ export function App() {
         arguments: args,
       });
       // A poll sent before the panel (re)bound may name another project.
-      if ((args.workspaceRoot ?? null) !== boundWorkspaceRef.current) return;
+      if (res.isError || generation !== bindingRef.current || poll <= appliedPollRef.current) return;
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         // Worker completion is surfaced to the Orchestrator via the AGY native
         // background task (`node scripts/watch-worker.mjs`), not via chat bubbles.
         // The manual "Report" button still calls notifyOrchestratorForWorker.
-        applySnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
+        const snap = res.structuredContent as unknown as WorkstreamSnapshot;
+        if (args.workspaceRoot && snap.state.workspaceRoot !== args.workspaceRoot) return;
+        appliedPollRef.current = poll;
+        applySnapshot(snap, true);
       }
     } catch {
       // Ignore transient poll errors
@@ -710,60 +744,62 @@ export function App() {
     await refreshSnapshot();
   };
 
+  const saveSettings = async (
+    { kind, patch }: SettingsChange,
+    success = t('app.settingsSaved')
+  ) => {
+    const workspaceRoot = snapshot.state.workspaceRoot || undefined;
+    const matchesBinding = () => binding === bindingRef.current &&
+      (workspaceRoot ?? null) === boundWorkspaceRef.current;
+    if (!matchesBinding()) return;
+    if (kind !== 'language' && (!workspaceRoot || !snapshot.state.initialized || snapshot.requiresProjectConfirmation)) return;
+
+    const request = ++saveRef.current[kind];
+    const current = () => matchesBinding() && request === saveRef.current[kind];
+    if (kind === 'language') setUiLanguageOverride(patch.uiLanguage);
+    if (kind === 'mode') setDelegationModeOverride(patch.delegationMode);
+    if (kind === 'worker') setSaving(true);
+    try {
+      const res = await appRef.current?.callServerTool({
+        name: 'app_update_worker_profile',
+        arguments: { ...patch, workspaceRoot },
+      });
+      if (!current()) return;
+      if (!res || res.isError) throw new Error('Settings not saved');
+      // Confirm immediately, even if the follow-up poll fails. Worker selections
+      // are projected against available CLIs by the snapshot endpoint.
+      if (kind !== 'worker') {
+        setSnapshot((prev) => ({ ...prev, profiles: { ...prev.profiles, ...patch } }));
+      }
+      appliedPollRef.current = pollRef.current;
+      flashNotice(success);
+      void refreshSnapshot();
+    } catch {
+      if (current()) flashNotice(t('settings.saveFailed'));
+    } finally {
+      if (current()) {
+        if (kind === 'language') setUiLanguageOverride(null);
+        if (kind === 'mode') setDelegationModeOverride(null);
+        if (kind === 'worker') setSaving(false);
+      }
+    }
+  };
+
   const handleChangeLanguage = async (next: UiLanguagePreference) => {
     if (next === effectivePreference) return;
-    const app = appRef.current;
-    // Optimistic switch: zero-delay UI language change before the server round-trip.
-    setUiLanguageOverride(next);
     const nextLocale = resolveEffectiveLocale(next, hostRawLocale).locale;
-    const savedMsg = translate(nextLocale, 'app.settingsSaved');
-    try {
-      if (!app) throw new Error('MCP app not connected');
-      await app.callServerTool({
-        name: 'app_update_worker_profile',
-        arguments: { uiLanguage: next, ...wsArg() },
-      });
-      flashNotice(savedMsg);
-      await refreshSnapshot();
-    } catch {
-      setUiLanguageOverride(null);
-      flashNotice(translate(locale, 'app.settingsSaved'));
-    }
+    await saveSettings(
+      { kind: 'language', patch: { uiLanguage: next } },
+      translate(nextLocale, 'app.settingsSaved')
+    );
   };
 
   const handleChangeDelegationMode = async (mode: DelegationMode) => {
-    if (mode === effectiveDelegationMode) return;
-    const app = appRef.current;
-    setDelegationModeOverride(mode);
-    try {
-      if (!app) throw new Error('MCP app not connected');
-      const res = await app.callServerTool({
-        name: 'app_update_worker_profile',
-        arguments: { delegationMode: mode, ...wsArg() },
-      });
-      if (res.isError) throw new Error('Delegation mode not saved');
-      flashNotice(t('app.settingsSaved'));
-      await refreshSnapshot();
-    } catch {
-      setDelegationModeOverride(null);
-    }
+    if (mode !== effectiveDelegationMode) await saveSettings({ kind: 'mode', patch: { delegationMode: mode } });
   };
 
-  const handleSaveProfile = async (patch: {
-    defaultProfile?: WorkerProfileSelection;
-    roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
-    autoNotifyOrchestrator?: boolean;
-  }) => {
-    const app = appRef.current;
-    if (!app) return;
-    setSaving(true);
-    try {
-      await app.callServerTool({ name: 'app_update_worker_profile', arguments: { ...patch, ...wsArg() } });
-      flashNotice(t('app.settingsSaved'));
-      await refreshSnapshot();
-    } finally {
-      setSaving(false);
-    }
+  const handleSaveProfile = async (patch: WorkerSettingsPatch) => {
+    await saveSettings({ kind: 'worker', patch });
   };
 
   const handleTriggerGitHubSync = async (opts?: { silent?: boolean; ifStaleMs?: number }) => {
@@ -843,11 +879,14 @@ export function App() {
   const handleInitWorkstream = async (workspaceRoot: string) => {
     const app = appRef.current;
     if (!app) return;
+    const generation = advanceBinding();
     try {
       const res = await app.callServerTool({
         name: 'app_init_workstream',
         arguments: { workspaceRoot },
       });
+      if (generation !== bindingRef.current) return;
+      if (res.isError) throw new Error('Initialization failed');
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         applySnapshot(snap);
@@ -855,7 +894,7 @@ export function App() {
       }
       flashNotice(t('app.initDone'));
     } catch {
-      flashNotice(t('app.initFailed'));
+      if (generation === bindingRef.current) flashNotice(t('app.initFailed'));
     }
   };
 
@@ -869,6 +908,7 @@ export function App() {
     // The gate moves to now so only an active-context.json written by the
     // /workstream turn (or a later message) can bind this panel.
     acceptAfterRef.current = new Date().toISOString();
+    const generation = advanceBinding();
     setConnecting(true);
     try {
       await app.sendMessage({
@@ -876,46 +916,61 @@ export function App() {
         content: [{ type: 'text', text: '/workstream' }],
       });
     } catch {
+      if (generation !== bindingRef.current) return;
       setConnecting(false);
       flashNotice(t('app.connectHint'));
       return;
     }
+    if (generation !== bindingRef.current) return;
     // Clear `connecting` once the owning project's workspaceRoot arrives, or
     // after a fallback timeout so the button does not stay disabled forever.
     const clearTimer = setTimeout(() => setConnecting(false), 6000);
     connectClearTimerRef.current = clearTimer;
-  }, [flashNotice, t]);
+  }, [advanceBinding, flashNotice, t]);
 
   const handleBindKnownProject = useCallback(
     async (workspaceRoot: string) => {
       const app = appRef.current;
       if (!app) return;
+      const generation = advanceBinding();
+      selectingRef.current = generation;
       try {
         const res = await app.callServerTool({
           name: 'app_get_snapshot',
           arguments: { workspaceRoot },
         });
-        if (res.isError || !res.structuredContent) throw new Error('Snapshot not loaded');
-        applySnapshot(res.structuredContent as unknown as WorkstreamSnapshot);
+        if (generation !== bindingRef.current) return;
+        const snap = res.structuredContent as unknown as WorkstreamSnapshot;
+        if (res.isError || snap?.state.workspaceRoot !== workspaceRoot) throw new Error('Snapshot not loaded');
+        applySnapshot(snap);
       } catch {
-        flashNotice(t('app.bindProjectFailed'));
+        if (generation === bindingRef.current) flashNotice(t('app.bindProjectFailed'));
+      } finally {
+        if (selectingRef.current === generation) selectingRef.current = null;
       }
     },
-    [applySnapshot, flashNotice, t]
+    [advanceBinding, applySnapshot, flashNotice, t]
   );
 
   const handleDisconnectProject = useCallback(() => {
     // Panel-side only: clear the lock so the connect card returns, and move
     // the acceptance gate to now so neither the previous project's snapshots
     // nor its pre-existing active-context.json can rebind the panel.
+    advanceBinding();
+    initializedRef.current = false;
+    confirmationRef.current = false;
     boundWorkspaceRef.current = null;
     taskSourceRef.current = null;
     blockedReasonRef.current = undefined;
     acceptAfterRef.current = new Date().toISOString();
     resetProjectScopedUi();
-    setSnapshot(createFallbackSnapshot());
+    setSnapshot((prev) => {
+      const next = createFallbackSnapshot();
+      next.profiles.uiLanguage = prev.profiles.uiLanguage;
+      return next;
+    });
     void refreshSnapshot();
-  }, [resetProjectScopedUi, refreshSnapshot]);
+  }, [advanceBinding, resetProjectScopedUi, refreshSnapshot]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
@@ -1107,6 +1162,7 @@ export function App() {
         ) : (
           <div className="ws-pane-pad">
             <SettingsTab
+              key={binding}
               snapshot={snapshot}
               hostLocale={hostRawLocale}
               uiLanguage={effectivePreference}

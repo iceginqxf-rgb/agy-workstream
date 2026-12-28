@@ -47,7 +47,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 ```text
 .workstream/
 ├── state.json                  # Active orchestrator conversationId, workspaceRoot, taskSource, GitHub Project config
-├── worker-profiles.json        # Default & per-role CLI / model / reasoningEffort selections
+├── profiles.json               # Project orchestration mode, Worker selections and notification preference
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
 ├── threads.jsonl               # Multi-thread updates emitted by post_update
@@ -70,12 +70,20 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
     └── <workerId>/
 ```
 
+### Settings scope
+
+`<pluginDataDir>/profiles.json` provides the global `uiLanguage` and a read-only initial Worker template. Uninitialized projects only preview this template. Reading profiles never seeds either file, compares timestamps across scopes or imports the legacy `worker-profiles.json` mirror.
+
+`app_update_worker_profile` accepts a language change even without a binding. Project changes require an explicit, allowed absolute workspace root with `.workstream/state.json`. The first project save snapshots `delegationMode`, `defaultProfile`, `roleOverrides`, `autoNotifyOrchestrator` and a project `updatedAt`. Missing or invalid fields fall back to the template and then built-in defaults. The role table is selected as a whole so deleting an override with `null` persists. Mixed changes validate the root first and replace each file atomically, without a cross-file transaction.
+
+On the first PreInvocation, the hook selects a unique active project matching the conversation and reads its mode before the template. Explicit `default` suppresses injection. Deduplication tracks the directory and mode per conversation.
+
 ### Workspace Resolution
 
 The MCP server process outlives conversations, so the two kinds of caller resolve a missing `workspaceRoot` differently:
 
-- **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`, `app_update_worker_profile`) use the host's MCP `listRoots()`. A host that declares the `roots` capability but reports no root gets an unbound snapshot. Entry points never use `cwd`. An unbound panel also lists the known projects, and picking one binds that panel.
-- **Timestamp-gated active-context fallback**: `open_workstream({})` never reads `active-context.json` on a host without the `roots` capability — a file left over by a previous conversation must not re-open its project in a new panel, which is the cross-project hijack. Only `app_get_snapshot` may fall back, and only when the caller passes `acceptActiveContextAfter` (an ISO timestamp): the context binds only if its `updatedAt` parses and is not earlier than the gate (`null`/missing contexts and unparsable timestamps never bind). The panel sets its gate on mount, refreshes it when the user clicks "Connect Current Project" or "Disconnect", and passes it on every unbound poll, so a `/workstream` turn or any new message rewriting the context binds the panel within one poll interval. The **Disconnect / switch** button in the Settings project card clears the panel-side lock and gate only; nothing on the server or in the project changes.
+- **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`) use the host's MCP `listRoots()`. A host that declares the `roots` capability but reports no root gets an unbound snapshot. Entry points never use `cwd`. An unbound panel also lists the known projects, and picking one binds that panel.
+- **Timestamp-gated active-context fallback**: `open_workstream({})` never reads `active-context.json` on a host without the `roots` capability — a file left over by a previous conversation must not re-open its project in a new panel, which is the cross-project hijack. Only `app_get_snapshot` may fall back, and only when the caller passes `acceptActiveContextAfter` (an ISO timestamp): the context binds only if its `updatedAt` parses and is not earlier than the gate (`null`/missing contexts and unparsable timestamps never bind). The panel sets its gate on mount, refreshes it when the user clicks "Connect Current Project" or "Disconnect", and passes it on every unbound poll, so a `/workstream` turn or any new message rewriting the context binds the panel within one poll interval. A project discovered through this shared file stays read-only in Settings until the panel explicitly confirms or initializes it. The **Disconnect / switch** button in the Settings project card clears the panel-side lock and gate only; nothing on the server or in the project changes.
 - **Model-side tools** go through `resolveRuntime`, which still falls back to `active-context.json`, then `cwd`.
 
 Both paths reject the home, filesystem root, temp and system directories themselves (`isDisallowedWorkspaceRoot`; projects underneath them stay valid). Entry points answer with `workspaceBlockedReason: 'non_project_dir'`, other tools fail with a readable message, and nothing is written there.

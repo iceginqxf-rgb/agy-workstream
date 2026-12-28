@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { it } from 'node:test';
+import { pathToFileURL } from 'node:url';
+
+// Exercise the real sidebar with controllable host events and delayed tool responses.
+const bridge = `
+  export const applyDocumentTheme = () => {}, applyHostStyleVariables = () => {};
+  export class App {
+    async connect() { window.bridge = this; window.dispatchEvent(new Event("bridge-ready")); }
+    getHostContext() { return { locale: 'en' }; }
+    callServerTool({ name, arguments: args }) {
+      if (name === 'app_update_worker_profile') {
+        return new Promise(resolve => window.saves.push({ args, resolve }));
+      }
+      if (name === 'app_get_snapshot') {
+        if (window.race && args.workspaceRoot === '/a') {
+          return new Promise(resolve => { window.resolver = resolve; });
+        }
+        if (window.race && !args.workspaceRoot) {
+          return { structuredContent: { ...window.snapshot, requiresProjectConfirmation: true,
+            state: { ...window.snapshot.state, workspaceRoot: '/b', initialized: true } } };
+        }
+        return { structuredContent: window.snapshot };
+      }
+      return { structuredContent: { projects: [] } };
+    }
+  }`;
+
+const probe = `
+  import '../ui/main';
+  const check = (ok, name) => { if (!ok) throw Error(name); };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+  const all = selector => [...document.querySelectorAll(selector)];
+  const click = async (selector, index = 0) => {
+    const el = all(selector).at(index);
+    check(el, "missing " + selector + document.body.innerText.slice(-160));
+    el.click();
+    await tick();
+  };
+  const settings = async () => {
+    await click('.ws-plus-wrap > button');
+    await click('.ws-popover-item', -1);
+    check(document.querySelector('fieldset'), 'settings not open');
+  };
+  window.saves = [];
+  const show = async (root, initialized, mode = 'default') => {
+    window.snapshot = {
+      state: { workspaceRoot: root, initialized, title: root, taskSource: 'native', githubProject: {} },
+      profiles: { defaultProfile: { provider: 'droid', model: 'm', reasoningEffort: 'high' },
+        roleOverrides: {}, uiLanguage: 'en', delegationMode: mode },
+      knownProjects: [{ workspaceRoot: '/a', title: 'A' }],
+      ledger: { history: [], progressEstimate: 0 }, tasks: [], workers: [], waitingTaskIds: [],
+      threads: [], sharedFiles: [], pendingQuestions: [], attentionItems: [], handoffs: {},
+      detectedClis: ['droid','codex'].map(provider => ({provider, label: provider, available: true, suggestedModels: ['m']})),
+    };
+    window.bridge.ontoolresult({ structuredContent: window.snapshot });
+    await tick();
+  };
+  async function run() {
+    await tick();
+    await show('', false);
+    await settings();
+    check(document.querySelector('fieldset').disabled, 'unbound');
+    window.race = true;
+    await click('.ws-known-project');
+    await tick();
+    window.race = false;
+    window.snapshot = { ...window.snapshot, state: { ...window.snapshot.state, workspaceRoot: '/a', initialized: true } };
+    window.resolver({ structuredContent: window.snapshot });
+    await tick();
+    check(document.querySelector('.ws-card-path')?.textContent === '/a', 'explicit selection beats discovery');
+    await show('/fresh', false);
+    await settings();
+    for (const theme of ['light', 'dark']) {
+      document.documentElement.dataset.theme = theme;
+      const controls = all('fieldset button');
+      check(controls.length > 6 && controls.every(b => b.matches(':disabled')), 'project read-only');
+      const language = document.querySelector('.ws-select-trigger');
+      check(language.matches(':enabled'), 'language available');
+      const focus = document.createElement('div');
+      document.body.append(focus);
+      for (const name of ['ws-search-box','ws-filter-search','ws-select-search','ws-composer-box','ws-decision-custom']) {
+        focus.className = name;
+        focus.innerHTML = name === 'ws-composer-box' ? '<textarea></textarea>' : '<input>';
+        if (name === 'ws-decision-custom') focus.firstChild.className = 'ws-decision-input';
+        const input = focus.firstChild;
+        const styles = () => [focus, input].map(el => {
+          const s = getComputedStyle(el);
+          return [s.borderColor, s.boxShadow].join();
+        }).join();
+        const before = styles();
+        input.focus();
+        check(input.matches(':focus-visible') && styles() === before &&
+          [focus,input].every(el => getComputedStyle(el).outlineStyle === 'none'), theme + name);
+        if (name === 'ws-composer-box') check(getComputedStyle(focus).boxShadow !== 'none', 'floating shadow');
+      }
+      focus.innerHTML = '<button class="ws-send-btn">Send</button><a href="#">Link</a>';
+      for (const el of [...focus.children, language]) {
+        el.focus();
+        const s = getComputedStyle(el);
+        check(el.matches(':focus-visible') && s.outlineWidth === '2px' && s.outlineStyle === 'solid', theme + el.tagName);
+      }
+      focus.remove();
+      await click('.ws-select-trigger');
+      check(language.matches('.open') && getComputedStyle(language).boxShadow !== 'none', 'open select');
+      await click('.ws-select-trigger');
+    }
+    await click('.ws-select-trigger');
+    await click('.ws-select-item', 2);
+    check(saves[0].args.uiLanguage === 'zh-CN', 'language save');
+    saves[0].resolve({ isError: true });
+    await tick();
+    const failed = () => document.querySelector('.ws-toast')?.textContent.includes('Could not save');
+    check(document.documentElement.lang === 'en' && failed(), 'language rollback');
+    await show('/a', true);
+    await settings();
+    await click('fieldset .ws-select-trigger');
+    await click('.ws-select-item', 1);
+    await click('.ws-roles-toggle');
+    await click('fieldset .primary');
+    await click('.ws-mode-select', 2);
+    await click('dialog .primary');
+    check(saves[1].args.defaultProfile.provider === 'codex' && saves[2].args.delegationMode === 'extreme' &&
+      saves.slice(1).every(s => s.args.workspaceRoot === '/a'), 'save targets');
+    await click('.ws-mode-select', 1);
+    check(document.querySelector('dialog'), 'pending confirmation');
+    await show('/b', true);
+    await settings();
+    check(!document.querySelector('dialog') && !document.querySelector('.ws-roles-body') &&
+      document.querySelector('fieldset .ws-select-trigger').title === 'droid', 'reset drafts');
+    await show('/a', true, 'balanced');
+    await settings();
+    saves[1].resolve({});
+    saves[2].resolve({ isError: true });
+    await tick();
+    check(!document.querySelector('.ws-toast') && all('.ws-mode-select')[1].matches('[aria-pressed=true]'),
+      'stale responses after A-B-A');
+    await click('fieldset .primary');
+    saves[3].resolve({isError:true});
+    await tick();
+    check(failed() && document.querySelector('fieldset .primary').matches(':enabled'), 'worker error');
+    await click('.ws-mode-select', 2);
+    await click('dialog .primary');
+    saves[4].resolve({isError:true});
+    await tick();
+    check(failed() && all('.ws-mode-select')[1].matches('[aria-pressed=true]'), 'mode rollback');
+    await click('.ws-select-trigger');
+    await click('.ws-select-item', 2);
+    window.snapshot.profiles.uiLanguage = 'zh-CN';
+    saves[5].resolve({});
+    await tick();
+    window.snapshot = undefined;
+    await click('.ws-card-head .ws-btn');
+    check(document.documentElement.lang === 'zh-CN', 'confirmed language on disconnect');
+    return 'PASS';
+  }
+  window.addEventListener('bridge-ready', () => run().catch(error => String(error)).then(result => document.body.textContent = result));
+`;
+
+const chrome = process.env.CHROME_BIN;
+if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
+  const { build } = await import('vite');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-settings-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+  const entry = path.resolve(import.meta.dirname, 'settings-probe.tsx');
+  const output = await build({
+    configFile: false,
+    define: { 'process.env.NODE_ENV': '"production"' },
+    logLevel: 'error',
+    plugins: [{
+      name: 'settings-probe', enforce: 'pre',
+      resolveId: id => id === entry || id === '@modelcontextprotocol/ext-apps' ? id : null,
+      load: id => id === entry ? probe : id === '@modelcontextprotocol/ext-apps' ? bridge : null,
+    }],
+    build: { write: false, lib: { entry, formats: ['iife'], name: 'SettingsProbe' } },
+  });
+  assert.ok(Array.isArray(output));
+  fs.writeFileSync(path.join(tmp, 'probe.js'), output[0].output[0].code);
+  fs.copyFileSync(path.resolve(import.meta.dirname, '../ui/styles.css'), path.join(tmp, 'styles.css'));
+  const page = path.join(tmp, 'probe.html');
+  fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
+    '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
+  const html = execFileSync(chrome, [
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=2800',
+    '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
+  ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
+  assert.match(html.slice(0, 400), /<body>PASS<\/body>/);
+});

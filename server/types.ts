@@ -478,6 +478,8 @@ export interface WorkstreamSnapshot {
   knownProjects?: KnownProjectSummary[];
   /** Absent when no project is bound. */
   capabilities?: WorkspaceCapabilities;
+  /** Shared active-context discovery needs explicit confirmation before editing project settings. */
+  requiresProjectConfirmation?: boolean;
   /** Set when the requested directory can never host a project; state.workspaceRoot is then ''. */
   workspaceBlockedReason?: WorkspaceBlockedReason;
 }

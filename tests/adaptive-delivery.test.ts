@@ -317,6 +317,7 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
 
   it('keeps the slot for the whole of an automatic retry', async () => {
     const { store, spawn } = setup(tmpDir('ws-lock-retry-'));
+    store.initializeProject();
     store.updateProfiles({ delegationMode: 'balanced' });
     steps = ['silent', 'hold'];
     const first = await spawn();

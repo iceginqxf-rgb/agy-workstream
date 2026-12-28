@@ -111,9 +111,8 @@
   outline: var(--ring);
   outline-offset: 1px;
 }
-:is(.ws-search-box, .ws-filter-search, .ws-select-search, .ws-composer-box, .ws-decision-custom):focus-within {
-  outline: var(--ring);
-  outline-offset: 1px;
+:where(input:not([type]), input[type="text"], input[type="search"], textarea):focus-visible {
+  outline: none;
 }
 :is(.ws-decision-option, .ws-inbox-queue-row, .ws-dtab):focus-visible { outline-offset: -2px; }
 :where(button, input, textarea, select):disabled {

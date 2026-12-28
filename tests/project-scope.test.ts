@@ -116,6 +116,10 @@ describe('Project-scoped WorkstreamStore', () => {
       assert.equal(state.workspaceRoot, project);
       assert.equal(fs.existsSync(path.join(project, '.workstream')), false);
 
+      assert.equal(store.getProfiles().delegationMode, 'default');
+      assert.throws(() => store.updateProfiles({ autoNotifyOrchestrator: false }), /Initialize/);
+      assert.equal(fs.existsSync(path.join(project, '.workstream')), false);
+
       // initializeProject creates layout + state.json + registry entry.
       store.initializeProject('Fresh Project');
       assert.equal(store.isInitialized(), true);
@@ -156,7 +160,7 @@ describe('Project-scoped WorkstreamStore', () => {
     }
   });
 
-  it('shares machine-global profiles.json across projects', () => {
+  it('freezes all project fields on first save and never revives deleted template roles', () => {
     const tmp = makeTempDir('ws-profiles-');
     const projectA = path.join(tmp, 'pa');
     const projectB = path.join(tmp, 'pb');
@@ -169,30 +173,36 @@ describe('Project-scoped WorkstreamStore', () => {
       storeA.initializeProject('A');
       storeB.initializeProject('B');
 
-      storeA.updateProfiles({
-        defaultProfile: { provider: 'codex', model: 'gpt-5', reasoningEffort: 'low' },
-        autoNotifyOrchestrator: false,
-      });
-
       const globalPath = path.join(dataDir, 'profiles.json');
-      assert.ok(fs.existsSync(globalPath));
-
-      const profilesB = storeB.getProfiles();
-      assert.equal(profilesB.defaultProfile.provider, 'codex');
-      assert.equal(profilesB.defaultProfile.model, 'gpt-5');
-      assert.equal(profilesB.autoNotifyOrchestrator, false);
-
-      // readGlobalProfiles helper reads the same file.
-      const viaHelper = readGlobalProfiles(dataDir);
-      assert.equal(viaHelper.defaultProfile.provider, 'codex');
-      assert.equal(viaHelper.defaultProfile.model, 'gpt-5');
-
-      // Fallback when file absent.
+      const review = { provider: 'codex', model: 'gpt-5', reasoningEffort: 'low' } as const;
+      updateGlobalProfiles(dataDir, { roleOverrides: { review }, uiLanguage: 'en' });
+      const original = fs.readFileSync(globalPath, 'utf8');
+      storeA.updateProfiles({ autoNotifyOrchestrator: false });
+      const frozen = JSON.parse(fs.readFileSync(storeA.profilesPath, 'utf8'));
+      assert.deepEqual(frozen, {
+        defaultProfile: defaultWorkerProfiles().defaultProfile,
+        roleOverrides: { review }, autoNotifyOrchestrator: false,
+        delegationMode: 'default', updatedAt: frozen.updatedAt,
+      });
+      assert.ok(Date.parse(frozen.updatedAt));
+      storeA.updateProfiles({ roleOverrides: { review: null } });
+      storeA.updateProfiles({ defaultProfile: review });
+      assert.equal(fs.readFileSync(globalPath, 'utf8'), original);
+      fs.writeFileSync(globalPath, JSON.stringify({ ...JSON.parse(original),
+        updatedAt: '2099-01-01T00:00:00Z', delegationMode: 'balanced', uiLanguage: 'ja' }));
+      assert.deepEqual(storeA.getProfiles().roleOverrides, {});
+      assert.equal(storeA.getProfiles().uiLanguage, 'ja');
+      assert.equal(storeA.getProfiles().autoNotifyOrchestrator, false);
+      assert.equal(storeA.getProfiles().delegationMode, 'default');
+      assert.deepEqual(storeB.resolveProfileForRole('review'), review);
+      assert.equal(storeB.getProfiles().defaultProfile.provider, 'droid');
+      assert.equal(storeB.getProfiles().autoNotifyOrchestrator, true);
+      assert.equal(storeB.getProfiles().delegationMode, 'balanced');
+      assert.equal(fs.existsSync(storeB.profilesPath), false);
       fs.rmSync(globalPath);
-      fs.rmSync(path.join(projectA, '.workstream', 'worker-profiles.json'), { force: true });
-      fs.rmSync(path.join(projectB, '.workstream', 'worker-profiles.json'), { force: true });
-      const fallback = readGlobalProfiles(dataDir);
-      assert.deepEqual(fallback, defaultWorkerProfiles());
+      assert.deepEqual(storeA.getProfiles().defaultProfile, review);
+      assert.equal(fs.existsSync(globalPath), false);
+      assert.deepEqual({ ...readGlobalProfiles(dataDir), updatedAt: '' }, { ...defaultWorkerProfiles(), updatedAt: '' });
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -237,7 +247,7 @@ describe('Project-scoped WorkstreamStore', () => {
       });
       const profilesB2 = storeB.getProfiles();
       assert.equal(profilesB2.uiLanguage, 'en');
-      assert.equal(profilesB2.defaultProfile.provider, 'codex');
+      assert.equal(profilesB2.defaultProfile.provider, 'droid');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -500,7 +510,7 @@ describe('track-workspace hook', () => {
     fs.mkdirSync(projectA, { recursive: true });
     fs.mkdirSync(projectB, { recursive: true });
     try {
-      const env = { PLUGIN_DATA: dataDir };
+      const env = { WORKSTREAM_DATA_DIR: '', PLUGIN_DATA: dataDir };
       const ctxPath = path.join(dataDir, 'active-context.json');
       const convMapPath = path.join(dataDir, 'conversation-workspaces.json');
 
@@ -565,7 +575,7 @@ describe('track-workspace hook', () => {
       const result = spawnSync('node', [hookPath], {
         input: 'not-json{{{',
         encoding: 'utf8',
-        env: { ...process.env, PLUGIN_DATA: path.join(tmp, 'data') },
+        env: { ...process.env, WORKSTREAM_DATA_DIR: path.join(tmp, 'data') },
         timeout: 10000,
       });
       assert.equal(result.status, 0);

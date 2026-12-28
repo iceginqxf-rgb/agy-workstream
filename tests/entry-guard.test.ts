@@ -33,6 +33,22 @@ interface Fixture {
   cwdProject: string;
 }
 
+function transportFor(fx: Fixture) {
+  return new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', import.meta.resolve('tsx'), path.join(repoRoot, 'server', 'index.ts')],
+    cwd: fx.cwdProject,
+    stderr: 'pipe',
+    env: {
+      ...(process.env as Record<string, string>),
+      HOME: fx.home,
+      TMPDIR: fx.tmpdir,
+      WORKSTREAM_DATA_DIR: fx.dataDir,
+      PLUGIN_DATA: fx.dataDir,
+    },
+  });
+}
+
 async function withServer(
   /** `hostRoot` declares the roots capability; returning null reports no roots. */
   opts: { hostRoot?: (fx: Fixture) => string | null },
@@ -68,19 +84,7 @@ async function withServer(
       roots: hostRoot ? [{ uri: pathToFileURL(hostRoot).href }] : [],
     }));
   }
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ['--import', import.meta.resolve('tsx'), path.join(repoRoot, 'server', 'index.ts')],
-    cwd: fx.cwdProject,
-    stderr: 'pipe',
-    env: {
-      ...(process.env as Record<string, string>),
-      HOME: fx.home,
-      TMPDIR: fx.tmpdir,
-      WORKSTREAM_DATA_DIR: fx.dataDir,
-      PLUGIN_DATA: fx.dataDir,
-    },
-  });
+  const transport = transportFor(fx);
   let stderr = '';
   transport.stderr?.on('data', (chunk) => {
     stderr += String(chunk);
@@ -118,6 +122,89 @@ it('open_workstream hides the floating composer in the auxiliary pane', async ()
   });
 });
 
+describe('sidebar profile writes', () => {
+  const name = 'app_update_worker_profile';
+  const file = (root: string) => path.join(root, '.workstream', 'profiles.json');
+
+  it('requires an explicit initialized root even with host roots, active context and cwd', async () => {
+    await withServer({ hostRoot: fx => fx.lastActive }, async ({ fx, call, snapshot }) => {
+      const global = path.join(fx.dataDir, 'profiles.json');
+      const fresh = path.join(fx.home, 'fresh');
+      fs.mkdirSync(fresh);
+      const template = '{"delegationMode":"extreme","uiLanguage":"en"}';
+      fs.writeFileSync(global, template);
+      for (const workspaceRoot of [undefined, '', '.', fx.home, fresh, path.join(fresh, 'missing')]) {
+        for (const patch of [{ delegationMode: 'balanced', uiLanguage: 'ja' },
+          { autoNotifyOrchestrator: false }, { roleOverrides: { review: null } }]) {
+          assert.equal((await call({ name, arguments: { workspaceRoot, ...patch } })).isError, true);
+        }
+      }
+      assert.equal((await call({ name, arguments: {
+        workspaceRoot: fx.cwdProject, roleOverrides: { unknown: null },
+      } })).isError, true);
+      await call({ name, arguments: { workspaceRoot: fx.cwdProject } });
+      assert.equal(read(global), template);
+      assert.equal(read(file(fx.cwdProject)), null);
+      assert.equal(read(file(fx.lastActive)), null);
+      assert.equal((await snapshot('app_get_snapshot', { workspaceRoot: fresh })).profiles.delegationMode, 'extreme');
+      await snapshot(name, { workspaceRoot: fresh, uiLanguage: 'ja' });
+      assert.equal(fs.existsSync(path.join(fresh, '.workstream')), false);
+      assert.equal(JSON.parse(read(global)!).uiLanguage, 'ja');
+      assert.equal(JSON.parse(read(global)!).delegationMode, 'extreme');
+    });
+  });
+
+  it('isolates two MCP processes through interleaved writes, language changes and restart', async () => {
+    await withServer({}, async ({ fx, snapshot }) => {
+      const a = fx.lastActive;
+      const b = fx.cwdProject;
+      const global = path.join(fx.dataDir, 'profiles.json');
+      const profile = { provider: 'codex', model: 'custom-b', reasoningEffort: 'high' };
+      const template = JSON.stringify({ defaultProfile: { ...profile, model: 'template' }, delegationMode: 'balanced' });
+      fs.writeFileSync(global, template);
+      const left = () => snapshot('app_get_snapshot', { workspaceRoot: a });
+      for (const first of [true, false]) {
+        const client = new Client({ name: 'panel-b', version: '1' });
+        try {
+          await client.connect(transportFor(fx));
+          const right = async (tool: string, patch = {}) => {
+            const result = await client.callTool({ name: tool, arguments: { workspaceRoot: b, ...patch } });
+            assert.notEqual(result.isError, true, JSON.stringify(result.content));
+            return result.structuredContent as unknown as WorkstreamSnapshot;
+          };
+          if (first) {
+            await Promise.all([
+              snapshot(name, { workspaceRoot: a, delegationMode: 'extreme', autoNotifyOrchestrator: false }),
+              right(name, { defaultProfile: profile, roleOverrides: { review: profile } }),
+            ]);
+            assert.equal(read(global), template);
+            assert.equal(JSON.parse(read(file(a))!).defaultProfile.model, 'template');
+            assert.deepEqual(JSON.parse(read(file(b))!).defaultProfile, profile);
+            const before = [read(file(a)), read(file(b))];
+            await right(name, { uiLanguage: 'ja' });
+            assert.deepEqual([read(file(a)), read(file(b))], before);
+          }
+          const [l, r] = await Promise.all([left(), right('app_get_snapshot')]);
+          assert.deepEqual([l.state.workspaceRoot, r.state.workspaceRoot], [a, b]);
+          assert.deepEqual([l.profiles.uiLanguage, r.profiles.uiLanguage], ['ja', 'ja']);
+          assert.deepEqual([l.profiles.delegationMode, r.profiles.delegationMode], ['extreme', 'balanced']);
+          assert.deepEqual([l.profiles.autoNotifyOrchestrator, r.profiles.autoNotifyOrchestrator], [false, true]);
+          assert.deepEqual([l.profiles.roleOverrides, r.profiles.roleOverrides], [{}, { review: profile }]);
+          assert.deepEqual((await snapshot('app_get_snapshot', { workspaceRoot: b })).profiles, r.profiles);
+        } finally {
+          await client.close();
+        }
+      }
+      const before = read(file(b));
+      await snapshot(name, { workspaceRoot: a, uiLanguage: 'fr', delegationMode: 'default' });
+      assert.equal(read(file(b)), before);
+      assert.equal(JSON.parse(read(file(a))!).uiLanguage, undefined);
+      assert.equal(JSON.parse(read(global)!).delegationMode, 'balanced');
+      assert.equal((await left()).profiles.uiLanguage, 'fr');
+    });
+  });
+});
+
 describe('sidebar entry workspace resolution', () => {
   it('stays unbound when a roots-capable host reports no roots', async () => {
     await withServer({ hostRoot: () => null }, async ({ fx, snapshot, call }) => {
@@ -132,6 +219,7 @@ describe('sidebar entry workspace resolution', () => {
       }
       await call({ name: 'app_update_worker_profile', arguments: { uiLanguage: 'ja' } });
       assert.equal(fs.existsSync(path.join(fx.lastActive, '.workstream', 'worker-profiles.json')), false);
+      assert.equal(fs.existsSync(path.join(fx.lastActive, '.workstream', 'profiles.json')), false);
       assert.deepEqual(states.map(read), before);
 
       // Model-side tools keep the active-context.json fallback.
@@ -193,10 +281,21 @@ describe('sidebar entry workspace resolution', () => {
       );
       // A gate BEFORE the context's updatedAt binds (self-heal).
       const pastGate = new Date(Date.now() - 60_000).toISOString();
-      assert.equal(
-        (await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate })).state.workspaceRoot,
-        fx.lastActive
-      );
+      const discovered = await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate });
+      assert.equal(discovered.state.workspaceRoot, fx.lastActive);
+      assert.equal(discovered.requiresProjectConfirmation, true);
+      assert.equal((await snapshot('app_get_snapshot', { workspaceRoot: fx.lastActive })).requiresProjectConfirmation, undefined);
+      const fresh = path.join(fx.home, 'new');
+      fs.mkdirSync(fresh);
+      writeActiveWorkspaceContext(fx.dataDir, { workspaceRoot: fresh });
+      const preview = await snapshot('app_get_snapshot', { acceptActiveContextAfter: pastGate });
+      assert.equal(preview.state.initialized, false);
+      assert.equal(preview.requiresProjectConfirmation, true);
+      const dir = path.join(fresh, '.workstream');
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(preview.state));
+      await snapshot('app_update_worker_profile', { workspaceRoot: fresh, uiLanguage: 'ja' });
+      assert.deepEqual(fs.readdirSync(dir), ['state.json']);
       // Invalid gate strings and invalid context timestamps never bind.
       for (const bad of ['not-a-date', '', '2026-13-99T99:99:99Z']) {
         assert.equal(
@@ -422,6 +521,18 @@ describe('settings project card disconnect', () => {
     onListGitHubProjects: async () => ({ owner: null, repo: null, projects: [] }),
     onBindGitHubProject: noopAsync,
     onUnbindGitHubProject: noopAsync,
+  });
+
+  it('keeps the language outside disabled project controls until initialized and confirmed', () => {
+    for (const workspaceRoot of ['', '/work/a']) {
+      for (const initialized of [false, true]) {
+        const snap = baseSnapshot();
+        snap.state = { ...snap.state, workspaceRoot, initialized };
+        snap.requiresProjectConfirmation = initialized;
+        const html = renderToStaticMarkup(createElement(SettingsTab, baseProps(snap) as never));
+        assert.match(html, /Language \(global\).*<fieldset disabled="".*ws-mode-select.*ws-roles-toggle/s);
+      }
+    }
   });
 
   it('shows the disconnect button for a bound project and clicking it fires the handler', () => {

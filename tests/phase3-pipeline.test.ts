@@ -185,6 +185,7 @@ process.exitCode = step === 'crash' ? 3 : 0;
     available = true;
     const root = tmpDir('ws-retry-');
     const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: path.join(root, 'plugin-data') });
+    store.initializeProject();
     store.updateProfiles({ delegationMode: mode });
     const task = store.createTask({ title: 'retry target' });
     const runner = new WorkerRunner(store);
