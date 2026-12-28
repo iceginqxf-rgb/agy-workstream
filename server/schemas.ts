@@ -12,7 +12,7 @@ export function toolObject<T extends z.core.$ZodShape>(shape: T) {
 export const IntegerSchema = z.number()
   .refine(Number.isInteger, 'Expected integer, received float')
   .meta({ type: 'integer' });
-const UrlSchema = z.string().refine(value => URL.canParse(value), 'Invalid url').meta({ format: 'uri' });
+export const UrlSchema = z.string().refine(value => URL.canParse(value), 'Invalid url').meta({ format: 'uri' });
 
 // Preserve the messages exposed by the SDK for JSON arguments. Explicit
 // schema messages (task IDs, Handoff lengths, question context) take priority.
@@ -63,7 +63,7 @@ export const StageSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'Stage must be alphanumeric with _ or -, max 64 chars');
 
-export const TaskLinkSchema = z.union([
+const taskLinkVariants = z.union([
   z.strictObject({ session_id: z.string().min(1) }),
   z.strictObject({ pr_url: UrlSchema }),
   z.strictObject({
@@ -85,6 +85,23 @@ export const TaskLinkSchema = z.union([
     }),
   }),
 ]);
+
+// With multiple matching shapes v4 collapses the errors into "Invalid input".
+// v3 reported the first branch whose fields had the right types, including
+// any extra keys and failed length or URL checks.
+export const TaskLinkSchema = z.preprocess((input, ctx) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  if (Object.keys(input).length < 2) return input;
+  for (const variant of taskLinkVariants.options) {
+    if (!Object.hasOwn(input, Object.keys(variant.shape)[0])) continue;
+    const result = variant.safeParse(input);
+    if (result.success || result.error.issues.some(issue => issue.code === 'invalid_type')) continue;
+    // An unrecognized_keys issue alone would let the pipe run the union again.
+    for (const { path, message } of result.error.issues) ctx.addIssue({ code: 'custom', path, message });
+    return z.NEVER;
+  }
+  return input;
+}, taskLinkVariants);
 
 export const FieldValueSchema = z.union([
   z.string(),
@@ -183,8 +200,22 @@ export const HandoffSubmissionSchema = toolObject({
   handoff: HandoffPayloadSchema,
 });
 
+// v4 rejects oversized arrays before inspecting any elements. Restore field
+// diagnostics only through the first excess item, never traversing the tail.
+function boundedArray<T extends z.ZodType>(items: z.ZodArray<T>, max: number) {
+  return z.preprocess((input, ctx) => {
+    if (!Array.isArray(input) || input.length <= max) return input;
+    ctx.addIssue({ code: 'too_big', origin: 'array', maximum: max, inclusive: true });
+    const prefix = items.safeParse(input.slice(0, max + 1));
+    if (!prefix.success) {
+      for (const issue of prefix.error.issues) ctx.addIssue({ ...issue });
+    }
+    return z.NEVER;
+  }, items.max(max));
+}
+
 export const SkillNameSchema = z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
-export const WorkerSkillsSchema = z.array(SkillNameSchema).max(5)
+export const WorkerSkillsSchema = boundedArray(z.array(SkillNameSchema), 5)
   .transform((names) => [...new Set(names)])
   .optional()
   .describe('Omit for automatic skill hints from the task title, [] to disable, or request only these names in order.');
@@ -245,6 +276,27 @@ export const WorkerProfileSelectionSchema = toolObject({
   reasoningEffort: ReasoningEffortSchema,
 });
 
+// A record skips the value when its key is invalid. For malformed patches
+// report both errors at the original key, in the order the caller sent them.
+const rolePatchValue = WorkerProfileSelectionSchema.nullable();
+const rolePatch = z.partialRecord(RoleOverrideKeySchema, rolePatchValue);
+export const RoleOverridePatchSchema = z.preprocess((input, ctx) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  if (Object.keys(input).every(key => Object.hasOwn(overrideRoles.enum, key))) return input;
+  const result = rolePatch.safeParse(input);
+  if (result.success) return input;
+  for (const issue of result.error.issues) {
+    ctx.addIssue({ ...issue });
+    if (issue.code !== 'invalid_key') continue;
+    const key = issue.path[0];
+    const value = rolePatchValue.safeParse(Reflect.get(input, key));
+    if (!value.success) {
+      for (const detail of value.error.issues) ctx.addIssue({ ...detail, path: [key, ...detail.path] });
+    }
+  }
+  return z.NEVER;
+}, rolePatch);
+
 export const AskQuestionItemSchema = toolObject({
   header: z.string().min(1).max(20),
   question: z.string().min(1),
@@ -253,6 +305,8 @@ export const AskQuestionItemSchema = toolObject({
   options: z.array(z.string().min(1)).min(1),
   multiSelect: z.boolean().optional(),
 });
+
+export const QuestionsSchema = boundedArray(z.array(AskQuestionItemSchema).min(1), 4);
 
 // OpenAI Structured Outputs strict mode rules enforced here:
 // every object sets additionalProperties: false and lists ALL of its

@@ -907,8 +907,8 @@ describe('MCP server wiring', () => {
       await call('app_update_worker_profile', {
         roleOverrides: { review: { provider: 'antigravity', model: 'm', reasoningEffort: 'low' } },
       });
-      const validator = async () => {
-        const res = await call('spawn_validator', { taskId: 'TASK-1', workerId: first.workerId });
+      const validator = async (prUrl?: string) => {
+        const res = await call('spawn_validator', { taskId: 'TASK-1', workerId: first.workerId, prUrl });
         return res.data.worker.nativeSubagentBrief as string;
       };
       const plain = await validator();
@@ -928,6 +928,8 @@ describe('MCP server wiring', () => {
       assert.equal((await call('app_get_snapshot')).data.capabilities.defaultBranch, 'develop');
       // The implementer ran before Git existed, so there is no branch to diff.
       assert.match(await validator(), /No branch or PR was recorded/);
+      const prUrl = ' https://example.org/project/pull/1 ';
+      assert.ok((await validator(prUrl)).includes(`- Pull request: ${prUrl} (diff:`));
 
       const unnamed = await call('app_merge_and_verify', {
         taskId: 'TASK-1',

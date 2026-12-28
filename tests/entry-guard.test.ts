@@ -11,6 +11,7 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { registerHooks } from 'node:module';
+import { QuestionsSchema, WorkerSkillsSchema } from '../server/schemas.js';
 import { WorkstreamStore, writeActiveWorkspaceContext } from '../server/storage.js';
 import type { WorkstreamSnapshot } from '../server/types.js';
 import { KnownProjectList } from '../ui/components/KnownProjectList.js';
@@ -184,6 +185,77 @@ it('validates task maps, sparse role overrides and error paths through the SDK',
       assert.ok(JSON.stringify(result.content).includes(message), JSON.stringify(result.content));
     }
   });
+});
+
+it('preserves PR URL input and rejects invalid and full-width-space-prefixed URLs', async () => {
+  await withServer({}, async ({ fx, call }) => {
+    const workspaceRoot = fx.cwdProject;
+    for (const name of ['spawn_validator', 'finalize_task_review']) {
+      for (const prUrl of ['invalid', '\u3000https://example.org/pull/1']) {
+        const result = await call({ name, arguments: { workspaceRoot, taskId: 'missing', summary: 'review', prUrl } });
+        assert.equal(result.isError, true);
+        assert.match(JSON.stringify(result.content), /Invalid url at prUrl/);
+      }
+    }
+    const created = await call({ name: 'create_task', arguments: { workspaceRoot, title: 'review' } });
+    const taskId = (created.structuredContent as { task: { id: string } }).task.id;
+    const prUrl = ' https://example.org/pull/1 ';
+    const result = await call({
+      name: 'finalize_task_review', arguments: { workspaceRoot, taskId, summary: 'review', prUrl },
+    });
+    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    const { task } = result.structuredContent as { task: { links: { pr_url?: string }[] } };
+    assert.ok(task.links.some(link => link.pr_url === prUrl));
+  });
+});
+
+it('matches compound stdio diagnostics captured from cd1d10c (Zod 3)', async () => {
+  await withServer({}, async ({ call }) => {
+    const question = { header: 'a', question: 'q', context: 'context', options: ['a'] };
+    for (const [name, args, lines] of [
+      ['create_task', { title: 't', links: [{ session_id: 's', pr_url: 'https://example.org' }] }, [
+        "Unrecognized key(s) in object: 'pr_url' at links[0]",
+      ]],
+      ['update_task', { taskId: 'missing', addLinks: [{ session_id: '', pr_url: 'invalid' }] }, [
+        'String must contain at least 1 character(s) at addLinks[0].session_id',
+        "Unrecognized key(s) in object: 'pr_url' at addLinks[0]",
+      ]],
+      ['spawn_validator', { taskId: 'missing', skills: ['?', 'b', 'c', 'd', 'e', '?'] }, [
+        'Array must contain at most 5 element(s) at skills',
+        'Invalid at skills[0]',
+        'Invalid at skills[5]',
+      ]],
+      ['queue_ask_user', { questions: [question, question, question, question, { ...question, context: '' }] }, [
+        'Array must contain at most 4 element(s) at questions',
+        'Each question MUST include context explaining why you are asking at questions[4].context',
+      ]],
+      ['app_update_worker_profile', { roleOverrides: { default: { model: '' }, review: false } }, [
+        "Invalid enum value. Expected 'implementation' | 'review' | 'research' | 'verification', received 'default' at roleOverrides.default",
+        'Required at roleOverrides.default.provider',
+        'String must contain at least 1 character(s) at roleOverrides.default.model',
+        'Required at roleOverrides.default.reasoningEffort',
+        'Expected object, received boolean at roleOverrides.review',
+      ]],
+    ] as const) {
+      const result = await call({ name, arguments: args });
+      assert.equal(result.isError, true, name);
+      assert.deepEqual(result.content, [{
+        type: 'text',
+        text: `MCP error -32602: Input validation error: Invalid arguments for tool ${name}: ${lines.join('\n')}`,
+      }]);
+    }
+  });
+});
+
+it('never inspects array elements beyond the first excess skill or question', () => {
+  for (const [schema, max] of [[WorkerSkillsSchema, 5], [QuestionsSchema, 4]] as const) {
+    const input = new Array(100_000);
+    Object.defineProperty(input, max + 1, { get: () => assert.fail('read past the diagnostic limit') });
+    const result = schema.safeParse(input);
+    assert.equal(result.success, false);
+    assert.equal(result.error.issues[0].code, 'too_big');
+    assert.equal(result.error.issues.length, max + 2);
+  }
 });
 
 describe('sidebar profile writes', () => {

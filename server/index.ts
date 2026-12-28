@@ -13,8 +13,9 @@ import {
   FieldValueSchema,
   HandoffSubmissionSchema,
   IntegerSchema,
+  QuestionsSchema,
   ReasoningEffortSchema,
-  RoleOverrideKeySchema,
+  RoleOverridePatchSchema,
   StageSchema,
   TaskIdSchema,
   TaskLinkSchema,
@@ -23,6 +24,7 @@ import {
   toolInputError,
   toolObject,
   UiLanguagePreferenceSchema,
+  UrlSchema,
   WorkerProfileSelectionSchema,
   WorkerProviderSchema,
   WorkerRoleSchema,
@@ -796,7 +798,7 @@ server.registerTool(
       taskId: TaskIdSchema,
       skills: WorkerSkillsSchema,
       workerId: z.string().optional(),
-      prUrl: z.string().url().optional(),
+      prUrl: UrlSchema.optional(),
       branchName: z.string().optional(),
       workspaceRoot: z.string().optional(),
     }),
@@ -984,7 +986,7 @@ server.registerTool(
       'One-call wrap-up after accepting a worker handoff: move the task to in_review (linking prUrl), post a thread update, optionally update the ledger, and optionally queue one user question.',
     inputSchema: toolObject({
       taskId: TaskIdSchema,
-      prUrl: z.string().url().optional(),
+      prUrl: UrlSchema.optional(),
       summary: z.string().min(1),
       ledgerCurrent: z.string().optional(),
       ledgerHistoryEntry: z.string().optional(),
@@ -1085,7 +1087,7 @@ server.registerTool(
     description:
       'Queue 1-4 decision questions in the sidebar Inbox and return immediately so the Orchestrator can continue unrelated work.',
     inputSchema: toolObject({
-      questions: z.array(AskQuestionItemSchema).min(1).max(4),
+      questions: QuestionsSchema,
       threadId: z.string().optional(),
       taskId: TaskIdSchema.optional(),
       owner: z.string().optional(),
@@ -1243,9 +1245,7 @@ server.registerTool(
     description: 'Save the global UI language or settings for an explicitly bound, initialized project.',
     inputSchema: toolObject({
       defaultProfile: WorkerProfileSelectionSchema.optional(),
-      roleOverrides: z
-        .partialRecord(RoleOverrideKeySchema, WorkerProfileSelectionSchema.nullable())
-        .optional(),
+      roleOverrides: RoleOverridePatchSchema.optional(),
       autoNotifyOrchestrator: z.boolean().optional(),
       uiLanguage: UiLanguagePreferenceSchema.optional(),
       delegationMode: DelegationModeSchema.optional(),
