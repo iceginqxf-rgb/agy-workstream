@@ -1570,7 +1570,7 @@ server.registerTool(
   {
     title: 'Merge and Verify (UI)',
     description:
-      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: merge them in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
+      'Deliver an approved result without spending Orchestrator tokens. With prNumbers: require a pending questionSetId and its answers, merge the approved PRs in order, clean up worker worktrees, fast-forward the default branch, and run the typecheck/build/test scripts. With taskId: squash-merge one task worker branch into the local default branch (no GitHub remote; workerId picks it, and is required when several hold work) or, without a Git worktree, accept the result and mark the task done.',
     inputSchema: {
       prNumbers: z.array(z.number().int().positive()).optional(),
       expectedRepo: z.string().min(1).optional(),
@@ -1596,8 +1596,8 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    if (input.questionSetId && input.prNumbers?.length) {
-      // Older sidebars may have copied the current binding onto an unrelated approval.
+    if (input.prNumbers?.length) {
+      // Validate the original card before the pipeline records any answers or runs gh.
       const set = runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
       const repo = set?.status === 'pending' && approvalRepository(set, input.prNumbers, input.answers);
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {

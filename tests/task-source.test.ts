@@ -630,12 +630,55 @@ if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
       const single = await merge('acme/widgets');
       assert.equal(single.isError, true);
       assert.equal((single.structuredContent as { merged: boolean }).merged, false);
+      const q = { header: 'PR', question: 'Merge acme/widgets#7 and acme/widgets#8?', context: '', options: ['Merge'] };
+      const set = store.queueQuestions({ taskId: task.id, questions: [q] });
       const batch = await call({ name: 'app_merge_and_verify', arguments: {
         workspaceRoot, expectedRepo: 'acme/widgets', prNumbers: [7, 8],
+        questionSetId: set.id, answers: [{ header: q.header, question: q.question, answer: 'Merge' }],
       } });
       assert.deepEqual((batch.structuredContent as { mergedPrs: number[] }).mergedPrs, []);
       assert.equal(store.readTask(task.id)?.status, 'in_review');
       assert.doesNotMatch(fs.readFileSync(path.join(home, 'calls'), 'utf8'), /issue|merge 8|delete-branch|DELETE/);
+    }, home);
+  });
+
+  it('rejects an inflated approval before recording answers or invoking gh, even for the same repo', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'org', repo: 'one' } });
+    const task = store.createTask({ title: 'review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/org/one/pull/7' }] });
+    const question = 'org/one#8 尚未审查，是否合并 PR #7？';
+    const card = store.queueQuestions({ taskId: task.id, questions: [
+      { header: '审批', question, context: '', options: ['合并', '暂缓'] },
+    ] });
+    const log = path.join(home, 'calls');
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const submit = (prNumbers: number[], patch: Record<string, unknown> = {}) => call({
+        name: 'app_merge_and_verify', arguments: {
+          workspaceRoot, prNumbers, expectedRepo: 'org/one', questionSetId: card.id,
+          answers: [{ header: '审批', question, answer: '合并' }], ...patch,
+        },
+      });
+      for (const numbers of [[8, 7], [7, 8], [8], [7, 7]]) {
+        assert.equal((await submit(numbers)).isError, true);
+      }
+      assert.equal((await submit([7], { answers: [] })).isError, true);
+      assert.equal((await submit([7], { questionSetId: undefined })).isError, true);
+      assert.equal((await submit([7], { answers: [{ header: '审批', question, answer: '暂缓' }] })).isError, true);
+      assert.equal((await submit([8], { answers: [{ header: '审批', question: '合并 PR #8？', answer: '合并' }] })).isError, true);
+      assert.equal(store.listQuestionSets()[0].status, 'pending');
+      assert.equal(fs.existsSync(log), false);
+      assert.notEqual((await submit([7])).isError, true);
+      const calls = fs.readFileSync(log, 'utf8');
+      assert.match(calls, /^pr merge 7 -R org\/one/m);
+      assert.doesNotMatch(calls, /pr (merge|view) 8|pulls\/8/);
+      assert.equal((await submit([7])).isError, true);
     }, home);
   });
 

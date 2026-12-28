@@ -157,6 +157,17 @@ const probe = `
     await click('.ws-decision-confirm');
     check(window.inboxMerges.length === 1 && window.inboxMerges[0].expectedRepo === 'org/one' &&
       window.inboxMerges[0].prNumbers.join() === '7', 'approval identity lost');
+    const background = { ...card, id: 'q_2', prUrls: ['https://github.com/org/one/pull/7'], questions: [
+      { header: '审批', question: 'org/one#8 尚未审查，是否合并 PR #7？', context: '', options: ['合并', '暂缓'] }
+    ] };
+    window.snapshot = { ...window.snapshot, pendingQuestions: [background] };
+    window.bridge.ontoolresult({ structuredContent: window.snapshot });
+    await tick();
+    check(document.querySelector('.ws-decision-evidence')?.textContent.trim() === 'org/one #7', 'wrong approval preview');
+    await click('.ws-decision-confirm');
+    check(window.inboxMerges.length === 2 && window.inboxMerges[1].questionSetId === 'q_2' &&
+      window.inboxMerges[1].prNumbers.join() === '7' && window.inboxMerges[1].answers[0].answer === '合并',
+      'unreviewed background PR sent for merge');
     await show('/a', true);
     await settings();
     await click('fieldset .ws-select-trigger');
