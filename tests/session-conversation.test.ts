@@ -668,7 +668,7 @@ if (chrome) it('measures collapsed message gaps and isolates clipped table links
   assert.ok(result, html.slice(0, 500));
   const [long, wide, paragraphs, list] = JSON.parse(result[1]);
   for (const gaps of [paragraphs, list]) {
-    assert.deepEqual(gaps, [4, 4, 14, 4, 28]);
+    assert.deepEqual(gaps, [4, 4, 14, 4, 14]);
   }
   for (const [closed, open, collapsed] of [long, wide]) {
     assert.deepEqual(closed.slice(2, 5), [0, false, 'false']);
@@ -706,17 +706,17 @@ describe('session typography and reading width', () => {
     assert.equal(declarations('code').get('font-family'), 'var(--ws-mono)');
   });
 
-  it('keeps a compact message gap, 14px within rounds and 28px between rounds', () => {
+  it('keeps 4px inside messages and 14px both within and between rounds', () => {
     for (const selector of ['.ws-msg', '.ws-reply']) {
       const message = declarations(selector);
-      assert.match(message.get('gap')!, /^[4-6]px$/);
+      assert.equal(message.get('gap'), '4px');
       assert.equal(message.get('padding'), '0 2px');
     }
     assert.equal(declarations('.ws-msg-body').has('margin-top'), false);
     assert.equal(declarations('.ws-msg-toggle').get('padding'), '0');
     assert.equal(declarations('.ws-session-row-head').get('padding'), '0 4px');
     assert.equal(declarations('.ws-round').get('gap'), '14px');
-    assert.equal(declarations('.ws-flow').get('gap'), '28px');
+    assert.equal(declarations('.ws-flow').get('gap'), '14px');
   });
 
   it('shares prose metrics across prompts, commentary and conclusions with quieter disclosures', () => {
