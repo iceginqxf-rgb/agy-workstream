@@ -13,6 +13,14 @@ const bridge = `
     async connect() { window.bridge = this; window.dispatchEvent(new Event("bridge-ready")); }
     getHostContext() { return { locale: 'en' }; }
     callServerTool({ name, arguments: args }) {
+      if (name === 'app_list_prs') {
+        return args.forceRefresh ? { isError: true, content: [{ type: 'text', text: 'list offline' }] }
+          : { structuredContent: { repo: 'org/one', prs: [{ number: 7, title: 'one', state: 'OPEN', repo: 'one' }] } };
+      }
+      if (name === 'app_merge_pr') {
+        window.mergeArgs = args;
+        return { isError: true, content: [{ type: 'text', text: 'merge queued' }] };
+      }
       if (name === 'app_update_worker_profile') {
         return new Promise(resolve => window.saves.push({ args, resolve }));
       }
@@ -117,6 +125,13 @@ const probe = `
     const failed = () => document.querySelector('.ws-toast')?.textContent.includes('Could not save');
     check(document.documentElement.lang === 'en' && failed(), 'language rollback');
     await show('/a', true);
+    await click('.ws-plus-wrap > button');
+    await click('.ws-popover-item', 2);
+    await click('.ws-pr-split button');
+    check(window.mergeArgs.expectedRepo === 'org/one' && window.mergeArgs.prNumber === 7 &&
+      document.body.innerText.includes('merge queued'), 'merge error or repository missing');
+    await click('.ws-toolbar .ws-icon-btn');
+    check(!all('.ws-pr-row').length && document.body.innerText.includes('list offline'), 'stale list on error');
     await settings();
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
@@ -185,7 +200,7 @@ if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=2800',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=3300',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

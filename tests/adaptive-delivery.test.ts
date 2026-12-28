@@ -486,8 +486,8 @@ describe('task delivery without pull requests', () => {
     assert.ok(!fs.existsSync(path.join(f.root, 'junk.txt')));
     assert.deepEqual(result.verifyResults, [{ command: 'npm run test', exitCode: 0, summary: 'suite ok' }]);
     assert.equal(f.status(), 'done');
-    // Merged and empty branches are gone; the unmerged failed attempt survives.
-    assert.deepEqual(f.branches(), ['elsewhere', 'master', 'ws/wrk_failed']);
+    // Only the delivered branch is gone, including when a sibling has no commits.
+    assert.deepEqual(f.branches(), ['elsewhere', 'master', 'ws/wrk_failed', 'ws/wrk_review']);
     assert.ok(!fs.existsSync(first.worktreePath));
     assert.ok(fs.existsSync(path.join(f.store.worktreesDir, 'wrk_failed')));
     assert.deepEqual(f.ghCalls, []);
@@ -644,9 +644,9 @@ describe('task delivery without pull requests', () => {
     const deps = createDefaultMergePipelineDeps({
       store,
       runner: new WorkerRunner(store),
-      github: { mergePullRequest: async () => ({ taskId: null }) } as never,
+      github: { mergePullRequest: async () => ({ merged: true, taskId: null }) } as never,
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, true, result.error ?? '');
     assert.equal(result.baseBranch, 'develop');
     assert.ok(fs.existsSync(path.join(work, 'merged.txt')));

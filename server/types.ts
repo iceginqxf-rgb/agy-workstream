@@ -460,6 +460,7 @@ export interface WorkspaceCapabilities {
   hasGitWorktree: boolean;
   defaultBranch: string | null;
   hasGitHubRemote: boolean;
+  githubOrigin?: string;
 }
 
 export interface WorkstreamSnapshot {

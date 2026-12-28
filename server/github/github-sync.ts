@@ -672,9 +672,12 @@ export class GitHubProjectSync {
 
   private async resolveScopedToken(owner?: string): Promise<string | null> {
     const argsList = owner ? [['auth', 'token', '-u', owner], ['auth', 'token']] : [['auth', 'token']];
+    const env = { ...process.env };
+    delete env.GH_TOKEN;
+    delete env.GITHUB_TOKEN;
     for (const args of argsList) {
       try {
-        const { stdout } = await execFileAsync('gh', args, { timeout: 10000 });
+        const { stdout } = await execFileAsync('gh', args, { env, timeout: 10000 });
         const token = stdout.trim();
         if (token) return token;
       } catch {
@@ -686,8 +689,9 @@ export class GitHubProjectSync {
 
   private async runGhOnce(args: string[], owner?: string): Promise<string> {
     const token = await this.resolveScopedToken(owner);
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (token) env.GH_TOKEN = token;
+    if (!token) throw new Error('GitHub authentication failed. Run gh auth login and retry.');
+    const env: NodeJS.ProcessEnv = { ...process.env, GH_TOKEN: token };
+    delete env.GITHUB_TOKEN;
     const { stdout } = await execFileAsync('gh', args, {
       env,
       cwd: this.store.workspaceRoot,
@@ -987,7 +991,7 @@ export class GitHubProjectSync {
       const previousProjectId = this.store.getState().githubProject.projectId;
       this.store.saveState({ taskSource: 'github_project', githubProject: ghConfig });
       if (previousProjectId && previousProjectId !== ghConfig.projectId) this.forgetProjectItems();
-      this.prCache = null;
+      this.invalidatePrCache();
       return ghConfig;
     });
   }
@@ -1022,7 +1026,7 @@ export class GitHubProjectSync {
           lastErrorDetail: null,
         },
       });
-      this.prCache = null;
+      this.invalidatePrCache();
       return next.githubProject;
     });
   }
@@ -1412,37 +1416,33 @@ export class GitHubProjectSync {
     return true;
   }
 
-  /**
-   * Merge an open pull request via `gh pr merge` with a scoped `GH_TOKEN`
-   * (never `gh auth switch`). On success, clears the PR cache, marks the
-   * linked local task `done`, syncs its GitHub Project v2 status to `Done`,
-   * and closes the backing GitHub Issue with `--reason completed`.
-   */
+  private prGeneration = 0;
+
+  private invalidatePrCache(): void {
+    this.prGeneration++;
+    this.prCache = null;
+  }
+
+  private async prRepo() {
+    const { owner, repo } = this.store.getState().githubProject;
+    return owner && repo ? { owner, repo } : this.detectRepo();
+  }
+
+  /** A successful merge command may only have queued the PR. Require independent confirmation. */
   async mergePullRequest(input: {
     prNumber: number;
+    expectedRepo: string;
     method?: MergeMethod;
     deleteBranch?: boolean;
-  }): Promise<{
-    merged: boolean;
-    prNumber: number;
-    method: MergeMethod;
-    taskId: string | null;
-    issueClosed: boolean;
-  }> {
+  }) {
     const method: MergeMethod = input.method ?? 'squash';
-    const deleteBranch = input.deleteBranch ?? true;
-    const gh = this.store.getState().githubProject;
-    let owner = gh.owner;
-    let repo = gh.repo;
-    if (!owner || !repo) {
-      const detected = await this.detectRepo();
-      owner = detected?.owner;
-      repo = detected?.repo;
-    }
-    if (!owner || !repo) {
-      throw new Error('Could not infer GitHub owner/repo from git remote origin or project binding.');
-    }
+    const target = await this.prRepo();
+    if (!target) throw new Error('Could not infer GitHub owner/repo from git remote origin or project binding.');
+    const { owner, repo } = target;
     const fullRepo = `${owner}/${repo}`;
+    if (input.expectedRepo?.toLowerCase() !== fullRepo.toLowerCase()) {
+      throw new Error('GitHub repository changed. Refresh before merging.');
+    }
 
     const args = [
       'pr',
@@ -1452,32 +1452,47 @@ export class GitHubProjectSync {
       fullRepo,
       '--' + method,
     ];
-    if (deleteBranch) args.push('--delete-branch');
+    // Avoid gh --delete-branch: it can act on a local checkout before confirmation.
     try {
       await this.runGh(args, owner);
     } catch (err) {
       if (!shouldFallbackToRestMerge(err)) throw err;
-      await this.mergePullRequestViaRest(fullRepo, input.prNumber, method, deleteBranch, owner);
+      await this.mergePullRequestViaRest(fullRepo, input.prNumber, method, owner);
     }
 
-    this.prCache = null;
-
-    // Locate the PR URL for task matching and issue closing.
-    let prUrl = `https://github.com/${fullRepo}/pull/${input.prNumber}`;
+    this.invalidatePrCache();
+    const unconfirmed = (reason: string) => ({
+      merged: false as const, prNumber: input.prNumber, method, taskId: null, issueClosed: false, reason,
+    });
+    const prUrl = `https://github.com/${fullRepo}/pull/${input.prNumber}`;
+    let view: { url?: string; state?: string; headRefName?: string; headRefOid?: string; isCrossRepository?: boolean };
     try {
-      const viewRaw = await this.runGh(
-        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state'],
+      view = JSON.parse(await this.runGh(
+        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state,headRefName,headRefOid,isCrossRepository'],
         owner
-      );
-      const view = JSON.parse(viewRaw) as { url?: string; state?: string };
-      if (view.url) prUrl = view.url;
-      if (view.state && view.state.toUpperCase() !== 'MERGED') {
-        // `gh pr merge` returned success but state disagrees; still proceed with local sync.
-      }
+      ));
+      if (view?.state !== 'MERGED') return unconfirmed(`Merge not confirmed (state: ${view?.state || 'unknown'}).`);
+      if (view.url && view.url.toLowerCase() !== prUrl.toLowerCase()) return unconfirmed('Unexpected PR URL.');
     } catch {
-      // Non-fatal; fall back to constructed URL.
+      return unconfirmed('Could not verify the PR merge state. Refresh and check GitHub.');
+    }
+    // Only a same-repository head can identify a local worker or authorize remote deletion.
+    const headRefName = view.isCrossRepository === false ? view.headRefName : undefined;
+    const headSha = view.headRefOid;
+    if (input.deleteBranch !== false && headRefName && headSha) {
+      const ref = headRefName.split('/').map(encodeURIComponent).join('/');
+      try {
+        const sha = await this.runGh(['api', `repos/${fullRepo}/git/ref/heads/${ref}`, '--jq', '.object.sha'], owner);
+        if (sha === headSha) {
+          await this.runGh(['api', '-X', 'DELETE', `repos/${fullRepo}/git/refs/heads/${ref}`], owner, { retry: false });
+        }
+      } catch {
+        // Remote branch deletion is best-effort. Never retry a potentially reused ref.
+      }
     }
 
+    const current = await this.prRepo();
+    if (!current || !sameRepo(current, target)) return unconfirmed('GitHub repository changed during merge.');
     // Search both sources with the active one first, so a PR that belongs to a hidden task
     // is not re-attributed to an active task by a weaker match.
     const active = this.store.getTaskSource();
@@ -1524,51 +1539,26 @@ export class GitHubProjectSync {
       }
     }
 
-    return { merged: true, prNumber: input.prNumber, method, taskId, issueClosed };
+    return { merged: true as const, prNumber: input.prNumber, method, taskId, issueClosed, headRefName, headSha };
   }
 
   private async mergePullRequestViaRest(
     fullRepo: string,
     prNumber: number,
     method: MergeMethod,
-    deleteBranch: boolean,
     owner: string
   ): Promise<void> {
     const pullPath = `repos/${fullRepo}/pulls/${prNumber}`;
 
-    let headRefName = '';
-    let headRepo = '';
-    let alreadyMerged = false;
-    try {
-      const raw = await this.runGh(
-        ['api', pullPath, '--jq', '[.head.ref, .head.repo.full_name, .merged] | @json'],
-        owner
-      );
-      const [ref, repoName, merged] = JSON.parse(raw) as [string?, string?, boolean?];
-      headRefName = ref || '';
-      headRepo = repoName || '';
-      alreadyMerged = merged === true;
-    } catch {
-      // Only needed for branch deletion; the merge can proceed without it.
-    }
-
+    const alreadyMerged = await this.runGh(['api', pullPath, '--jq', '.merged'], owner).catch(() => '');
     // The failed `gh pr merge` may have merged server-side before the response was lost.
-    if (!alreadyMerged) {
+    if (alreadyMerged !== 'true') {
       try {
         await this.runGh(['api', '-X', 'PUT', `${pullPath}/merge`, '-f', `merge_method=${method}`], owner);
       } catch (err) {
         // Same for a retried PUT, which then answers 405 for the merged PR.
         const state = await this.runGh(['api', pullPath, '--jq', '.merged'], owner).catch(() => '');
         if (state !== 'true') throw err;
-      }
-    }
-
-    // A fork's head ref must not delete the same-named branch in the base repo.
-    if (deleteBranch && headRefName && headRepo.toLowerCase() === fullRepo.toLowerCase()) {
-      try {
-        await this.runGh(['api', '-X', 'DELETE', `repos/${fullRepo}/git/refs/heads/${headRefName}`], owner);
-      } catch {
-        // Branch already deleted (or protected); the merge itself succeeded.
       }
     }
   }
@@ -1579,80 +1569,76 @@ export class GitHubProjectSync {
     repo: string | null;
     prs: PullRequestSummary[];
   }> {
-    const gh = this.store.getState().githubProject;
-    let owner = gh.owner;
-    let repo = gh.repo;
-    if (!owner || !repo) {
-      const detected = await this.detectRepo();
-      owner = detected?.owner;
-      repo = detected?.repo;
-    }
-    if (!owner || !repo) return { repo: null, prs: [] };
+    const generation = this.prGeneration;
+    const target = await this.prRepo();
+    if (generation !== this.prGeneration) throw new Error('PR list changed during refresh. Refresh again.');
+    if (!target) return { repo: null, prs: [] };
+    const { owner, repo } = target;
     const fullRepo = `${owner}/${repo}`;
     if (!forceRefresh && this.prCache && this.prCache.repo === fullRepo && Date.now() - this.prCache.at < 15000) {
       return { repo: fullRepo, prs: this.prCache.prs };
     }
-    try {
-      const raw = await this.runGh(
-        [
-          'pr',
-          'list',
-          '-R',
-          fullRepo,
-          '--state',
-          'all',
-          '--limit',
-          '40',
-          '--json',
-          'number,title,state,url,headRefName,additions,deletions,updatedAt,isDraft,statusCheckRollup',
-        ],
-        owner
-      );
-      const parsed = JSON.parse(raw) as Array<{
-        number: number;
-        title: string;
-        state: 'OPEN' | 'MERGED' | 'CLOSED';
-        url: string;
-        headRefName: string;
-        additions?: number;
-        deletions?: number;
-        updatedAt: string;
-        isDraft?: boolean;
-        statusCheckRollup?: Array<{ state?: string; conclusion?: string; status?: string }> | null;
-      }>;
-      const prs: PullRequestSummary[] = parsed.map((p) => {
-        const checks = Array.isArray(p.statusCheckRollup) ? p.statusCheckRollup : [];
-        let ciStatus: PullRequestSummary['ciStatus'] = 'none';
-        if (checks.length > 0) {
-          const hasFail = checks.some((c) => {
-            const v = (c.conclusion || c.state || '').toUpperCase();
-            return v === 'FAILURE' || v === 'ERROR' || v === 'CANCELLED' || v === 'TIMED_OUT';
-          });
-          const hasPending = checks.some((c) => {
-            const s = (c.status || c.state || '').toUpperCase();
-            return s === 'PENDING' || s === 'IN_PROGRESS' || s === 'QUEUED';
-          });
-          ciStatus = hasFail ? 'fail' : hasPending ? 'pending' : 'pass';
-        }
-        return {
-          number: p.number,
-          title: p.title,
-          state: p.state,
-          isDraft: Boolean(p.isDraft),
-          url: p.url,
-          headRefName: p.headRefName || '',
-          repo: repo!,
-          additions: typeof p.additions === 'number' ? p.additions : 0,
-          deletions: typeof p.deletions === 'number' ? p.deletions : 0,
-          updatedAt: p.updatedAt,
-          ciStatus,
-        };
-      });
-      this.prCache = { repo: fullRepo, at: Date.now(), prs };
-      return { repo: fullRepo, prs };
-    } catch {
-      return { repo: fullRepo, prs: this.prCache?.prs || [] };
+    const raw = await this.runGh(
+      [
+        'pr',
+        'list',
+        '-R',
+        fullRepo,
+        '--state',
+        'all',
+        '--limit',
+        '40',
+        '--json',
+        'number,title,state,url,headRefName,additions,deletions,updatedAt,isDraft,statusCheckRollup',
+      ],
+      owner
+    );
+    const parsed = JSON.parse(raw) as Array<{
+      number: number;
+      title: string;
+      state: 'OPEN' | 'MERGED' | 'CLOSED';
+      url: string;
+      headRefName: string;
+      additions?: number;
+      deletions?: number;
+      updatedAt: string;
+      isDraft?: boolean;
+      statusCheckRollup?: Array<{ state?: string; conclusion?: string; status?: string }> | null;
+    }>;
+    const prs: PullRequestSummary[] = parsed.map((p) => {
+      const checks = Array.isArray(p.statusCheckRollup) ? p.statusCheckRollup : [];
+      let ciStatus: PullRequestSummary['ciStatus'] = 'none';
+      if (checks.length > 0) {
+        const hasFail = checks.some((c) => {
+          const v = (c.conclusion || c.state || '').toUpperCase();
+          return v === 'FAILURE' || v === 'ERROR' || v === 'CANCELLED' || v === 'TIMED_OUT' || v === 'ACTION_REQUIRED';
+        });
+        const allPassed = checks.every((c) =>
+          (!c.status || c.status === 'COMPLETED') &&
+          (c.conclusion || c.state) === 'SUCCESS' && (!c.state || c.state === 'SUCCESS')
+        );
+        ciStatus = hasFail ? 'fail' : allPassed ? 'pass' : 'pending';
+      }
+      return {
+        number: p.number,
+        title: p.title,
+        state: p.state,
+        isDraft: Boolean(p.isDraft),
+        url: p.url,
+        headRefName: p.headRefName || '',
+        repo,
+        additions: typeof p.additions === 'number' ? p.additions : 0,
+        deletions: typeof p.deletions === 'number' ? p.deletions : 0,
+        updatedAt: p.updatedAt,
+        ciStatus,
+      };
+    });
+    const current = await this.prRepo();
+    if (generation !== this.prGeneration || !current || !sameRepo(current, target)) {
+      throw new Error('PR list changed during refresh. Refresh again.');
     }
+    this.prCache = { repo: fullRepo, at: Date.now(), prs };
+    return { repo: fullRepo, prs };
   }
 }
 

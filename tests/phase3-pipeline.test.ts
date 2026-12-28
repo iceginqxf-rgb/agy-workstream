@@ -390,10 +390,11 @@ describe('runMergeAndVerifyPipeline', () => {
       mergePullRequest: async ({ prNumber, method, deleteBranch }) => {
         calls.push(`merge ${prNumber} ${method} ${deleteBranch}`);
         if (opts.failMerge === prNumber) throw new Error('not mergeable');
-        return { taskId: opts.tasks?.[prNumber] ?? `TASK-${prNumber}` };
+        return { merged: true, headRefName: `ws/wrk_${prNumber}`, headSha: 'a'.repeat(40), taskId: opts.tasks?.[prNumber] ?? `TASK-${prNumber}` };
       },
       cleanupWorktreesForTask: (taskId) => {
         calls.push(`cleanup ${taskId}`);
+        return { taskId, worktree: { status: 'removed' }, branch: { status: 'removed' } };
       },
       capabilities: () => ({
         hasGitRepo: true,
@@ -428,7 +429,7 @@ describe('runMergeAndVerifyPipeline', () => {
   it('records answers, merges in order, verifies, and reports', async () => {
     const { deps, calls } = stubDeps();
     const result = await runMergeAndVerifyPipeline(deps, {
-      prNumbers: [12, 11],
+      expectedRepo: 'o/r', prNumbers: [12, 11],
       questionSetId: 'q_1',
       answers: [{ header: 'h', question: 'q', answer: 'merge' }],
     });
@@ -492,7 +493,7 @@ describe('runMergeAndVerifyPipeline', () => {
 
   it('installs with pnpm before verifying when the pull changed pnpm-lock.yaml', async () => {
     const { deps, calls } = stubDeps({ command: pulled('src/a.ts\npnpm-lock.yaml\n') });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, true);
     assert.equal(result.verifyResults[0].command, 'pnpm install --frozen-lockfile');
     const diff = calls.indexOf('git diff --name-only 0ld0000000000000 HEAD');
@@ -504,7 +505,7 @@ describe('runMergeAndVerifyPipeline', () => {
       files: ['package.json', 'package-lock.json'],
       command: pulled('package-lock.json\n'),
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, true);
     assert.deepEqual(
       result.verifyResults.slice(0, 2).map((r) => r.command),
@@ -521,7 +522,7 @@ describe('runMergeAndVerifyPipeline', () => {
     ];
     for (const command of commands) {
       const { deps, calls } = stubDeps({ command });
-      const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+      const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
       assert.equal(result.ok, true);
       assert.ok(!calls.some((c) => c.startsWith('pnpm install') || c === 'npm ci'), calls.join('\n'));
       assert.equal(result.verifyResults.length, 3);
@@ -532,7 +533,7 @@ describe('runMergeAndVerifyPipeline', () => {
     const { deps, calls } = stubDeps({
       command: pulled('pnpm-lock.yaml\n', { exitCode: 1, stdout: 'ERR_PNPM_OUTDATED_LOCKFILE', stderr: '' }),
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, false);
     assert.match(result.error!, /pnpm install --frozen-lockfile failed with exit code 1/);
     assert.match(result.verifyResults[0].summary, /ERR_PNPM_OUTDATED_LOCKFILE/);
@@ -542,13 +543,13 @@ describe('runMergeAndVerifyPipeline', () => {
 
   it('flags a plugin reload only when both manifest files exist, and uses npm without a pnpm lock', async () => {
     const both = stubDeps({ files: ['package.json', 'plugin.json', 'mcp_config.json'] });
-    const result = await runMergeAndVerifyPipeline(both.deps, { prNumbers: [1], method: 'rebase', deleteBranch: false });
+    const result = await runMergeAndVerifyPipeline(both.deps, { expectedRepo: 'o/r', prNumbers: [1], method: 'rebase', deleteBranch: false });
     assert.equal(result.needsPluginReload, true);
     assert.equal(result.verifyResults[0].command, 'npm run typecheck');
     assert.equal(both.calls[0], 'merge 1 rebase false');
 
     const one = stubDeps({ files: ['plugin.json'] });
-    const partial = await runMergeAndVerifyPipeline(one.deps, { prNumbers: [1] });
+    const partial = await runMergeAndVerifyPipeline(one.deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(partial.needsPluginReload, false);
     assert.deepEqual(partial.verifyResults, []);
   });
@@ -558,7 +559,7 @@ describe('runMergeAndVerifyPipeline', () => {
       command: (line) =>
         line === 'pnpm run build' ? { exitCode: 2, stdout: 'TS1005: oops', stderr: '' } : undefined,
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1] });
     assert.equal(result.ok, false);
     assert.match(result.error!, /pnpm run build failed with exit code 2/);
     assert.match(result.verifyResults[1].summary, /TS1005/);
@@ -568,7 +569,7 @@ describe('runMergeAndVerifyPipeline', () => {
 
   it('returns early when a merge fails, keeping earlier merges', async () => {
     const { deps, calls } = stubDeps({ failMerge: 2 });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [1, 2, 3] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [1, 2, 3] });
     assert.equal(result.ok, false);
     assert.deepEqual(result.mergedPrs, [1]);
     assert.deepEqual(result.cleanedTaskIds, ['TASK-1']);
@@ -579,11 +580,11 @@ describe('runMergeAndVerifyPipeline', () => {
   it('retries a transient pull error once, but not a divergence', async () => {
     const tls: CommandResult = { exitCode: 1, stdout: '', stderr: 'fatal: unable to access: TLS connect error' };
     const flaky = stubDeps({ command: (line, n) => (line.startsWith('git pull') && n === 1 ? tls : undefined) });
-    assert.equal((await runMergeAndVerifyPipeline(flaky.deps, { prNumbers: [1], verify: false })).ok, true);
+    assert.equal((await runMergeAndVerifyPipeline(flaky.deps, { expectedRepo: 'o/r', prNumbers: [1], verify: false })).ok, true);
     assert.equal(flaky.calls.filter((c) => c.startsWith('git pull')).length, 2);
 
     const down = stubDeps({ command: (line) => (line.startsWith('git pull') ? tls : undefined) });
-    assert.equal((await runMergeAndVerifyPipeline(down.deps, { prNumbers: [1] })).ok, false);
+    assert.equal((await runMergeAndVerifyPipeline(down.deps, { expectedRepo: 'o/r', prNumbers: [1] })).ok, false);
     assert.equal(down.calls.filter((c) => c.startsWith('git pull')).length, 2);
 
     const diverged = stubDeps({
@@ -592,7 +593,7 @@ describe('runMergeAndVerifyPipeline', () => {
           ? { exitCode: 128, stdout: '', stderr: 'fatal: Not possible to fast-forward' }
           : undefined,
     });
-    assert.equal((await runMergeAndVerifyPipeline(diverged.deps, { prNumbers: [1] })).ok, false);
+    assert.equal((await runMergeAndVerifyPipeline(diverged.deps, { expectedRepo: 'o/r', prNumbers: [1] })).ok, false);
     assert.equal(diverged.calls.filter((c) => c.startsWith('git pull')).length, 1);
   });
 
@@ -627,9 +628,9 @@ describe('runMergeAndVerifyPipeline', () => {
     const deps = createDefaultMergePipelineDeps({
       store,
       runner: new WorkerRunner(store),
-      github: { mergePullRequest: async () => ({ taskId: task.id }) } as never,
+      github: { mergePullRequest: async () => ({ merged: true, taskId: task.id }) } as never,
     });
-    const result = await runMergeAndVerifyPipeline(deps, { prNumbers: [5] });
+    const result = await runMergeAndVerifyPipeline(deps, { expectedRepo: 'o/r', prNumbers: [5] });
     assert.equal(result.error, null);
     assert.equal(result.ok, true);
     assert.ok(fs.existsSync(path.join(work, 'merged.txt')));

@@ -24,6 +24,7 @@ import {
   pickBestAvailableProfile,
   WORKER_ADAPTERS,
 } from './adapters.js';
+import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 
 export interface SpawnWorkerOptions {
@@ -275,11 +276,6 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function isInsideDir(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -439,36 +435,23 @@ export class WorkerRunner {
     return { file, deferFailure };
   }
 
-  private prepareWorktree(workerId: string): {
+  private prepareWorktree(workerId: string, capabilities: WorkspaceCapabilities): {
     worktreePath: string;
     branchName: string | null;
     baseCommit?: string;
   } {
     const root = this.store.workspaceRoot;
-    try {
-      const isRepo = execFileSync('git', ['-C', root, 'rev-parse', '--is-inside-work-tree'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (isRepo !== 'true') {
-        return { worktreePath: root, branchName: null };
-      }
-      const hasHead = execFileSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (!hasHead) {
-        return { worktreePath: root, branchName: null };
-      }
-      const wtPath = path.join(this.store.worktreesDir, workerId);
-      const branch = `ws/${workerId}`;
-      execFileSync('git', ['-C', root, 'worktree', 'add', '-b', branch, wtPath, 'HEAD'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      return { worktreePath: wtPath, branchName: branch, baseCommit: hasHead };
-    } catch {
-      return { worktreePath: root, branchName: null };
-    }
+    if (!capabilities.hasGitWorktree) return { worktreePath: root, branchName: null };
+    // Once isolation was assumed by assertWriteSlot, any Git failure must abort the spawn.
+    const baseCommit = execFileSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    const worktreePath = path.join(this.store.worktreesDir, workerId);
+    const branchName = `ws/${workerId}`;
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-b', branchName, worktreePath, baseCommit], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { worktreePath, branchName, baseCommit };
   }
 
   private readTaskPlan(taskId: string): string | null {
@@ -479,47 +462,10 @@ export class WorkerRunner {
     }
   }
 
-  /**
-   * With `keepUnmerged`, only the listed workers are discarded unconditionally; any other
-   * branch or worktree of the task survives if it holds work missing from `baseBranch`.
-   */
-  cleanupWorktreesForTask(
-    taskId: string,
-    keepUnmerged?: { baseBranch: string; mergedWorkerIds: string[] }
-  ): { removedWorktrees: string[]; deletedBranches: string[] } {
-    const root = this.store.workspaceRoot;
-    const removedWorktrees: string[] = [];
-    const deletedBranches: string[] = [];
-    const git = (args: string[]): boolean => {
-      try {
-        execFileSync('git', ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-        return true;
-      } catch {
-        return false;
-      }
-    };
-
-    for (const meta of this.store.listWorkers()) {
-      if (meta.taskId !== taskId) continue;
-      if (meta.status === 'running' || meta.status === 'pending') continue;
-      if (this.processes.has(meta.workerId) || this.stoppingWorkers.has(meta.workerId)) continue;
-
-      const wtPath = meta.worktreePath;
-      const branch = meta.branchName;
-      const discard = !keepUnmerged || keepUnmerged.mergedWorkerIds.includes(meta.workerId);
-      if (!discard && branch && !git(['merge-base', '--is-ancestor', branch, keepUnmerged.baseBranch])) continue;
-      // Workers without their own worktree record the main workspace here.
-      if (wtPath && isInsideDir(this.store.worktreesDir, path.resolve(wtPath)) && fs.existsSync(wtPath)) {
-        // Without --force git refuses to remove a worktree that has uncommitted work.
-        const force = discard ? ['--force'] : [];
-        if (git(['worktree', 'remove', ...force, wtPath])) removedWorktrees.push(wtPath);
-      }
-      if (branch && /^ws\//.test(branch) && git(['branch', '-D', branch])) {
-        deletedBranches.push(branch);
-      }
-    }
-    git(['worktree', 'prune']);
-    return { removedWorktrees, deletedBranches };
+  cleanupWorktreesForTask(taskId: string, head: MergedHead = {}) {
+    return cleanupMergedHead(this.store, taskId, head, (id) =>
+      this.processes.has(id) || this.stoppingWorkers.has(id) || this.pendingResumes.has(id)
+    );
   }
 
   /** Without worktrees every writer shares one directory, so only one may run at a time. */
@@ -582,7 +528,10 @@ export class WorkerRunner {
         : mergePromptWithPlan(opts.prompt, this.readTaskPlan(opts.taskId));
 
     const workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
-    const { worktreePath, branchName, baseCommit } = this.prepareWorktree(workerId);
+    const available = provider === 'antigravity' || adapter.detect().available;
+    const { worktreePath, branchName, baseCommit } = available
+      ? this.prepareWorktree(workerId, capabilities)
+      : { worktreePath: '', branchName: null, baseCommit: null };
     const prompt = isWritingRole(role)
       ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
       : brief;
@@ -601,7 +550,7 @@ export class WorkerRunner {
       status: 'pending',
       failureReason: null,
       pid: null,
-      worktreePath,
+      worktreePath: worktreePath || null,
       branchName,
       baseCommit: baseCommit ?? null,
       latestActivity: 'Initializing worker...',
@@ -637,8 +586,7 @@ export class WorkerRunner {
       return meta;
     }
 
-    const detected = adapter.detect();
-    if (!detected.available) {
+    if (!available) {
       invalidateCliCache();
       meta.status = 'failed';
       meta.failureReason = 'cli_not_found';
@@ -720,6 +668,12 @@ export class WorkerRunner {
       this.store.saveWorkerMeta(meta);
       this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
       throw new Error(meta.latestActivity);
+    }
+
+    if (!meta.worktreePath && meta.failureReason === 'cli_not_found') {
+      const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
+      this.assertWriteSlot(workerId, meta.role, capabilities);
+      Object.assign(meta, this.prepareWorktree(workerId, capabilities));
     }
 
     const previous = stopping?.child ?? this.processes.get(workerId);

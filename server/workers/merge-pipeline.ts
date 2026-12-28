@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { GitHubProjectSync, MergeMethod } from '../github/github-sync.js';
 import type { WorkstreamStore } from '../storage.js';
 import type { TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types.js';
+import type { CleanupResult, MergedHead } from './worktree-cleanup.js';
 import { resolveBinary } from './adapters.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 import { isWritingRole, type WorkerRunner } from './runner.js';
@@ -23,6 +24,7 @@ export interface MergeAndVerifyResult {
   mergedBranches?: string[];
   mergedPrs: number[];
   cleanedTaskIds: string[];
+  cleanupResults: CleanupResult[];
   headCommit?: string | null;
   verifyResults: MergeVerifyStepResult[];
   needsPluginReload: boolean;
@@ -42,13 +44,11 @@ export interface MergePipelineDeps {
   answerQuestionSet(questionSetId: string, answers: QuestionAnswers): void;
   mergePullRequest(input: {
     prNumber: number;
+    expectedRepo: string;
     method?: MergeMethod;
     deleteBranch?: boolean;
-  }): Promise<{ taskId: string | null }>;
-  cleanupWorktreesForTask(
-    taskId: string,
-    keepUnmerged?: { baseBranch: string; mergedWorkerIds: string[] }
-  ): void;
+  }): Promise<{ merged: boolean; reason?: string; taskId: string | null } & MergedHead>;
+  cleanupWorktreesForTask(taskId: string, head: MergedHead): CleanupResult;
   capabilities(): WorkspaceCapabilities;
   readTask(taskId: string): TaskRecord | null;
   listWorkers(): WorkerRunMeta[];
@@ -184,6 +184,7 @@ export async function runMergeAndVerifyPipeline(
   deps: MergePipelineDeps,
   input: {
     prNumbers?: number[];
+    expectedRepo?: string;
     /** Delivers a task that has no pull request. */
     taskId?: string;
     /** What the user was shown; the run is refused if the workspace no longer matches. */
@@ -201,6 +202,7 @@ export async function runMergeAndVerifyPipeline(
     ok: false,
     mergedPrs: [],
     cleanedTaskIds: [],
+    cleanupResults: [],
     headCommit: null,
     verifyResults: [],
     needsPluginReload: false,
@@ -229,34 +231,41 @@ export async function runMergeAndVerifyPipeline(
   return deliverTask(ctx, input.taskId, input);
 }
 
+function recordCleanup({ deps, result }: PipelineContext, taskId: string, head: MergedHead) {
+  const cleanup = deps.cleanupWorktreesForTask(taskId, head);
+  result.cleanupResults.push(cleanup);
+  if (cleanup.worktree.status === 'removed' && !result.cleanedTaskIds.includes(taskId)) {
+    result.cleanedTaskIds.push(taskId);
+  }
+}
+
 async function mergePullRequests(
   ctx: PipelineContext,
   prNumbers: number[],
-  input: { method?: MergeMethod; deleteBranch?: boolean; verify?: boolean }
+  input: { expectedRepo?: string; method?: MergeMethod; deleteBranch?: boolean; verify?: boolean }
 ): Promise<MergeAndVerifyResult> {
   const { deps, result, fail, run } = ctx;
   result.mode = 'pr';
+  if (!input.expectedRepo) return fail('Missing expected GitHub repository. Refresh before merging.');
   const linkedTaskIds: string[] = [];
   for (const prNumber of prNumbers) {
-    let taskId: string | null;
+    let pr;
     try {
-      ({ taskId } = await deps.mergePullRequest({
+      pr = await deps.mergePullRequest({
         prNumber,
+        expectedRepo: input.expectedRepo,
         method: input.method ?? 'squash',
         deleteBranch: input.deleteBranch ?? true,
-      }));
+      });
     } catch (err) {
       return fail(`Failed to merge PR #${prNumber}: ${errorMessage(err)}`);
     }
+    if (pr.merged !== true) return fail(`PR #${prNumber}: ${pr.reason || 'Merge not confirmed'}`);
     result.mergedPrs.push(prNumber);
+    const { taskId, headRefName, headSha } = pr;
     if (!taskId) continue;
     if (!linkedTaskIds.includes(taskId)) linkedTaskIds.push(taskId);
-    try {
-      deps.cleanupWorktreesForTask(taskId);
-      if (!result.cleanedTaskIds.includes(taskId)) result.cleanedTaskIds.push(taskId);
-    } catch {
-      // The merge already succeeded; leftover worktrees are harmless.
-    }
+    if (input.deleteBranch !== false) recordCleanup(ctx, taskId, { headRefName, headSha });
   }
 
   const branch = deps.capabilities().defaultBranch;
@@ -288,6 +297,7 @@ async function mergePullRequests(
 interface BranchCandidate {
   worker: WorkerRunMeta;
   branch: string;
+  headSha: string;
   uncommitted: boolean;
 }
 
@@ -321,7 +331,7 @@ async function selectWorkerBranch(
     const ahead = await run('git', ['rev-list', '--count', `${base}..${branch}`]);
     if (ahead.exitCode !== 0) return { error: `Could not compare ${branch} with ${base}: ${summarize(ahead)}` };
     // Uncommitted work counts too, or a redo that forgot to commit would leave the old branch "unique".
-    if (uncommitted || Number(ahead.stdout.trim()) > 0) candidates.push({ worker, branch, uncommitted });
+    if (uncommitted || Number(ahead.stdout.trim()) > 0) candidates.push({ worker, branch, headSha: exists.stdout.trim(), uncommitted });
   }
 
   const [pick] = candidates;
@@ -356,7 +366,7 @@ async function selectWorkerBranch(
 async function squashLocalBranch(
   { result, run }: PipelineContext,
   task: TaskRecord,
-  branch: string,
+  { branch, headSha }: BranchCandidate,
   base: string
 ): Promise<{ error: string } | { preHead: string }> {
   const dirty = await run('git', ['status', '--porcelain', '--untracked-files=no']);
@@ -368,7 +378,7 @@ async function squashLocalBranch(
   const preHead = await readHead(run);
 
   // `merge --squash` records no MERGE_HEAD, so `reset --merge` is the way to undo it.
-  const squash = await run('git', ['merge', '--squash', branch]);
+  const squash = await run('git', ['merge', '--squash', headSha]);
   if (squash.exitCode !== 0) {
     await run('git', ['reset', '--merge']);
     return { error: `git merge --squash ${branch} failed: ${summarize(squash)}` };
@@ -417,20 +427,14 @@ async function deliverTask(
     result.mergedBranches = [];
     const picked = await selectWorkerBranch(ctx, task, writers, base, input.workerId);
     if ('error' in picked) return fail(picked.error);
-    const merged = await squashLocalBranch(ctx, task, picked.branch, base);
+    const merged = await squashLocalBranch(ctx, task, picked, base);
     if ('error' in merged) return fail(merged.error);
     result.headCommit = await readShortHead(run);
-    try {
-      // Before verifying, so test runners do not pick up the copies under .workstream/worktrees.
-      deps.cleanupWorktreesForTask(taskId, { baseBranch: base, mergedWorkerIds: [picked.worker.workerId] });
-      result.cleanedTaskIds.push(taskId);
-    } catch {
-      // The merge already succeeded; leftover worktrees are harmless.
-    }
     if (input.verify !== false) {
       const error = await verifyWorkspace(ctx, merged.preHead);
       if (error) return fail(`Merged into ${base}, but verification failed: ${error}`);
     }
+    recordCleanup(ctx, taskId, { headRefName: picked.branch, headSha: picked.headSha });
   }
 
   try {
@@ -518,9 +522,7 @@ export function createDefaultMergePipelineDeps(runtime: {
       store.answerQuestionSet(questionSetId, answers);
     },
     mergePullRequest: (input) => github.mergePullRequest(input),
-    cleanupWorktreesForTask: (taskId, keepUnmerged) => {
-      runner.cleanupWorktreesForTask(taskId, keepUnmerged);
-    },
+    cleanupWorktreesForTask: (taskId, head) => runner.cleanupWorktreesForTask(taskId, head),
     capabilities: () => detectWorkspaceCapabilities(store.workspaceRoot),
     // Delivery only acts on the active task source; a hidden task is refused.
     readTask: (taskId) => (store.readTask(taskId) ? store.requireActiveTask(taskId) : null),

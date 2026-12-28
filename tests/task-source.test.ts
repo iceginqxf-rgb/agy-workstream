@@ -330,7 +330,7 @@ describe('GitHub sync and task source', () => {
   it('still merges and links pull requests in native mode without touching Issues', async () => {
     const { store, sync, calls, native } = await bothSources();
     store.updateTask(native.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
-    const res = await sync.mergePullRequest({ prNumber: 7 });
+    const res = await sync.mergePullRequest({ prNumber: 7, expectedRepo: 'acme/widgets' });
     assert.equal(res.taskId, native.id);
     assert.equal(store.readTask(native.id)!.status, 'done');
     assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
@@ -339,7 +339,7 @@ describe('GitHub sync and task source', () => {
   it('does not move a hidden task when its pull request is merged', async () => {
     const { store, sync, calls, board } = await bothSources();
     store.updateTask(board.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
-    const res = await sync.mergePullRequest({ prNumber: 7 });
+    const res = await sync.mergePullRequest({ prNumber: 7, expectedRepo: 'acme/widgets' });
     assert.equal(res.taskId, null);
     assert.equal(store.readTask(board.id)!.status, 'todo');
     assert.deepEqual([...new Set(calls.map((c) => c[0]))], ['pr']);
@@ -608,6 +608,35 @@ echo '{}'
       }
     });
     assert.deepEqual(fs.readdirSync(workspaceRoot), []);
+  });
+
+  it('requires the displayed repo and returns unconfirmed merges through both MCP entry points', async () => {
+    const home = tmpDir();
+    const store = newStore();
+    const workspaceRoot = store.workspaceRoot;
+    store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'acme', repo: 'widgets' } });
+    const task = store.createTask({ title: 'PR', status: 'in_review' });
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/acme/widgets/pull/7' }] });
+    fs.writeFileSync(path.join(home, 'gh'), `#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$1" = auth ]; then echo fake; else echo '{"state":"OPEN"}'; fi
+`, { mode: 0o755 });
+    await withServer(async call => {
+      const merge = (expectedRepo: string) => call({
+        name: 'app_merge_pr', arguments: { workspaceRoot, prNumber: 7, expectedRepo },
+      });
+      assert.equal((await merge('other/widgets')).isError, true);
+      assert.equal(fs.existsSync(path.join(home, 'calls')), false);
+      const single = await merge('acme/widgets');
+      assert.equal(single.isError, true);
+      assert.equal((single.structuredContent as { merged: boolean }).merged, false);
+      const batch = await call({ name: 'app_merge_and_verify', arguments: {
+        workspaceRoot, expectedRepo: 'acme/widgets', prNumbers: [7, 8],
+      } });
+      assert.deepEqual((batch.structuredContent as { mergedPrs: number[] }).mergedPrs, []);
+      assert.equal(store.readTask(task.id)?.status, 'in_review');
+      assert.doesNotMatch(fs.readFileSync(path.join(home, 'calls'), 'utf8'), /issue|merge 8|delete-branch|DELETE/);
+    }, home);
   });
 
   it('skips gh and all workspace writes until state.json exists, even on forced PR refresh', async () => {

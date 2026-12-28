@@ -240,9 +240,11 @@ describe('WorkerRunner plan inlining and worktree cleanup', () => {
       const other = addWorker('wrk_other', { taskId: 'TASK-2' });
       store.saveWorkerMeta(makeMeta('wrk_main', { worktreePath: dir, branchName: 'main' }));
 
-      const result = new WorkerRunner(store).cleanupWorktreesForTask('TASK-1');
+      const result = new WorkerRunner(store).cleanupWorktreesForTask('TASK-1', { headRefName: 'ws/wrk_done', headSha: commit });
 
-      assert.deepEqual(result, { removedWorktrees: [done], deletedBranches: ['ws/wrk_done'] });
+      assert.equal(result.worktree.status, 'removed', JSON.stringify(result));
+      assert.equal(result.branch.status, 'removed');
+      assert.equal(git('rev-parse', result.recoveryRef!).trim(), commit);
       assert.equal(fs.existsSync(done), false);
       for (const kept of [running, pending, other, dir]) assert.equal(fs.existsSync(kept), true);
       const branches = git('branch', '--format=%(refname:short)').trim().split('\n').sort();
@@ -265,7 +267,7 @@ describe('mergePullRequest REST fallback', () => {
         calls.push(args.join(' '));
         return handler(args);
       };
-      merged = (await sync.mergePullRequest({ prNumber: 7 })).merged;
+      merged = (await sync.mergePullRequest({ prNumber: 7, expectedRepo: 'o/r' })).merged;
     });
     return { calls, merged };
   }
@@ -273,14 +275,17 @@ describe('mergePullRequest REST fallback', () => {
   const fail = (stderr: string): never => {
     throw Object.assign(new Error('Command failed: gh pr merge 7'), { stderr });
   };
-  const head = (repo: string, merged = false) => JSON.stringify(['feat', repo, merged]);
+  const head = (isCrossRepository: boolean) => JSON.stringify({
+    state: 'MERGED', headRefName: 'feat', headRefOid: 'f'.repeat(40), isCrossRepository,
+  });
   const put = 'api -X PUT repos/o/r/pulls/7/merge -f merge_method=squash';
   const del = 'api -X DELETE repos/o/r/git/refs/heads/feat';
 
   it('merges and deletes the branch over REST after a GraphQL EOF', async () => {
     const { calls, merged } = await merge((args) => {
       if (args[1] === 'merge') fail('Post "https://api.github.com/graphql": EOF');
-      if (args[1] === 'repos/o/r/pulls/7') return head('o/r');
+      if (args[1] === 'view') return head(false);
+      if (args.at(-1) === '.object.sha') return 'f'.repeat(40);
       return '{}';
     });
     assert.equal(merged, true);
@@ -291,7 +296,8 @@ describe('mergePullRequest REST fallback', () => {
   it('skips the PUT when gh already merged, and never deletes a fork head in the base repo', async () => {
     const { calls } = await merge((args) => {
       if (args[1] === 'merge') fail('unexpected EOF');
-      if (args[1] === 'repos/o/r/pulls/7') return head('someone/r', true);
+      if (args[1] === 'repos/o/r/pulls/7') return 'true';
+      if (args[1] === 'view') return head(true);
       return '{}';
     });
     assert.equal(calls.includes(put), false);
@@ -309,7 +315,7 @@ describe('mergePullRequest REST fallback', () => {
       merge((args) => {
         if (args[1] === 'merge') fail('GraphQL: Something went wrong');
         if (args[2] === 'PUT') fail('gh: Pull Request is not mergeable (HTTP 405)');
-        return args.at(-1) === '.merged' ? 'false' : head('o/r');
+        return args.at(-1) === '.merged' ? 'false' : head(false);
       }),
       (err: Error & { stderr?: string }) => /HTTP 405/.test(err.stderr ?? '')
     );
