@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Stop lifecycle hook for agy-workstream.
+ * Stop lifecycle hook for harness-workstream.
  *
  * When an active Workstream orchestrator finishes a turn and continuationActive
  * is false, checks whether unacknowledged completed/failed workers exist and

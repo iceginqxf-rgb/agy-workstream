@@ -92,7 +92,7 @@ function pluginDataDir(): string {
   return (
     process.env.WORKSTREAM_DATA_DIR ||
     process.env.PLUGIN_DATA ||
-    path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'agy-workstream')
+    path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'harness-workstream')
   );
 }
 
@@ -471,7 +471,7 @@ function reviewedPredecessor(store: WorkstreamStore, taskId: string, role: Worke
 }
 
 const server = new McpServer({
-  name: 'agy-workstream',
+  name: 'harness-workstream',
   version: '0.1.0',
 });
 
@@ -1724,6 +1724,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('agy-workstream MCP server failed:', err);
+  console.error('harness-workstream MCP server failed:', err);
   process.exit(1);
 });

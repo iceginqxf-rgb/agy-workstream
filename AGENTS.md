@@ -1,4 +1,4 @@
-# AGENTS.md — agy-workstream
+# AGENTS.md — harness-workstream
 
 last-verified: 2026-12-28
 
@@ -6,7 +6,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 
 ## Project Mission
 
-`agy-workstream` is an Antigravity plugin implementing a Factory Workstream–style orchestrator workflow:
+`harness-workstream` is an Antigravity plugin implementing a Factory Workstream–style orchestrator workflow:
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
 - The **right sidebar (MCP App `aux_pane`)** has six built-in panels. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. Threads and ledger records live in the backend without a ThreadsTab.
@@ -15,7 +15,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 ## Repository Map
 
 ```text
-agy-workstream/
+harness-workstream/
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop

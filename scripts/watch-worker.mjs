@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * watch-worker.mjs — Lightweight watcher for agy-workstream worker runs.
+ * watch-worker.mjs — Lightweight watcher for harness-workstream worker runs.
  *
  * Single-worker mode (backward compatible):
  *   node scripts/watch-worker.mjs <workerId> [--workspace <root>]

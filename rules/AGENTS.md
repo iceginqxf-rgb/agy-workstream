@@ -1,4 +1,4 @@
-# agy-workstream Plugin Rules
+# harness-workstream Plugin Rules
 
 - When the user invokes `/workstream` or asks to run a Workstream, activate the `workstream` skill and treat the main conversation as Orchestrator.
 - Always create a task (`create_task`) before spawning a worker (`spawn_worker`).

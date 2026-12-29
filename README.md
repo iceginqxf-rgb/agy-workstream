@@ -1,4 +1,4 @@
-# agy-workstream
+# harness-workstream
 
 last-verified: 2026-12-28
 
@@ -54,7 +54,7 @@ pnpm test
 将本仓库软链接到全局插件目录（或在仓库内完成 `pnpm build` 后重启/刷新插件列表）：
 
 ```bash
-ln -s "$(pwd)" ~/.gemini/config/plugins/agy-workstream
+ln -s "$(pwd)" ~/.gemini/config/plugins/harness-workstream
 ```
 
 安装后即可在 Antigravity 中：

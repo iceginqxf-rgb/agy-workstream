@@ -1,5 +1,5 @@
 {
-  "name": "agy-workstream",
+  "name": "harness-workstream",
   "displayName": "Workstream",
   "description": "Factory-style Workstream orchestrator for Antigravity: right-sidebar control plane, native GitHub Projects v2 Kanban sync, and pluggable local Coding Agent CLI workers (codex, droid, pi, claude).",
   "logo": "assets/logo.svg",
@@ -10,7 +10,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/iceginqxf-rgb/agy-workstream"
+    "url": "https://github.com/iceginqxf-rgb/harness-workstream"
   },
   "suggestedPrompts": [
     "Start a Workstream for this repo and bind our GitHub Project board",

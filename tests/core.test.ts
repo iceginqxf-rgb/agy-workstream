@@ -353,9 +353,9 @@ describe('GitHub Project helpers', () => {
   });
 
   it('matches the complete GitHub host and removes just one trailing .git', () => {
-    assert.deepEqual(parseGitHubRemote('https://github.com/iceginqxf-rgb/agy-workstream.git'), {
+    assert.deepEqual(parseGitHubRemote('https://github.com/iceginqxf-rgb/harness-workstream.git'), {
       owner: 'iceginqxf-rgb',
-      repo: 'agy-workstream',
+      repo: 'harness-workstream',
     });
     assert.deepEqual(parseGitHubRemote('git@github.com:iceginqxf-rgb/rail.git'), {
       owner: 'iceginqxf-rgb',
@@ -1143,7 +1143,7 @@ describe('Lifecycle hooks', () => {
       t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
       const override = path.join(tmp, 'override');
       const plugin = path.join(tmp, 'plugin');
-      const fallback = path.join(tmp, '.gemini', 'config', 'plugin-data', 'agy-workstream');
+      const fallback = path.join(tmp, '.gemini', 'config', 'plugin-data', 'harness-workstream');
       const env = {
         ...process.env,
         HOME: tmp,
@@ -2157,7 +2157,7 @@ describe('GitHub Project state migration', () => {
       const legacyRail = {
         enabled: true,
         owner: 'iceginqxf-rgb',
-        repo: 'agy-workstream',
+        repo: 'harness-workstream',
         projectNumber: 11,
         projectId: 'PVT_kwDOExample',
         projectTitle: 'Workstream Board',
@@ -2188,7 +2188,7 @@ describe('GitHub Project state migration', () => {
       const state = store.getState();
       assert.equal(state.githubProject.enabled, true);
       assert.equal(state.githubProject.owner, 'iceginqxf-rgb');
-      assert.equal(state.githubProject.repo, 'agy-workstream');
+      assert.equal(state.githubProject.repo, 'harness-workstream');
       assert.equal(state.githubProject.projectNumber, 11);
       assert.equal(state.githubProject.projectId, 'PVT_kwDOExample');
       assert.equal(state.githubProject.statusFieldId, 'PVSF_status');
@@ -2205,7 +2205,7 @@ describe('GitHub Project state migration', () => {
       const gh = raw.githubProject as Record<string, unknown>;
       assert.equal(gh.projectNumber, 11);
       assert.equal(gh.owner, 'iceginqxf-rgb');
-      assert.equal(gh.repo, 'agy-workstream');
+      assert.equal(gh.repo, 'harness-workstream');
       assert.equal(gh.projectId, 'PVT_kwDOExample');
       assert.equal(gh.statusFieldId, 'PVSF_status');
       assert.deepEqual(gh.statusOptions, { Todo: 'opt_todo', 'In Progress': 'opt_ip' });

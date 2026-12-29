@@ -181,7 +181,7 @@ async function main() {
     return;
   }
 
-  console.log('agy-workstream doctor');
+  console.log('harness-workstream doctor');
   console.log('Read-only environment check. No credentials or tokens are printed.');
   console.log('');
   let currentSection = '';

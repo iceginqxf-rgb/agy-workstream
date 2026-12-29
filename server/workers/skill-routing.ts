@@ -98,7 +98,7 @@ function pluginSkills(pluginRoot: string | undefined): string | undefined {
     const manifest = path.join(base, 'plugin.json');
     const stat = fs.lstatSync(manifest);
     if (!stat.isFile() || stat.size > MAX_PREFIX ||
-        JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'agy-workstream') return;
+        JSON.parse(fs.readFileSync(manifest, 'utf8')).name !== 'harness-workstream') return;
     const skills = path.join(base, 'skills');
     if (directory(skills) === skills) return skills;
   } catch { /* Not an installed Workstream plugin. */ }
