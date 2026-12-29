@@ -28,6 +28,7 @@ import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
+import { SkillApprovals } from './skill-approvals.js';
 import type { SkillRoute } from './types.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 
@@ -473,13 +474,18 @@ export class WorkerRunner {
     return path.join(this.store.pluginDataDir, 'worker-skill-intents', key + '.json');
   }
 
+  private routeApprovedSkills(opts: Omit<Parameters<typeof routeSkills>[0], 'approval'>): SkillRoute[] {
+    const approvals = new SkillApprovals(this.store.pluginDataDir, this.store.workspaceRoot);
+    return routeSkills({ ...opts, approval: (route, ask) => approvals.check(route, ask, opts) });
+  }
+
   private prepareDispatch(
     workerId: string, capabilities: WorkspaceCapabilities, provider: WorkerProvider,
     role: WorkerRole, taskTitle: string, skills: string[] | undefined, restarting = false
   ) {
     const tree = this.prepareWorktree(workerId, capabilities);
     try {
-      const skillRoutes = routeSkills({ ...tree, provider, role, taskTitle, skills });
+      const skillRoutes = this.routeApprovedSkills({ ...tree, provider, role, taskTitle, skills });
       if (!restarting) {
         try {
           saveSkillIntent(this.intentFile(workerId), skills, skillRoutes);
@@ -773,7 +779,7 @@ export class WorkerRunner {
           Object.assign(meta, dispatch.tree);
           skillRoutes = dispatch.skillRoutes;
         } else {
-          skillRoutes = routeSkills({
+          skillRoutes = this.routeApprovedSkills({
             worktreePath: meta.worktreePath || this.store.workspaceRoot,
             provider: meta.provider, role: meta.role, taskTitle, ...intent,
           });

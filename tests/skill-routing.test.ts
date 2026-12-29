@@ -11,7 +11,9 @@ import { HandoffSubmissionSchema, WorkerSkillsSchema } from '../server/schemas.j
 import { WorkstreamStore } from '../server/storage.js';
 import { buildWorkerBrief, WORKER_ADAPTERS } from '../server/workers/adapters.js';
 import { WorkerRunner } from '../server/workers/runner.js';
+import { SkillApprovals } from '../server/workers/skill-approvals.js';
 import { routeSkills, SkillRedactor } from '../server/workers/skill-routing.js';
+import type { WorkerProvider } from '../server/types.js';
 import type { WorkerStartParams } from '../server/workers/types.js';
 
 const unavailable = { message: '请求的技能不可用于本次任务' };
@@ -33,7 +35,7 @@ function fixture(t: TestContext) {
   for (const dir of [home, pluginRoot, worktreePath]) fs.mkdirSync(dir);
   const manifest = path.join(pluginRoot, 'plugin.json');
   fs.writeFileSync(manifest, JSON.stringify({ name: 'harness-workstream' }));
-  const opts = { home, pluginRoot, worktreePath, provider: 'codex', role: 'default', taskTitle: 'unrelated' } as const;
+  const opts = { home, pluginRoot, worktreePath, provider: 'codex', role: 'default', taskTitle: 'unrelated', approval: () => 'approved' as const } as const;
   const roots = [
     path.join(worktreePath, '.agents/skills'), path.join(home, '.agents/skills'),
     path.join(home, '.gemini/config/skills'), path.join(pluginRoot, 'skills'),
@@ -51,6 +53,19 @@ function skill(root: string, name: string, description = marker, extra = '') {
   const file = path.join(dir, 'SKILL.md');
   fs.writeFileSync(file, ['---', 'name: ' + name, 'description: ' + description, extra, '---', 'BODY_ONLY'].join('\n'));
   return file;
+}
+
+/** Give the user's consent the way the Inbox does. */
+function allow(
+  opts: ReturnType<typeof fixture>['opts'], pluginDataDir: string, provider: WorkerProvider, ...skills: string[]
+) {
+  const approvals = new SkillApprovals(pluginDataDir, opts.worktreePath);
+  for (const route of routeSkills({ ...opts, provider, skills })) {
+    approvals.check(route, true, { ...opts, provider });
+  }
+  for (const { id, questions: [q] } of approvals.cards('en')) {
+    approvals.answer(id, [{ header: q.header, question: q.question, answer: 'Allow sharing' }], 'en');
+  }
 }
 
 function link(from: string, to: string) {
@@ -196,6 +211,7 @@ it('routes from the actual checkout, leaves clean Git status and unwinds rejecte
   git(root, 'add', '.');
   git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-m', 'fixture');
   const store = new WorkstreamStore({ workspaceRoot: root, pluginDataDir: path.join(tmp, 'data') });
+  allow(opts, store.pluginDataDir, 'antigravity', 'tracked');
   store.initializeProject();
   const task = store.createTask({ title: 'tracked' });
   const runner = new WorkerRunner(store);
@@ -251,6 +267,7 @@ it('MCP keeps native hints dispatch-only and never matches validator input from 
   await call('open_workstream');
   await call('create_task', { title: 'trusted' });
   const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'antigravity', 'trusted', 'decoy');
   const taskId = 'TASK-1';
   fs.writeFileSync(store.taskPlanPath(taskId), 'decoy');
   await call('app_update_worker_profile', {
@@ -324,6 +341,7 @@ it('rebuilds from private intent on retry and restart, filters CLI echoes and re
   const file = skill(roots[0], 'explicit');
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'pi', 'explicit');
   store.initializeProject();
   const task = store.createTask({ title: 'unrelated' });
   store.updateProfiles({ delegationMode: 'balanced' });
@@ -394,6 +412,7 @@ it('keeps disabled and automatic intents distinct across missing CLI recovery wi
   const { tmp, opts, roots } = fixture(t);
   skill(roots[0], 'trusted');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  allow(opts, store.pluginDataDir, 'pi', 'trusted');
   const task = store.createTask({ title: 'trusted' });
   const args = { taskId: task.id, title: 'ignored', prompt: 'initial prompt', provider: 'pi', role: 'research' } as const;
   const pi = WORKER_ADAPTERS.pi;
@@ -459,6 +478,7 @@ it('redacts actual route echoes from CLI JSON, handoff files and last messages b
   skill(roots[0], 'private-echo');
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo');
   store.initializeProject();
   const task = store.createTask({ title: 'test' });
   const runner = new WorkerRunner(store);
@@ -501,6 +521,7 @@ it('redacts native submissions and public reads even if the CLI rewrites the han
   await call('open_workstream');
   await call('create_task', { title: 'test' });
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'antigravity', 'private-echo');
   const taskId = 'TASK-1';
   const { worker } = await call('spawn_worker', {
     taskId, title: 'test', prompt: 'check output', provider: 'antigravity', skills: ['private-echo'],
@@ -525,6 +546,7 @@ it('steers after explicit removal even when the original session header arrives 
   const { tmp, opts, roots } = fixture(t);
   const file = skill(roots[0], 'private-echo');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo');
   const task = store.createTask({ title: 'test' });
   const pi = WORKER_ADAPTERS.pi;
   const detected = pi.detect();
@@ -570,6 +592,7 @@ it('releases the write slot when steering cannot restart a sessionless child aft
   const { tmp, opts, roots } = fixture(t);
   const file = skill(roots[0], 'private-echo');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo');
   const task = store.createTask({ title: 'test' });
   const runner = new WorkerRunner(store);
   const pi = WORKER_ADAPTERS.pi;
@@ -598,6 +621,7 @@ it('keeps split pi updates private before and after message_end, including a par
   const file = skill(roots[1], 'private-echo');
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo');
   store.initializeProject();
   const task = store.createTask({ title: 'test' });
   const runner = new WorkerRunner(store);
@@ -681,6 +705,7 @@ it('redacts complete and split routes inside a stringified Pi handoff before pub
   skill(roots[0], 'private-route', 'Second description');
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo', 'private-route');
   store.initializeProject();
   const task = store.createTask({ title: 'test' });
   const runner = new WorkerRunner(store);
@@ -740,6 +765,7 @@ it('preserves ordinary skill paths, commands and verdicts for disabled, unmatche
   const file = skill(roots[0], 'private-echo');
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  allow(opts, store.pluginDataDir, 'antigravity', 'private-echo');
   store.initializeProject();
   const task = store.createTask({ title: 'unrelated' });
   const runner = new WorkerRunner(store);
@@ -793,6 +819,7 @@ it('refreshes automatic redaction only on a fresh start and keeps an existing se
   const { tmp, opts, roots } = fixture(t);
   const file = skill(roots[0], 'private-echo');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: path.join(tmp, 'data') });
+  allow(opts, store.pluginDataDir, 'pi', 'private-echo');
   store.initializeProject();
   const task = store.createTask({ title: 'private-echo' });
   const pi = WORKER_ADAPTERS.pi;
@@ -987,6 +1014,9 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
   const privateSummary = 'VERDICT: PASS\n' + pretty;
   const data = path.join(tmp, 'data');
   const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  for (const provider of ['codex', 'droid', 'claude', 'pi', 'antigravity'] as const) {
+    allow(opts, store.pluginDataDir, provider, 'github', 'tests', 'jira', 'private-route');
+  }
   store.initializeProject();
   const task = store.createTask({ title: 'validation' });
   const runner = new WorkerRunner(store);
@@ -1073,4 +1103,131 @@ it('redacts pretty routes and preserves repository evidence across all CLIs, nat
   for (const value of [result, listed, store.requireActiveWorker(workerId), store.readWorkerLogs(workerId, 100)]) {
     assert.doesNotMatch(JSON.stringify(value), /jira|Tickets/);
   }
+});
+
+it('shares nothing before the user decides and shows the request only to the sidebar', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  const file = skill(roots[1], 'audit');
+  const workspaceRoot = opts.worktreePath;
+  const data = path.join(tmp, 'data');
+  const call = await connectMcp(t, workspaceRoot, data, opts.pluginRoot);
+  await call('open_workstream');
+  await call('create_task', { title: 'audit 检查' });
+  const spawn = async (provider = 'antigravity'): Promise<string> => (await call('spawn_worker', {
+    taskId: 'TASK-1', title: 'worker', prompt: 'check the output', provider, role: 'research',
+  })).worker.nativeSubagentBrief;
+  const cards = async () => (await call('app_get_snapshot')).pendingQuestions;
+  const answer = (card: any, choice: string) => call('app_answer_question', {
+    questionSetId: card.id, answers: [{ header: card.questions[0].header, question: card.questions[0].question, answer: choice }],
+  });
+  const secret = /SENSITIVE_FIXTURE|SKILL\.md|可用技能/;
+
+  assert.doesNotMatch(await spawn(), secret);
+  await spawn();
+  const [card, ...others] = await cards();
+  assert.equal(others.length, 0);
+  const [question] = card.questions;
+  for (const value of ['audit', marker, file]) assert.ok(question.context.includes(value));
+  // Everything the sidebar reports back, and the option it preselects.
+  assert.doesNotMatch(question.header + question.question, /audit|SENSITIVE_FIXTURE/);
+  assert.deepEqual(question.options, ['不共享', '允许共享']);
+  for (const [name, args] of [
+    ['open_workstream', {}], ['withdraw_ask_user', {}], ['list_workers', { includeArchived: true }],
+  ] as const) {
+    assert.doesNotMatch(JSON.stringify(await call(name, args)), secret, name);
+  }
+  assert.ok(!fs.existsSync(path.join(workspaceRoot, '.workstream/pending-questions.json')));
+
+  await assert.rejects(answer(card, 'ok, sure'), /Choose one of/);
+  assert.equal((await cards()).length, 1);
+
+  // A refusal lasts, and only a reset brings the question back.
+  await answer(card, '不共享');
+  assert.doesNotMatch(await spawn(), secret);
+  assert.deepEqual(await cards(), []);
+  await call('reset_skill_approval', { name: 'audit' });
+  assert.doesNotMatch(await spawn(), secret);
+  await answer((await cards())[0], '允许共享');
+  assert.ok((await spawn()).includes(JSON.stringify({ name: 'audit', description: marker, path: file })));
+  assert.deepEqual(await cards(), []);
+
+  // The consent covers these exact values. A newer card replaces an outdated one.
+  for (const description of ['CHANGED_ONCE', 'CHANGED_TWICE']) {
+    skill(roots[1], 'audit', description);
+    assert.doesNotMatch(await spawn(), /CHANGED|SKILL\.md/);
+    const current = await cards();
+    assert.equal(current.length, 1);
+    assert.ok(current[0].questions[0].context.includes(description));
+  }
+  fs.rmSync(path.dirname(file), { recursive: true });
+  assert.deepEqual(await cards(), []);
+});
+
+it('binds approval to the project, CLI and package, and rechecks it before a restart', async (t) => {
+  const { tmp, opts, roots } = fixture(t);
+  skill(roots[0], 'explicit');
+  const data = path.join(tmp, 'data');
+  const store = new WorkstreamStore({ workspaceRoot: opts.worktreePath, pluginDataDir: data });
+  store.initializeProject();
+  const task = store.createTask({ title: 'unrelated' });
+  const runner = new WorkerRunner(store);
+  const pi = WORKER_ADAPTERS.pi;
+  const detected = pi.detect();
+  t.mock.method(pi, 'detect', () => ({ ...detected, available: true }));
+  const starts = t.mock.method(pi, 'buildStartCommand', (params: WorkerStartParams) => {
+    assert.equal(params.skillRoutes?.length, 1);
+    return { command: process.execPath, cwd: params.worktreePath, args: ['-e', ''] };
+  });
+  const args = { taskId: task.id, title: 'test', prompt: 'check', provider: 'pi', role: 'research', skills: ['explicit'] } as const;
+  const approvals = new SkillApprovals(data, opts.worktreePath);
+
+  await assert.rejects(runner.spawnWorker({ ...args, skills: ['explicit', 'missing'] }), unavailable);
+  assert.deepEqual(approvals.cards(), []);
+  await assert.rejects(runner.spawnWorker({ ...args, skills: ['explicit'] }), unavailable);
+  assert.equal(approvals.cards().length, 1);
+  assert.deepEqual(store.listWorkers(), []);
+  allow(opts, data, 'pi', 'explicit');
+
+  const { workerId } = await runner.spawnWorker({ ...args, skills: ['explicit'] });
+  await waitUntil(() => !runner.isWorkerProcessRunning(workerId));
+  assert.equal(starts.mock.callCount(), 1);
+
+  const [route] = routeSkills({ ...opts, skills: ['explicit'] });
+  const where = { ...opts, provider: 'pi' } as const;
+  assert.equal(approvals.check(route, false, where), 'approved');
+  // Another checkout of the same project holds the same package.
+  const checkout = path.join(tmp, 'checkout');
+  const copy = { ...route, path: skill(path.join(checkout, '.agents/skills'), 'explicit') };
+  assert.equal(approvals.check(copy, false, { ...where, worktreePath: checkout }), 'approved');
+  assert.equal(approvals.check(copy, false, where), 'pending');
+  assert.equal(approvals.check(route, false, { ...where, provider: 'codex' }), 'pending');
+  assert.equal(new SkillApprovals(data, checkout).check(copy, false, { ...where, worktreePath: checkout }), 'pending');
+  assert.deepEqual(approvals.cards(), []);
+
+  const dir = path.join(data, 'skill-approvals');
+  const [record] = fs.readdirSync(dir).filter((name) => name.endsWith('.json'));
+  assert.equal(fs.statSync(path.join(dir, record)).mode & 0o777, 0o600);
+  const saved = fs.readFileSync(path.join(dir, record), 'utf8');
+  fs.writeFileSync(path.join(dir, record), saved.slice(0, -5));
+  assert.equal(approvals.check(route, false, where), 'pending');
+  fs.writeFileSync(path.join(dir, record), saved);
+
+  approvals.reset('explicit');
+  await assert.rejects(runner.resumeWorker(workerId, 'again'), unavailable);
+  assert.equal(starts.mock.callCount(), 1);
+});
+
+it('uses approved matches while others wait and limits the questions of one dispatch', (t) => {
+  const { opts, roots } = fixture(t);
+  const names = ['topic-a', 'topic-b', 'topic-c', 'topic-d', 'topic-e'];
+  for (const name of names) skill(roots[1], name);
+  const asked: string[] = [];
+  const routes = routeSkills({ ...opts, role: 'review', taskTitle: 'topic', approval: ({ name }, ask) => {
+    if (name === 'topic-a') return 'denied';
+    if (name === 'topic-e') return 'approved';
+    if (ask) asked.push(name);
+    return 'pending';
+  } });
+  assert.deepEqual(routes.map((r) => r.name), ['topic-e']);
+  assert.deepEqual(asked, ['topic-b', 'topic-c']);
 });

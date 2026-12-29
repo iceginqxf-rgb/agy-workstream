@@ -22,4 +22,5 @@ last-verified: 2026-12-28
 - MCP 入口与领域使用 Zod 4。工具对象通过 `toolObject` 声明已知字段，保留运行时忽略多余字段的行为。角色覆盖按需提交，只有更新时可用 `null` 清除单个角色。`entry-guard` 经 stdio 验证工具清单、参数报错与配置写入，`handoff-schema` 独立验证 Worker 严格输出契约。
 - UI 仅能直接引用 `server/task-status.ts`、`server/question-answers.ts`、`server/github/pr-approval.ts` 三个纯入口。[ADR 001](adr/001-shared-status-boundary.md) 记录状态边界。Workers 使用的 `remote-url.ts` 会读取 SSH 配置，不能复用于浏览器。
 - 快照类型在两端分别维护。变更 `server/types.ts` 时同步检查 `ui/types.ts` 与旧数据回退。Hooks 和 watcher 独立读写文件，变更任务源、配置或元数据布局时，需核对隐藏任务源和损坏文件处理。UI 产物加载、文件协议和跨进程调用另行核对，不计作源码导入。
+- Workers 组另有 `skill-routing.ts`（发现、选取与脱敏）和 `skill-approvals.ts`（共享前的用户批准，2026-12-29 新增），契约测试为 `skill-routing`。批准记录只经仅限侧栏的工具读写，MCP 入口不得把待批准的卡片放进模型可见的结果。
 - 增删或移动模块时同步列明消费者、迁移方式、回归测试与清理结果。保持 `dist/server/index.js` 和 `dist/ui/index.html` 入口稳定。
