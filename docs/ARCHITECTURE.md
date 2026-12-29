@@ -1,6 +1,6 @@
 # harness-workstream Architecture
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
 This document defines the architecture of `harness-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating a **standalone GitHub Projects v2 incremental sync layer** and **pluggable local Coding Agent CLIs**.
 
@@ -149,6 +149,15 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 4. The runner validates structured output against `HandoffSubmissionSchema`. After applicable retries, success and partial handoffs yield `completed`, a failure handoff yields `failed`. Returning control or reporting a non-success requests review for tasks in `todo` or `in_progress`. A normal assignment exiting zero without a valid handoff fails with `worker_exited_without_handoff`. A nonzero exit without one yields `process_error`. A successful direct user turn may finish without a handoff.
 5. Review the specific worker via `list_workers({workerId})` or `get_worker_logs` to acknowledge it. Prefer `send_worker_message` to recover the same session. Sidebar polling refreshes state. Manual Report calls `app.sendMessage()` then `app_ack_worker_event`. Stop provides a fallback even when the sidebar is closed.
 6. Record merge outcome, verification and user acceptance separately. The merge pipeline can skip verification or run only available scripts. Check actual results even if a task is `done`. Record release evidence separately in the [workflow profile format](workflow-profile.md).
+
+### Releasing worktrees
+
+After a confirmed merge, `cleanupMergedHead` removes the worktree and branch of the exact merged revision. Workers that never deliver are covered by `WorkerRunner.releaseAbandonedWorktrees`, which the server runs 30 seconds after it first opens a project and then every 10 minutes. What to release follows from the records on disk, so nothing is queued and a restart loses nothing.
+
+- **Candidates**: `failed` and `interrupted` workers of the active source whose task is `done`, `canceled` or deleted, and `completed` workers of a canceled or deleted task. While a task is open, its workers may be resumed and are left alone.
+- **Kept in any case**: a live process, a resume in progress, an active worker on the same task, a native subagent that was only marked as stopped, a worker that ended less than 10 minutes ago, uncommitted or untracked files, a locked worktree, another branch or an unfinished Git operation. Ignored files keep the directory too, except directories named `node_modules` or `dist`.
+- **Only the directory goes**, through `git worktree remove` without `--force`. The branch `ws/<workerId>` stays with all commits, pushed or not, and `scripts/cleanup-worktrees.mjs` can retire it later. The run log records `worktree_released`.
+- **Resuming** such a worker checks its branch out again at the same path. `runs/<workerId>/worktree.lock` keeps a release and a resume apart, also between servers.
 
 ## 5. Non-Blocking AskUser Queue & Ownership
 

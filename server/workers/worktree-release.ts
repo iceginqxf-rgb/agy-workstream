@@ -1,0 +1,145 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { WorkstreamStore } from '../storage.js';
+import type { WorkerRunMeta } from '../types.js';
+import { git, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } from './worktree-cleanup.js';
+
+/** What an install or a build can write again. Any other ignored file, such as .env, keeps the directory. */
+const DISPOSABLE = ['node_modules', 'dist'] as const;
+/** Leaves time to undo a cancellation, and the CLI time to write its last output. */
+const RELEASE_GRACE_MS = 10 * 60 * 1000;
+const LOCK_FILE = 'worktree.lock';
+/** How long a resume waits for a release to finish. */
+export const LOCK_TIMEOUT_MS = 30 * 1000;
+
+/**
+ * Serializes releasing and resuming one worker across all servers of the project.
+ * Returns null while another holder is alive. Unlocking twice is harmless.
+ */
+export function lockWorktree(runDir: string): (() => void) | null {
+  const file = path.join(runDir, LOCK_FILE);
+  const take = () => {
+    try {
+      fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      return false;
+    }
+  };
+  if (!take()) {
+    let holder: number;
+    try {
+      holder = Number(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return null;
+    }
+    // An empty file belongs to a holder that is about to write its PID.
+    if (pidMayBeAlive(holder)) return null;
+    fs.rmSync(file, { force: true });
+    if (!take()) return null;
+  }
+  let held = true;
+  return () => {
+    if (held) fs.rmSync(file, { force: true });
+    held = false;
+  };
+}
+
+export interface ReleaseResult extends ResourceResult {
+  workerId: string;
+  taskId: string;
+  branchName?: string | null;
+  headSha?: string;
+}
+
+/** The worker has stopped without a result anyone will use: it failed or was stopped, or its task was dropped. */
+function isAbandoned(store: WorkstreamStore, meta: WorkerRunMeta): boolean {
+  const task = store.readTask(meta.taskId);
+  // A record that exists but cannot be read proves nothing.
+  if (!task && fs.existsSync(store.taskDir(meta.taskId))) return false;
+  // The ID of a deleted task can be given out again.
+  if (task && (task.taskSource !== meta.taskSource || task.createdAt > meta.createdAt)) return false;
+  const dropped = !task || task.status === 'canceled';
+  if (!dropped && task.status !== 'done') return false;
+  return meta.status === 'failed' || meta.status === 'interrupted' || (dropped && meta.status === 'completed');
+}
+
+/** Workers of closed tasks whose directory is still there. Until its task closes, a worker may be resumed. */
+export function listAbandonedWorktrees(store: WorkstreamStore): string[] {
+  return store.listWorkers()
+    .filter((meta) => meta.branchName && /^wrk_[\w-]+$/.test(meta.workerId) &&
+      fs.existsSync(path.join(store.worktreesDir, meta.workerId)) && isAbandoned(store, meta))
+    .map((meta) => meta.workerId);
+}
+
+/**
+ * Removes the directory of an abandoned worker and keeps its branch, so that no commit is lost and
+ * `restoreWorktree` can bring the directory back.
+ */
+export async function releaseAbandonedWorktree(
+  store: WorkstreamStore,
+  workerId: string,
+  busy: (workerId: string) => boolean,
+  now = Date.now()
+): Promise<ReleaseResult> {
+  const result: ReleaseResult = { workerId, taskId: '', status: 'blocked' };
+  const blocked = (reason: string): ReleaseResult => ({ ...result, status: 'blocked', reason });
+  let step = 'lock worker';
+  let unlock: (() => void) | null = null;
+  try {
+    unlock = lockWorktree(store.workerRunDir(workerId));
+    if (!unlock) return blocked('Worker is being resumed or released');
+    step = 'inspect worker';
+    const meta = store.requireActiveWorker(workerId);
+    const wt = path.join(store.worktreesDir, workerId);
+    const ref = `refs/heads/ws/${workerId}`;
+    Object.assign(result, { taskId: meta.taskId, branchName: meta.branchName });
+    if (meta.workerId !== workerId || `refs/heads/${meta.branchName}` !== ref || meta.worktreePath !== wt) {
+      return blocked('Worker identity mismatch');
+    }
+    if (!isAbandoned(store, meta)) return blocked('Worker may still be resumed');
+    if (busy(workerId) || pidMayBeAlive(meta.pid)) return blocked('Worker not idle');
+    // Stopping a native subagent only changes the record. The host may still run it.
+    if (meta.provider === 'antigravity' && meta.status === 'interrupted') return blocked('Native subagent may still run');
+    if (store.listWorkers().some((w) => w.taskId === meta.taskId && ['running', 'pending', 'waiting'].includes(w.status))) {
+      return blocked('Another worker of the task is active');
+    }
+    const lastChange = Math.max(Date.parse(meta.updatedAt), Date.parse(meta.finishedAt ?? meta.updatedAt));
+    if (!(now - lastChange >= RELEASE_GRACE_MS)) return blocked('Worker ended recently');
+
+    step = 'verify worktree';
+    const headSha = git(store.workspaceRoot, 'rev-parse', '--verify', ref).trim();
+    result.headSha = headSha;
+    const obstacle = worktreeObstacle(store, workerId, ref, headSha, DISPOSABLE);
+    if (obstacle) return blocked(obstacle);
+
+    step = 'remove worktree';
+    const real = fs.realpathSync(wt);
+    // Never forced: Git itself refuses changes that appeared since the check.
+    // Asynchronous, because deleting node_modules can take a while.
+    await promisify(execFile)('git', ['-C', store.workspaceRoot, 'worktree', 'remove', wt]);
+    if (fs.existsSync(wt) || registry(store.workspaceRoot).some((r) => r[0] === `worktree ${real}`)) {
+      throw new Error('Removal not confirmed');
+    }
+    store.appendWorkerEvent(workerId, { type: 'worktree_released', branch: meta.branchName, headSha });
+    return { ...result, status: 'removed' };
+  } catch {
+    return { ...result, status: 'failed', reason: `Could not ${step}` };
+  } finally {
+    unlock?.();
+  }
+}
+
+/** Checks the worker's branch out again at its old path, where the CLI session expects it. */
+export function restoreWorktree(store: WorkstreamStore, { workerId, branchName, worktreePath }: WorkerRunMeta): void {
+  if (!branchName || !worktreePath || fs.existsSync(worktreePath)) return;
+  if (branchName !== `ws/${workerId}` || worktreePath !== path.join(store.worktreesDir, workerId)) return;
+  try {
+    git(store.workspaceRoot, 'worktree', 'add', worktreePath, branchName);
+  } catch {
+    throw new Error(`The worktree of ${workerId} is gone and could not be restored from ${branchName}. Start a new worker instead.`);
+  }
+}

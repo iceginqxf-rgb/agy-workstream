@@ -26,7 +26,7 @@ Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏
      - 每次命令动态绑定 `GH_TOKEN`，绝不篡改全局 `gh auth switch`
 4. **多 CLI Worker 闭环（节省主模型额度）**
    - 内置适配器：`codex`、`droid`、`pi`、`claude`、`antigravity`
-   - 有 Git 提交时后端为 Worker 创建隔离 worktree。默认内联 `plan.md`，可传 `includePlan=false`。Pi 启动和恢复均使用 `pi --mode json`。
+   - 有 Git 提交时后端为 Worker 创建隔离 worktree。默认内联 `plan.md`，可传 `includePlan=false`。Pi 启动和恢复均使用 `pi --mode json`。任务结束后，失败或取消的 Worker 目录会自动清理，分支和提交保留，续跑时自动恢复目录。有未提交改动的目录不会清理。
    - 每次派发或恢复外部 CLI 后，主会话立即启动单人或整波 watcher，收到后台任务通知后核对 Handoff 与日志。正常退出却缺少有效交接时，检查 `worker_exited_without_handoff`，优先续跑原会话。
    - Stop 在 `continuationActive=false` 时兜底提醒未审失败或完成。侧栏轮询只刷新状态，手动 Report 可回报结果。`autoNotifyOrchestrator` 作为兼容字段保存，不能关闭 watcher。Inbox 的问题保存在 `.workstream/pending-questions.json`。
    - 合并、验证和用户验收分别留证。`done` 只是任务状态，发布需另行确认。
