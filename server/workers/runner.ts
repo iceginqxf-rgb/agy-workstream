@@ -22,6 +22,7 @@ import {
   HANDOFF_EXAMPLE,
   invalidateCliCache,
   pickBestAvailableProfile,
+  profileForProvider,
   WORKER_ADAPTERS,
 } from './adapters.js';
 import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
@@ -602,7 +603,9 @@ export class WorkerRunner {
     this.assertWriteSlot(null, role, capabilities);
     const storedProfile = this.store.resolveProfileForRole(role);
     const detectedClis = detectAllClis();
-    const profile = pickBestAvailableProfile(detectedClis, storedProfile);
+    const profile = opts.provider
+      ? profileForProvider(detectedClis, opts.provider, [storedProfile, this.store.resolveProfileForRole('default')], opts.model)
+      : pickBestAvailableProfile(detectedClis, storedProfile);
     const provider = opts.provider || profile.provider;
     const model = opts.model || profile.model;
     const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;

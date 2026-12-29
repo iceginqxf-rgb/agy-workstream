@@ -782,7 +782,7 @@ server.registerTool(
       reviewedWorkerId: NonEmptyStringSchema.optional().describe('Acknowledge this successful research or review handoff for the same task once dispatch succeeds.'),
       role: WorkerRoleSchema.optional(),
       provider: WorkerProviderSchema.optional(),
-      model: z.string().optional(),
+      model: z.string().optional().describe('Omit to use the model saved in Settings for the chosen CLI, or else the first model that CLI offers.'),
       reasoningEffort: ReasoningEffortSchema.optional(),
       includePlan: z.boolean().optional(),
       skills: WorkerSkillsSchema,

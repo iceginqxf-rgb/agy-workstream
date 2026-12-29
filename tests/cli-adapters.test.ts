@@ -10,6 +10,7 @@ import {
   parseCodexModelsCacheJson,
   parseDroidExecHelpModels,
   pickBestAvailableProfile,
+  profileForProvider,
   startCliInstall,
   WORKER_ADAPTERS,
 } from '../server/workers/adapters.js';
@@ -226,6 +227,37 @@ describe('pickBestAvailableProfile', () => {
     const clis = [makeCli({ provider: 'codex', available: false })];
     const result = pickBestAvailableProfile(clis, base);
     assert.deepEqual(result, base);
+  });
+});
+
+describe('profileForProvider', () => {
+  const droid: WorkerProfileSelection = { provider: 'droid', model: 'droid-model', reasoningEffort: 'high' };
+  const codex = makeCli({
+    provider: 'codex',
+    modelOptions: [
+      { id: 'codex-a', label: 'A' },
+      { id: 'codex-b', label: 'B', supportedReasoningEfforts: ['low', 'medium'], defaultReasoningEffort: 'medium' },
+    ],
+  });
+
+  it('never carries a saved model over to another CLI', () => {
+    assert.deepEqual(profileForProvider([codex], 'codex', [droid]), {
+      provider: 'codex', model: 'codex-a', reasoningEffort: 'high',
+    });
+  });
+
+  it('uses the first saved selection for the named CLI, even when that CLI is missing', () => {
+    const saved: WorkerProfileSelection = { provider: 'codex', model: 'saved', reasoningEffort: 'low' };
+    const missing = makeCli({ provider: 'codex', available: false });
+    assert.deepEqual(profileForProvider([missing], 'codex', [droid, saved]), saved);
+    assert.deepEqual(profileForProvider([codex], 'codex', [{ ...saved, model: 'role' }, saved]), { ...saved, model: 'role' });
+  });
+
+  it('keeps a requested model and replaces an effort it does not support', () => {
+    assert.deepEqual(profileForProvider([codex], 'codex', [droid], 'codex-b'), {
+      provider: 'codex', model: 'codex-b', reasoningEffort: 'medium',
+    });
+    assert.equal(profileForProvider([codex], 'codex', [droid], 'unlisted').model, 'unlisted');
   });
 });
 
