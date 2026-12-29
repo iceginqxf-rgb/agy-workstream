@@ -11,6 +11,15 @@ export const isLocalPage = () => document.documentElement.dataset.page === 'loca
 
 const OUTCOME_POLL_MS = 1_000;
 
+/** Moves the token out of the address bar, where a screenshot would show it. A reload finds it in this tab's storage. */
+function takeToken(): string {
+  const token = window.location.hash.slice(1);
+  if (!token) return window.sessionStorage.getItem('token') ?? '';
+  window.sessionStorage.setItem('token', token);
+  window.history.replaceState(null, '', '/');
+  return token;
+}
+
 /** Stands in for the MCP Apps host when the page runs in Claude's Browser pane. */
 export class LocalPageHost implements SidebarHost {
   ontoolinput: McpApp['ontoolinput'];
@@ -19,7 +28,7 @@ export class LocalPageHost implements SidebarHost {
   /** Told when the session behind the page stops or starts to answer. */
   onreachable: (reachable: boolean) => void = () => {};
 
-  private readonly token = window.location.hash.slice(1);
+  private readonly token = takeToken();
   private readonly pending = new Map<string, { resolve: () => void; reject: (err: Error) => void }>();
 
   async connect(): Promise<void> {}

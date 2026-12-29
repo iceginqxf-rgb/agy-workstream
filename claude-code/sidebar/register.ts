@@ -72,6 +72,8 @@ async function onDesktop($: Api): Promise<boolean> {
 
 /** Shows the web page in the Browser pane, in the tab that has it already if there is one. Answers why it could not. */
 async function openPage($: Api): Promise<string | null> {
+  // Any of these texts can name the address with the token, which must not reach the log.
+  const safe = (text: string) => text.replace(/#[\w-]{20,}/g, '');
   try {
     const page: ToolResult = await $.mcp.call(SERVER, 'app_open_page', {}, { asApp: true });
     const url = resultData<{ url?: string }>(page)?.url;
@@ -79,13 +81,12 @@ async function openPage($: Api): Promise<string | null> {
     if (!(await selectTab($, url))) {
       const opened: ToolResult = await $.mcp.call(BROWSER, 'preview_start', { url });
       // A page that was denied is no error to the app, only `navOk: false` in the text.
-      // Its text can name the address with the token, which must not reach the log.
       if (opened.isError || /"navOk":\s*false/.test(resultText(opened))) {
-        return resultText(opened).replaceAll(url, 'the page') || 'The Browser pane did not open';
+        return safe(resultText(opened)) || 'The Browser pane did not open';
       }
     }
   } catch (err) {
-    return errorText(err);
+    return safe(errorText(err));
   }
   // The page is open by now, so a failure here only leaves it for the person to bring forward.
   const hidden = await $.mcp.call(PANES, 'show_pane', { pane: 'preview' })
