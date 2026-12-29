@@ -144,6 +144,14 @@ html, body, #root {
 
 /* In the conversation Claude takes the height from the page, which otherwise fills what it is given. */
 html[data-host="claude"][data-display-mode="inline"] #root { height: 560px; }
+html[data-host="claude"][data-display-mode="inline"] #root:has(> .ws-open-card) { height: auto; }
+.ws-open-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
 
 pre, code { font-family: var(--ws-mono); }
 

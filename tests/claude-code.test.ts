@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn as spawnChild, spawnSync } from 'node:child_process';
+import { execFile, spawn as spawnChild, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -296,9 +297,9 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     activate(project, dataDir);
     const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
     const listed = await tools();
-    const { resourceUri } = listed.find(({ name }) => name === 'open_workstream_embedded')!._meta!.ui as { resourceUri: string };
+    const { resourceUri } = listed.find(({ name }) => name === 'workstream')!._meta!.ui as { resourceUri: string };
     assert.equal(listed.find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
-    assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+    assert.equal((await call('workstream')).state.workspaceRoot, project);
     const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
     assert.match(content.text, /<html data-host="claude" data-locale="zh/);
     assert.doesNotMatch(content.text, /<html [^>]*data-page=/, 'Not the page of the Browser pane');
@@ -384,7 +385,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
   it('shows the project that the session opened, when its own folder is gone', async (t) => {
     const { tmp, project, dataDir, env } = setup(t);
     activate(project, dataDir);
-    for (const open of ['open_workstream', 'open_workstream_embedded']) {
+    for (const open of ['open_workstream', 'workstream']) {
       const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
       const { url } = await call('app_open_page');
       const onPage = async () => {
@@ -399,10 +400,21 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       assert.equal(await onPage(), '');
       assert.equal((await call(open, { workspaceRoot: project })).state.workspaceRoot, project);
       assert.equal(await onPage(), project, 'The open page follows');
-      assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+      assert.equal((await call('workstream')).state.workspaceRoot, project);
       await call('create_task', { title: open });
       assert.ok((await titles()).includes(open));
     }
+  });
+
+  it('draws the card that connects a project', { skip: process.env.CHROME_BIN ? false : 'set CHROME_BIN' }, async (t) => {
+    const { tmp, env } = setup(t);
+    const { call } = await session(t, { ...env, LC_ALL: 'en_US.UTF-8' }, path.join(tmp, 'gone'));
+    const { url } = await call('app_open_page');
+    const { stdout } = await promisify(execFile)(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking',
+      `--user-data-dir=${path.join(tmp, 'chrome')}`, '--virtual-time-budget=5000', '--dump-dom', url], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+    // Only the drawn page. The script holds the same words.
+    const drawn = stdout.replace(/<script[\s\S]*?<\/script>/g, '').replace(/[\s\S]*<body/, '<body');
+    assert.match(drawn, /<div class="ws-card"><div class="ws-card-title">\s*Connect/);
   });
 
   it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {

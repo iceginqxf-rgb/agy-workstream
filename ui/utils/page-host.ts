@@ -122,7 +122,23 @@ export class ClaudeAppHost extends McpApp implements SidebarHost {
   private pending = new Map<string, ReturnType<McpApp['callServerTool']>>();
 
   constructor() {
-    super({ name: 'Workstream', version: '0.2.0' }, { availableDisplayModes: ['inline', 'fullscreen'] });
+    // Claude moves a page beside the conversation by itself only if the page names no other place.
+    super({ name: 'Workstream', version: '0.2.0' }, { availableDisplayModes: ['fullscreen'] });
+  }
+
+  /** Whether the page sits in the conversation and can move beside it. */
+  canMoveBeside(): boolean {
+    const { displayMode, availableDisplayModes } = this.getHostContext() ?? {};
+    return displayMode === 'inline' && Boolean(availableDisplayModes?.includes('fullscreen'));
+  }
+
+  /** Claude allows this only right after a press on the page. */
+  async moveBeside(): Promise<boolean> {
+    try {
+      return (await this.requestDisplayMode({ mode: 'fullscreen' })).mode === 'fullscreen';
+    } catch {
+      return false;
+    }
   }
 
   /** Polls again, once the person has allowed it. */
