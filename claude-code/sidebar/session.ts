@@ -15,9 +15,10 @@ import {
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import { ROUNDS_STEP, type Session } from './sidebar';
 import {
-  badge, button, callout, card, clip, code, column, dim, empty, flexible, listRow, markdown, row, select, text, toggle, workerGlyph,
-  type Node, type Tone, type View,
+  badge, button, callout, card, clip, code, column, dim, empty, flexible, icon, isDesktop, listRow, markdown, pillButton, roleBadge, row,
+  select, spacer, text, toggle, workerIcon, type Node, type Tone, type View,
 } from './kit';
+import { ICONS } from './icons';
 
 const BRIEF_LINES = 5;
 const MAX_FILES = 4;
@@ -49,8 +50,13 @@ function prompt(v: View, session: Session, { prompt: p, index }: TranscriptRound
   const id = `prompt:${index}`;
   const long = !user && (p.text.split('\n').length > BRIEF_LINES || p.text.length > 400);
   const open = !long || session.open.has(id);
-  return card(v, [
-    row(v, [badge(v, t(user ? 'session.you' : 'settings.roles.orchestrator'), 'suggestion'), time && dim(v, time)]),
+  const frame = (children: Array<Node | false>) => (isDesktop(v) ? column(v, children, { rowGap: 'xs' }) : card(v, children));
+  return frame([
+    row(v, [
+      isDesktop(v) && icon(v, user ? ICONS.user : ICONS.logo, ''),
+      user ? badge(v, t('session.you')) : roleBadge(v, t('settings.roles.orchestrator'), 'orchestrator'),
+      time && dim(v, time),
+    ]),
     open ? markdown(v, p.text) : text(v, clip(p.text, 2_000), { maxLines: BRIEF_LINES }),
     long && button(v, id, t(open ? 'session.showLess' : 'session.expand'), () => toggle(session.open, id), { plain: true, dimColor: true }),
   ]);
@@ -137,8 +143,8 @@ function reply(
 
   return column(v, [
     row(v, [
-      workerGlyph(v, { ...worker, status: running ? 'running' : state === 'failed' ? 'failed' : 'completed' }),
-      badge(v, t(workerRoleLabelKey(worker.role))),
+      workerIcon(v, { ...worker, status: running ? 'running' : state === 'failed' ? 'failed' : 'completed' }),
+      roleBadge(v, t(workerRoleLabelKey(worker.role)), worker.role),
       time && dim(v, time),
       pill && (checkable
         ? button(v, `${id}:receipt`, `${pill.label} ${session.open.has(`${id}:receipt`) ? '▾' : '▸'}`, () =>
@@ -190,9 +196,9 @@ export function drawSession(v: View, workerId: string): Node {
 
   return column(v, [
     row(v, [
-      workerGlyph(v, worker),
+      workerIcon(v, worker),
       flexible(v, stripDuplicatedRolePrefix(worker.title), { weight: 'semibold' }),
-      button(v, 'session-task', worker.taskId, () => sb.select('tasks'), { plain: true, dimColor: true }),
+      pillButton(v, 'session-task', worker.taskId, () => sb.select('tasks'), { on: isDesktop(v) }),
       done && !worker.orchestratorNotified && !sb.reporting.has(workerId) &&
         button(v, 'session-report', t('session.report'), () => sb.run(sb.report(worker)), { variant: 'primary' }),
     ]),
@@ -256,7 +262,7 @@ export function drawComposer(v: View, workerId: string): Node | null {
       select(v, `effort:${workerId}`, session.effort, resolveEffortChoices(cli, session.model).options, (value) => {
         session.effort = value as ReasoningEffort;
       }),
-      v.el.Box({ flexGrow: 1, children: [] }),
+      spacer(v),
       live && !session.draft.text.trim() && button(v, 'session-stop', t('session.stop'), () => sb.run(sb.interrupt(workerId))),
       session.draft.text.trim() !== '' && !session.sending &&
         button(v, 'session-send', '↵', () => send(session.draft.text), { variant: 'primary' }),

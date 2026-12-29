@@ -1,6 +1,8 @@
 /** Drawing helpers. Elements are plain functions, so every view is a function from state to a tree. */
 import type { StandardStatus } from '../../server/task-status';
-import type { TaskStatus, WorkerRunMeta } from '../../ui/types';
+import type { TaskStatus, WorkerRole, WorkerRunMeta } from '../../ui/types';
+import { canonicalWorkerRole } from '../../ui/utils/worker-roles';
+import { brandSvg, statusSvg, type Icon } from './icons';
 import type { Field, Sidebar } from './sidebar';
 
 /** An element built by the mods API, or text. */
@@ -17,6 +19,8 @@ export interface Elements {
   Markdown: Element;
   Code: Element;
   Link: Element;
+  /** Drawn by the desktop app only. */
+  Svg: Element;
 }
 
 export interface View {
@@ -62,8 +66,48 @@ export const dim = (v: View, value: string, props: Record<string, unknown> = {})
 export const flexible = (v: View, value: string, props: Record<string, unknown> = {}) =>
   v.el.Box({ flexGrow: 1, flexShrink: 1, minWidth: 0, children: [text(v, value, { wrap: 'truncate-end', ...props })] });
 
+/** See-through greys, so that they sit on the light and the dark theme alike. */
+const FILL = { none: '#00000000', faint: '#8b8f9a14', rest: '#8b8f9a24', on: '#8b8f9a40' } as const;
+
+/** Fills, pictures and rounded corners are for the desktop app. Elsewhere glyphs and plain text do. */
+export const isDesktop = (v: View) => v.surface === 'desktop';
+
+const filled = (color: string) => ({ backgroundColor: color, borderStyle: 'round', borderColor: color });
+
+export const picture = (v: View, source: string, alt: string, glyph: Node | null): Node | null =>
+  isDesktop(v) ? v.el.Svg({ source, alt }) : glyph;
+
+export const icon = (v: View, { glyph, source }: Icon, alt: string, props: Record<string, unknown> = { dimColor: true }) =>
+  picture(v, source, alt, glyph ? text(v, glyph, props) : null);
+
+const CHIP_COLORS: Record<Tone, string> = {
+  success: '#26a55c2e', error: '#e5484d2e', warning: '#e0a92e2e', suggestion: '#4f73e82e', inactive: FILL.rest,
+};
+
+/** A rounded label. `fill` is for the colors of the roles, which the theme has no name for. */
+function pill(v: View, label: string, fill: string, props: Record<string, unknown>): Node {
+  const shown = text(v, label, { size: 'caption', weight: 'medium', ...props });
+  return isDesktop(v)
+    ? v.el.Box({ flexShrink: 0, alignSelf: 'flex-start', paddingX: 'xs', ...filled(fill), children: [shown] })
+    : shown;
+}
+
 export const badge = (v: View, label: string, tone?: Tone) =>
-  text(v, label, { size: 'caption', weight: 'medium', ...(tone ? { color: tone } : { dimColor: true }) });
+  pill(v, label, CHIP_COLORS[tone ?? 'inactive'], tone ? { color: tone } : { dimColor: true });
+
+const ROLE_COLORS = {
+  research: ['#6f93d6', '#7498d62e'],
+  implementation: ['#9a83e0', '#9480d82e'],
+  review: ['#c4902a', '#d8ab542e'],
+  verification: ['#45a874', '#6aba8a2e'],
+  orchestrator: ['#d5779f', '#d577a22e'],
+} as const;
+
+export function roleBadge(v: View, label: string, role: WorkerRole | 'orchestrator' | undefined): Node {
+  if (!isDesktop(v)) return badge(v, label);
+  const [color, fill] = ROLE_COLORS[role === 'orchestrator' ? role : canonicalWorkerRole(role)];
+  return pill(v, label, fill, { color });
+}
 
 /** Runs a press and draws the result. Promises go through `Sidebar.run`, which reports failures. */
 export const press = (v: View, act: () => void) => () => {
@@ -80,6 +124,52 @@ export const buttonWhen = (
   v: View, enabled: boolean, key: string, label: string, act: () => void, props: Record<string, unknown> = {}
 ) => (enabled ? button(v, key, label, act, props) : dim(v, label));
 
+/**
+ * A button with a look of its own. The desktop app draws its native button around plain text, and
+ * nothing around a `Box`, so the `Box` is what shows there.
+ */
+export function pillButton(
+  v: View, key: string, label: string, act: () => void,
+  { on = false, lead, children }: { on?: boolean; lead?: Node | null; children?: Children } = {}
+): Node {
+  const inner: Children = children ?? [lead, text(v, label, on ? { weight: 'semibold' } : { dimColor: true })];
+  return v.el.Button({
+    key,
+    label: plain(label) || key,
+    plain: true,
+    onPress: press(v, act),
+    children: isDesktop(v)
+      ? [row(v, inner, {
+        key: `fill:${key}`, paddingX: 'sm', ...filled(on ? FILL.on : FILL.none), hover: { backgroundColor: FILL.rest },
+      })]
+      : [text(v, label, on ? { weight: 'semibold', underline: true } : { dimColor: true })],
+  });
+}
+
+/** Choices side by side in one frame, one of them on. */
+export function segmented(
+  v: View, choices: ReadonlyArray<{ key: string; label: string; on: boolean; act: () => void; after?: Node }>
+): Node {
+  return row(v, choices.flatMap(({ key, label, on, act, after }) => [pillButton(v, key, label, act, { on }), after]), {
+    flexShrink: 0, ...(isDesktop(v) && filled(FILL.faint)),
+  });
+}
+
+export const ROWS_STEP = 100;
+
+/** A project keeps every task and worker it had, and a tree that grows past Claude Code's limits is not drawn at all. */
+export function capped<T>(v: View, key: string, items: readonly T[], drawRow: (item: T) => Children): Children {
+  const { rowsShown } = v.sb;
+  const limit = rowsShown.get(key) ?? ROWS_STEP;
+  const hidden = items.length - limit;
+  return [
+    ...items.slice(0, limit).flatMap(drawRow),
+    hidden > 0 && button(v, `more:${key}`, v.sb.t('tasks.showMore', { count: hidden }), () => {
+      rowsShown.set(key, limit + ROWS_STEP);
+    }, { plain: true, dimColor: true }),
+  ];
+}
+
 /** A list row that is one press wherever it lands, in the manner of a launcher's results. */
 export function listRow(
   v: View,
@@ -93,7 +183,10 @@ export function listRow(
     act: () => void;
   }
 ): Node {
-  const line = row(v, [...lead, title, ...trail], { width: '100%' });
+  const line = row(v, [...lead, title, ...trail], {
+    width: '100%',
+    ...(isDesktop(v) && { key: `row:${key}`, paddingY: 'xs', hover: { backgroundColor: FILL.faint } }),
+  });
   return v.el.Button({
     key,
     label: plain(label) || key,
@@ -113,14 +206,18 @@ export function sectionHead(
     onPress: press(v, act),
     children: [
       row(v, [
-        dim(v, collapsed ? '▸' : '▾'),
+        !isDesktop(v) && dim(v, collapsed ? '▸' : '▾'),
         lead,
-        text(v, label, { size: 'footnote', weight: 'semibold', dimColor: true }),
+        text(v, label, { size: 'footnote', weight: 'semibold', ...(!isDesktop(v) && { dimColor: true }) }),
         dim(v, String(count), { tabular: true }),
-      ]),
+        isDesktop(v) && spacer(v),
+        isDesktop(v) && dim(v, collapsed ? '▸' : '▾'),
+      ], isDesktop(v) ? { width: '100%', paddingX: 'sm', ...filled(FILL.rest) } : {}),
     ],
   });
 }
+
+export const spacer = (v: View) => v.el.Box({ flexGrow: 1, children: [] });
 
 export const sectionTitle = (v: View, label: string, trail?: Node) =>
   row(v, [flexible(v, label, { size: 'footnote', weight: 'semibold', dimColor: true }), trail]);
@@ -129,7 +226,10 @@ export const empty = (v: View, message: string) =>
   v.el.Box({ paddingY: 1, justifyContent: 'center', children: [dim(v, message)] });
 
 export const card = (v: View, children: Children, tone?: Tone) =>
-  column(v, children, { borderStyle: 'round', borderColor: tone ?? 'subtle', paddingX: 1, rowGap: 'xs' });
+  column(v, children, {
+    borderStyle: 'round', borderColor: tone ?? 'subtle', rowGap: 'xs',
+    ...(isDesktop(v) ? { padding: 'sm', backgroundColor: FILL.faint } : { paddingX: 1 }),
+  });
 
 export const callout = (v: View, message: string, tone: Tone, actions: Children = []) =>
   column(v, [text(v, message, { color: tone, size: 'footnote' }), some(actions).length > 0 && row(v, actions)]);
@@ -207,7 +307,7 @@ const STATUS_GLYPHS: Record<StandardStatus, [string, Tone]> = {
 
 export function statusGlyph(v: View, status: TaskStatus, waiting = false): Node {
   const [glyph, color] = waiting ? (['◉', 'warning'] as const) : (STATUS_GLYPHS[status as StandardStatus] ?? ['◇', 'suggestion']);
-  return text(v, glyph, { color });
+  return picture(v, statusSvg(status, waiting), '', text(v, glyph, { color }))!;
 }
 
 const WORKER_GLYPHS: Record<WorkerRunMeta['status'], [string, Tone]> = {
@@ -222,6 +322,16 @@ const WORKER_GLYPHS: Record<WorkerRunMeta['status'], [string, Tone]> = {
 export function workerGlyph(v: View, { status }: WorkerRunMeta, waiting = false): Node {
   const [glyph, color] = waiting && status !== 'failed' ? WORKER_GLYPHS.waiting : WORKER_GLYPHS[status];
   return text(v, glyph, { color });
+}
+
+/** The logo of the CLI, with a dot while there is something to know about the worker. */
+export function workerIcon(v: View, worker: WorkerRunMeta, waiting = false): Node {
+  if (!isDesktop(v)) return workerGlyph(v, worker, waiting);
+  const quiet = !waiting && (worker.status === 'completed' || worker.status === 'interrupted');
+  return row(v, [
+    v.el.Svg({ source: brandSvg(worker.provider), alt: worker.provider }),
+    !quiet && workerGlyph(v, worker, waiting),
+  ], { flexShrink: 0, columnGap: 'xs' });
 }
 
 export function toggle<T>(set: Set<T>, value: T): void {

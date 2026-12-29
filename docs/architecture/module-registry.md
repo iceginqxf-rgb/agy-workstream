@@ -2,7 +2,7 @@
 
 last-verified: 2026-12-29
 
-沿用 TASK-83 第 3 节的八组职责，按 `71b1e0c` 复核。范围为 `server/`、`ui/`、`hooks/`、`scripts/` 的 86 个受版本控制文件，另加 `claude-code/` 的 2 个脚本和 12 个侧栏文件。相对报告的 65 项，新增登记 `question-answers.ts`、`pr-approval.ts`、`worktree-cleanup.ts`、`worktree-release.ts`、`skill-routing.ts`、`skill-approvals.ts`、`plugin-data.mjs`、`cleanup-worktrees.mjs`、`project-root.ts`、`worker-owner.ts`、`worker-host.ts` 和 `hosted-runner.ts`。入口与领域分开统计，目录位置不决定依赖方向。
+沿用 TASK-83 第 3 节的八组职责，按 `71b1e0c` 复核。范围为 `server/`、`ui/`、`hooks/`、`scripts/` 的 86 个受版本控制文件，另加 `claude-code/` 的 2 个脚本和 13 个侧栏文件。相对报告的 65 项，新增登记 `question-answers.ts`、`pr-approval.ts`、`worktree-cleanup.ts`、`worktree-release.ts`、`skill-routing.ts`、`skill-approvals.ts`、`plugin-data.mjs`、`cleanup-worktrees.mjs`、`project-root.ts`、`worker-owner.ts`、`worker-host.ts` 和 `hosted-runner.ts`。入口与领域分开统计，目录位置不决定依赖方向。
 
 下表约束跨组源码引用，包括类型和重导出。只允许所列方向，禁止列强调容易误用的边界。组内可以复用，不能引入环。测试名相对 `tests/`，均以 `.test.ts` 结尾。
 
@@ -16,7 +16,7 @@ last-verified: 2026-12-29
 | UI · 在用 · 56 | `ui/index.html` → `main.tsx` → `App.tsx`，侧栏和 MCP App 桥接。`ui/utils/`、`ui/types.ts` 和 `ui/i18n/translate.ts` 不含 React，两个侧栏共用 | 领域的状态与答复入口、GitHub 的纯审批入口，其他操作走 MCP | Node、存储、同步客户端、Runner、宿主文件系统 | `ui-sidebar`、`inbox-actions`、`settings-browser`、`session-conversation` | 2026-12-28 |
 | Hooks · 在用 · 4 | `hooks.json` 调用 `hooks/` 的 track-workspace、pre-tool-use、stop-check，共用 plugin-data 定位数据 | 无跨组导入，使用 stdin/stdout 和磁盘协议 | 直接载入 server、UI 或调用其他常驻进程 | `core`、`delegation-mode`、`project-scope` | 2026-12-28 |
 | Claude Code 适配 · 在用 · 2 | `claude-code/hook.mjs` 转换 Hook 载荷，`claude-code/mcp-server.mjs` 启动 MCP 服务，由 `.claude-plugin/plugin.json` 和 `claude-code/hooks.json` 引用 | 以子进程运行 `hooks/` 脚本，载入构建后的 `dist/server/index.js` 和 `dist/server/project-root.js` | 复制 Hook 或服务端规则，被 server、UI、hooks 引用 | `claude-code` | 2026-12-29 |
-| Claude Code 侧栏 · 在用 · 12 | `claude-code/sidebar/register.ts` 由 `claude-code/hooks.json` 的 `modules` 引用，Claude Code 直接载入 TypeScript。`sidebar.ts` 管状态和操作，其余文件各画一个面板 | `ui/utils/`、`ui/types.ts`、`ui/i18n/translate.ts`、领域的状态入口，其他操作走 MCP | npm 包、React、Node、`ui/components/`，`register.ts` 以外的文件禁止使用 `$` | `claude-sidebar` | 2026-12-29 |
+| Claude Code 侧栏 · 在用 · 13 | `claude-code/sidebar/register.ts` 由 `claude-code/hooks.json` 的 `modules` 引用，Claude Code 直接载入 TypeScript。`sidebar.ts` 管状态和操作，`icons.ts` 存图标，其余文件各画一个面板 | `ui/utils/`、`ui/types.ts`、`ui/i18n/translate.ts`、领域的状态入口，其他操作走 MCP | npm 包、React、Node、`ui/components/`，`register.ts` 以外的文件禁止使用 `$` | `claude-sidebar` | 2026-12-29 |
 | Scripts · 在用 · 3 | `scripts/watch-worker.mjs` 观察单人或波次，`scripts/doctor.mjs` 诊断环境，`scripts/cleanup-worktrees.mjs` 预览和清理工作树与历史引用 | 无跨组导入，通过 CLI 和运行文件交互 | 依赖服务启动、导入 UI 或 Hook 实现 | `core`、`phase1-diet` 覆盖 watcher，`cleanup-worktrees` 覆盖清理脚本，doctor 缺专测 | 2026-12-28 |
 
 ## 边界与已知偏差

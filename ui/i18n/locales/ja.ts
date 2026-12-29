@@ -3,6 +3,8 @@ import type { Messages } from './en';
 export const ja: Messages = {
   // App shell / toasts
   'app.loading': 'Workstream を読み込み中...',
+  'app.openSidebar': 'サイドバーを開く',
+  'app.sidebarNotShown': 'Workstream サイドバーを表示できません: {{reason}}',
   'app.connectTitle': 'このプロジェクトに接続',
   'app.connectDesc': 'チャットでメッセージを送信するか /workstream を実行して、このパネルを現在のプロジェクトにバインドします。',
   'app.connect': '現在のプロジェクトに接続',

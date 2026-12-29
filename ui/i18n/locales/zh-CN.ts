@@ -3,6 +3,8 @@ import type { Messages } from './en';
 export const zhCN: Messages = {
   // App shell / toasts
   'app.loading': '正在加载 Workstream...',
+  'app.openSidebar': '打开侧栏',
+  'app.sidebarNotShown': 'Workstream 侧栏没有显示：{{reason}}',
   'app.connectTitle': '连接到当前项目',
   'app.connectDesc': '在聊天中发送消息或运行 /workstream，将此面板绑定到当前项目。',
   'app.connect': '连接当前项目',

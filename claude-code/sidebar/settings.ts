@@ -3,9 +3,11 @@ import type { DelegationMode, DetectedCliInfo, ReasoningEffort, WorkerProfileSel
 import { bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices } from '../../ui/utils/cli-models';
 import { MODES, resolvePendingMode } from '../../ui/utils/delegation-mode';
 import { WORKER_ROLES, workerRoleLabelKey } from '../../ui/utils/worker-roles';
+import { brandSvg } from './icons';
 import type { OverridableRole, RoleDrafts } from './sidebar';
 import {
-  badge, button, buttonWhen, callout, card, column, confirmation, dim, flexible, listRow, press, row, sectionTitle, select, text,
+  badge, button, buttonWhen, callout, card, column, confirmation, dim, flexible, listRow, picture, pillButton, row, sectionTitle,
+  segmented, select, text,
   type Node, type Tone, type View,
 } from './kit';
 
@@ -76,20 +78,18 @@ function modes(v: View): Node {
   const pending = resolvePendingMode(current, view.requestedMode);
   const labelOf = (mode: DelegationMode) => t(MODES.find((m) => m.mode === mode)!.labelKey);
   return column(v, [
-    row(v, MODES.flatMap(({ mode }) => [
-      v.el.Button({
-        key: `mode:${mode}`,
-        label: mode === current ? `● ${labelOf(mode)}` : labelOf(mode),
-        ...(mode === current && { variant: 'primary' }),
-        onPress: press(v, () => {
-          view.modeHelp = null;
-          view.requestedMode = resolvePendingMode(current, mode);
-        }),
-      }),
-      button(v, `mode-help:${mode}`, '?', () => {
+    segmented(v, MODES.map(({ mode }) => ({
+      key: `mode:${mode}`,
+      label: labelOf(mode),
+      on: mode === current,
+      act: () => {
+        view.modeHelp = null;
+        view.requestedMode = resolvePendingMode(current, mode);
+      },
+      after: pillButton(v, `mode-help:${mode}`, '?', () => {
         view.modeHelp = view.modeHelp === mode ? null : mode;
-      }, { plain: true, dimColor: view.modeHelp !== mode }),
-    ]), { flexWrap: 'wrap' }),
+      }, { on: view.modeHelp === mode }),
+    }))),
     view.modeHelp && card(v, [text(v, labelOf(view.modeHelp), { weight: 'semibold' }), modeBreakdown(v, view.modeHelp)]),
     pending && confirmation(
       v, 'mode', t('settings.mode.confirm.title', { mode: labelOf(pending) }), [modeBreakdown(v, pending)],
@@ -175,9 +175,11 @@ function defaultWorker(v: View): Node {
       missing.installCommand && button(v, 'default-install', t('settings.installNamed', { cli: missing.label }), () => sb.run(sb.installCli(missing.provider))),
       fallback && button(v, 'default-switch', t('settings.switchTo', { cli: fallback.label }), () => changeProvider(fallback.provider)),
     ]),
-    select(v, 'default-model', profile.model, buildModelOptions(cli, profile.model), (model) => edit(withModel(cli, profile, model)), t('settings.model')),
-    select(v, 'default-effort', profile.reasoningEffort, resolveEffortChoices(cli, profile.model).options,
-      (effort) => edit({ ...profile, reasoningEffort: effort as ReasoningEffort }), t('settings.effort')),
+    row(v, [
+      select(v, 'default-model', profile.model, buildModelOptions(cli, profile.model), (model) => edit(withModel(cli, profile, model)), t('settings.model')),
+      select(v, 'default-effort', profile.reasoningEffort, resolveEffortChoices(cli, profile.model).options,
+        (effort) => edit({ ...profile, reasoningEffort: effort as ReasoningEffort }), t('settings.effort')),
+    ], { flexWrap: 'wrap' }),
     listRow(v, 'roles', t('settings.roles.title'), {
       lead: [dim(v, view.rolesOpen ? '▾' : '▸')],
       title: flexible(v, t('settings.roles.title')),
@@ -208,7 +210,7 @@ function localClis(v: View): Node {
       : badge(v, t(cli.provider === 'antigravity' ? 'settings.badge.builtin' : 'settings.badge.ready'), 'success');
     const copyable = signedOut ? cli.loginCommand : cli.installState === 'error' ? cli.installCommand : null;
     return column(v, [
-      row(v, [text(v, cli.label), flexible(v, cli.version ? `v${cli.version}` : '', { dimColor: true, size: 'footnote' }), state]),
+      row(v, [picture(v, brandSvg(cli.provider), '', null), text(v, cli.label), flexible(v, cli.version ? `v${cli.version}` : '', { dimColor: true, size: 'footnote' }), state]),
       cli.installMessage && text(v, cli.installMessage, { size: 'footnote', ...(cli.installState === 'error' ? { color: 'error' } : { dimColor: true }) }),
       signedOut && cli.loginCommand && text(v, t('settings.auth.loginHint', { cmd: cli.loginCommand }), { size: 'footnote', color: 'warning' }),
       !signedOut && cli.available && cli.authDetail && dim(v, cli.authDetail),

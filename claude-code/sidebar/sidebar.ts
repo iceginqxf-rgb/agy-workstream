@@ -172,6 +172,11 @@ export class Sidebar {
   tabs: Tab[] = defaultTabs();
   activeId: string = 'tasks';
   waveOpen = false;
+  /** How many rows a long group shows, once the person asked for more. */
+  rowsShown = new Map<string, number>();
+  /** Whether Claude Code shows the pane now. The launcher above the prompt stands in while it does not. */
+  placed = false;
+  launcherDismissed = false;
 
   tasks = tasksView();
   agents = agentsView();
@@ -292,6 +297,18 @@ export class Sidebar {
     this.host.redraw();
   }
 
+  setPlaced(placed: boolean): void {
+    if (placed === this.placed) return;
+    this.placed = placed;
+    this.host.redraw();
+  }
+
+  /** Only in a project that uses Workstream, and not once the person has put it away. */
+  get launcherShown(): boolean {
+    const { workspaceRoot, initialized } = this.snapshot.state;
+    return this.hydrated && !this.placed && !this.launcherDismissed && Boolean(workspaceRoot) && initialized === true;
+  }
+
   apply(snap: WorkstreamSnapshot, poll = false): void {
     const previous = this.root;
     const next = snap.state.workspaceRoot || null;
@@ -331,6 +348,7 @@ export class Sidebar {
   private resetProject(): void {
     this.tabs = defaultTabs();
     this.activeId = 'tasks';
+    this.rowsShown.clear();
     this.tasks = tasksView();
     this.agents = agentsView();
     this.inbox = inboxView();
