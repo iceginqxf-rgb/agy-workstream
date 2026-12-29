@@ -4,7 +4,7 @@ import { drawAgents } from './agents';
 import { drawFile, drawFiles } from './files';
 import { drawInbox, queueOf } from './inbox';
 import {
-  button, card, chevron, column, dim, empty, flexible, icon, iconButton, isDesktop, listRow, picture, pillButton, press, row, spacer, text, workerIcon, type Node,
+  button, callout, card, chevron, clip, column, dim, empty, flexible, icon, iconButton, isDesktop, listRow, picture, pillButton, press, row, spacer, text, workerIcon, type Node,
   type View,
 } from './kit';
 import { ICONS, brandSvg } from './icons';
@@ -192,6 +192,11 @@ export function drawLauncher(v: View, open: () => void, below?: Node | null): No
     }, { plain: true, dimColor: true }),
   ]);
   return below ? column(v, [below, bar]) : bar;
+}
+
+/** Stands in when Claude Code refuses a view, so that the other tabs stay in reach. */
+export function drawBroken(v: View, reason: string): Node {
+  return column(v, [tabBar(v), viewMenu(v), callout(v, clip(reason, 1_000), 'error')], { rowGap: 'xs' });
 }
 
 export function drawSidebar(v: View): Node {

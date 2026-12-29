@@ -3,7 +3,7 @@
  * of `ui/` beside the conversation, but only after a tool call, and other apps cannot. This is the only file that touches the mods API: every call on `$`
  * is written out in full, because Claude Code reads the calls from the source before it loads it.
  */
-import { drawLauncher, drawSidebar } from './draw';
+import { drawBroken, drawLauncher, drawSidebar } from './draw';
 import { errorText, type Host } from './host';
 import type { Elements } from './kit';
 import { POLL_MS, Sidebar } from './sidebar';
@@ -109,6 +109,12 @@ export function register(on: On) {
     if (e.requestId !== PANE) return next(e);
     sidebar.host = hostOf($);
     return drawSidebar({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface });
+  }).catch(($: Api, e: Api, next: Api) => {
+    // Also runs when Claude Code refuses the tree. It would leave the whole pane blank.
+    if (e.requestId !== PANE) return next(e);
+    sidebar.host = hostOf($);
+    const reason = next.error?.message ?? next.error?.kind ?? 'unknown';
+    return drawBroken({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface }, reason);
   });
 
   on('ui.render', { component: 'AbovePrompt' }, async ($: Api, e: Api, next: Api) => {

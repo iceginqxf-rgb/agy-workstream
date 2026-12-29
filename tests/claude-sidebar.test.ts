@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { drawLauncher, drawSidebar } from '../claude-code/sidebar/draw';
+import { drawBroken, drawLauncher, drawSidebar } from '../claude-code/sidebar/draw';
 import type { Host, ToolResult } from '../claude-code/sidebar/host';
 import type { Elements } from '../claude-code/sidebar/kit';
 import { Sidebar } from '../claude-code/sidebar/sidebar';
@@ -85,6 +85,7 @@ function element(type: keyof Elements) {
     }
     if (type === 'Select') {
       const values = props.options.map((o: { value: string }) => o.value);
+      assert.ok(values.length <= 64, `Select ${props.key} has ${values.length} options, and Claude Code takes 64`);
       assert.ok(values.length > 0 && new Set(values).size === values.length, `Select ${props.key} options`);
       assert.ok(values.includes(props.value), `Select ${props.key} has no option "${props.value}"`);
     }
@@ -394,6 +395,42 @@ describe('Claude Code sidebar: look', () => {
     sb.open('files');
     assert.ok(size() < 1_000_000);
     assert.equal(show().nodes.filter((n) => /^file:.*plan\.md$/.test(n.props.key ?? '')).length, 100);
+  });
+});
+
+describe('Claude Code sidebar: long lists', () => {
+  it('narrows a list of models that is longer than Claude Code takes', async () => {
+    const snap = full();
+    const cli = snap.detectedClis.find((c) => c.provider === 'droid')!;
+    cli.available = true;
+    cli.modelOptions = Array.from({ length: 114 }, (_, i) => ({ id: `m-${i}`, label: `Model ${i}` }));
+    snap.profiles.defaultProfile = { provider: 'droid', model: 'm-100', reasoningEffort: 'high' };
+    snap.workers[0] = { ...snap.workers[0]!, provider: 'droid', model: 'm-113' };
+    const { sb, host, show, press } = await start(snap);
+    sb.open('settings');
+    const picker = () => show().get('default-model').props;
+    assert.equal(picker().options.length, 64);
+    assert.equal(picker().options[0].value, 'm-100');
+    show().get(/^find:default-model/).props.onInput('model 113');
+    assert.deepEqual(picker().options.map((o: { value: string }) => o.value), ['m-100', 'm-113']);
+    picker().onSelect('m-113');
+    assert.equal(picker().value, 'm-113');
+    await press('roles');
+    show().get('role:review').props.onSelect('droid');
+    assert.equal(show().get('role-model:review').props.options.length, 64);
+    sb.openSession(host.snapshot.workers[0]!);
+    await settle();
+    assert.equal(show().get('model:w1').props.value, 'm-113');
+  });
+
+  it('keeps the tabs in reach when Claude Code refuses a view', async () => {
+    const { sb } = await start();
+    sb.open('settings');
+    surface = 'desktop';
+    const nodes = walk(drawBroken({ sb, el, surface }, 'Select options must be 1 to 64 entries') as unknown as Drawn);
+    assert.ok(nodes.some((n) => n.children.includes('Select options must be 1 to 64 entries')));
+    nodes.find((n) => n.props.key === 'tab:tasks')!.props.onPress();
+    assert.equal(sb.activeId, 'tasks');
   });
 });
 
@@ -818,7 +855,8 @@ describe('Claude Code sidebar: module', () => {
     const hooks: Record<string, { match: any; run: (...args: any[]) => any }> = {};
     register((event: string, match: any, run?: any) => {
       hooks[event === 'ui.render' ? `${event} ${match.component}` : event] = { match: run ? match : null, run: run ?? match };
-      return { catch: () => undefined };
+      const name = event === 'ui.render' ? `${event} ${match.component}` : event;
+      return { catch: (recover: (...args: any[]) => any) => { hooks[`${name} catch`] = { match: null, run: recover }; } };
     });
 
     const log: any[] = [];
@@ -876,6 +914,10 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await hooks['ui.render Pane']!.run($, other, async (e: unknown) => e), other);
     const tree = await hooks['ui.render Pane']!.run($, { requestId: 'workstream', surface: 'desktop' }, assert.fail);
     assert.ok(walk(tree).some((n) => n.props.key === 'task:TASK-1'));
+
+    const refused = Object.assign(async () => null, { error: { kind: 'throw', message: 'a tree Pane refuses' }, called: false });
+    const broken = await hooks['ui.render Pane catch']!.run($, { requestId: 'workstream', surface: 'desktop' }, refused);
+    assert.ok(walk(broken).some((n) => n.children.includes('a tree Pane refuses')));
 
     const { match, run } = hooks['tool.call']!;
     assert.equal(match.tool, `mcp__plugin_${manifest.name}_${server}__open_workstream`);
