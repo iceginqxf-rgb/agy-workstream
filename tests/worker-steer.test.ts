@@ -368,6 +368,57 @@ describe('WorkerRunner mid-run steering', () => {
     await interruptAndWait(runner, meta.workerId);
   });
 
+  // Claude Code runs one server per session, so each session of a project has a runner of its own.
+  describe('from another session of the project', () => {
+    async function runningElsewhere(t: TestContext) {
+      const owner = new WorkerRunner(store);
+      const other = new WorkerRunner(store);
+      const task = store.createTask({ title: 'worker of another session' });
+      const { workerId, pid } = await spawnPiWorker(owner, task.id);
+      await waitFor(() => store.readWorkerMeta(workerId)?.sessionId === 'sess-live-1');
+      t.after(async () => {
+        for (const runner of [owner, other]) {
+          if (runner.isWorkerProcessRunning(workerId)) await interruptAndWait(runner, workerId);
+        }
+      });
+      const gone = () => {
+        try {
+          return !process.kill(pid!, 0);
+        } catch {
+          return true;
+        }
+      };
+      return { owner, other, workerId, pid, gone };
+    }
+
+    it('stops the process, and the owner does not report it as running or finished again', async (t) => {
+      const { owner, other, workerId, gone } = await runningElsewhere(t);
+      other.interruptWorker(workerId);
+      await waitFor(gone);
+      await sleep(200);
+      assert.equal(owner.isWorkerProcessRunning(workerId), false);
+      const { status, failureReason, sessionId } = store.requireActiveWorker(workerId);
+      assert.deepEqual([status, failureReason, sessionId], ['interrupted', 'interrupted', 'sess-live-1']);
+    });
+
+    it('steers it only after the first process has ended', async (t) => {
+      const { owner, other, workerId, pid, gone } = await runningElsewhere(t);
+      const resumed = await other.resumeWorker(workerId, 'redirect from elsewhere');
+      assert.ok(gone());
+      assert.notEqual(resumed.pid, pid);
+      assert.equal(resumed.sessionId, 'sess-live-1');
+      await sleep(700);
+      assert.deepEqual([owner.isWorkerProcessRunning(workerId), other.isWorkerProcessRunning(workerId)], [false, true]);
+      const saved = store.requireActiveWorker(workerId);
+      assert.deepEqual([saved.status, saved.pid], ['running', resumed.pid]);
+      assert.equal(readSteerLog().at(-1)?.message, 'redirect from elsewhere');
+      const events = store.readWorkerLogs(workerId, 500).join('\n');
+      assert.match(events, /"type":"orchestrator_steer"/);
+      assert.doesNotMatch(events, /"type":"interrupted"/, 'A steer is not a stop');
+      assert.equal(fs.existsSync(path.join(store.workerRunDir(workerId), 'release')), false);
+    });
+  });
+
   it('records user_steer when directUserTurn is set on a running worker', async () => {
     const task = store.createTask({ title: 'user steer' });
     const runner = new WorkerRunner(store);

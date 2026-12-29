@@ -7,6 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
+import { projectRoot } from './project-root.js';
 import {
   AskQuestionItemSchema,
   DelegationModeSchema,
@@ -63,6 +64,7 @@ import {
   selectWorkersForListing,
   WorkerRunner,
 } from './workers/runner.js';
+import { HostedWorkerRunner } from './workers/hosted-runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 // The SDK formats validation issues directly into MCP tool errors. Keep this
@@ -120,7 +122,8 @@ const runtimes = new Map<string, WorkstreamRuntime>();
 function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
     store,
-    runner: new WorkerRunner(store),
+    // In Claude Code this server ends with its session, and the workers must not.
+    runner: sessionDir === undefined ? new WorkerRunner(store) : new HostedWorkerRunner(store),
     github: new GitHubProjectSync(store),
   };
 }
@@ -170,6 +173,21 @@ function scheduleWorktreeRelease({ runner }: WorkstreamRuntime): void {
 }
 
 // === Workspace Resolution ===
+
+// Claude Code runs one server per session and names its directory. That names the
+// project for good: the roots can point at a session worktree, whose .workstream
+// would be lost, and active-context.json may belong to a session in another project.
+const sessionDir = process.env.WORKSTREAM_PROJECT_DIR;
+const sessionProject = sessionDir && path.isAbsolute(sessionDir) ? projectRoot(sessionDir) : null;
+
+/** An explicit workspaceRoot. Claude may name the worktree it works in. */
+function explicitRoot(workspaceRoot: string): string {
+  return sessionDir === undefined ? path.resolve(workspaceRoot) : projectRoot(workspaceRoot);
+}
+
+function sessionWorkspace(): string | null {
+  return sessionProject && fs.existsSync(sessionProject) ? sessionProject : null;
+}
 
 let cachedHostRoot: string | null | undefined;
 const HOST_ROOT_CACHE_TTL_MS = 350;
@@ -275,9 +293,10 @@ async function resolveSidebarWorkspace(
   opts?: { acceptActiveContextAfter?: string }
 ): Promise<string | null> {
   if (explicitWorkspaceRoot) {
-    const resolved = path.resolve(explicitWorkspaceRoot);
+    const resolved = explicitRoot(explicitWorkspaceRoot);
     return fs.existsSync(resolved) ? resolved : null;
   }
+  if (sessionDir !== undefined) return sessionWorkspace();
   if (!server.server.getClientCapabilities()?.roots) {
     if (!opts?.acceptActiveContextAfter) return null;
     const ctx = readActiveWorkspaceContext(pluginDataDir());
@@ -291,8 +310,8 @@ async function resolveSidebarWorkspace(
 
 /** Workspace for model-side tools, which may fall back when no root is given. */
 async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
-  // 1. Explicit workspaceRoot always wins.
-  if (explicitWorkspaceRoot) return resolveSidebarWorkspace(explicitWorkspaceRoot);
+  // 1. Explicit workspaceRoot always wins, then the session's project in Claude Code.
+  if (explicitWorkspaceRoot || sessionDir !== undefined) return resolveSidebarWorkspace(explicitWorkspaceRoot);
 
   // 2. Host roots BEFORE active-context.json.
   const hostRoot = await resolveHostRootWorkspace();
@@ -547,7 +566,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, title, orchestratorConversationId }) => {
     if (workspaceRoot) {
-      const resolved = path.resolve(workspaceRoot);
+      const resolved = explicitRoot(workspaceRoot);
       if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
       const runtime = getOrCreateRuntime(resolved);
       if (!runtime.store.isInitialized()) {
@@ -1245,7 +1264,7 @@ server.registerTool(
     const snap = buildSidebarSnapshot(runtime);
     // A fresh shared context can still belong to another panel, even if
     // another window initializes this project before the next poll.
-    if (!workspaceRoot && !server.server.getClientCapabilities()?.roots) {
+    if (!workspaceRoot && sessionDir === undefined && !server.server.getClientCapabilities()?.roots) {
       snap.requiresProjectConfirmation = true;
     }
     return jsonResult(snap.state.initialized ? 'Snapshot loaded.' : 'Workspace is not initialized yet.', snap);
@@ -1314,7 +1333,7 @@ server.registerTool(
     const { workspaceRoot, ...profilePatch } = patch;
     let profiles;
     if (hasProjectFields(profilePatch)) {
-      const root = workspaceRoot && path.isAbsolute(workspaceRoot) ? path.resolve(workspaceRoot) : null;
+      const root = workspaceRoot && path.isAbsolute(workspaceRoot) ? explicitRoot(workspaceRoot) : null;
       if (!root || isDisallowedWorkspaceRoot(root) ||
           !fs.statSync(path.join(root, '.workstream', 'state.json'), { throwIfNoEntry: false })?.isFile()) {
         throw new Error('Select an initialized project before saving worker settings.');
@@ -1741,7 +1760,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot, title }) => {
-    const resolved = path.resolve(workspaceRoot);
+    const resolved = explicitRoot(workspaceRoot);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Workspace path does not exist: ${resolved}`);
     }

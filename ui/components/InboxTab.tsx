@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
-import { resolveBackendAction } from '../utils/inbox-actions';
+import { parseOption, resolveBackendAction } from '../utils/inbox-actions';
 import { AgentBrandIcon } from './Icons';
 
 interface InboxTabProps {
@@ -20,19 +20,6 @@ interface InboxTabProps {
 type QueueItem =
   | { kind: 'decision'; id: string; set: PendingQuestionSet }
   | { kind: 'attention'; id: string; item: AttentionItem };
-
-interface ParsedOption {
-  raw: string;
-  label: string;
-  recommended: boolean;
-  shortcut: number;
-}
-
-function parseOption(raw: string, idx: number): ParsedOption {
-  const recommended = /\s*\(Recommended\)\s*$/i.test(raw);
-  const label = raw.replace(/\s*\(Recommended\)\s*$/i, '').trim();
-  return { raw, label, recommended, shortcut: idx + 1 };
-}
 
 function OptionCheck({ selected }: { selected: boolean }) {
   if (!selected)

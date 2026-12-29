@@ -23,8 +23,7 @@ registerHooks({
   load: (url, context, next) =>
     url.endsWith('.svg') ? { format: 'module', source: 'export default ""', shortCircuit: true } : next(url, context),
 });
-const { getWaveState } = await import('../ui/components/MilestoneBar.js');
-const { countActiveAgents } = await import('../ui/components/AgentsTab.js');
+const { countActiveAgents, getWaveState } = await import('../ui/utils/agent-groups.js');
 const { SettingsTab } = await import('../ui/components/SettingsTab.js');
 
 const repoRoot = path.resolve(import.meta.dirname, '..');

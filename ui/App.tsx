@@ -7,12 +7,12 @@ import {
 import { z } from 'zod';
 import { I18nProvider, resolveEffectiveLocale, translate, type UiLanguagePreference } from './i18n';
 import { AgentSessionTab } from './components/AgentSessionTab';
-import { AgentsTab, countActiveAgents } from './components/AgentsTab';
+import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { IconCheck } from './components/Icons';
 import { KnownProjectList } from './components/KnownProjectList';
-import { getWaveState, MilestoneBar } from './components/MilestoneBar';
+import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { TabBar } from './components/TabBar';
@@ -35,59 +35,19 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
+import { countActiveAgents, getWaveState } from './utils/agent-groups';
+import { createFallbackSnapshot } from './utils/fallback-snapshot';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
+import {
+  answersMessage,
+  mergeAndVerifyTarget,
+  mergeFailureSummary,
+  workerReportMessage,
+  type BufferedInboxAnswer,
+} from './utils/orchestrator-messages';
 
 // Merging and then running typecheck/build/test outlasts the SDK's 60s default.
 const MERGE_AND_VERIFY_TIMEOUT_MS = 15 * 60_000;
-
-function mergeFailureSummary(res: MergeAndVerifyResult | undefined, fallback: string): string {
-  const failed = res?.verifyResults?.find((v) => v.exitCode !== 0);
-  const reason = (res?.error || (failed ? `${failed.command} exited ${failed.exitCode}` : fallback))
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 300)
-    .replace(/[.。]+$/, '');
-  const merged = res?.mergedPrs?.map((n) => `#${n}`).join(', ');
-  return merged ? `${reason} (already merged: ${merged})` : reason;
-}
-
-function createFallbackSnapshot(): WorkstreamSnapshot {
-  return {
-    state: {
-      active: false,
-      title: 'Workstream',
-      workspaceRoot: '',
-      workstreamDir: '',
-      taskSource: 'native',
-      githubProject: { enabled: false, autoSyncOnTaskUpdate: true },
-    },
-    tasks: [],
-    waitingTaskIds: [],
-    ledger: {
-      progressEstimate: 0,
-      current: 'Connecting to Workstream MCP server...',
-      history: [],
-      updatedAt: new Date().toISOString(),
-    },
-    workers: [],
-    handoffs: {},
-    pendingQuestions: [],
-    attentionItems: [],
-    threads: [],
-    sharedFiles: [],
-    profiles: {
-      defaultProfile: {
-        provider: 'droid',
-        model: 'custom:magpie/devin/swe-2-flash',
-        reasoningEffort: 'high',
-      },
-      roleOverrides: {},
-      autoNotifyOrchestrator: true,
-      updatedAt: new Date().toISOString(),
-    },
-    detectedClis: [],
-  };
-}
 
 type WorkerSettingsPatch = {
   defaultProfile?: WorkerProfileSelection;
@@ -99,12 +59,6 @@ type SettingsChange =
   | { kind: 'language'; patch: { uiLanguage: UiLanguagePreference } }
   | { kind: 'mode'; patch: { delegationMode: DelegationMode } }
   | { kind: 'worker'; patch: WorkerSettingsPatch };
-
-type BufferedInboxAnswer = {
-  setId: string;
-  taskId?: string | null;
-  answers: Array<{ header: string; question: string; answer: string | string[] }>;
-};
 
 const DEFAULT_TABS: DynamicTab[] = [
   { id: 'tasks', kind: 'builtin', title: 'Tasks' },
@@ -279,7 +233,7 @@ export function App() {
       const app = appRef.current;
       if (!app) return;
       try {
-        const text = `[Workstream Worker ${worker.status}] \`${worker.taskId}\` — ${worker.workerId} (${worker.provider}/${worker.model}): ${worker.latestActivity || worker.failureReason || 'Finished.'}. Review handoff via list_workers / get_worker_logs and update task status.`;
+        const text = workerReportMessage(worker);
         await app.sendMessage({
           role: 'user',
           content: [{ type: 'text', text }],
@@ -549,38 +503,10 @@ export function App() {
       if (!app) return;
       if (items.length === 0) return;
       try {
-        if (items.length === 1) {
-          const item = items[0];
-          const formatted = item.answers
-            .map((a) => `- ${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`)
-            .join('\n');
-          await app.sendMessage({
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: `[Answered AskUser ${item.setId}${item.taskId ? ` for \`${item.taskId}\`` : ''}]\n${formatted}`,
-              },
-            ],
-          });
-        } else {
-          const lines = items.map((item, idx) => {
-            const parts = item.answers.map((a) =>
-              `${a.header}: ${Array.isArray(a.answer) ? a.answer.join(', ') : a.answer}`
-            );
-            const head = item.taskId ? `\`${item.taskId}\` · ` : '';
-            return `${idx + 1}. ${head}${parts.join('; ')}`;
-          });
-          await app.sendMessage({
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: `[Answered ${items.length} Inbox Decisions]\n${lines.join('\n')}`,
-              },
-            ],
-          });
-        }
+        await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: answersMessage(items) }],
+        });
       } catch {
         // Surface may not support sendMessage
       }
@@ -614,13 +540,7 @@ export function App() {
     const ws = wsArg();
     const accept = action.kind === 'accept';
     const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
-    let target: Record<string, unknown>;
-    if (action.kind === 'pr') {
-      target = { prNumbers: action.prNumbers, expectedRepo: action.expectedRepo };
-    } else {
-      const { kind, ...rest } = action;
-      target = { ...rest, action: kind };
-    }
+    const target = mergeAndVerifyTarget(action);
     // Computed before the pipeline runs, while the snapshot still matches the decision.
     const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
     const tellOrchestrator = async (text: string) => {

@@ -1,8 +1,8 @@
 # harness-workstream
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
-Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，默认使用本地原生任务，也可绑定 **GitHub Projects v2 增量自动同步**（无需 Rail），并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
+Antigravity 与 Claude Code 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，默认使用本地原生任务，也可绑定 **GitHub Projects v2 增量自动同步**（无需 Rail），并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
 
 ## 核心特性
 
@@ -60,6 +60,28 @@ ln -s "$(pwd)" ~/.gemini/config/plugins/harness-workstream
 安装后即可在 Antigravity 中：
 - 使用 `/workstream` 启动 Orchestrator 工作流
 - 在右侧边栏 **插件 > Workstream** 打开控制台
+
+### 安装到 Claude Code
+
+先完成上面的构建，再在仓库目录执行。本地目录会原地加载，以后更新代码只需重新构建并新开会话：
+
+```bash
+claude plugin marketplace add "$(pwd)"
+claude plugin install harness-workstream@harness-workstream
+```
+
+终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
+
+侧栏由 Claude Code 原生绘制，随 `/harness-workstream:workstream` 打开，也可以随时用 `/workstream-sidebar` 打开。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有四处不同：
+
+- 看板不能拖拽，在卡片的下拉框里改状态。
+- 桌面版的标签栏和 Worker 输入框随内容一起滚动。
+- 外观使用 Claude Code 的原生控件。
+- 文件在侧栏内预览，不打开独立的文件窗格。
+
+数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。
+
+两端的完整差异见[架构说明](./docs/ARCHITECTURE.md#7-hosts)。
 
 ## 文档
 

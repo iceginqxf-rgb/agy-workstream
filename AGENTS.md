@@ -1,12 +1,12 @@
 # AGENTS.md — harness-workstream
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
 Instructions and engineering guardrails for coding agents working in this repository.
 
 ## Project Mission
 
-`harness-workstream` is an Antigravity plugin implementing a Factory Workstream–style orchestrator workflow:
+`harness-workstream` is a plugin for Antigravity and Claude Code implementing a Factory Workstream–style orchestrator workflow. Both hosts share the server, hooks, skill and watcher. The points below describe Antigravity; [Hosts](docs/ARCHITECTURE.md#7-hosts) lists what differs in Claude Code:
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
 - The **right sidebar (MCP App `aux_pane`)** has six built-in panels. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. Threads and ledger records live in the backend without a ThreadsTab.
@@ -16,6 +16,9 @@ Instructions and engineering guardrails for coding agents working in this reposi
 
 ```text
 harness-workstream/
+├── .claude-plugin/             # Claude Code manifest (MCP server, hooks path) and local marketplace
+├── claude-code/                # Claude Code entry points: hooks.json, hook.mjs, mcp-server.mjs
+│   └── sidebar/                # Native sidebar (a mod), loaded as TypeScript without a build
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop
@@ -24,6 +27,7 @@ harness-workstream/
 │   ├── pre-tool-use.mjs        # Runtime guardrails for active Orchestrator sessions
 │   └── stop-check.mjs          # Fallback for unreviewed failures and completions
 ├── skills/workstream/SKILL.md  # /workstream Orchestrator playbook
+│   └── claude-code.md          # What Claude Code replaces in the playbook
 ├── agents/ws-worker.md         # Built-in Antigravity worker fallback subagent
 ├── rules/AGENTS.md             # Always-on plugin rule when enabled
 ├── assets/logo.svg             # Square plugin icon (high contrast, ~10% margin)
@@ -37,7 +41,9 @@ harness-workstream/
 │   └── workers/
 │       ├── types.ts            # WorkerCliAdapter contracts
 │       ├── adapters.ts         # codex / droid / pi / claude / antigravity adapters
-│       └── runner.ts           # Background worker process, git worktree & handoff runner
+│       ├── runner.ts           # Background worker process, git worktree & handoff runner
+│       ├── hosted-runner.ts    # Claude Code: hands each worker to a detached worker-host.ts
+│       └── worker-owner.ts     # Which process runs a worker, and how others make it stop
 ├── ui/
 │   ├── index.html
 │   ├── main.tsx
@@ -72,15 +78,20 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Inactive PreToolUse and Stop calls MUST immediately return `{}`. SessionStart / PreInvocation may record discovery context via the tracker.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
-3. **GitHub Projects v2 CLI multi-account safety**:
+3. **Host separation**:
+   - Claude Code specifics live only in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. `claude-code/hook.mjs` translates payloads and runs the scripts in `hooks/`. Change a rule there, never in the adapter.
+   - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Files reachable from `claude-code/sidebar/register.ts` import by relative path only: no packages, React, Node or timers. A change to a sidebar action belongs in `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
+   - Do not add `.mcp.json` or `hooks/hooks.json`. Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
+   - Keep `name` and `version` equal in `plugin.json` and `.claude-plugin/plugin.json`. Run `claude plugin validate .` after changing Claude Code files.
+4. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
    - Preserve the seven canonical mappings in `server/task-status.ts` (`backlog` → Backlog, `todo` → Todo, `in_progress` → In Progress, `in_review` → In Review, `staging` → Staging, `done` → Done, `canceled` → Canceled). Preserve custom IDs as `gh:<project>:<option>`. Unset and missing columns are read-only. Waiting is derived.
    - Do NOT hardcode agent-attribution HTML comments (e.g. `<!-- rail:agent ... -->`) inside the plugin; that belongs in user-controlled skills such as `rail-kanban`.
-4. **Zero-directory-exposure UX**:
+5. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.
    - Settings exposes global language, known projects, task source / GitHub binding, delegation mode, default CLI / model / effort and per-role overrides. Save Worker settings and mode to project `.workstream/profiles.json`. Global `profiles.json` supplies language and an initial template. Ignore legacy `worker-profiles.json`.
-5. **MCP App CSP & Isolation**:
+6. **MCP App CSP & Isolation**:
    - `dist/ui/index.html` MUST compile to a single self-contained HTML document via `vite-plugin-singlefile` (under 10 MiB).
    - Register `app.ontoolinput`, `app.ontoolresult`, `app.onhostcontextchanged` BEFORE calling `app.connect()`.
    - Do not rely on `localStorage`, `IndexedDB`, or cookies for persistent state; persist everything via MCP app-only tools.

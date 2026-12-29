@@ -1,62 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
-import { useI18n, type MessageKey } from '../i18n';
+import type { WorkerRunMeta } from '../types';
+import { useI18n } from '../i18n';
+import { workerStatusLabelKey, type getWaveState } from '../utils/agent-groups';
 import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
   wave: ReturnType<typeof getWaveState>;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
-}
-
-export function getWaveState(snapshot: WorkstreamSnapshot) {
-  const taskStatusMap = new Map<string, string>();
-  for (const t of snapshot.tasks) {
-    taskStatusMap.set(t.id, t.status);
-  }
-
-  const activeSet = new Map<string, WorkerRunMeta>();
-
-  for (const w of snapshot.workers) {
-    if (w.archived) continue;
-
-    const taskStatus = taskStatusMap.get(w.taskId);
-    const isRunning = w.status === 'running';
-    const isUnackedFailed = w.status === 'failed' && !w.orchestratorNotified;
-    const isTaskActive = taskStatus === 'in_progress' || taskStatus === 'in_review' || taskStatus === 'staging';
-
-    if (isRunning || isUnackedFailed || isTaskActive) {
-      const existing = activeSet.get(w.taskId);
-      if (!existing) {
-        activeSet.set(w.taskId, w);
-      } else {
-        const existingTs = existing.updatedAt || existing.createdAt;
-        const currentTs = w.updatedAt || w.createdAt;
-        if (currentTs > existingTs) {
-          activeSet.set(w.taskId, w);
-        }
-      }
-    }
-  }
-
-  const activeWorkers = Array.from(activeSet.values());
-  const hasRunning = activeWorkers.some((w) => w.status === 'running');
-  const hasFailed = activeWorkers.some((w) => w.status === 'failed' && !w.orchestratorNotified);
-  return { activeWorkers, hasFailed, visible: hasRunning || hasFailed };
-}
-
-function statusPillLabel(status: WorkerRunMeta['status'], t: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
-  switch (status) {
-    case 'running':
-      return t('wave.running');
-    case 'completed':
-      return t('wave.done');
-    case 'failed':
-      return t('wave.failed');
-    case 'waiting':
-      return t('wave.waiting');
-    default:
-      return t('wave.pending');
-  }
 }
 
 function statusPillClass(status: WorkerRunMeta['status']): string {
@@ -139,7 +89,7 @@ export function MilestoneBar({ wave, onOpenAgentSession }: MilestoneBarProps) {
               <AgentBrandIcon provider={w.provider} running={w.status === 'running'} size={13} />
               <span className="ws-wave-popover-row-task" title={w.taskId}>{w.taskId}</span>
               <span className="ws-wave-popover-row-title">{w.title}</span>
-              <span className={statusPillClass(w.status)}>{statusPillLabel(w.status, t)}</span>
+              <span className={statusPillClass(w.status)}>{t(workerStatusLabelKey(w.status))}</span>
             </button>
           ))}
         </div>
