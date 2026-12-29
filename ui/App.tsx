@@ -133,6 +133,7 @@ export function App() {
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [reachable, setReachable] = useState(true);
+  const [stoppedTools, setStoppedTools] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<{ path: string; text: string } | null>(null);
 
   const savedUiLanguage: UiLanguagePreference = snapshot.profiles.uiLanguage ?? 'auto';
@@ -301,7 +302,8 @@ export function App() {
     const mcpApp: SidebarHost = isLocalPage()
       ? new LocalPageHost()
       : inClaude() ? new ClaudeAppHost() : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
-    if (mcpApp instanceof LocalPageHost || mcpApp instanceof ClaudeAppHost) mcpApp.onreachable = setReachable;
+    if (mcpApp instanceof LocalPageHost) mcpApp.onreachable = setReachable;
+    if (mcpApp instanceof ClaudeAppHost) mcpApp.onstopped = setStoppedTools;
     appRef.current = mcpApp;
 
     mcpApp.ontoolinput = () => {};
@@ -1010,9 +1012,10 @@ export function App() {
         onCloseTab={closeTab}
       />
 
-      {!reachable && (appRef.current instanceof ClaudeAppHost ? (
+      {!reachable && <div className="ws-lost" role="alert">{t('app.pageLost')}</div>}
+      {stoppedTools.length > 0 && (
         <div className="ws-lost" role="alert">
-          {t('app.refreshRefused')}{' '}
+          {t('app.refreshStopped', { tools: stoppedTools.join(', ') })}{' '}
           <button
             type="button"
             className="ws-btn ws-btn-sm"
@@ -1024,7 +1027,7 @@ export function App() {
             {t('settings.retry')}
           </button>
         </div>
-      ) : <div className="ws-lost" role="alert">{t('app.pageLost')}</div>)}
+      )}
       {openFile && <FileDialog {...openFile} onClose={() => setOpenFile(null)} />}
 
       {notice && (

@@ -6,7 +6,7 @@ export const ko: Messages = {
   'app.openSidebar': '사이드바 열기',
   'app.sidebarNotShown': 'Workstream 사이드바가 표시되지 않습니다: {{reason}}',
   'app.pageLost': '이 Claude 세션이 종료되었거나 다시 시작되었습니다. 대화에서 사이드바를 다시 여세요.',
-  'app.refreshRefused': 'Claude가 데이터 새로 고침을 거부했습니다. Claude 권한에서 app_get_snapshot을 허용한 뒤 다시 시도하세요.',
+  'app.refreshStopped': '다음 호출이 연속으로 실패하여 자동 새로 고침을 중지했습니다: {{tools}}. Claude가 거부했다면 Claude 권한에서 허용한 뒤 다시 시도하세요.',
   'app.closeFile': '파일 닫기',
   'app.connectTitle': '현재 프로젝트에 연결',
   'app.connectDesc': '채팅에서 메시지를 보내거나 /workstream을 실행하여 이 패널을 현재 프로젝트에 바인딩합니다.',

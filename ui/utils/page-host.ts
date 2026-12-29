@@ -105,44 +105,53 @@ export class LocalPageHost implements SidebarHost {
   }
 }
 
-/** After this many refusals in a row the page stops asking. Claude cuts off a page that goes on, for the whole conversation. */
-const REFUSALS = 2;
+/** After this many failures in a row the page stops asking. Claude cuts off a page that goes on, for the whole conversation. */
+const FAILURES = 2;
+
+/** Whether the page makes this call by itself, again and again. */
+const isPoll = ({ name, arguments: args }: Parameters<McpApp['callServerTool']>[0]) =>
+  name === 'app_get_snapshot' ||
+  name === 'app_get_worker_transcript' ||
+  (name === 'app_trigger_github_sync' && args?.ifStaleMs !== undefined);
 
 /** Claude as the MCP Apps host. Each call of the page passes Claude's permission check there. */
 export class ClaudeAppHost extends McpApp implements SidebarHost {
-  /** Told when Claude refuses to refresh the page, and when it does so again. */
-  onreachable: (reachable: boolean) => void = () => {};
-  private refused = 0;
+  /** Told which tools the page has stopped polling, each time that changes. */
+  onstopped: (tools: string[]) => void = () => {};
+  private failures = new Map<string, number>();
+  private pending = new Map<string, ReturnType<McpApp['callServerTool']>>();
 
   constructor() {
     super({ name: 'Workstream', version: '0.2.0' }, { availableDisplayModes: ['inline', 'fullscreen'] });
   }
 
-  /** Asks again, once the person has allowed it. */
+  /** Polls again, once the person has allowed it. */
   resume(): void {
-    this.refused = 0;
+    this.failures.clear();
+    this.onstopped([]);
   }
 
-  override callServerTool: McpApp['callServerTool'] = async (params, options) => {
-    if (params.name !== 'app_get_snapshot') return super.callServerTool(params, options);
-    if (this.refused >= REFUSALS) throw new Error('Claude refuses to refresh this page');
-    const failed = () => {
-      this.refused += 1;
-      if (this.refused >= REFUSALS) this.onreachable(false);
-    };
-    try {
-      const result = await super.callServerTool(params, options);
-      if (result.isError) {
-        failed();
-      } else {
-        this.refused = 0;
-        this.onreachable(true);
-      }
-      return result;
-    } catch (err) {
-      failed();
-      throw err;
-    }
+  override callServerTool: McpApp['callServerTool'] = (params, options) => {
+    if (!isPoll(params)) return super.callServerTool(params, options);
+    // While Claude asks the person about a call, the same one must not ask again.
+    const key = JSON.stringify([params.name, params.arguments]);
+    const pending = this.pending.get(key);
+    if (pending) return pending;
+    if (this.stopped().includes(params.name)) return Promise.reject(new Error(`The page has stopped calling ${params.name}`));
+    const call = super.callServerTool(params, options)
+      .then(
+        (result) => {
+          this.count(params.name, Boolean(result.isError));
+          return result;
+        },
+        (err: unknown) => {
+          this.count(params.name, true);
+          throw err;
+        }
+      )
+      .finally(() => this.pending.delete(key));
+    this.pending.set(key, call);
+    return call;
   };
 
   override sendMessage: McpApp['sendMessage'] = async (params, options) => {
@@ -150,4 +159,16 @@ export class ClaudeAppHost extends McpApp implements SidebarHost {
     if (result.isError) throw new Error('Claude did not take the message');
     return result;
   };
+
+  private stopped(): string[] {
+    return [...this.failures].filter(([, count]) => count >= FAILURES).map(([name]) => name);
+  }
+
+  private count(name: string, failed: boolean): void {
+    const before = this.stopped().length;
+    if (failed) this.failures.set(name, (this.failures.get(name) ?? 0) + 1);
+    else this.failures.delete(name);
+    const stopped = this.stopped();
+    if (stopped.length !== before) this.onstopped(stopped);
+  }
 }

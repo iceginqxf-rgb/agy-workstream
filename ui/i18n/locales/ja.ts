@@ -6,7 +6,7 @@ export const ja: Messages = {
   'app.openSidebar': 'サイドバーを開く',
   'app.sidebarNotShown': 'Workstream サイドバーを表示できません: {{reason}}',
   'app.pageLost': 'この Claude セッションは終了または再起動しました。会話からサイドバーを開き直してください。',
-  'app.refreshRefused': 'Claude がデータの更新を拒否しました。Claude の権限で app_get_snapshot を許可してから再試行してください。',
+  'app.refreshStopped': '次の呼び出しが続けて失敗したため、自動更新を停止しました: {{tools}}。Claude が拒否した場合は、Claude の権限で許可してから再試行してください。',
   'app.closeFile': 'ファイルを閉じる',
   'app.connectTitle': 'このプロジェクトに接続',
   'app.connectDesc': 'チャットでメッセージを送信するか /workstream を実行して、このパネルを現在のプロジェクトにバインドします。',

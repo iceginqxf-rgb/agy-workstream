@@ -24,7 +24,12 @@ const hooks: Record<string, Array<{ matcher?: string; hooks: HookHandler[] }>> =
 
 function setup(t: TestContext) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-claude-')));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  // What still writes there must end first. If the removal throws, later cleanup does not run.
+  const stops: Array<() => Promise<unknown>> = [];
+  t.after(async () => {
+    await Promise.all(stops.map((stop) => stop()));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10 });
+  });
   const project = path.join(tmp, 'project');
   const dataDir = path.join(tmp, 'data');
   const home = path.join(tmp, 'home');
@@ -39,7 +44,7 @@ function setup(t: TestContext) {
     CLAUDE_PLUGIN_DATA: dataDir,
     CLAUDE_PROJECT_DIR: project,
   });
-  return { tmp, project, dataDir, home, env };
+  return { tmp, project, dataDir, home, env, stops };
 }
 
 /** Resolves the placeholders that Claude Code substitutes in a plugin's configuration. */
@@ -557,7 +562,7 @@ setInterval(() => {
 
     const chrome = process.env.CHROME_BIN;
     it('close the loop with the Orchestrator through the page, open or closed', { skip: chrome ? false : 'set CHROME_BIN' }, async (t) => {
-      const { tmp, project, env, store, finish, spawn } = workerProject(t);
+      const { tmp, project, env, stops, store, finish, spawn } = workerProject(t);
       // The real page, with a stand-in for the person who presses what is on it.
       const html = fs.readFileSync(path.join(repoRoot, 'dist/ui/index.html'), 'utf8');
       const person = (reports: boolean) => `<script>
@@ -615,8 +620,12 @@ setInterval(() => {
         serve(reports);
         const browser = spawnChild(chrome!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
           `--user-data-dir=${path.join(tmp, `chrome-${reports}`)}`, url], { stdio: 'ignore', detached: true });
-        const leave = () => { try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ } };
-        t.after(leave);
+        const gone = new Promise((resolve) => browser.once('exit', resolve).once('error', resolve));
+        const leave = () => {
+          try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ }
+          return gone;
+        };
+        stops.push(leave);
         return leave;
       };
 
@@ -633,7 +642,7 @@ setInterval(() => {
       assert.equal(turns[0]!.asUser, true);
 
       // The watcher, which wakes the Orchestrator for a finished Worker, does not need the page.
-      leave();
+      await leave();
       finish();
       const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), id,
         '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });

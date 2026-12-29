@@ -74,7 +74,7 @@ claude plugin install harness-workstream@harness-workstream
 
 在桌面版里，侧栏就是 Antigravity 用的同一个网页，在 Claude 的内置浏览器窗格里打开。运行 `/harness-workstream:workstream`、点输入框上方那行的“打开侧栏”，或输入 `/workstream-sidebar` 都会打开它。需要在 Claude 设置里保持“Let Claude use the built-in browser”开启。
 
-- 试用：对 Claude 说“打开嵌入版侧栏”，会把同一个网页嵌在对话旁边，没有地址栏。网页的每次刷新和操作都要经过 Claude 的权限检查，被拒绝时会停下并提示重试。默认方式不变。
+- 试用：对 Claude 说“打开嵌入版侧栏”，会把同一个网页嵌在对话旁边，没有地址栏。网页的每次刷新和操作都要经过 Claude 的权限检查，连续失败两次的刷新会停下，并提示是哪个工具、可以重试。默认方式不变。
 - 网页由插件在本机 `127.0.0.1` 的随机端口提供，每个会话有自己的访问令牌。会话结束后网页失效，会提示你重新打开。
 - 网页里的操作不逐次经过 Claude 的权限检查，与在 Antigravity 侧栏里点击一样。
 - 收件箱回答和 Report 会作为消息发回主会话，等会话空闲后开始新一轮。没送达时答案留在网页上，可以点“立即发送”。
