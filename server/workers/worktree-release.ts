@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkstreamStore } from '../storage.js';
 import type { WorkerRunMeta } from '../types.js';
-import { git, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } from './worktree-cleanup.js';
+import { git, hasSubmoduleRepos, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } from './worktree-cleanup.js';
 
 /** What an install or a build can write again. Any other ignored file, such as .env, keeps the directory. */
 const DISPOSABLE = ['node_modules', 'dist'] as const;
@@ -77,13 +77,23 @@ export function listAbandonedWorktrees(store: WorkstreamStore): string[] {
 
 const trashPath = (store: WorkstreamStore, workerId: string) => path.join(store.worktreesDir, TRASH_PREFIX + workerId);
 
-/** Drops the registration of a directory that is gone. Its branch stays. */
+/**
+ * Drops the registration of a directory that is gone. Its branch stays. Git checks nothing but a lock
+ * here, so refuse when the registration is the last trace of a detached HEAD or of submodule commits.
+ */
 function unregisterMissing(store: WorkstreamStore, workerId: string): void {
   const wt = path.join(store.worktreesDir, workerId);
-  const record = `worktree ${path.join(fs.realpathSync(store.worktreesDir), workerId)}`;
-  if (!fs.existsSync(wt) && registry(store.workspaceRoot).some((r) => r[0] === record)) {
-    git(store.workspaceRoot, 'worktree', 'remove', wt);
+  const real = path.join(fs.realpathSync(store.worktreesDir), workerId);
+  const record = registry(store.workspaceRoot).find((r) => r[0] === `worktree ${real}`);
+  if (fs.existsSync(wt) || !record) return;
+  const common = git(store.workspaceRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim();
+  const gitDir = fs.readdirSync(path.join(common, 'worktrees'))
+    .map((name) => path.join(common, 'worktrees', name))
+    .find((dir) => fs.readFileSync(path.join(dir, 'gitdir'), 'utf8').trim() === path.join(real, '.git'));
+  if (!record.includes(`branch refs/heads/ws/${workerId}`) || !gitDir || hasSubmoduleRepos(gitDir)) {
+    throw new Error('Registration may hold unique commits');
   }
+  git(store.workspaceRoot, 'worktree', 'remove', wt);
 }
 
 /** The caller holds the worker's lock. */

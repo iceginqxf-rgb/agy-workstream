@@ -164,6 +164,36 @@ describe('release of abandoned worktrees', () => {
     assert.equal(fs.existsSync(w.wt), false);
   });
 
+  it('keeps submodules and their unpushed commits, also when the directory was deleted by hand', async t => {
+    const f = await fixture(t);
+    const source = path.join(f.root, 'data', 'source');
+    fs.mkdirSync(source, { recursive: true });
+    f.git('init', '-q', '-b', 'main', source);
+    const id = ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false'];
+    f.git('-C', source, ...id, 'commit', '-q', '--allow-empty', '-m', 'source');
+    const file = ['-c', 'protocol.file.allow=always'];
+    f.git(...file, 'submodule', 'add', '-q', source, 'sub');
+    f.git('commit', '-qm', 'add submodule');
+    const w = await f.spawn();
+    const untouched = await f.spawn();
+    const sub = path.join(w.wt, 'sub');
+    f.git('-C', w.wt, ...file, 'submodule', 'update', '-q', '--init');
+    f.git('-C', sub, ...id, 'commit', '-q', '--allow-empty', '-m', 'unpushed');
+    const sha = f.git('-C', sub, 'rev-parse', 'HEAD');
+    f.git('-C', w.wt, 'commit', '-qam', 'move submodule');
+    f.close('done');
+
+    assert.deepEqual((await f.release()).map(r => r.reason),
+      ['Worktree contains submodules', 'Worktree contains submodules']);
+    assert.ok(fs.existsSync(untouched.wt));
+    assert.equal(f.git('-C', sub, 'cat-file', '-t', sha), 'commit');
+
+    const modules = path.join(f.git('-C', w.wt, 'rev-parse', '--absolute-git-dir'), 'modules/sub');
+    fs.rmSync(w.wt, { recursive: true });
+    await assert.rejects(f.runner.resumeWorker(w.workerId, 'continue'), /could not be restored/);
+    assert.equal(execFileSync('git', ['--git-dir', modules, '--work-tree', f.root, 'cat-file', '-t', sha], { encoding: 'utf8' }).trim(), 'commit');
+  });
+
   it('keeps a directory on another branch, detached or locked', async t => {
     const f = await fixture(t);
     const w = await f.spawn();

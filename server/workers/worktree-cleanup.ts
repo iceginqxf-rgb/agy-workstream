@@ -39,6 +39,12 @@ export const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C'
 export const registry = (root: string) => git(root, 'worktree', 'list', '--porcelain', '-z')
   .split('\0\0').map((record) => record.split('\0'));
 
+/** Submodules of a worktree keep their repositories, with any unpushed commits, in its Git directory. */
+export function hasSubmoduleRepos(gitDir: string): boolean {
+  const modules = path.join(gitDir, 'modules');
+  return fs.existsSync(modules) && fs.readdirSync(modules).length > 0;
+}
+
 /**
  * Why the worker's directory must stay, or null when it is the registered checkout of `ref` at
  * `headSha` and holds nothing else. Ignored directories named in `disposable` do not count.
@@ -64,6 +70,10 @@ export function worktreeObstacle(
   }
   if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock']
     .some((name) => fs.existsSync(path.join(gitDir, name)))) return 'Git operation in progress';
+  // `git worktree remove` has the same rule, but cannot apply it once a release has moved the directory.
+  if (hasSubmoduleRepos(gitDir) || git(wt, 'ls-files', '-s', '-z').split('\0').some((line) => line.startsWith('160000 '))) {
+    return 'Worktree contains submodules';
+  }
   // Only a real directory is listed with a trailing slash. A symlink is not.
   const isDisposable = (entry: string) =>
     entry.startsWith('! ') && entry.endsWith('/') && disposable.includes(path.basename(entry.slice(2)));
