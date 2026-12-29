@@ -678,6 +678,7 @@ describe('Claude Code sidebar: module', () => {
     });
 
     const log: any[] = [];
+    const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1);
     let beat = () => {};
     const open = new Set<string>();
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
@@ -712,7 +713,8 @@ describe('Claude Code sidebar: module', () => {
     ]);
     beat();
     await settle();
-    assert.equal(log.at(-1)[2], 'app_get_snapshot');
+    assert.equal(log.length, 5);
+    assert.equal(last('call')[2], 'app_get_snapshot');
 
     const other = { requestId: 'someone-else' };
     assert.equal(await hooks['ui.render']!.run($, other, async (e: unknown) => e), other);
@@ -722,6 +724,6 @@ describe('Claude Code sidebar: module', () => {
     const { match, run } = hooks['tool.call']!;
     assert.equal(match.tool, `mcp__plugin_${manifest.name}_${server}__open_workstream`);
     assert.equal(await run($, {}, async () => 'result'), 'result');
-    assert.deepEqual(log.filter((l) => l[0] === 'open').at(-1), ['open', 'workstream', undefined]);
+    assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
   });
 });
