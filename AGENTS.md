@@ -18,6 +18,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 harness-workstream/
 ├── .claude-plugin/             # Claude Code manifest (MCP server, hooks path) and local marketplace
 ├── claude-code/                # Claude Code entry points: hooks.json, hook.mjs, mcp-server.mjs
+│   └── sidebar/                # Native sidebar (a mod), loaded as TypeScript without a build
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop
@@ -77,6 +78,7 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - `Stop` continues only when `continuationActive` is `false`.
 3. **Host separation**:
    - Claude Code specifics live only in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. `claude-code/hook.mjs` translates payloads and runs the scripts in `hooks/`. Change a rule there, never in the adapter.
+   - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Files reachable from `claude-code/sidebar/register.ts` import by relative path only: no packages, React, Node or timers. A change to a sidebar action belongs in `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
    - Do not add `.mcp.json` or `hooks/hooks.json`. Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
    - Keep `name` and `version` equal in `plugin.json` and `.claude-plugin/plugin.json`. Run `claude plugin validate .` after changing Claude Code files.
 4. **GitHub Projects v2 CLI multi-account safety**:

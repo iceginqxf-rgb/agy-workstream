@@ -182,6 +182,14 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 | Orchestrator ID | Conversation ID | Session ID, filled into `SKILL.md` by the host |
 | Watcher | `run_command` task | Bash with `run_in_background`, which wakes the session on exit |
 | Native subagent | `invoke_subagent` | Agent tool with `harness-workstream:ws-worker` |
-| Sidebar | MCP App `aux_pane` | Not shown. Decisions stay in the conversation |
+| Sidebar | MCP App `aux_pane`, `ui/App.tsx` | Mod pane, `claude-code/sidebar/` |
+
+Claude Code does not show an MCP App that comes from a plugin, so the sidebar there is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): `claude-code/hooks.json` lists `sidebar/register.ts` under `modules`, and Claude Code loads the TypeScript as it stands, without a build. Its parts:
+
+- `register.ts` is the only file that uses the mods API (`$`). It opens the pane on `/workstream-sidebar` and after `open_workstream`, and polls every 3 seconds while the pane is open.
+- `sidebar.ts` holds the state and actions, the counterpart of `ui/App.tsx`. It calls the same `app_*` tools and reaches Claude Code through the `Host` interface, so `tests/claude-sidebar.test.ts` runs it with a fake.
+- The other files draw one view each from plain element functions.
+
+Rules, wording and translations that both sidebars need live in `ui/utils/` and `ui/i18n/translate.ts`. A mod loads only its own files by relative path, so nothing reachable from `register.ts` may import a package, React or Node. A message to the Orchestrator waits until the conversation is idle, and may be refused after the user stops a turn. The sidebar therefore acknowledges a worker only once the turn has started, and keeps refused answers for "Send now".
 
 The runner sets `WORKSTREAM_WORKER_ID` in every worker's environment. A `claude` worker loads the user's plugins, this one included, so with that variable the Claude Code hooks stay silent and the server exits without tools. `mcp-server.mjs` also removes the marks of the Orchestrator's session before workers inherit the environment.

@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { positionMenu } from './positionMenu';
 import type {
   DelegationMode,
-  DetectedCliInfo,
   ReasoningEffort,
   UiLanguagePreference,
   WorkerProfileSelection,
@@ -18,6 +17,7 @@ import {
   formatTimeShort,
   type MessageKey,
 } from '../i18n';
+import { bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices } from '../utils/cli-models';
 import { MODES, resolvePendingMode } from '../utils/delegation-mode';
 import { WORKER_ROLES } from '../utils/worker-roles';
 import { SelectMenu } from './Controls';
@@ -59,88 +59,8 @@ interface SettingsTabProps {
   saving?: boolean;
 }
 
-const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
-const EFFORT_OPTIONS = EFFORTS.map((lvl) => ({ value: lvl, label: lvl }));
-
-/**
- * Reasoning efforts each CLI family understands, in ascending strength. Used
- * to project a rich per-model effort ladder (e.g. `xhigh`/`max`/`ultra`) onto
- * the levels the selected CLI can actually consume.
- */
-const PROVIDER_EFFORT_LADDER: Record<WorkerProvider, string[]> = {
-  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
-  droid: ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
-  claude: ['low', 'medium', 'high'],
-  antigravity: ['low', 'medium', 'high', 'xhigh'],
-};
-
-function clampEffortToLadder(effort: string, ladder: string[]): string {
-  if (ladder.includes(effort)) return effort;
-  const all = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
-  const idx = all.indexOf(effort);
-  if (idx < 0) return ladder[ladder.length - 1] || effort;
-  // Nearest lower rung the provider supports, otherwise its strongest.
-  for (let i = idx; i >= 0; i--) {
-    if (ladder.includes(all[i])) return all[i];
-  }
-  return ladder[ladder.length - 1];
-}
-
-export interface EffortChoice {
-  value: string;
-  label: string;
-}
-
-export function resolveEffortChoices(
-  cli: DetectedCliInfo | undefined,
-  model: string
-): { options: EffortChoice[]; defaultEffort: string } {
-  const ladder = (cli && PROVIDER_EFFORT_LADDER[cli.provider]) || EFFORTS;
-  const opt = cli?.modelOptions?.find((m) => m.id === model);
-  const fallback = ladder.includes('high') ? 'high' : ladder[ladder.length - 1] || 'high';
-  if (!opt) {
-    return {
-      options: ladder.map((lvl) => ({ value: lvl, label: lvl })),
-      defaultEffort: fallback,
-    };
-  }
-  const raw =
-    opt.supportedReasoningEfforts && opt.supportedReasoningEfforts.length > 0
-      ? opt.supportedReasoningEfforts
-      : ladder;
-  const supported = raw.filter((lvl) => ladder.includes(lvl));
-  const levels = supported.length > 0 ? supported : ladder;
-  const desired = opt.defaultReasoningEffort || fallback;
-  const defaultEffort = levels.includes(desired) ? desired : clampEffortToLadder(desired, levels);
-  return {
-    options: levels.map((lvl) => ({ value: lvl, label: lvl })),
-    defaultEffort: levels.includes(defaultEffort) ? defaultEffort : levels[levels.length - 1],
-  };
-}
-
 type OverridableRole = Exclude<WorkerRole, 'default'>;
 type RoleDrafts = Partial<Record<OverridableRole, WorkerProfileSelection>>;
-
-function firstModel(cli: DetectedCliInfo | undefined): string | undefined {
-  return cli?.modelOptions?.[0]?.id ?? cli?.suggestedModels[0];
-}
-
-function buildModelOptions(cli: DetectedCliInfo | undefined, model: string) {
-  const raw =
-    cli?.modelOptions && cli.modelOptions.length > 0
-      ? cli.modelOptions
-      : (cli?.suggestedModels || []).map((id) => ({ id, label: id }));
-  const mapped = raw.map((m) => ({
-    value: m.id,
-    label: m.label,
-    sublabel: m.label !== m.id ? m.id : undefined,
-  }));
-  if (model && !mapped.some((m) => m.value === model)) {
-    return [{ value: model, label: model }, ...mapped];
-  }
-  return mapped;
-}
 
 function ModeSelector({
   value,
@@ -447,14 +367,9 @@ export function SettingsTab({
     });
   };
 
-  // Fallback target when the selected CLI is missing: the best ready CLI in
-  // priority order (droid > codex > claude > pi > antigravity), mirroring the
-  // server-side pickBestAvailableProfile ordering.
-  const CLI_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
   const missingCli = selectedCli && !selectedCli.available ? selectedCli : null;
   const fallbackCli = missingCli
-    ? CLI_PRIORITY.map((p) => snapshot.detectedClis.find((c) => c.provider === p && c.available))
-        .find((c): c is NonNullable<typeof c> => Boolean(c)) ?? null
+    ? bestAvailableCli(snapshot.detectedClis)
     : null;
 
   const workspaceRoot = snapshot.state.workspaceRoot || '';

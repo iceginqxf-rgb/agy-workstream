@@ -1,0 +1,93 @@
+/** Model and reasoning-effort choices per CLI, shared by both sidebars. */
+import type { DetectedCliInfo, ReasoningEffort, WorkerProvider } from '../types';
+
+const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+
+/**
+ * Reasoning efforts each CLI family understands, in ascending strength. Used
+ * to project a rich per-model effort ladder (e.g. `xhigh`/`max`/`ultra`) onto
+ * the levels the selected CLI can actually consume.
+ */
+const PROVIDER_EFFORT_LADDER: Record<WorkerProvider, string[]> = {
+  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+  droid: ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high'],
+  antigravity: ['low', 'medium', 'high', 'xhigh'],
+};
+
+function clampEffortToLadder(effort: string, ladder: string[]): string {
+  if (ladder.includes(effort)) return effort;
+  const all = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+  const idx = all.indexOf(effort);
+  if (idx < 0) return ladder[ladder.length - 1] || effort;
+  // Nearest lower rung the provider supports, otherwise its strongest.
+  for (let i = idx; i >= 0; i--) {
+    if (ladder.includes(all[i])) return all[i];
+  }
+  return ladder[ladder.length - 1];
+}
+
+export interface EffortChoice {
+  value: string;
+  label: string;
+}
+
+export function resolveEffortChoices(
+  cli: DetectedCliInfo | undefined,
+  model: string
+): { options: EffortChoice[]; defaultEffort: string } {
+  const ladder = (cli && PROVIDER_EFFORT_LADDER[cli.provider]) || EFFORTS;
+  const opt = cli?.modelOptions?.find((m) => m.id === model);
+  const fallback = ladder.includes('high') ? 'high' : ladder[ladder.length - 1] || 'high';
+  if (!opt) {
+    return {
+      options: ladder.map((lvl) => ({ value: lvl, label: lvl })),
+      defaultEffort: fallback,
+    };
+  }
+  const raw =
+    opt.supportedReasoningEfforts && opt.supportedReasoningEfforts.length > 0
+      ? opt.supportedReasoningEfforts
+      : ladder;
+  const supported = raw.filter((lvl) => ladder.includes(lvl));
+  const levels = supported.length > 0 ? supported : ladder;
+  const desired = opt.defaultReasoningEffort || fallback;
+  const defaultEffort = levels.includes(desired) ? desired : clampEffortToLadder(desired, levels);
+  return {
+    options: levels.map((lvl) => ({ value: lvl, label: lvl })),
+    defaultEffort: levels.includes(defaultEffort) ? defaultEffort : levels[levels.length - 1],
+  };
+}
+
+export function firstModel(cli: DetectedCliInfo | undefined): string | undefined {
+  return cli?.modelOptions?.[0]?.id ?? cli?.suggestedModels[0];
+}
+
+export function buildModelOptions(cli: DetectedCliInfo | undefined, model: string) {
+  const raw =
+    cli?.modelOptions && cli.modelOptions.length > 0
+      ? cli.modelOptions
+      : (cli?.suggestedModels || []).map((id) => ({ id, label: id }));
+  const mapped = raw.map((m) => ({
+    value: m.id,
+    label: m.label,
+    sublabel: m.label !== m.id ? m.id : undefined,
+  }));
+  if (model && !mapped.some((m) => m.value === model)) {
+    return [{ value: model, label: model }, ...mapped];
+  }
+  return mapped;
+}
+
+// Mirrors the server-side pickBestAvailableProfile ordering.
+const CLI_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
+
+/** The best ready CLI to fall back to when the selected one is missing. */
+export function bestAvailableCli(clis: DetectedCliInfo[]): DetectedCliInfo | null {
+  for (const provider of CLI_PRIORITY) {
+    const cli = clis.find((c) => c.provider === provider && c.available);
+    if (cli) return cli;
+  }
+  return null;
+}

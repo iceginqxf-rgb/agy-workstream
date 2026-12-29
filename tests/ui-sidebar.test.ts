@@ -11,7 +11,7 @@ registerHooks({
     url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context),
 });
 const { SessionConversation } = await import('../ui/components/AgentSessionTab.js');
-const { getWaveState } = await import('../ui/components/MilestoneBar.js');
+const { getWaveState } = await import('../ui/utils/agent-groups.js');
 const { TasksTab } = await import('../ui/components/TasksTab.js');
 
 const timestamp = '2026-12-28T12:00:00Z';
@@ -169,7 +169,7 @@ it('uses matching GFM backtick runs and preserves literal ticks inside code', ()
 });
 
 const { TabBar } = await import('../ui/components/TabBar.js');
-const { computeAgentGroups, countActiveAgents } = await import('../ui/components/AgentsTab.js');
+const { computeAgentGroups, countActiveAgents } = await import('../ui/utils/agent-groups.js');
 
 it('renders the combined agents badge, accessible breakdown and separate Inbox count', () => {
   const running = { ...worker, workerId: 'b', status: 'running' as const };

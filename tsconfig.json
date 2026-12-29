@@ -13,5 +13,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["server/**/*.ts", "ui/**/*.ts", "ui/**/*.tsx", "tests/**/*.ts", "vite.config.ts"]
+  "include": ["server/**/*.ts", "ui/**/*.ts", "ui/**/*.tsx", "claude-code/**/*.ts", "tests/**/*.ts", "vite.config.ts"]
 }

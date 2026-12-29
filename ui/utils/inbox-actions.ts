@@ -235,3 +235,17 @@ export function shouldRunBackendMerge(
   const prUrls = set.prUrls ?? task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []);
   return approvedPrNumbers({ ...set, prUrls }, answers);
 }
+
+interface ParsedOption {
+  raw: string;
+  label: string;
+  recommended: boolean;
+  shortcut: number;
+}
+
+/** Splits an option into its label and the mark that recommends it. */
+export function parseOption(raw: string, idx: number): ParsedOption {
+  const recommended = /\s*\(Recommended\)\s*$/i.test(raw);
+  const label = raw.replace(/\s*\(Recommended\)\s*$/i, '').trim();
+  return { raw, label, recommended, shortcut: idx + 1 };
+}

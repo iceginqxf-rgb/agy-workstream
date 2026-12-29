@@ -1,8 +1,15 @@
-import { isTerminalStatus } from '../../server/task-status';
 import React, { useEffect, useMemo, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
+import {
+  TIME_WINDOW_LABEL_KEYS,
+  TIME_WINDOW_OPTIONS,
+  agentGroupingContext,
+  computeAgentGroups,
+  type TimeWindow,
+} from '../utils/agent-groups';
+import { relativeTime } from '../utils/format';
 import { AgentBrandIcon, IconChevronDown, IconPr, IconSearch } from './Icons';
 import { WorkerTitle } from './WorkerIdentity';
 
@@ -15,135 +22,10 @@ interface AgentsTabProps {
   onOpenSettings?: () => void;
 }
 
-function relativeTime(iso: string): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h`;
-  const day = Math.floor(hr / 24);
-  if (day < 14) return `${day}d`;
-  return `${Math.floor(day / 7)}w`;
-}
-
-export type TimeWindow = 'all' | '1h' | '4h' | '8h' | '1d' | '2d' | '7d';
-
 type FilterGroup = 'idle' | 'archived';
-
-const HOUR_MS = 3_600_000;
-
-const TIME_WINDOW_CUTOFFS: Record<Exclude<TimeWindow, 'all'>, number> = {
-  '1h': HOUR_MS,
-  '4h': 4 * HOUR_MS,
-  '8h': 8 * HOUR_MS,
-  '1d': 24 * HOUR_MS,
-  '2d': 48 * HOUR_MS,
-  '7d': 7 * 24 * HOUR_MS,
-};
-
-const TIME_WINDOW_LABEL_KEYS: Record<TimeWindow, MessageKey> = {
-  all: 'agents.window.all',
-  '1h': 'agents.window.1h',
-  '4h': 'agents.window.4h',
-  '8h': 'agents.window.8h',
-  '1d': 'agents.window.1d',
-  '2d': 'agents.window.2d',
-  '7d': 'agents.window.7d',
-};
 
 function timeWindowLabel(window: TimeWindow, t: (key: MessageKey) => string): string {
   return t(TIME_WINDOW_LABEL_KEYS[window]);
-}
-
-const TIME_WINDOW_OPTIONS: TimeWindow[] = [
-  'all',
-  '1h',
-  '4h',
-  '8h',
-  '1d',
-  '2d',
-  '7d',
-];
-
-// Shared cutoff check for idle/archived time-window filters: a worker matches
-// when its last activity (updatedAt, falling back to createdAt) is within the
-// window. Unparseable timestamps never match a bounded window.
-export function matchesTimeWindow(w: WorkerRunMeta, window: TimeWindow): boolean {
-  if (window === 'all') return true;
-  const ts = new Date(w.updatedAt || w.createdAt).getTime();
-  return Number.isFinite(ts) && Date.now() - ts <= TIME_WINDOW_CUTOFFS[window];
-}
-
-function agentGroupingContext({ tasks, pendingQuestions }: WorkstreamSnapshot) {
-  const taskStatusMap = new Map(tasks.map((task) => [task.id, task.status]));
-  const waitingTaskSet = new Set<string>();
-  for (const question of pendingQuestions) {
-    if (question.status === 'pending' && question.taskId) waitingTaskSet.add(question.taskId);
-  }
-  return { taskStatusMap, waitingTaskSet };
-}
-
-function bucketAgents(workers: WorkerRunMeta[], taskStatusMap: Map<string, string>, waitingTaskSet: Set<string>) {
-  const buckets: Record<'waiting' | 'running' | 'idle' | 'archived', WorkerRunMeta[]> = {
-    waiting: [], running: [], idle: [], archived: [],
-  };
-  for (const w of workers) {
-    if (w.archived) {
-      buckets.archived.push(w);
-    } else if (
-      w.status === 'waiting' ||
-      waitingTaskSet.has(w.taskId) ||
-      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
-    ) {
-      buckets.waiting.push(w);
-    } else if (w.status === 'running' || w.status === 'pending') {
-      buckets.running.push(w);
-    } else if (w.archived !== false && isTerminalStatus(taskStatusMap.get(w.taskId))) {
-      buckets.archived.push(w);
-    } else {
-      buckets.idle.push(w);
-    }
-  }
-  return buckets;
-}
-
-export function countActiveAgents(snapshot: WorkstreamSnapshot) {
-  const { taskStatusMap, waitingTaskSet } = agentGroupingContext(snapshot);
-  const { waiting, running } = bucketAgents(snapshot.workers, taskStatusMap, waitingTaskSet);
-  return { waitingCount: waiting.length, runningCount: running.length };
-}
-
-// Pure bucketing shared by the component and tests: splits the filtered worker
-// list into waiting/running/idle/archived groups, applying the per-group
-// time-window cutoffs. Groups keep their slot whenever the pre-filter pool is
-// non-empty so the header (and its filter) stays reachable when a window
-// narrows items to zero.
-export function computeAgentGroups(
-  workers: WorkerRunMeta[],
-  taskStatusMap: Map<string, string>,
-  waitingTaskSet: Set<string>,
-  idleWindow: TimeWindow,
-  archivedWindow: TimeWindow,
-  t?: (key: MessageKey) => string
-) {
-  const { waiting, running, idle: idleAll, archived: archivedAll } =
-    bucketAgents(workers, taskStatusMap, waitingTaskSet);
-  const idle = idleAll.filter((w) => matchesTimeWindow(w, idleWindow));
-  const archived = archivedAll.filter((w) => matchesTimeWindow(w, archivedWindow));
-
-  const groups = [
-    { key: 'waiting', label: t ? t('agents.group.waiting') : 'Waiting on you', items: waiting, tone: 'active' as const },
-    { key: 'running', label: t ? t('agents.group.running') : 'Running', items: running, tone: 'active' as const },
-    { key: 'idle', label: t ? t('agents.group.idle') : 'Idle', items: idle, tone: 'quiet' as const },
-    { key: 'archived', label: t ? t('agents.group.archived') : 'Archived', items: archived, tone: 'quiet' as const },
-  ].filter(
-    (g) =>
-      g.items.length > 0 ||
-      (g.key === 'idle' && idleAll.length > 0) ||
-      (g.key === 'archived' && archivedAll.length > 0)
-  );
-  return { groups, idleAllCount: idleAll.length, archivedAllCount: archivedAll.length };
 }
 
 interface TimeWindowFilterProps {
