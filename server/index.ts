@@ -62,6 +62,7 @@ import {
   selectWorkersForListing,
   WorkerRunner,
 } from './workers/runner.js';
+import { HostedWorkerRunner } from './workers/hosted-runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
 
 // The SDK formats validation issues directly into MCP tool errors. Keep this
@@ -119,7 +120,8 @@ const runtimes = new Map<string, WorkstreamRuntime>();
 function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
     store,
-    runner: new WorkerRunner(store),
+    // In Claude Code this server ends with its session, and the workers must not.
+    runner: sessionDir === undefined ? new WorkerRunner(store) : new HostedWorkerRunner(store),
     github: new GitHubProjectSync(store),
   };
 }

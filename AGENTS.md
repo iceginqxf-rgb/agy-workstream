@@ -41,7 +41,9 @@ harness-workstream/
 │   └── workers/
 │       ├── types.ts            # WorkerCliAdapter contracts
 │       ├── adapters.ts         # codex / droid / pi / claude / antigravity adapters
-│       └── runner.ts           # Background worker process, git worktree & handoff runner
+│       ├── runner.ts           # Background worker process, git worktree & handoff runner
+│       ├── hosted-runner.ts    # Claude Code: hands each worker to a detached worker-host.ts
+│       └── worker-owner.ts     # Which process runs a worker, and how others make it stop
 ├── ui/
 │   ├── index.html
 │   ├── main.tsx

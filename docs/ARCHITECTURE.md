@@ -181,6 +181,7 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 | Edit guard | `write_file`, `edit_file` | `Write`, `Edit`, `NotebookEdit`, not in subagents |
 | Turn-end check | `continuationActive` → `continue` | `stop_hook_active` → `block` |
 | Orchestrator ID | Conversation ID | Session ID, filled into `SKILL.md` by the host |
+| Worker process | Child of the server | Detached host, which outlives the session |
 | Watcher | `run_command` task | Bash with `run_in_background`, which wakes the session on exit |
 | Native subagent | `invoke_subagent` | Agent tool with `harness-workstream:ws-worker` |
 | Sidebar | MCP App `aux_pane`, `ui/App.tsx` | Mod pane, `claude-code/sidebar/` |
@@ -195,7 +196,19 @@ Rules, wording and translations that both sidebars need live in `ui/utils/` and 
 
 State belongs to the project on both hosts: tasks, settings, workers, Inbox and task source live in its `.workstream/`, and a session only looks at them. Claude Code has one server per session, so several servers work on one project at a time. Two consequences:
 
-- Nothing about a project may live only in the memory of a server. A worker's process is the exception: it belongs to the server that launched it. A stop from another session marks the record as `interrupted`, and the owner ends the process within a second. A resume from another session does the same first, and waits until the process is gone.
+- Nothing about a project may live only in the memory of a server, worker processes included. See "Worker hosts" below.
 - The global `profiles.json` holds the UI language and the template for projects without settings of their own. `mcp-server.mjs` copies it once from Antigravity's data directory, so that such a project shows the same defaults on both hosts. After that each host keeps its own language.
+
+### Worker hosts
+
+In Antigravity the server runs the worker CLIs itself, because it outlives conversations. In Claude Code the server ends with its session, so `HostedWorkerRunner` starts a detached process per worker, `server/workers/worker-host.ts`. The host runs the same `WorkerRunner` code for launch, transcript, handoff and automatic retry, answers the server once the CLI has started, and exits when the CLI has closed.
+
+Processes of one project agree on a worker through its run directory:
+
+- `host.pid` names the host while it lives. The host also carries the worker ID in its arguments, so a PID that the system gave out again after a crash is not mistaken for it.
+- A stop sets the record to `interrupted`. The owner of the process looks every 500 ms, sends `SIGTERM`, and `SIGKILL` after 2.5 seconds.
+- A message to a running worker writes `release`. The owner ends the CLI without calling the turn interrupted, and saves the last session ID. Only when the old host and CLI are gone does the new host start, so two CLIs never share a worktree.
+
+A restart of the machine ends the workers. Their record then still says `running` until someone stops or resumes them, as in Antigravity.
 
 The runner sets `WORKSTREAM_WORKER_ID` in every worker's environment. A `claude` worker loads the user's plugins, this one included, so with that variable the Claude Code hooks stay silent and the server exits without tools. `mcp-server.mjs` also removes the marks of the Orchestrator's session before workers inherit the environment.

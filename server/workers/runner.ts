@@ -24,7 +24,8 @@ import {
   pickBestAvailableProfile,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { cleanupMergedHead, pidMayBeAlive, type MergedHead } from './worktree-cleanup.js';
+import { findOwner, isReleaseRequested, releaseWorker } from './worker-owner.js';
+import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
@@ -42,8 +43,12 @@ export interface SpawnWorkerOptions {
   /** Inline the task's plan.md into the worker brief (default true). */
   includePlan?: boolean;
   skills?: string[];
+  /** Chosen beforehand by a server that hands the worker to a host. */
+  workerId?: string;
   onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
 }
+
+export const createWorkerId = (): string => `wrk_${crypto.randomBytes(4).toString('hex')}`;
 
 const PLAN_HEADING = '## Task Plan (plan.md)';
 
@@ -159,7 +164,7 @@ interface StoppingChild {
   sessionId?: string;
 }
 
-interface ResumeWorkerOptions {
+export interface ResumeWorkerOptions {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   directUserTurn?: boolean;
@@ -399,16 +404,17 @@ function planOutputArchive(
   };
 }
 
-// How soon a stop from another session of the project reaches the process, and how long a resume waits for it.
+// How soon a stop from another process reaches the CLI, and how long the CLI has to obey it.
 const STOP_POLL_MS = 500;
-const STOP_ELSEWHERE_MS = 5000;
+const STOP_GRACE_MS = 2500;
 
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
   private readonly stoppingWorkers = new Map<string, StoppingChild>();
   private readonly pendingResumes = new Map<string, symbol>();
 
-  constructor(private readonly store: WorkstreamStore) {}
+  /** `claim` is set in a worker host, which owns its worker from here until it exits. */
+  constructor(protected readonly store: WorkstreamStore, private readonly claim?: (runDir: string) => void) {}
 
   isWorkerProcessRunning(workerId: string): boolean {
     return this.processes.has(workerId);
@@ -592,7 +598,7 @@ export class WorkerRunner {
         ? opts.prompt
         : mergePromptWithPlan(opts.prompt, this.readTaskPlan(opts.taskId));
 
-    const workerId = `wrk_${crypto.randomBytes(4).toString('hex')}`;
+    const workerId = opts.workerId ?? createWorkerId();
     const available = provider === 'antigravity' || adapter.detect().available;
     const skills = WorkerSkillsSchema.parse(opts.skills);
     // A missing CLI has no checkout to authorize an explicit request against.
@@ -606,6 +612,7 @@ export class WorkerRunner {
       ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
       : brief;
     const paths = this.getStartPaths(workerId);
+    this.claim?.(paths.runDir);
 
     const meta: WorkerRunMeta = {
       workerId,
@@ -744,11 +751,21 @@ export class WorkerRunner {
     }
 
     const previous = stopping?.child ?? this.processes.get(workerId);
-    if (!previous && !native && !autoRetry && meta.status === 'running' && pidMayBeAlive(meta.pid)) {
-      await this.stopElsewhere(meta);
-      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
-      meta = this.store.requireActiveWorker(workerId);
-      this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+    // The stop came from another process, between two attempts of this one.
+    if (autoRetry && meta.status === 'interrupted') return meta;
+    let released = false;
+    if (!previous && !native && !autoRetry) {
+      const runDir = this.store.workerRunDir(workerId);
+      // A finished worker's PID may belong to anyone by now. Only its host can vouch for it.
+      const owner = findOwner(runDir, meta.status === 'running' ? meta.pid : null);
+      if (owner) {
+        await releaseWorker(runDir, owner);
+        released = true;
+        if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+        meta = this.store.requireActiveWorker(workerId);
+        this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+      }
+      this.claim?.(runDir);
     }
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
@@ -791,7 +808,7 @@ export class WorkerRunner {
       } catch (error) {
         // A steer may have stopped the old process before discovering there
         // was no session. Do not leave a dead worker holding the write slot.
-        if (previous && meta.status === 'running') {
+        if ((previous || released) && meta.status === 'running') {
           meta.status = 'failed';
           meta.failureReason = 'process_error';
           meta.pid = null;
@@ -912,21 +929,6 @@ export class WorkerRunner {
         this.store.saveWorkerMeta(meta);
       }
       throw err;
-    }
-  }
-
-  /** Has the session that runs this worker end its process, so that two never share a worktree. */
-  private async stopElsewhere({ workerId, pid }: WorkerRunMeta): Promise<void> {
-    this.markInterrupted(this.store.requireActiveWorker(workerId));
-    const deadline = Date.now() + STOP_ELSEWHERE_MS;
-    while (pidMayBeAlive(pid)) {
-      if (Date.now() > deadline) {
-        throw new Error(`Worker ${workerId} is still running in another session. Its process ${pid} did not stop.`);
-      }
-      await delay(100);
-    }
-    if (this.store.requireActiveWorker(workerId).pid !== pid) {
-      throw new Error(`Worker ${workerId} was resumed by another session.`);
     }
   }
 
@@ -1054,14 +1056,19 @@ export class WorkerRunner {
       return child.pid && current?.workerId === meta.workerId && current.pid === child.pid &&
         current.status !== 'interrupted' ? current : null;
     };
-    // Another session of the project cannot reach this process. It marks the
-    // record as interrupted, and the owner of the process ends it here.
+    // Other processes of the project cannot reach this child. They mark the
+    // record as interrupted or ask for its release, and the owner ends it here.
+    const runDir = this.store.workerRunDir(meta.workerId);
     const stopWatch = setInterval(() => {
       if (this.processes.get(meta.workerId) !== child) return clearInterval(stopWatch);
       const current = this.store.readWorkerMeta(meta.workerId);
-      if (current?.status !== 'interrupted' || current.pid !== child.pid) return;
+      const interrupted = current?.status === 'interrupted' && current.pid === child.pid;
+      if (!interrupted && !isReleaseRequested(runDir, child.pid)) return;
       this.detachChild(meta.workerId, child);
       child.kill('SIGTERM');
+      setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }, STOP_GRACE_MS).unref();
     }, STOP_POLL_MS).unref();
     child.once('close', () => clearInterval(stopWatch));
     const isSubmitted = (current: WorkerRunMeta) =>
