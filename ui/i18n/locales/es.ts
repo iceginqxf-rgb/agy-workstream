@@ -4,9 +4,9 @@ export const es: Messages = {
   // App shell / toasts
   'app.loading': 'Cargando Workstream...',
   'app.openSidebar': 'Abrir barra lateral',
-  'app.askEmbedded': 'Abre la barra lateral integrada de Workstream. Llama directamente a la herramienta workstream y no hagas nada más.',
+  'app.askEmbedded': 'Abre la barra lateral de Workstream. Llama directamente a la herramienta workstream y no hagas nada más.',
+  'app.askQueued': 'En cola. La barra lateral se abrirá cuando Claude termine. /workstream-sidebar simple abre ahora una más sencilla.',
   'app.sidebarNotShown': 'La barra lateral de Workstream no se muestra: {{reason}}',
-  'app.pageLost': 'Esta sesión de Claude terminó o se reinició. Vuelve a abrir la barra lateral desde la conversación.',
   'app.refreshStopped': 'La actualización se detuvo porque fallaron estas llamadas: {{tools}}. Si Claude las rechazó, permítelas en los permisos de Claude y vuelve a intentarlo.',
   'app.closeFile': 'Cerrar archivo',
   'app.connectTitle': 'Conectar con este proyecto',
