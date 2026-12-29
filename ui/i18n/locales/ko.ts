@@ -3,6 +3,8 @@ import type { Messages } from './en';
 export const ko: Messages = {
   // App shell / toasts
   'app.loading': 'Workstream을 불러오는 중...',
+  'app.openSidebar': '사이드바 열기',
+  'app.sidebarNotShown': 'Workstream 사이드바가 표시되지 않습니다: {{reason}}',
   'app.connectTitle': '현재 프로젝트에 연결',
   'app.connectDesc': '채팅에서 메시지를 보내거나 /workstream을 실행하여 이 패널을 현재 프로젝트에 바인딩합니다.',
   'app.connect': '현재 프로젝트에 연결',

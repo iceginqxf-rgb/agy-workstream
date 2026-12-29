@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { drawSidebar } from '../claude-code/sidebar/draw';
+import { drawLauncher, drawSidebar } from '../claude-code/sidebar/draw';
 import type { Host, ToolResult } from '../claude-code/sidebar/host';
 import type { Elements } from '../claude-code/sidebar/kit';
 import { Sidebar } from '../claude-code/sidebar/sidebar';
@@ -17,7 +17,7 @@ const AT = '2026-01-02T03:04:05.000Z';
 // ---------------------------------------------------------------- What Claude Code accepts
 
 const BOX = `key hover flexDirection flexGrow flexShrink flexWrap alignItems alignSelf justifyContent gap columnGap rowGap
-  width minWidth paddingX paddingY paddingTop paddingBottom paddingLeft paddingRight borderStyle borderColor
+  width minWidth padding paddingX paddingY paddingTop paddingBottom paddingLeft paddingRight borderStyle borderColor
   backgroundColor overflow overflowX overflowY`;
 const PROPS: Record<keyof Elements, string[]> = {
   Box: BOX.split(/\s+/),
@@ -28,11 +28,19 @@ const PROPS: Record<keyof Elements, string[]> = {
   Markdown: ['key', 'text'],
   Code: ['source', 'language', 'path'],
   Link: ['href', 'label'],
+  Svg: ['source', 'alt', 'width', 'height'],
 };
 // Tab and newline are the only control characters a tree may hold.
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/;
-const LEAVES = new Set(['Input', 'Select', 'Markdown', 'Code', 'Link']);
+const LEAVES = new Set(['Input', 'Select', 'Markdown', 'Code', 'Link', 'Svg']);
 const COLORS = new Set(['success', 'error', 'warning', 'suggestion', 'inactive', 'merged', 'subtle']);
+
+// Fills are see-through hex colors, which only the desktop app blends.
+const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/;
+let surface = 'desktop';
+
+const checkColor = (value: string) =>
+  assert.ok(COLORS.has(value) || (surface === 'desktop' && HEX.test(value)), `Unknown color ${value} on ${surface}`);
 
 interface Drawn {
   type: keyof Elements;
@@ -46,11 +54,21 @@ function element(type: keyof Elements) {
       assert.ok(PROPS[type].includes(name), `${type} takes no "${name}"`);
       assert.notEqual(value, undefined, `${type} "${name}" is undefined`);
       if (typeof value === 'string') assert.doesNotMatch(value, CONTROL, `${type} "${name}"`);
-      if (/color$/i.test(name) && name !== 'dimColor') assert.ok(COLORS.has(value), `Unknown color ${value}`);
+      if (/color$/i.test(name) && name !== 'dimColor') checkColor(value);
     }
     if (LEAVES.has(type)) assert.equal(children.length, 0, `${type} takes no children`);
     if (type === 'Box' || type === 'Text' || type === 'Button') {
       for (const child of children) assert.ok(child && (typeof child === 'object' || typeof child === 'string'));
+    }
+    if (props.hover) {
+      assert.ok(props.key, 'A hover needs a key to scope it');
+      assert.deepEqual(Object.keys(props.hover), ['backgroundColor']);
+      checkColor(props.hover.backgroundColor);
+    }
+    if (type === 'Svg') {
+      assert.equal(surface, 'desktop', 'Only the desktop app draws an Svg');
+      assert.match(props.source, /^<svg [^]*<\/svg>$/);
+      assert.equal(typeof props.alt, 'string');
     }
     if (type === 'Text') assert.ok(children.every((c: unknown) => typeof c === 'string' && !CONTROL.test(c)));
     if (type === 'Box') assert.ok(children.every((c: unknown) => typeof c === 'object'));
@@ -60,7 +78,7 @@ function element(type: keyof Elements) {
       if (props.hotkey !== undefined) assert.match(props.hotkey, /^[\x21-\x40\x5b-\x7e]$/);
       const inside = (node: Drawn | string): void => {
         if (typeof node === 'string') return;
-        assert.ok(node.type === 'Box' || node.type === 'Text', `A Button cannot hold a ${node.type}`);
+        assert.ok(['Box', 'Text', 'Svg'].includes(node.type), `A Button cannot hold a ${node.type}`);
         node.children.forEach(inside);
       };
       children.forEach(inside);
@@ -86,7 +104,8 @@ const walk = (node: Drawn | string): Drawn[] =>
 class Screen {
   readonly nodes: Drawn[];
   readonly tree: Drawn;
-  constructor(sb: Sidebar, surface = 'desktop') {
+  constructor(sb: Sidebar, on = 'desktop') {
+    surface = on;
     this.tree = drawSidebar({ sb, el, surface }) as unknown as Drawn;
     this.nodes = walk(this.tree);
     const keys = this.nodes.filter((n) => n.type !== 'Box').flatMap((n) => (n.props.key === undefined ? [] : [n.props.key]));
@@ -341,6 +360,66 @@ describe('Claude Code sidebar: drawing', () => {
     });
     await sb.refresh();
     assert.equal(sb.snapshot.state.title, 'Renamed');
+  });
+});
+
+describe('Claude Code sidebar: look', () => {
+  it('gives the desktop app pictures and fills, and the other apps glyphs', async () => {
+    const { show } = await start();
+    const kinds = (on: string) => new Set(show(on).nodes.map((n) => n.type));
+    assert.ok(kinds('desktop').has('Svg'));
+    assert.ok(show('desktop').nodes.some((n) => n.props.backgroundColor));
+    for (const on of ['terminal', 'vscode']) {
+      assert.ok(!kinds(on).has('Svg'));
+      assert.ok(show(on).nodes.every((n) => !n.props.backgroundColor));
+    }
+  });
+
+  it('stays within the size that Claude Code draws, however long the project ran', async () => {
+    const snap = full();
+    snap.waitingTaskIds = [];
+    snap.tasks = Array.from({ length: 900 }, (_, i) => task(`TASK-${i}`, { status: 'done', priority: 'High' }));
+    snap.workers = Array.from({ length: 900 }, (_, i) => worker(`w${i}`, `TASK-${i}`, { status: 'completed' }));
+    const { sb, show, press } = await start(snap);
+    const size = () => JSON.stringify(show().tree).length;
+    const rows = () => show().nodes.filter((n) => /^task:/.test(n.props.key ?? '')).length;
+    assert.equal(rows(), 100);
+    await press('more:tasks:done');
+    assert.equal(rows(), 200);
+    assert.ok(size() < 1_000_000);
+    sb.tasks.view = 'board';
+    assert.ok(size() < 1_000_000);
+    sb.select('agents');
+    assert.ok(size() < 1_000_000);
+  });
+});
+
+describe('Claude Code sidebar: launcher', () => {
+  it('stands in for the pane only while the project uses Workstream and the pane is not on screen', async () => {
+    const { sb } = await start();
+    assert.equal(sb.launcherShown, true);
+    sb.setPlaced(true);
+    assert.equal(sb.launcherShown, false);
+    sb.setPlaced(false);
+    sb.launcherDismissed = true;
+    assert.equal(sb.launcherShown, false);
+    const raw = project();
+    raw.state.initialized = false;
+    assert.equal((await start(raw)).sb.launcherShown, false);
+  });
+
+  it('shows what waits, opens on a press and can be put away', async () => {
+    const { sb } = await start();
+    let opened = 0;
+    for (const on of ['desktop', 'terminal', 'vscode']) {
+      surface = on;
+      const nodes = walk(drawLauncher({ sb, el, surface }, () => { opened += 1; }) as unknown as Drawn);
+      assert.ok(nodes.some((n) => n.children.includes('Inbox 3')));
+      nodes.find((n) => n.props.key === 'launcher-open')!.props.onPress();
+      nodes.find((n) => n.props.key === 'launcher-dismiss')!.props.onPress();
+    }
+    assert.equal(opened, 3);
+    assert.equal(sb.launcherDismissed, true);
   });
 });
 
@@ -695,7 +774,7 @@ describe('Claude Code sidebar: module', () => {
     const { register } = await import('../claude-code/sidebar/register');
     const hooks: Record<string, { match: any; run: (...args: any[]) => any }> = {};
     register((event: string, match: any, run?: any) => {
-      hooks[event] = { match: run ? match : null, run: run ?? match };
+      hooks[event === 'ui.render' ? `${event} ${match.component}` : event] = { match: run ? match : null, run: run ?? match };
       return { catch: () => undefined };
     });
 
@@ -703,6 +782,7 @@ describe('Claude Code sidebar: module', () => {
     const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1);
     let beat = () => {};
     const open = new Set<string>();
+    let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
       env: { get: async (name: string) => env[name] },
@@ -712,9 +792,14 @@ describe('Claude Code sidebar: module', () => {
       prompt: { submit: async (input: any) => { log.push(['submit', input]); return { text: input.text }; } },
       fs: { read: async () => '' },
       ui: {
-        open: async ({ id, focus }: any) => { open.add(id); log.push(['open', id, focus]); return { isPlaced: true }; },
-        panes: async () => [...open].map((id) => ({ id })),
-        invalidate: () => {}, toast: () => {}, scroll: async () => ({}), copy: async () => ({ isCopied: true }),
+        open: async ({ id, focus }: any) => {
+          log.push(['open', id, focus]);
+          const result = answer();
+          open.add(id);
+          return result;
+        },
+        panes: async () => [...open].map((id) => ({ id, isPlaced: answer().isPlaced })),
+        invalidate: () => {}, log: () => {}, toast: (text: string) => log.push(['toast', text]), scroll: async () => ({}), copy: async () => ({ isCopied: true }),
         resolve: () => el,
       },
     };
@@ -725,13 +810,17 @@ describe('Claude Code sidebar: module', () => {
     await begin();
     beat();
     await settle();
-    assert.deepEqual(log, [['command', 'workstream-sidebar'], ['every', 3000]], 'Nothing is polled while the pane is closed');
+    for (let i = 0; i < 4; i += 1) { beat(); await settle(); }
+    assert.deepEqual(log.slice(0, 2), [['command', 'workstream-sidebar'], ['every', 3000]]);
+    assert.equal(log.length, 3, 'A closed pane is read once in five beats, for the launcher');
+    assert.equal(last('call')[2], 'app_get_snapshot');
+    log.length = 2;
 
     assert.deepEqual(hooks['command.run']!.match, { command: 'workstream-sidebar' });
     assert.deepEqual(await hooks['command.run']!.run($), {});
     assert.deepEqual(log.slice(2), [
       ['open', 'workstream', true],
-      ['call', `plugin:${manifest.name}:${server}`, 'app_get_snapshot', {}, { asApp: true }],
+      ['call', `plugin:${manifest.name}:${server}`, 'app_get_snapshot', { workspaceRoot: ROOT }, { asApp: true }],
     ]);
     beat();
     await settle();
@@ -739,8 +828,8 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(last('call')[2], 'app_get_snapshot');
 
     const other = { requestId: 'someone-else' };
-    assert.equal(await hooks['ui.render']!.run($, other, async (e: unknown) => e), other);
-    const tree = await hooks['ui.render']!.run($, { requestId: 'workstream', surface: 'desktop' }, assert.fail);
+    assert.equal(await hooks['ui.render Pane']!.run($, other, async (e: unknown) => e), other);
+    const tree = await hooks['ui.render Pane']!.run($, { requestId: 'workstream', surface: 'desktop' }, assert.fail);
     assert.ok(walk(tree).some((n) => n.props.key === 'task:TASK-1'));
 
     const { match, run } = hooks['tool.call']!;
@@ -758,5 +847,25 @@ describe('Claude Code sidebar: module', () => {
     await run($, {}, async () => ({ deny: 'No' }));
     await run($, {}, async () => ({ ...result, isError: true }));
     assert.equal(log.length, before);
+
+    // A pane that is not shown says why, and leaves a button in its place.
+    const band = (props = { hasSurvey: false }) =>
+      hooks['ui.render AbovePrompt']!.run($, { surface: 'desktop', props }, async () => null);
+    assert.equal(await band(), null, 'No launcher beside an open pane');
+    answer = () => ({ isPlaced: false, reason: 'unasked below 144 columns' });
+    assert.equal(await run($, {}, async () => result), result);
+    assert.equal(await band({ hasSurvey: true }), null);
+    const launcher = walk(await band()).find((n) => n.props.key === 'launcher-open')!;
+    assert.match((await hooks['command.run']!.run($)).text, /not showing: unasked below 144 columns/);
+    answer = () => { throw new Error('refused'); };
+    assert.match((await hooks['command.run']!.run($)).text, /not showing: refused/);
+    launcher.props.onPress();
+    await settle();
+    assert.match(last('toast')[1], /refused/);
+    answer = () => ({ isPlaced: true });
+    launcher.props.onPress();
+    await settle();
+    assert.deepEqual(last('open'), ['open', 'workstream', true]);
+    assert.equal(await band(), null);
   });
 });

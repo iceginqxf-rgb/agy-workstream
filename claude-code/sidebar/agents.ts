@@ -9,9 +9,10 @@ import {
 import { extractPrNumber, relativeTime } from '../../ui/utils/format';
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import {
-  badge, button, column, dim, empty, flexible, listRow, press, row, search, sectionHead, select, text, toggle, workerGlyph,
-  type Node, type View,
+  button, capped, column, dim, empty, flexible, icon, isDesktop, listRow, pillButton, roleBadge, row, search, sectionHead, select, text,
+  toggle, workerIcon, type Node, type View,
 } from './kit';
+import { ICONS } from './icons';
 
 const EMPTY_KEYS = { idle: 'agents.empty.idle', archived: 'agents.empty.archived' } as const;
 
@@ -63,14 +64,15 @@ export function drawAgents(v: View): Node {
     return [
       row(v, [
         v.el.Box({
-          flexGrow: 1, flexShrink: 1, minWidth: 0,
+          flexGrow: 1, flexShrink: 1, minWidth: 0, flexDirection: 'column',
           children: [
             listRow(v, `agent:${workerId}`, title, {
-              lead: [workerGlyph(v, worker, group.key === 'waiting'), badge(v, t(workerRoleLabelKey(worker.role)))],
+              lead: [workerIcon(v, worker, group.key === 'waiting'), roleBadge(v, t(workerRoleLabelKey(worker.role)), worker.role)],
               title: flexible(v, title),
               trail: [
-                pr && dim(v, `⇄ ${pr}${more.length > 0 ? ` +${more.length}` : ''}`),
-                dim(v, worker.provider),
+                pr && icon(v, ICONS.prMerged, ''),
+                pr && dim(v, `${pr}${more.length > 0 ? ` +${more.length}` : ''}`),
+                !isDesktop(v) && dim(v, worker.provider),
                 dim(v, relativeTime(worker.updatedAt || worker.createdAt), { tabular: true }),
               ],
               under: missing ? text(v, t('agents.cliMissing', { cli }), { color: 'warning', size: 'footnote' })
@@ -80,15 +82,9 @@ export function drawAgents(v: View): Node {
             }),
           ],
         }),
-        v.el.Button({
-          key: `agent-menu:${workerId}`,
-          label: '⋯',
-          plain: true,
-          dimColor: view.menu !== workerId,
-          onPress: press(v, () => {
-            view.menu = view.menu === workerId ? null : workerId;
-          }),
-        }),
+        pillButton(v, `agent-menu:${workerId}`, '⋯', () => {
+          view.menu = view.menu === workerId ? null : workerId;
+        }, { on: view.menu === workerId }),
       ]),
       view.menu === workerId && actions(v, worker, group.key === 'archived'),
     ];
@@ -101,12 +97,15 @@ export function drawAgents(v: View): Node {
       const filterable = group.key === 'idle' || group.key === 'archived' ? group.key : null;
       return column(v, [
         row(v, [
-          sectionHead(v, `agents:${group.key}`, group.label, group.items.length, closed, () => toggle(view.collapsed, group.key)),
+          v.el.Box({
+            flexGrow: 1, flexDirection: 'column',
+            children: [sectionHead(v, `agents:${group.key}`, group.label, group.items.length, closed, () => toggle(view.collapsed, group.key))],
+          }),
           filterable && windowPicker(filterable),
         ], { justifyContent: 'space-between' }),
         ...(closed ? []
           : group.items.length === 0 && filterable ? [dim(v, t(EMPTY_KEYS[filterable]))]
-          : group.items.flatMap((worker) => agentRow(worker, group))),
+          : capped(v, `agents:${group.key}`, group.items, (worker) => agentRow(worker, group))),
       ]);
     })),
   ], { rowGap: 'xs' });

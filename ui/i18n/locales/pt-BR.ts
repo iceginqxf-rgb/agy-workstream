@@ -3,6 +3,8 @@ import type { Messages } from './en';
 export const ptBR: Messages = {
   // App shell / toasts
   'app.loading': 'Carregando Workstream...',
+  'app.openSidebar': 'Abrir barra lateral',
+  'app.sidebarNotShown': 'A barra lateral do Workstream não está visível: {{reason}}',
   'app.connectTitle': 'Conectar a este projeto',
   'app.connectDesc': 'Envie uma mensagem ou execute /workstream no chat para vincular este painel ao projeto atual.',
   'app.connect': 'Conectar projeto atual',

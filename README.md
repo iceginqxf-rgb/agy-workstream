@@ -72,11 +72,12 @@ claude plugin install harness-workstream@harness-workstream
 
 终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
 
-侧栏由 Claude Code 原生绘制，随 `/harness-workstream:workstream` 打开，也可以随时用 `/workstream-sidebar` 打开。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有四处不同：
+侧栏由 Claude Code 原生绘制，随 `/harness-workstream:workstream` 打开，也可以随时用 `/workstream-sidebar` 打开。侧栏没显示时，输入框上方会出现一行 Workstream 状态，点“打开侧栏”即可。窗口较窄时 Claude Code 不会自动显示侧栏，需要点这一下。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有五处不同：
 
 - 看板不能拖拽，在卡片的下拉框里改状态。
 - 桌面版的标签栏和 Worker 输入框随内容一起滚动。
-- 外观使用 Claude Code 的原生控件。
+- 外观按 Antigravity 侧栏绘制，按钮、输入框和下拉框仍是 Claude Code 的原生控件。
+- Claude Code 不允许插件在菜单里加入口，所以没有“插件 > Workstream”。
 - 文件在侧栏内预览，不打开独立的文件窗格。
 
 数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。

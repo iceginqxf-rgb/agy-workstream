@@ -1,4 +1,5 @@
-import { button, callout, code, column, dim, empty, flexible, listRow, markdown, row, sectionTitle, type Node, type View } from './kit';
+import { button, callout, code, column, dim, empty, flexible, icon, listRow, markdown, row, sectionTitle, type Node, type View } from './kit';
+import { ICONS } from './icons';
 
 const MAX_PREVIEW = 60_000;
 
@@ -10,7 +11,7 @@ export function drawFiles(v: View): Node {
       sectionTitle(v, title, dim(v, String(files.length))),
       ...(files.length === 0 ? [empty(v, none)] : files.map(({ label, path }) =>
         listRow(v, `file:${path}`, label, {
-          lead: [dim(v, '▤')],
+          lead: [icon(v, { ...ICONS.files, glyph: '▤' }, '')],
           title: flexible(v, label, { mono: true }),
           act: () => sb.openFile(path),
         })

@@ -36,7 +36,7 @@ Queue decisions for the Inbox as `SKILL.md` describes, and name the open questio
 
 The user may answer in this conversation instead. Then call `withdraw_ask_user` for that card and carry on with the answer.
 
-Some sessions cannot draw the sidebar: older Claude Code versions, WSL and SSH sessions, `claude -p`, or an organization that turns plugin interfaces off. If the user says that they do not see it, work without it for the rest of the session:
+Some sessions cannot draw the sidebar: older Claude Code versions, WSL and SSH sessions, `claude -p`, or an organization that turns plugin interfaces off. In other sessions a narrow window only hides the pane: point the user to **Open sidebar** above the prompt, or `/workstream-sidebar`. If the user says that they do not see it, work without it for the rest of the session:
 
 - Ask in this conversation, with `AskUserQuestion` for a choice between options. Do not use `queue_ask_user`, `request_attention` or the `question` field of `finalize_task_review`.
 - `app_*` tools belong to the sidebar, so `app_merge_and_verify` is not available. After the user approves a specific merge in this conversation, run it yourself (`gh pr merge` for a PR, or the local squash merge that "Adaptive delivery" describes), check the result, then set the task to `done`. Never merge without that approval.

@@ -205,8 +205,9 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 
 Claude Code does not show an MCP App that comes from a plugin, so the sidebar there is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): `claude-code/hooks.json` lists `sidebar/register.ts` under `modules`, and Claude Code loads the TypeScript as it stands, without a build. Its parts:
 
-- `register.ts` is the only file that uses the mods API (`$`). It opens the pane on `/workstream-sidebar` and after `open_workstream`, and polls every 3 seconds while the pane is open.
+- `register.ts` is the only file that uses the mods API (`$`). It opens the pane on `/workstream-sidebar` and after `open_workstream`, and polls every 3 seconds while the pane is open. A pane that opens without a press waits unseen while the window is narrow (`isPlaced: false`), so while it is not on screen `register.ts` draws a launcher row above the prompt, reads the snapshot every fifth beat for its counts, and reports the reason.
 - `sidebar.ts` holds the state and actions, the counterpart of `ui/App.tsx`. It calls the same `app_*` tools and reaches Claude Code through the `Host` interface, so `tests/claude-sidebar.test.ts` runs it with a fake.
+- `icons.ts` holds the icons as SVG text. Only the desktop app draws SVG and fills. The terminal and VS Code get glyphs from `kit.ts`. Long groups show 100 rows at a time, because Claude Code refuses a tree past its size limits.
 - The other files draw one view each from plain element functions.
 
 Rules, wording and translations that both sidebars need live in `ui/utils/` and `ui/i18n/translate.ts`. A mod loads only its own files by relative path, so nothing reachable from `register.ts` may import a package, React or Node. A message to the Orchestrator waits until the conversation is idle, and may be refused after the user stops a turn. The sidebar therefore acknowledges a worker only once the turn has started, and keeps refused answers for "Send now".

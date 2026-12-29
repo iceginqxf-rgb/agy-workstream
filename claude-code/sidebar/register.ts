@@ -3,12 +3,13 @@
  * App that comes from a plugin. This is the only file that touches the mods API: every call on `$`
  * is written out in full, because Claude Code reads the calls from the source before it loads it.
  */
-import { drawSidebar } from './draw';
-import type { Host } from './host';
+import { drawLauncher, drawSidebar } from './draw';
+import { errorText, type Host } from './host';
 import type { Elements } from './kit';
 import { POLL_MS, Sidebar } from './sidebar';
 
 const PANE = 'workstream';
+const CLOSED_BEATS = 5;
 const SERVER = 'plugin:harness-workstream:workstream';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
 
@@ -38,16 +39,35 @@ function hostOf($: Api): Host {
   };
 }
 
-async function openPane($: Api, asked: boolean): Promise<void> {
+/** Opens the pane and answers why it is not on screen, or null when it is. */
+async function openPane($: Api, asked: boolean): Promise<string | null> {
   sidebar.host = hostOf($);
-  await $.ui.open(asked ? { id: PANE, title: 'Workstream', focus: true } : { id: PANE, title: 'Workstream' });
+  let reason: string | null = null;
+  try {
+    const opened = await $.ui.open(asked ? { id: PANE, title: 'Workstream', focus: true } : { id: PANE, title: 'Workstream' });
+    if (!opened.isPlaced) reason = opened.reason || 'unknown';
+  } catch (err) {
+    reason = errorText(err);
+  }
+  sidebar.setPlaced(reason === null);
+  if (reason === null) return null;
+  $.ui.log(`Workstream sidebar not shown: ${reason}`, { to: 'debug' });
+  return sidebar.t('app.sidebarNotShown', { reason });
 }
 
+let beats = 0;
+
+/** The open pane is read on every beat. While it is closed, the launcher needs its counts far less often. */
 async function poll($: Api): Promise<void> {
-  const panes = await $.ui.panes();
-  if (!panes.some((pane: { id: string }) => pane.id === PANE)) return;
+  const panes: Array<{ id: string; isPlaced?: boolean }> = await $.ui.panes();
+  const pane = panes.find(({ id }) => id === PANE);
   sidebar.host = hostOf($);
-  await sidebar.tick(await $.clock.now());
+  sidebar.setPlaced(pane !== undefined && pane.isPlaced !== false);
+  if (sidebar.placed) {
+    await sidebar.tick(await $.clock.now());
+  } else if (!sidebar.launcherDismissed && beats++ % CLOSED_BEATS === 0) {
+    await sidebar.refresh();
+  }
 }
 
 export function register(on: On) {
@@ -67,18 +87,19 @@ export function register(on: On) {
   });
 
   on('command.run', { command: 'workstream-sidebar' }, async ($: Api) => {
-    await openPane($, true);
+    const problem = await openPane($, true);
     await sidebar.refresh();
-    return {};
+    return problem ? { text: problem } : {};
   });
 
   // The tool that opens the panel in Antigravity opens this one too, on the project it was given.
   on('tool.call', { tool: OPEN_TOOL }, async ($: Api, e: Api, next: Api) => {
     const result = await next(e);
     if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
-    await openPane($, false)
-      .then(() => (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()))
-      .catch(() => undefined);
+    sidebar.launcherDismissed = false;
+    // Without a press behind it the pane may have to wait for a wider window. The launcher shows then.
+    await openPane($, false);
+    await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 
@@ -86,5 +107,20 @@ export function register(on: On) {
     if (e.requestId !== PANE) return next(e);
     sidebar.host = hostOf($);
     return drawSidebar({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface });
+  });
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($: Api, e: Api, next: Api) => {
+    if (e.props.hasSurvey || !sidebar.launcherShown) return next(e);
+    sidebar.host = hostOf($);
+    const open = () => {
+      openPane($, true)
+        .then((problem) => {
+          if (problem) sidebar.host.toast(problem);
+          return sidebar.refresh();
+        })
+        .catch(() => undefined);
+    };
+    // Before 2.1.323 all mods share this row, and what the others drew arrives through `next`.
+    return drawLauncher({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface }, open, await next(e));
   });
 }

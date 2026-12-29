@@ -2,6 +2,8 @@ import type { Messages } from './en';
 
 export const ru: Messages = {
   'app.loading': 'Загрузка Workstream...',
+  'app.openSidebar': 'Открыть боковую панель',
+  'app.sidebarNotShown': 'Боковая панель Workstream не отображается: {{reason}}',
   'app.connectTitle': 'Подключить к проекту',
   'app.connectDesc': 'Отправьте сообщение или выполните /workstream в чате, чтобы привязать эту панель к текущему проекту.',
   'app.connect': 'Подключить проект',

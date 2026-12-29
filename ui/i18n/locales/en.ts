@@ -1,6 +1,8 @@
 export const en = {
   // App shell / toasts
   'app.loading': 'Loading Workstream...',
+  'app.openSidebar': 'Open sidebar',
+  'app.sidebarNotShown': 'The Workstream sidebar is not showing: {{reason}}',
   'app.connectTitle': 'Connect to this project',
   'app.connectDesc': 'Send a message or run /workstream in chat to bind this panel to the current project.',
   'app.connect': 'Connect Current Project',

@@ -2,8 +2,9 @@ import type { MergeMethodUi, PullRequestSummary } from '../../ui/types';
 import { relativeTime } from '../../ui/utils/format';
 import { MERGE_METHOD_KEYS } from '../../ui/utils/merge-methods';
 import {
-  button, callout, column, dim, empty, link, row, search, sectionHead, select, text, toggle, type Node, type View,
+  button, callout, column, dim, empty, icon, link, row, search, sectionHead, select, text, toggle, type Node, type View,
 } from './kit';
+import { ICONS } from './icons';
 
 const GROUPS = [
   ['OPEN', 'prs.group.open', 'success'],
@@ -13,6 +14,8 @@ const GROUPS = [
 
 const CI_MARKS = { pass: ['✓', 'success'], fail: ['✕', 'error'], pending: ['●', 'warning'], none: null } as const;
 
+const STATE_ICONS = { OPEN: ICONS.prOpen, CLOSED: ICONS.prClosed, MERGED: ICONS.prMerged } as const;
+
 function prRow(v: View, pr: PullRequestSummary, color: string): Node {
   const { sb } = v;
   const { prs: view, t } = sb;
@@ -21,7 +24,7 @@ function prRow(v: View, pr: PullRequestSummary, color: string): Node {
   const method = view.method.get(pr.number) ?? 'squash';
   return column(v, [
     row(v, [
-      text(v, '⇄', { color }),
+      icon(v, STATE_ICONS[pr.state], '', { color }),
       v.el.Box({ flexGrow: 1, flexShrink: 1, minWidth: 0, children: [link(v, pr.url, pr.title)] }),
       ci && text(v, ci[0], { color: ci[1] }),
     ]),

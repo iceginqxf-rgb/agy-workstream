@@ -14,9 +14,10 @@ import {
   type TaskSortField,
 } from '../../ui/utils/task-filter';
 import {
-  button, callout, card, column, dim, empty, flexible, link, listRow, press, row, search, sectionHead, sectionTitle,
-  select, statusGlyph, text, toggle, workerGlyph, type Node, type View,
+  button, callout, capped, card, column, dim, empty, flexible, icon, isDesktop, link, listRow, picture, pillButton, row, search,
+  sectionHead, sectionTitle, segmented, select, spacer, statusGlyph, text, toggle, workerIcon, type Node, type View,
 } from './kit';
+import { ICONS, PRIORITY_SVG } from './icons';
 
 const MAX_VISIBLE_ENTITIES = 4;
 const BOARD_COLUMN_WIDTH = 30;
@@ -30,9 +31,8 @@ interface Scope {
 }
 
 function priorityMark(v: View, { priority }: TaskRecord): Node | null {
-  if (!priority) return null;
-  const [mark, color] = PRIORITY_MARKS[priority];
-  return text(v, mark, { color, size: 'caption' });
+  const [mark, color] = priority ? PRIORITY_MARKS[priority] : [];
+  return picture(v, PRIORITY_SVG[priority ?? 'none'], priority ?? '', mark ? text(v, mark, { color, size: 'caption' }) : null);
 }
 
 /** Stands in for dragging a card: any column the board can write is one pick away. */
@@ -78,7 +78,7 @@ function entities(v: View, scope: Scope, task: TaskRecord): Node[] {
     if (!worker) continue;
     items.push(
       listRow(v, `task-worker:${task.id}:${id}`, worker.title, {
-        lead: [workerGlyph(v, worker)],
+        lead: [workerIcon(v, worker)],
         title: flexible(v, worker.title),
         trail: [dim(v, worker.provider)],
         act: () => sb.openSession(worker),
@@ -128,16 +128,18 @@ function list(v: View, scope: Scope, tasks: TaskRecord[]): Node[] {
     const closed = collapsed.has(group.key);
     return column(v, [
       sectionHead(v, `group:${group.key}`, group.label, group.items.length, closed, () => toggle(collapsed, group.key), group.glyph),
-      ...(closed ? [] : group.items.flatMap((task) => {
+      ...(closed ? [] : capped(v, `tasks:${group.key}`, group.items, (task) => {
         const [worker] = scope.workersByTask.get(task.id) ?? [];
         const done = isTerminalStatus(task.status);
         const date = formatShortDate(task[sortField] || task.updatedAt, sb.locale.rawLocale);
         return [
           listRow(v, `task:${task.id}`, `${task.id} ${task.title}`, {
-            lead: [statusGlyph(v, task.status, scope.waiting.has(task.id)), dim(v, task.id, { mono: true }), priorityMark(v, task)],
-            title: flexible(v, task.title, { dimColor: done }),
+            lead: isDesktop(v)
+              ? [priorityMark(v, task), dim(v, task.id, { tabular: true }), statusGlyph(v, task.status, scope.waiting.has(task.id))]
+              : [statusGlyph(v, task.status, scope.waiting.has(task.id)), dim(v, task.id, { mono: true }), priorityMark(v, task)],
+            title: flexible(v, task.title, { dimColor: done && !isDesktop(v) }),
             trail: [
-              worker && workerGlyph(v, worker),
+              worker && workerIcon(v, worker),
               worker && dim(v, worker.provider),
               task.githubStatusPending && dim(v, '↑'),
               dim(v, date, { tabular: true }),
@@ -158,11 +160,11 @@ function board(v: View, scope: Scope, tasks: TaskRecord[]): Node {
     const items = tasks.filter((t) => t.status === col.key);
     return column(v, [
       row(v, [statusGlyph(v, col.key), text(v, col.label, { size: 'footnote', weight: 'semibold' }), dim(v, String(items.length))]),
-      ...items.map((task) => {
+      ...capped(v, `board:${col.key}`, items, (task) => {
         const parent = task.parentTaskId ? byId.get(task.parentTaskId) : undefined;
         const [worker] = scope.workersByTask.get(task.id) ?? [];
         const pr = task.links.find((l): l is { pr_url: string } => 'pr_url' in l);
-        return card(v, [
+        return [card(v, [
           parent && dim(v, `${parent.id} › ${parent.title}`, { wrap: 'truncate-end' }),
           text(v, task.title, { maxLines: 3 }),
           row(v, [
@@ -172,7 +174,7 @@ function board(v: View, scope: Scope, tasks: TaskRecord[]): Node {
             pr && link(v, pr.pr_url, extractPrNumber(pr.pr_url)),
           ]),
           statusPicker(v, scope, task),
-        ]);
+        ])];
       }),
     ], { width: BOARD_COLUMN_WIDTH, flexShrink: 0, rowGap: 'xs' });
   });
@@ -255,26 +257,25 @@ export function drawTasks(v: View): Node {
     view.agentIds = [];
   };
 
+  const field = search(v, 'tasks-search', view.query, t('tasks.searchPlaceholder'));
+  const filterLabel = active > 0 ? `${t('tasks.filter')} (${active})` : t('tasks.filter');
   return column(v, [
-    search(v, 'tasks-search', view.query, t('tasks.searchPlaceholder')),
+    !isDesktop(v) && field,
     row(v, [
-      button(v, 'filter', active > 0 ? `${t('tasks.filter')} (${active})` : t('tasks.filter'), () => {
+      pillButton(v, 'filter', filterLabel, () => {
         view.filterOpen = !view.filterOpen;
-      }, { dimColor: !view.filterOpen && active === 0 }),
+      }, { on: view.filterOpen || active > 0, lead: icon(v, ICONS.filter, '') }),
       active > 0 && button(v, 'filter-clear', t('tasks.filter.clear'), clear, { plain: true, dimColor: true }),
-      v.el.Box({ flexGrow: 1, children: [] }),
+      isDesktop(v) ? v.el.Box({ flexGrow: 1, flexShrink: 1, minWidth: 0, children: [field] }) : spacer(v),
       snapshot.state.githubProject.syncing && dim(v, `↻ ${t('tasks.syncing')}`),
-      ...(['list', 'board'] as const).map((kind) =>
-        v.el.Button({
-          key: `view-${kind}`,
-          label: t(kind === 'list' ? 'tasks.list' : 'tasks.board'),
-          plain: true,
-          dimColor: view.view !== kind,
-          onPress: press(v, () => {
-            view.view = kind;
-          }),
-        })
-      ),
+      segmented(v, (['list', 'board'] as const).map((kind) => ({
+        key: `view-${kind}`,
+        label: t(kind === 'list' ? 'tasks.list' : 'tasks.board'),
+        on: view.view === kind,
+        act: () => {
+          view.view = kind;
+        },
+      }))),
     ]),
     view.filterOpen && filters(v, scope),
     view.failed && callout(v, t('tasks.status.failed'), 'error'),
