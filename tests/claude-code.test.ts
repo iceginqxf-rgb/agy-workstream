@@ -381,6 +381,42 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.deepEqual((await first.titles()).sort(), ['From the second', 'Shared']);
   });
 
+  it('shows the project that the session opened, when its own folder is gone', async (t) => {
+    const { tmp, project, dataDir, env } = setup(t);
+    activate(project, dataDir);
+    for (const open of ['open_workstream', 'open_workstream_embedded']) {
+      const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
+      const { url } = await call('app_open_page');
+      const onPage = async () => {
+        const { origin, hash } = new URL(url);
+        const res = await fetch(`${origin}/tool`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin, authorization: `Bearer ${hash.slice(1)}` },
+          body: JSON.stringify({ name: 'app_get_snapshot', arguments: {} }),
+        });
+        return (await res.json()).structuredContent.state.workspaceRoot;
+      };
+      assert.equal(await onPage(), '');
+      assert.equal((await call(open, { workspaceRoot: project })).state.workspaceRoot, project);
+      assert.equal(await onPage(), project, 'The open page follows');
+      assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+      await call('create_task', { title: open });
+      assert.ok((await titles()).includes(open));
+    }
+  });
+
+  it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {
+    const { tmp, project, env } = setup(t);
+    const { command, args, env: launched } = launch(env);
+    const client = new Client({ name: 'claude-code', version: '0.0.0' }, { capabilities: {} });
+    await client.connect(new StdioClientTransport({
+      command, args, cwd: env.HOME, env: { ...launched, WORKSTREAM_PROJECT_DIR: path.join(tmp, 'spare') },
+    }));
+    t.after(() => client.close());
+    const { structuredContent } = await client.callTool({ name: 'app_get_snapshot', arguments: {} }) as any;
+    assert.equal(structuredContent.state.workspaceRoot, project);
+  });
+
   it('uses the main checkout from a session worktree, whatever root it is given', async (t) => {
     const { tmp, project, env } = setup(t);
     const worktree = addWorktree(tmp, project);

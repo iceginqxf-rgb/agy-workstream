@@ -191,7 +191,7 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 | Concern | Antigravity | Claude Code |
 | --- | --- | --- |
 | MCP server | `dist/server/index.js`, outlives conversations | `claude-code/mcp-server.mjs` loads the same file, one process per session |
-| Project of a call without `workspaceRoot` | Host roots, then `active-context.json` | Only `WORKSTREAM_PROJECT_DIR` from the manifest. Roots can name a session worktree, and `active-context.json` a session in another project |
+| Project of a call without `workspaceRoot` | Host roots, then `active-context.json` | Only `WORKSTREAM_PROJECT_DIR`, which `claude-code/mcp-server.mjs` takes from the process's own `CLAUDE_PROJECT_DIR`. The manifest's value can name the folder of a spare session that Claude prepared ahead of time. If the folder is gone, the project that the session opened by name. Roots can name a session worktree, and `active-context.json` a session in another project |
 | Session worktree | None | Belongs to the project of its main checkout, also when a call names it (`server/project-root.ts`), unless it has a workstream of its own |
 | Hooks | `hooks/*.mjs` | `claude-code/hook.mjs` translates and runs the same scripts |
 | Mode reminder | `PreInvocation` → `injectSteps` | `UserPromptSubmit` → `additionalContext` |
@@ -208,7 +208,7 @@ In Claude Code the page is not an MCP App. There each `app_*` call of an app pas
 - The page can start agents and merge, so each data request needs a token of 256 bits, which reaches the page in the URL fragment. Host and Origin are checked too. The page may call `app_*` tools only, and reads files only inside the project and its worktrees.
 - The page's calls run in the server without Claude's permission prompts, like those of the mod pane.
 - Only a mod can start a turn. `sendMessage` posts to the server, `register.ts` collects it every 3 seconds with `app_take_page_messages`, submits it, and answers with `app_settle_page_message` once the turn has started or was refused. The page asks for all outcomes in one short request, because a browser opens only six connections to one address and a turn can take minutes to start. The page keeps refused answers for "Send now", and acknowledges a worker only after its report started a turn.
-- The page starts on the project of its session, also when `open_workstream` named another one. The user can switch in Settings.
+- The page starts on the project of its session: the folder that the session started in, or, if that is gone, the one that `open_workstream` named. A page that shows no project yet follows on its next poll. The user can switch in Settings.
 - The watcher and the worker hosts do not know the page, so closing it changes nothing for them. `tests/claude-code.test.ts` runs this loop with a real browser when `CHROME_BIN` is set.
 
 On trial, `open_workstream_embedded` shows the same page as an MCP App beside the conversation, only when the user asks for it. `ClaudeAppHost` in `ui/utils/page-host.ts` counts failures for each tool that the page polls. After two in a row it stops calling that tool, before Claude cuts the page off, names it, and offers a retry. A poll that still waits for the person's answer is not sent again. Clicks there pass Claude's permission check, so the user decides in Claude's settings which `app_*` tools to allow. To drop the trial, remove that tool and `ClaudeAppHost`.
