@@ -171,6 +171,10 @@ function scheduleWorktreeRelease({ runner }: WorkstreamRuntime): void {
 
 // === Workspace Resolution ===
 
+// Claude Code runs one server per session and names its project directory. Its
+// roots can point at a session worktree, whose .workstream would be lost.
+const sessionProjectDir = process.env.WORKSTREAM_PROJECT_DIR;
+
 let cachedHostRoot: string | null | undefined;
 const HOST_ROOT_CACHE_TTL_MS = 350;
 let hostRootCacheAt = 0;
@@ -206,6 +210,9 @@ function registerRootsListener(): void {
 }
 
 async function resolveHostRootWorkspace(opts?: { forceFresh?: boolean }): Promise<string | null> {
+  if (sessionProjectDir && path.isAbsolute(sessionProjectDir) && fs.existsSync(sessionProjectDir)) {
+    return sessionProjectDir;
+  }
   const now = Date.now();
   if (!opts?.forceFresh && cachedHostRoot !== undefined && now - hostRootCacheAt < HOST_ROOT_CACHE_TTL_MS) {
     return cachedHostRoot;
