@@ -866,7 +866,7 @@ describe('Claude Code sidebar: module', () => {
     let surfaces = ['terminal'];
     const PAGE = 'http://127.0.0.1:4000/#token';
     const tabs: Array<{ tabId: string; origin: string }> = [];
-    const said: Array<{ id: number; text: string; from: string }> = [];
+    const said: Array<{ id: string; text: string; from: string }> = [];
     let browserOff = false;
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
@@ -951,11 +951,11 @@ describe('Claude Code sidebar: module', () => {
     assert.deepEqual(browser().slice(2), [['tabs_context', {}], ['tabs_select', { tabId: 't1' }]]);
     assert.equal(opens(), opened);
     // What the page wants said reaches the conversation, as the person only where the person said it.
-    said.push({ id: 1, text: 'Answer', from: 'user' }, { id: 2, text: 'Merged', from: 'sidebar' });
+    said.push({ id: 'm1', text: 'Answer', from: 'user' }, { id: 'm2', text: 'Merged', from: 'sidebar' });
     beat();
     await settle();
     assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [{ text: 'Answer', asUser: true }, { text: 'Merged' }]);
-    assert.deepEqual(log.filter(([, , tool]: any[]) => tool === 'app_settle_page_message').map(([, , , args]: any[]) => args), [{ id: 1, refused: null }, { id: 2, refused: null }]);
+    assert.deepEqual(log.filter(([, , tool]: any[]) => tool === 'app_settle_page_message').map(([, , , args]: any[]) => args), [{ id: 'm1', refused: null }, { id: 'm2', refused: null }]);
     // Without a Browser pane the drawn sidebar stands in.
     browserOff = true;
     assert.deepEqual(await hooks['command.run']!.run($), {});

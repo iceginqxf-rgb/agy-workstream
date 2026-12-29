@@ -1882,7 +1882,7 @@ if (sessionDir !== undefined) {
     {
       title: 'Settle Page Message (UI)',
       description: 'Tell the Workstream page whether its message started a turn.',
-      inputSchema: toolObject({ id: IntegerSchema, refused: z.string().nullable() }),
+      inputSchema: toolObject({ id: NonEmptyStringSchema, refused: z.string().nullable() }),
       _meta: APP_ONLY_META,
     },
     async ({ id, refused }) => {

@@ -9,6 +9,8 @@ export type SidebarHost = Pick<
 /** Whether the page runs in a browser, served by `server/page-server.ts`, and not inside an MCP Apps host. */
 export const isLocalPage = () => document.documentElement.dataset.page === 'local';
 
+const OUTCOME_POLL_MS = 1_000;
+
 /** Stands in for the MCP Apps host when the page runs in Claude's Browser pane. */
 export class LocalPageHost implements SidebarHost {
   ontoolinput: McpApp['ontoolinput'];
@@ -18,6 +20,7 @@ export class LocalPageHost implements SidebarHost {
   onreachable: (reachable: boolean) => void = () => {};
 
   private readonly token = window.location.hash.slice(1);
+  private readonly pending = new Map<string, { resolve: () => void; reject: (err: Error) => void }>();
 
   async connect(): Promise<void> {}
 
@@ -34,7 +37,8 @@ export class LocalPageHost implements SidebarHost {
       // A merge result, reported by the page and not said by the person. The page does not wait for the turn.
       void this.post('/message', { text, from: 'sidebar' }).catch(() => undefined);
     } else {
-      await this.post('/message', { text, from: 'user' });
+      const { id } = await this.post<{ id: string }>('/message', { text, from: 'user' });
+      await this.outcome(id);
     }
     return {};
   };
@@ -47,6 +51,27 @@ export class LocalPageHost implements SidebarHost {
   async readFile(path: string, workspaceRoot: string | null): Promise<string> {
     return (await this.post<{ text: string }>('/file', { path, workspaceRoot })).text;
   }
+
+  /** Settles once the turn has started, or was refused. One request asks for all that wait. */
+  private outcome(id: string): Promise<void> {
+    if (this.pending.size === 0) window.setTimeout(this.askOutcomes, OUTCOME_POLL_MS);
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+
+  private readonly askOutcomes = async (): Promise<void> => {
+    try {
+      const { outcomes } = await this.post<{ outcomes: Array<{ id: string; refused: string | null }> }>('/outcomes', { ids: [...this.pending.keys()] });
+      for (const { id, refused } of outcomes) {
+        const waiting = this.pending.get(id);
+        this.pending.delete(id);
+        if (refused === null) waiting?.resolve();
+        else waiting?.reject(new Error(refused));
+      }
+    } catch {
+      // Asked again below. The page already says when its session does not answer.
+    }
+    if (this.pending.size > 0) window.setTimeout(this.askOutcomes, OUTCOME_POLL_MS);
+  };
 
   private async post<T>(url: string, body: unknown): Promise<T> {
     let res: Response;

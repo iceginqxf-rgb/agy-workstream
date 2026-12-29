@@ -207,7 +207,8 @@ In Claude Code the page is not an MCP App. There each `app_*` call of an app pas
 
 - The page can start agents and merge, so each data request needs a token of 256 bits, which reaches the page in the URL fragment. Host and Origin are checked too. The page may call `app_*` tools only, and reads files only inside the project and its worktrees.
 - The page's calls run in the server without Claude's permission prompts, like those of the mod pane.
-- Only a mod can start a turn. `sendMessage` posts to the server, `register.ts` collects it every 3 seconds with `app_take_page_messages`, submits it, and answers with `app_settle_page_message` once the turn has started or was refused. The page keeps refused answers for "Send now", and acknowledges a worker only after its report started a turn.
+- Only a mod can start a turn. `sendMessage` posts to the server, `register.ts` collects it every 3 seconds with `app_take_page_messages`, submits it, and answers with `app_settle_page_message` once the turn has started or was refused. The page asks for all outcomes in one short request, because a browser opens only six connections to one address and a turn can take minutes to start. The page keeps refused answers for "Send now", and acknowledges a worker only after its report started a turn.
+- The page starts on the project of its session, also when `open_workstream` named another one. The user can switch in Settings.
 - The watcher and the worker hosts do not know the page, so closing it changes nothing for them. `tests/claude-code.test.ts` runs this loop with a real browser when `CHROME_BIN` is set.
 
 Where the Browser pane is missing, the sidebar is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): `claude-code/hooks.json` lists `sidebar/register.ts` under `modules`, and Claude Code loads the TypeScript as it stands, without a build. Its parts:

@@ -16,7 +16,7 @@ const BROWSER = 'Claude Browser';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
 
 interface PageMessage {
-  id: number;
+  id: string;
   text: string;
   from: 'user' | 'sidebar';
 }
@@ -99,15 +99,32 @@ async function openSidebar($: Api, asked: boolean): Promise<string | null> {
   return openPane($, asked);
 }
 
+/** How the page's messages ended, until the server knows. Without that the page would wait for good. */
+const outcomes = new Map<string, string | null>();
+
+async function settleMessages(): Promise<void> {
+  for (const [id, refused] of outcomes) {
+    outcomes.delete(id);
+    const res = await sidebar.host.call('app_settle_page_message', { id, refused }).catch(() => null);
+    if (!res || res.isError) {
+      outcomes.set(id, refused);
+      return;
+    }
+  }
+}
+
 /** What the page wants said in the conversation. Only a mod can start a turn there. */
 async function passMessages($: Api): Promise<void> {
   sidebar.host = hostOf($);
+  // Those that failed on an earlier beat.
+  await settleMessages();
   const res: ToolResult = await $.mcp.call(SERVER, 'app_take_page_messages', {}, { asApp: true });
   for (const { id, text, from } of resultData<{ messages?: PageMessage[] }>(res)?.messages ?? []) {
     // This can wait for minutes, until the conversation is idle. The page keeps what was refused.
     sidebar.host.say(text, from).catch(errorText).then((refused) => {
+      outcomes.set(id, refused);
       if (refused) sidebar.host.toast(refused);
-      return sidebar.host.call('app_settle_page_message', { id, refused });
+      return settleMessages();
     }).catch(() => undefined);
   }
 }

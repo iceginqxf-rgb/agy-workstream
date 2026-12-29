@@ -332,17 +332,17 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       assert.match((await post('/file', { path: `${project}/${file}` })).body.error, /outside this project/);
     }
 
-    const said = post('/message', { text: 'Ship it', from: 'user' });
-    let messages: unknown[] = [];
-    while (messages.length === 0) ({ messages } = await call('app_take_page_messages'));
-    assert.deepEqual(messages, [{ id: 1, text: 'Ship it', from: 'user' }]);
-    await call('app_settle_page_message', { id: 1, refused: null });
-    assert.equal((await said).status, 200);
-    const refused = post('/message', { text: 'Again', from: 'user' });
-    while (!(await call('app_take_page_messages')).messages.length);
-    await call('app_settle_page_message', { id: 2, refused: 'Stopped' });
-    assert.deepEqual(await refused, { status: 409, body: { error: 'Stopped' } });
+    // A page keeps six connections at most, so no message may hold one until its turn starts.
+    const said: string[] = [];
+    for (const n of [1, 2, 3, 4, 5, 6, 7]) said.push((await post('/message', { text: `Ship ${n}`, from: 'user' })).body.id);
+    const { messages } = await call('app_take_page_messages');
+    assert.deepEqual(messages, said.map((id, i) => ({ id, text: `Ship ${i + 1}`, from: 'user' })));
     assert.deepEqual((await call('app_take_page_messages')).messages, []);
+    const outcomes = async () => (await post('/outcomes', { ids: said })).body.outcomes;
+    assert.deepEqual(await outcomes(), []);
+    await call('app_settle_page_message', { id: said[0], refused: null });
+    await call('app_settle_page_message', { id: said[1], refused: 'Stopped' });
+    assert.deepEqual(await outcomes(), [{ id: said[0], refused: null }, { id: said[1], refused: 'Stopped' }]);
 
     await close();
     await assert.rejects(fetch(origin), 'The page ends with the session');
@@ -579,10 +579,12 @@ setInterval(() => {
         return { catch: () => {} };
       });
       let url = '';
+      let settleFailures = 2;
       const $ = {
         env: { get: async () => undefined }, command: { register: async () => {} }, session: { surfaces: async () => ['desktop'] },
         clock: { every: (ms: number, beat: () => void) => { const timer = setInterval(beat, ms / 10); t.after(() => clearInterval(timer)); }, now: async () => Date.now() },
         mcp: { call: async (server: string, name: string, args: Record<string, unknown>) => {
+          if (name === 'app_settle_page_message' && settleFailures-- > 0) throw new Error('Busy');
           if (server !== 'Claude Browser') return first.client.callTool({ name, arguments: args });
           if (name === 'preview_start') url = String(args.url);
           return { content: [{ type: 'text', text: '{"browserOpen":false,"tabs":[]}' }] };
