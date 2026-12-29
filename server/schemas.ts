@@ -231,7 +231,7 @@ export const SkillNameSchema = typedLength(z.string().min(1).max(64).regex(/^[a-
 export const WorkerSkillsSchema = boundedArray(z.array(SkillNameSchema), 5)
   .transform((names) => [...new Set(names)])
   .optional()
-  .describe('Omit for automatic skill hints from the task title, [] to disable, or request only these names in order.');
+  .describe('Omit for automatic skill hints from the task title, [] to disable, or request only these names in order. The user approves each skill in the Inbox before it is first shared. If a requested skill is unavailable, ask the user to check the Inbox, then retry.');
 
 export const WorkerProviderSchema = z.enum([
   'codex',

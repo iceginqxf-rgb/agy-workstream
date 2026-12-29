@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SkillNameSchema, WorkerSkillsSchema } from '../schemas.js';
 import type { HandoffRecord, WorkerProvider, WorkerRole } from '../types.js';
+import type { SkillApproval } from './skill-approvals.js';
 import type { SkillRoute } from './types.js';
 
 export const SKILLS_UNAVAILABLE = '请求的技能不可用于本次任务';
@@ -142,6 +143,8 @@ interface RoutingOptions {
   home?: string;
   pluginRoot?: string;
   expectedTarget?: string;
+  /** The user's decision on sharing this route. With `ask`, a missing one is requested. */
+  approval: (route: SkillRoute, ask: boolean) => SkillApproval;
 }
 
 function roots(opts: RoutingOptions): Root[][] {
@@ -256,8 +259,21 @@ export function routeSkills(opts: RoutingOptions): SkillRoute[] {
       ? requested.map((name) => routes.get(name))
       : automatic(routes, opts.taskTitle, opts.role);
     const limit = requested ? requested.length : ['research', 'review'].includes(opts.role) ? 2 : 3;
+    if (requested) {
+      // Ask about every requested skill at once, but only if the request can succeed.
+      if (candidates.includes(undefined)) throw new Error(SKILLS_UNAVAILABLE);
+      const approvals = candidates.map((route) => opts.approval(route!, true));
+      if (approvals.some((approval) => approval !== 'approved')) throw new Error(SKILLS_UNAVAILABLE);
+    }
     const selected: SkillRoute[] = [];
+    let asked = 0;
     for (const route of candidates) {
+      if (!requested && route) {
+        // One dispatch raises no more questions than it could have used skills.
+        const approval = opts.approval(route, asked < limit);
+        if (approval === 'pending') asked++;
+        if (approval !== 'approved') continue;
+      }
       // Include the newline before Mandatory Rules in the byte budget.
       if (!route || Buffer.byteLength(renderSkillRoutes([...selected, route]).join('\n')) + 1 > MAX_BYTES) {
         if (requested) throw new Error(SKILLS_UNAVAILABLE);

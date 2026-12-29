@@ -66,6 +66,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    - For direct PR approval, set `questions[i].mergeAction` on every question in the card. Use single-select questions for the same repository. For example, if the first option approves PR #12, include `"mergeAction":{"optionIndex":0,"repo":"acme/widgets","prNumbers":[12]}`.
    - Continue unrelated work while questions remain queued. Pending sets live in `.workstream/pending-questions.json`. Inbox reports answers to the main conversation.
    - Use `withdraw_ask_user` for obsolete questions.
+   - The user approves each skill in the Inbox before its name, description and path are shared with Workers. Unapproved matches are left out. If a skill named in `skills` is unavailable, ask the user to check the Inbox, then retry. Call `reset_skill_approval` only when the user wants to stop sharing a skill or decide again.
    - Use `post_update` for backend thread history and the main conversation for visible summaries. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. There is no ThreadsTab.
    - Use `request_attention` when asking the user to inspect a `plan.md` or shared document.
    - Keep your main chat reply concise (1–4 sentences) with links to tasks/reports; do not duplicate full sidebar feeds.

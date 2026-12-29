@@ -17,6 +17,7 @@ import {
   QuestionsSchema,
   ReasoningEffortSchema,
   RoleOverridePatchSchema,
+  SkillNameSchema,
   StageSchema,
   TaskIdSchema,
   TaskLinkSchema,
@@ -55,6 +56,7 @@ import {
   startCliInstall,
 } from './workers/adapters.js';
 import { detectWorkspaceCapabilities, resolveBaseRef } from './workers/capabilities.js';
+import { SkillApprovals } from './workers/skill-approvals.js';
 import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './workers/merge-pipeline.js';
 import {
   buildValidatorPrompt,
@@ -415,6 +417,17 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     knownProjects: listKnownProjects(pluginDataDir()),
     capabilities: detectWorkspaceCapabilities(store.workspaceRoot),
   };
+}
+
+function skillApprovals(store: WorkstreamStore): SkillApprovals {
+  return new SkillApprovals(store.pluginDataDir, store.workspaceRoot);
+}
+
+// Only for app-only tools. The cards show skills that no model may see yet.
+function buildSidebarSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
+  const snap = buildSnapshot(runtime);
+  const cards = skillApprovals(runtime.store).cards(snap.profiles.uiLanguage);
+  return { ...snap, pendingQuestions: [...snap.pendingQuestions, ...cards] };
 }
 
 function readUiHtml(): string {
@@ -1128,6 +1141,25 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  'reset_skill_approval',
+  {
+    title: 'Reset Skill Sharing Approval',
+    description:
+      'Forget the saved decision on sharing the named skill with Workers, for example when the user wants to stop sharing it or to decide again. This never grants approval: the next matching dispatch asks the user in the Inbox. Sessions that already received the skill keep it. Call only when the user asks.',
+    inputSchema: toolObject({
+      name: SkillNameSchema,
+      workspaceRoot: z.string().optional(),
+    }),
+  },
+  async ({ name, workspaceRoot }) => {
+    const { store } = await resolveRuntime(workspaceRoot);
+    skillApprovals(store).reset(name);
+    // The same reply for an unknown name, so that private skills cannot be probed.
+    return jsonResult(`No sharing decision is saved for "${name}" now.`, { name });
+  }
+);
+
 // === GitHub Projects v2 Sync Tools ===
 server.registerTool(
   'github_bind_project',
@@ -1190,7 +1222,7 @@ server.registerTool(
     }
     if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
     const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-    const snap = buildSnapshot(runtime);
+    const snap = buildSidebarSnapshot(runtime);
     // A fresh shared context can still belong to another panel, even if
     // another window initializes this project before the next poll.
     if (!workspaceRoot && !server.server.getClientCapabilities()?.roots) {
@@ -1221,7 +1253,9 @@ server.registerTool(
   },
   async ({ questionSetId, answers, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const updated = store.answerQuestionSet(questionSetId, answers);
+    const updated = SkillApprovals.isCard(questionSetId)
+      ? skillApprovals(store).answer(questionSetId, answers, store.getProfiles().uiLanguage)
+      : store.answerQuestionSet(questionSetId, answers);
     return jsonResult(`Answered ${updated.id}`, { questionSet: updated });
   }
 );
@@ -1699,7 +1733,7 @@ server.registerTool(
       runtime.store.saveState({ title });
     }
     runtime.store.saveState({ active: true });
-    const snap = buildSnapshot(runtime);
+    const snap = buildSidebarSnapshot(runtime);
     return jsonResult(`Workstream initialized at ${resolved}.`, snap);
   }
 );

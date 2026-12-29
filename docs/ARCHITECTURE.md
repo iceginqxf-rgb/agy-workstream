@@ -133,6 +133,14 @@ Each provider in `server/workers/adapters.ts` implements:
 | `claude` | `claude` | `-p --output-format stream-json --model <model>` | `--resume <sessionId>` |
 | `antigravity` | *(native)* | Returns structured `invoke_subagent` brief for the host AGY agent | `send_message` to `conversationId` |
 
+### Skill Sharing Approval
+
+- A dispatch adds the name, description and path of matching skills to the brief only after the user approves each one. This applies to every source: project, `~/.agents/skills`, `~/.gemini/config/skills` and the plugin itself.
+- A matching skill without a decision is left out and queued as an Inbox card. An explicit `skills` request fails with the usual unavailable error until every named skill is approved. Automatic matching raises at most as many cards per dispatch as the role may receive skills.
+- `server/workers/skill-approvals.ts` binds a decision to the provider, name, description and canonical path, with project skills identified by project root and relative path. A change to any of them asks again. A refusal is kept. `reset_skill_approval` forgets the decision and never grants one.
+- Requests and decisions live in `skill-approvals/` in the plugin data directory (mode `0600`). Only the app-only snapshot shows the cards and only `app_answer_question` decides them. The reply sent to the main conversation has the answer without the skill's details.
+- Approval controls what Workstream sends. It does not limit native skill discovery or file access of a CLI, and a session that already received a skill keeps it.
+
 ### Zero-Directory-Exposure Principle
 
 Users never configure worktree roots, shared folders, or handoff file paths. They select:

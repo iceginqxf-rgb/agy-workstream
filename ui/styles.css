@@ -2542,7 +2542,7 @@ pre, code { font-family: var(--ws-mono); }
   padding: 7px 9px;
   margin-bottom: 10px;
 }
-.ws-decision-evidence-line { display: block; }
+.ws-decision-evidence-line { display: block; white-space: pre-line; overflow-wrap: anywhere; }
 .ws-decision-evidence-line + .ws-decision-evidence-line { margin-top: 4px; }
 
 /* Unified option group container */
