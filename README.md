@@ -1,8 +1,8 @@
 # harness-workstream
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
-Antigravity 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，默认使用本地原生任务，也可绑定 **GitHub Projects v2 增量自动同步**（无需 Rail），并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
+Antigravity 与 Claude Code 插件：**主会话作为 Orchestrator（指挥者）+ 右侧边栏作为 Workstream 控制台**，默认使用本地原生任务，也可绑定 **GitHub Projects v2 增量自动同步**（无需 Rail），并支持调度本机多种 **Coding Agent CLI**（Codex、Droid、Pi、Claude Code 及原生 Antigravity 子代理）形成完整闭环。
 
 ## 核心特性
 
@@ -60,6 +60,19 @@ ln -s "$(pwd)" ~/.gemini/config/plugins/harness-workstream
 安装后即可在 Antigravity 中：
 - 使用 `/workstream` 启动 Orchestrator 工作流
 - 在右侧边栏 **插件 > Workstream** 打开控制台
+
+### 安装到 Claude Code
+
+先完成上面的构建，再在仓库目录执行。本地目录会原地加载，以后更新代码只需重新构建并新开会话：
+
+```bash
+claude plugin marketplace add "$(pwd)"
+claude plugin install harness-workstream@harness-workstream
+```
+
+终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
+
+侧栏目前不会在 Claude Code 中显示，待答问题和合并审批改在主会话里进行。两端的差异见[架构说明](./docs/ARCHITECTURE.md#7-hosts)。
 
 ## 文档
 

@@ -1,8 +1,8 @@
 # 模块注册表
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
-沿用 TASK-83 第 3 节的八组职责，按 `71b1e0c` 复核。范围为 `server/`、`ui/`、`hooks/`、`scripts/` 的 69 个受版本控制文件。相对报告的 65 项，新增登记 `question-answers.ts`、`pr-approval.ts`、`worktree-cleanup.ts` 和 `plugin-data.mjs`。入口与领域分开统计，目录位置不决定依赖方向。
+沿用 TASK-83 第 3 节的八组职责，按 `71b1e0c` 复核。范围为 `server/`、`ui/`、`hooks/`、`scripts/` 的 69 个受版本控制文件，另加 `claude-code/` 的 2 个脚本。相对报告的 65 项，新增登记 `question-answers.ts`、`pr-approval.ts`、`worktree-cleanup.ts` 和 `plugin-data.mjs`。入口与领域分开统计，目录位置不决定依赖方向。
 
 下表约束跨组源码引用，包括类型和重导出。只允许所列方向，禁止列强调容易误用的边界。组内可以复用，不能引入环。测试名相对 `tests/`，均以 `.test.ts` 结尾。
 
@@ -15,6 +15,7 @@ last-verified: 2026-12-28
 | Workers · 在用 · 7 | `server/workers/` 的 `WorkerRunner`、`WorkerCliAdapter`、`detectWorkspaceCapabilities`、`parseWorkerTranscript`、`runMergeAndVerifyPipeline`、`cleanupMergedHead` 负责执行与交付 | 领域、注入的存储和 GitHub 接口类型、GitHub 远端解析器 | MCP 入口、UI、直接构造同步客户端 | `cli-adapters`、`adaptive-delivery`、`phase3-pipeline`、`merge-safety` | 2026-12-28 |
 | UI · 在用 · 47 | `ui/index.html` → `main.tsx` → `App.tsx`，侧栏和 MCP App 桥接 | 领域的状态与答复入口、GitHub 的纯审批入口，其他操作走 MCP | Node、存储、同步客户端、Runner、宿主文件系统 | `ui-sidebar`、`inbox-actions`、`settings-browser`、`session-conversation` | 2026-12-28 |
 | Hooks · 在用 · 4 | `hooks.json` 调用 `hooks/` 的 track-workspace、pre-tool-use、stop-check，共用 plugin-data 定位数据 | 无跨组导入，使用 stdin/stdout 和磁盘协议 | 直接载入 server、UI 或调用其他常驻进程 | `core`、`delegation-mode`、`project-scope` | 2026-12-28 |
+| Claude Code 适配 · 在用 · 2 | `claude-code/hook.mjs` 转换 Hook 载荷，`claude-code/mcp-server.mjs` 启动 MCP 服务，由 `.claude-plugin/plugin.json` 和 `claude-code/hooks.json` 引用 | 以子进程运行 `hooks/` 脚本，载入构建后的 `dist/server/index.js` | 复制 Hook 或服务端规则，被 server、UI、hooks 引用 | `claude-code` | 2026-12-29 |
 | Scripts · 在用 · 2 | `scripts/watch-worker.mjs` 观察单人或波次，`scripts/doctor.mjs` 诊断环境 | 无跨组导入，通过 CLI 和运行文件交互 | 依赖服务启动、导入 UI 或 Hook 实现 | `core`、`phase1-diet` 覆盖 watcher，doctor 缺专测 | 2026-12-28 |
 
 ## 边界与已知偏差

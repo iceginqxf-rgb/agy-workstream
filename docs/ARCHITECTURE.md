@@ -1,6 +1,6 @@
 # harness-workstream Architecture
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
 This document defines the architecture of `harness-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating a **standalone GitHub Projects v2 incremental sync layer** and **pluggable local Coding Agent CLIs**.
 
@@ -166,3 +166,22 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 - `hooks/stop-check.mjs`:
   - Only continues for an active conversation with explicit `continuationActive=false`. Missing, null and other values return `{}`.
   - For the active task source, unacknowledged failures take priority even with running workers. Unacknowledged completions trigger a reminder only once no workers are running.
+
+## 7. Hosts
+
+Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code reads `.claude-plugin/plugin.json`, which declares the MCP server inline and points to `claude-code/hooks.json`. Both load `skills/` and `agents/`. Project state in `.workstream/` is shared, so a project has one Orchestrator at a time: the last `open_workstream` with a conversation ID wins. The plugin data directory is separate per host.
+
+| Concern | Antigravity | Claude Code |
+| --- | --- | --- |
+| MCP server | `dist/server/index.js`, outlives conversations | `claude-code/mcp-server.mjs` loads the same file, one process per session |
+| Project of a call without `workspaceRoot` | Host roots, then `active-context.json` | `WORKSTREAM_PROJECT_DIR` from the manifest, before host roots, because a session worktree has other roots |
+| Hooks | `hooks/*.mjs` | `claude-code/hook.mjs` translates and runs the same scripts |
+| Mode reminder | `PreInvocation` → `injectSteps` | `UserPromptSubmit` → `additionalContext` |
+| Edit guard | `write_file`, `edit_file` | `Write`, `Edit`, `NotebookEdit`, not in subagents |
+| Turn-end check | `continuationActive` → `continue` | `stop_hook_active` → `block` |
+| Orchestrator ID | Conversation ID | Session ID, filled into `SKILL.md` by the host |
+| Watcher | `run_command` task | Bash with `run_in_background`, which wakes the session on exit |
+| Native subagent | `invoke_subagent` | Agent tool with `harness-workstream:ws-worker` |
+| Sidebar | MCP App `aux_pane` | Not shown. Decisions stay in the conversation |
+
+The runner sets `WORKSTREAM_WORKER_ID` in every worker's environment. A `claude` worker loads the user's plugins, this one included, so with that variable the Claude Code hooks stay silent and the server exits without tools. `mcp-server.mjs` also removes the marks of the Orchestrator's session before workers inherit the environment.

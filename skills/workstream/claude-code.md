@@ -1,0 +1,40 @@
+# Workstream in Claude Code
+
+last-verified: 2026-12-29
+
+The playbook in `SKILL.md` applies, except where this page says otherwise. The Workstream sidebar does not show in Claude Code yet, so the main conversation takes over what the user would do there.
+
+## Start
+
+The host check in `SKILL.md` shows three values. Call `open_workstream` with:
+
+- `workspaceRoot`: the project directory. In a session worktree this is usually the main checkout, so `.workstream/` survives the worktree. Use it on every other Workstream call too.
+- `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
+
+Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. A project has one Orchestrator at a time: opening it here takes it over from an Antigravity conversation, and the other way round.
+
+## Watch workers
+
+Replace the `run_command` step. Right after every `spawn_worker`, `spawn_validator` or `send_worker_message` for an external CLI, call the Bash tool with `run_in_background: true`:
+
+```bash
+node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspace "<workspaceRoot>" --timeout-sec 3600
+```
+
+- Do not add `&`, `nohup` or a sleep loop, and do not wait for it. Finish your turn. Claude Code wakes this conversation when the command exits, with the path of its output.
+- Exit code 2 means that the time limit passed while a worker still runs. Start the watcher again.
+- Workers belong to this session. Quitting the app or closing the session can stop them, so say so if the user is about to leave.
+
+## Native subagent instead of `invoke_subagent`
+
+When `spawn_worker` returns a `nativeSubagentBrief` (provider `antigravity`, used when no worker CLI is found), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`. It reports back by itself, so it needs no watcher.
+
+## Decisions without the sidebar
+
+- Ask in this conversation, with `AskUserQuestion` for a choice between options. Do not use `queue_ask_user`, `request_attention` or the `question` field of `finalize_task_review`: their cards only show in the sidebar.
+- `app_*` tools belong to the sidebar, so `app_merge_and_verify` is not available. After the user approves a specific merge in this conversation, run it yourself (`gh pr merge` for a PR, or the local squash merge that "Adaptive delivery" describes), check the result, then set the task to `done`. Never merge without that approval.
+- Settings such as the default CLI, model and mode live in `.workstream/profiles.json`. Change them only when the user asks.
+
+## Guardrail
+
+The `PreToolUse` hook blocks `Write`, `Edit` and `NotebookEdit` outside `.workstream/` for the Orchestrator session. Subagents are not blocked. Do not route around the block with shell commands.

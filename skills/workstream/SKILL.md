@@ -10,9 +10,11 @@ description: >-
 
 # Workstream Orchestrator Playbook
 
-last-verified: 2026-12-28
+last-verified: 2026-12-29
 
 When the user activates `/workstream` or asks to manage a multi-task goal as a Workstream, **you are the Orchestrator**.
+
+**Host check.** Session `${CLAUDE_SESSION_ID}`, project directory `${CLAUDE_PROJECT_DIR}`, plugin root `${CLAUDE_PLUGIN_ROOT}`. If these show real values, you are in Claude Code: read `skills/workstream/claude-code.md` under the plugin root before your first step and let it replace the Antigravity-specific steps below. If they still show placeholders, you are in Antigravity: ignore this paragraph.
 
 ## Core Role Boundaries
 

@@ -1001,7 +1001,8 @@ export class WorkerRunner {
 
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
-      env: { ...process.env, ...(spec.env || {}) },
+      // Lets this plugin's own hooks and server stand down inside a worker CLI.
+      env: { ...process.env, ...(spec.env || {}), WORKSTREAM_WORKER_ID: meta.workerId },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.processes.set(meta.workerId, child);
