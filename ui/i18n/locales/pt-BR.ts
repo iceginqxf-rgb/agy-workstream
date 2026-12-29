@@ -4,6 +4,7 @@ export const ptBR: Messages = {
   // App shell / toasts
   'app.loading': 'Carregando Workstream...',
   'app.openSidebar': 'Abrir barra lateral',
+  'app.askEmbedded': 'Abra a barra lateral incorporada do Workstream. Chame a ferramenta workstream diretamente e não faça mais nada.',
   'app.sidebarNotShown': 'A barra lateral do Workstream não está visível: {{reason}}',
   'app.pageLost': 'Esta sessão do Claude terminou ou foi reiniciada. Abra a barra lateral novamente pela conversa.',
   'app.refreshStopped': 'A atualização parou porque estas chamadas falharam: {{tools}}. Se o Claude as recusou, permita-as nas permissões do Claude e tente novamente.',

@@ -4,6 +4,7 @@ export const zhTW: Messages = {
   // App shell / toasts
   'app.loading': '正在載入 Workstream...',
   'app.openSidebar': '開啟側欄',
+  'app.askEmbedded': '開啟嵌入版 Workstream 側欄。直接呼叫 workstream 工具，不用做別的。',
   'app.sidebarNotShown': 'Workstream 側欄沒有顯示：{{reason}}',
   'app.pageLost': '這個 Claude 工作階段已結束或重新啟動。請回到對話重新開啟側欄。',
   'app.refreshStopped': '以下操作連續失敗，已停止自動重新整理：{{tools}}。如果是被 Claude 拒絕，請在 Claude 權限設定裡允許它們，然後重試。',

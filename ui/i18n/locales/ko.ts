@@ -4,6 +4,7 @@ export const ko: Messages = {
   // App shell / toasts
   'app.loading': 'Workstream을 불러오는 중...',
   'app.openSidebar': '사이드바 열기',
+  'app.askEmbedded': '내장형 Workstream 사이드바를 여세요. workstream 도구를 바로 호출하고 다른 작업은 하지 마세요.',
   'app.sidebarNotShown': 'Workstream 사이드바가 표시되지 않습니다: {{reason}}',
   'app.pageLost': '이 Claude 세션이 종료되었거나 다시 시작되었습니다. 대화에서 사이드바를 다시 여세요.',
   'app.refreshStopped': '다음 호출이 연속으로 실패하여 자동 새로 고침을 중지했습니다: {{tools}}. Claude가 거부했다면 Claude 권한에서 허용한 뒤 다시 시도하세요.',

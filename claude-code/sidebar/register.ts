@@ -16,6 +16,8 @@ const BROWSER = 'Claude Browser';
 /** The desktop app's server for its own panes. The Browser tools leave a hidden pane hidden. */
 const PANES = 'ccd_view';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
+/** Shows the page as an MCP App. Only a call by Claude itself can show one, so a press costs a turn. */
+const EMBED_TOOL = 'mcp__plugin_harness-workstream_workstream__workstream';
 
 interface PageMessage {
   id: string;
@@ -24,6 +26,10 @@ interface PageMessage {
 }
 
 const sidebar = new Sidebar();
+/** Whether this session shows the page as an MCP App. The Browser pane would take its place on the screen. */
+let embedded = false;
+/** Whether a press still waits for the conversation to be idle. */
+let asking = false;
 
 // The mods API is typed by Claude Code itself, which this repository's typecheck does not have.
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -117,6 +123,17 @@ async function openSidebar($: Api, asked: boolean): Promise<string | null> {
   return openPane($, asked);
 }
 
+/** Has Claude show the page beside the conversation. Answers why it could not. */
+async function askForPage(): Promise<string | null> {
+  if (asking) return null;
+  asking = true;
+  try {
+    return await sidebar.host.say(sidebar.t('app.askEmbedded'), 'user');
+  } finally {
+    asking = false;
+  }
+}
+
 /** How the page's messages ended, until the server knows. Without that the page would wait for good. */
 const outcomes = new Map<string, string | null>();
 
@@ -190,8 +207,14 @@ export function register(on: On) {
     const result = await next(e);
     if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
     sidebar.launcherDismissed = false;
-    await openSidebar($, false);
+    if (!embedded) await openSidebar($, false);
     await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
+    return result;
+  }).catch(($: Api, e: Api, next: Api) => next(e));
+
+  on('tool.call', { tool: EMBED_TOOL }, async ($: Api, e: Api, next: Api) => {
+    const result = await next(e);
+    if (e.agentId === undefined && !result.isError && result.deny === undefined) embedded = true;
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 
@@ -211,12 +234,13 @@ export function register(on: On) {
     if (e.props.hasSurvey || !sidebar.launcherShown) return next(e);
     sidebar.host = hostOf($);
     const open = () => {
-      openSidebar($, true)
+      onDesktop($)
+        .then((desktop) => (desktop ? askForPage() : openSidebar($, true)))
         .then((problem) => {
           if (problem) sidebar.host.toast(problem);
           return sidebar.refresh();
         })
-        .catch(() => undefined);
+        .catch((err) => sidebar.host.toast(errorText(err)));
     };
     // Before 2.1.323 all mods share this row, and what the others drew arrives through `next`.
     return drawLauncher({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface }, open, await next(e));

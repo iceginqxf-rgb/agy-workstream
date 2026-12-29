@@ -3,6 +3,7 @@ import type { Messages } from './en';
 export const ru: Messages = {
   'app.loading': 'Загрузка Workstream...',
   'app.openSidebar': 'Открыть боковую панель',
+  'app.askEmbedded': 'Открой встроенную боковую панель Workstream. Сразу вызови инструмент workstream и больше ничего не делай.',
   'app.sidebarNotShown': 'Боковая панель Workstream не отображается: {{reason}}',
   'app.pageLost': 'Этот сеанс Claude завершён или перезапущен. Откройте боковую панель из беседы снова.',
   'app.refreshStopped': 'Обновление остановлено, так как не удались вызовы: {{tools}}. Если их отклонил Claude, разрешите их в настройках Claude и повторите попытку.',

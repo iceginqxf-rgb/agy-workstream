@@ -854,8 +854,9 @@ describe('Claude Code sidebar: module', () => {
     const { register } = await import('../claude-code/sidebar/register');
     const hooks: Record<string, { match: any; run: (...args: any[]) => any }> = {};
     register((event: string, match: any, run?: any) => {
-      hooks[event === 'ui.render' ? `${event} ${match.component}` : event] = { match: run ? match : null, run: run ?? match };
-      const name = event === 'ui.render' ? `${event} ${match.component}` : event;
+      const name = event === 'ui.render' ? `${event} ${match.component}`
+        : event === 'tool.call' && !match.tool.endsWith('__open_workstream') ? `${event} ${match.tool}` : event;
+      hooks[name] = { match: run ? match : null, run: run ?? match };
       return { catch: (recover: (...args: any[]) => any) => { hooks[`${name} catch`] = { match: null, run: recover }; } };
     });
 
@@ -1006,5 +1007,30 @@ describe('Claude Code sidebar: module', () => {
     await settle();
     assert.deepEqual(last('open'), ['open', 'workstream', true]);
     assert.equal(await band(), null);
+
+    // In the desktop app the press has Claude show the page beside the conversation, once.
+    answer = () => ({ isPlaced: false });
+    await run($, {}, async () => result);
+    surfaces = ['desktop'];
+    log.length = 0;
+    const press = walk(await band()).find((n) => n.props.key === 'launcher-open')!.props.onPress;
+    press();
+    press();
+    await settle();
+    assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [
+      { text: 'Open the embedded Workstream sidebar. Call the workstream tool right away and do nothing else.', asUser: true },
+    ]);
+    assert.deepEqual(browser(), []);
+    // From then on the Browser pane does not take its place, unless the person asks.
+    const embed = hooks[`tool.call mcp__plugin_${manifest.name}_${server}__workstream`]!;
+    assert.deepEqual(await embed.run($, {}, async () => ({ isError: true })), { isError: true });
+    await run($, {}, async () => result);
+    assert.equal(browser().length, 2, 'A failed call shows nothing');
+    log.length = 0;
+    assert.equal(await embed.run($, {}, async () => result), result);
+    await run($, {}, async () => result);
+    assert.deepEqual(browser(), []);
+    await hooks['command.run']!.run($);
+    assert.equal(browser().length, 2);
   });
 });
