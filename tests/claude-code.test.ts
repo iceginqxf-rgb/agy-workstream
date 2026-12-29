@@ -24,7 +24,12 @@ const hooks: Record<string, Array<{ matcher?: string; hooks: HookHandler[] }>> =
 
 function setup(t: TestContext) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-claude-')));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  // What still writes there must end first. If the removal throws, later cleanup does not run.
+  const stops: Array<() => Promise<unknown>> = [];
+  t.after(async () => {
+    await Promise.all(stops.map((stop) => stop()));
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10 });
+  });
   const project = path.join(tmp, 'project');
   const dataDir = path.join(tmp, 'data');
   const home = path.join(tmp, 'home');
@@ -39,7 +44,7 @@ function setup(t: TestContext) {
     CLAUDE_PLUGIN_DATA: dataDir,
     CLAUDE_PROJECT_DIR: project,
   });
-  return { tmp, project, dataDir, home, env };
+  return { tmp, project, dataDir, home, env, stops };
 }
 
 /** Resolves the placeholders that Claude Code substitutes in a plugin's configuration. */
@@ -284,6 +289,19 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.deepEqual([ofA.state.workspaceRoot, ofB.state.workspaceRoot], [project, other]);
     assert.deepEqual([ofA.profiles.delegationMode, ofB.profiles.delegationMode], ['extreme', 'default']);
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
+  });
+
+  it('offers the page as an MCP App on trial, apart from open_workstream', async (t) => {
+    const { project, dataDir, env } = setup(t);
+    activate(project, dataDir);
+    const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
+    const listed = await tools();
+    const { resourceUri } = listed.find(({ name }) => name === 'open_workstream_embedded')!._meta!.ui as { resourceUri: string };
+    assert.equal(listed.find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
+    assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+    const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
+    assert.match(content.text, /<html data-host="claude" data-locale="zh/);
+    assert.doesNotMatch(content.text, /<html [^>]*data-page=/, 'Not the page of the Browser pane');
   });
 
   it('serves the page to this machine only, in its language, for the project of the session', async (t) => {
@@ -544,7 +562,7 @@ setInterval(() => {
 
     const chrome = process.env.CHROME_BIN;
     it('close the loop with the Orchestrator through the page, open or closed', { skip: chrome ? false : 'set CHROME_BIN' }, async (t) => {
-      const { tmp, project, env, store, finish, spawn } = workerProject(t);
+      const { tmp, project, env, stops, store, finish, spawn } = workerProject(t);
       // The real page, with a stand-in for the person who presses what is on it.
       const html = fs.readFileSync(path.join(repoRoot, 'dist/ui/index.html'), 'utf8');
       const person = (reports: boolean) => `<script>
@@ -602,8 +620,12 @@ setInterval(() => {
         serve(reports);
         const browser = spawnChild(chrome!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
           `--user-data-dir=${path.join(tmp, `chrome-${reports}`)}`, url], { stdio: 'ignore', detached: true });
-        const leave = () => { try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ } };
-        t.after(leave);
+        const gone = new Promise((resolve) => browser.once('exit', resolve).once('error', resolve));
+        const leave = () => {
+          try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ }
+          return gone;
+        };
+        stops.push(leave);
         return leave;
       };
 
@@ -620,7 +642,7 @@ setInterval(() => {
       assert.equal(turns[0]!.asUser, true);
 
       // The watcher, which wakes the Orchestrator for a finished Worker, does not need the page.
-      leave();
+      await leave();
       finish();
       const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), id,
         '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });

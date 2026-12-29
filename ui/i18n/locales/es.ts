@@ -6,6 +6,7 @@ export const es: Messages = {
   'app.openSidebar': 'Abrir barra lateral',
   'app.sidebarNotShown': 'La barra lateral de Workstream no se muestra: {{reason}}',
   'app.pageLost': 'Esta sesión de Claude terminó o se reinició. Vuelve a abrir la barra lateral desde la conversación.',
+  'app.refreshStopped': 'La actualización se detuvo porque fallaron estas llamadas: {{tools}}. Si Claude las rechazó, permítelas en los permisos de Claude y vuelve a intentarlo.',
   'app.closeFile': 'Cerrar archivo',
   'app.connectTitle': 'Conectar con este proyecto',
   'app.connectDesc': 'Envía un mensaje o ejecuta /workstream en el chat para vincular este panel al proyecto actual.',

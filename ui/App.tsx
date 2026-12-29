@@ -37,7 +37,7 @@ import type {
   WorkstreamSnapshot,
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
-import { isLocalPage, LocalPageHost, type SidebarHost } from './utils/page-host';
+import { ClaudeAppHost, inClaude, isLocalPage, LocalPageHost, type SidebarHost } from './utils/page-host';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 import {
@@ -94,7 +94,7 @@ export function App() {
 
   const appRef = useRef<SidebarHost | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
-  /** Set by Disconnect on the local page, whose session would bind its own project again on the next poll. */
+  /** Set by Disconnect in Claude, whose session would bind its own project again on the next poll. */
   const detachedRef = useRef(false);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
@@ -133,6 +133,7 @@ export function App() {
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [reachable, setReachable] = useState(true);
+  const [stoppedTools, setStoppedTools] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<{ path: string; text: string } | null>(null);
 
   const savedUiLanguage: UiLanguagePreference = snapshot.profiles.uiLanguage ?? 'auto';
@@ -242,7 +243,7 @@ export function App() {
       if (!app || reportingRef.current.has(worker.workerId)) return;
       reportingRef.current.add(worker.workerId);
       // There the report waits until the conversation is idle.
-      if (app instanceof LocalPageHost) flashNotice(t('app.updateSent'));
+      if (inClaude()) flashNotice(t('app.updateSent'));
       try {
         const text = workerReportMessage(worker);
         await app.sendMessage({
@@ -253,10 +254,10 @@ export function App() {
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
-        if (!(app instanceof LocalPageHost)) flashNotice(t('app.updateSent'));
+        if (!inClaude()) flashNotice(t('app.updateSent'));
       } catch (err) {
         // Surface may not support sendMessage
-        if (app instanceof LocalPageHost) flashNotice(err instanceof Error ? err.message : String(err));
+        if (inClaude()) flashNotice(err instanceof Error ? err.message : String(err));
       } finally {
         reportingRef.current.delete(worker.workerId);
       }
@@ -300,8 +301,9 @@ export function App() {
   useEffect(() => {
     const mcpApp: SidebarHost = isLocalPage()
       ? new LocalPageHost()
-      : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
+      : inClaude() ? new ClaudeAppHost() : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
     if (mcpApp instanceof LocalPageHost) mcpApp.onreachable = setReachable;
+    if (mcpApp instanceof ClaudeAppHost) mcpApp.onstopped = setStoppedTools;
     appRef.current = mcpApp;
 
     mcpApp.ontoolinput = () => {};
@@ -313,10 +315,20 @@ export function App() {
         }
       }
     };
+    const showDisplayMode = (mode?: string) => {
+      if (mode) document.documentElement.dataset.displayMode = mode;
+    };
+    const showLocale = (hostLocale?: string) => {
+      // The language of the system comes first. Claude's own can differ from it.
+      const locale = document.documentElement.dataset.locale ?? hostLocale;
+      if (locale) setHostRawLocale(locale);
+    };
     mcpApp.onhostcontextchanged = (ctx) => {
+      showDisplayMode(ctx.displayMode);
       if (ctx.theme) applyDocumentTheme(ctx.theme);
-      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-      if (ctx.locale) setHostRawLocale(ctx.locale);
+      // In Claude the page keeps the colors it has in Antigravity.
+      if (ctx.styles?.variables && !inClaude()) applyHostStyleVariables(ctx.styles.variables);
+      showLocale(ctx.locale);
     };
 
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -324,9 +336,10 @@ export function App() {
       .connect()
       .then(() => {
         const ctx = mcpApp.getHostContext();
+        showDisplayMode(ctx?.displayMode);
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
-        if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-        if (ctx?.locale) setHostRawLocale(ctx.locale);
+        if (ctx?.styles?.variables && !inClaude()) applyHostStyleVariables(ctx.styles.variables);
+        showLocale(ctx?.locale);
         // Delay the first refresh so the open_workstream tool result
         // (delivered via ontoolresult) can bind the workspace first; a
         // premature app_get_snapshot could otherwise clobber it.
@@ -540,8 +553,8 @@ export function App() {
           content: [{ type: 'text', text: answersMessage(items) }],
         });
       } catch (err) {
-        // Surface may not support sendMessage. The local page keeps the answers for "Send now".
-        if (!(app instanceof LocalPageHost)) return;
+        // Surface may not support sendMessage. In Claude the page keeps the answers for "Send now".
+        if (!inClaude()) return;
         flushRefusedRef.current = true;
         setBufferedAnswers((prev) => [...items, ...prev]);
         flashNotice(err instanceof Error ? err.message : String(err));
@@ -857,7 +870,7 @@ export function App() {
   const handleConnectCurrentProject = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
-    if (app instanceof LocalPageHost) {
+    if (inClaude()) {
       detachedRef.current = false;
       await refreshSnapshot();
       return;
@@ -919,7 +932,7 @@ export function App() {
     // the acceptance gate to now so neither the previous project's snapshots
     // nor its pre-existing active-context.json can rebind the panel.
     advanceBinding();
-    detachedRef.current = appRef.current instanceof LocalPageHost;
+    detachedRef.current = inClaude();
     initializedRef.current = false;
     confirmationRef.current = false;
     boundWorkspaceRef.current = null;
@@ -1000,6 +1013,21 @@ export function App() {
       />
 
       {!reachable && <div className="ws-lost" role="alert">{t('app.pageLost')}</div>}
+      {stoppedTools.length > 0 && (
+        <div className="ws-lost" role="alert">
+          {t('app.refreshStopped', { tools: stoppedTools.join(', ') })}{' '}
+          <button
+            type="button"
+            className="ws-btn ws-btn-sm"
+            onClick={() => {
+              if (appRef.current instanceof ClaudeAppHost) appRef.current.resume();
+              void refreshSnapshot();
+            }}
+          >
+            {t('settings.retry')}
+          </button>
+        </div>
+      )}
       {openFile && <FileDialog {...openFile} onClose={() => setOpenFile(null)} />}
 
       {notice && (

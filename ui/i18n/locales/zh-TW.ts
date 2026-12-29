@@ -6,6 +6,7 @@ export const zhTW: Messages = {
   'app.openSidebar': '開啟側欄',
   'app.sidebarNotShown': 'Workstream 側欄沒有顯示：{{reason}}',
   'app.pageLost': '這個 Claude 工作階段已結束或重新啟動。請回到對話重新開啟側欄。',
+  'app.refreshStopped': '以下操作連續失敗，已停止自動重新整理：{{tools}}。如果是被 Claude 拒絕，請在 Claude 權限設定裡允許它們，然後重試。',
   'app.closeFile': '關閉檔案',
   'app.connectTitle': '連線至目前專案',
   'app.connectDesc': '在聊天中傳送訊息或執行 /workstream，將此面板綁定至目前專案。',

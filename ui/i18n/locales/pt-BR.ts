@@ -6,6 +6,7 @@ export const ptBR: Messages = {
   'app.openSidebar': 'Abrir barra lateral',
   'app.sidebarNotShown': 'A barra lateral do Workstream não está visível: {{reason}}',
   'app.pageLost': 'Esta sessão do Claude terminou ou foi reiniciada. Abra a barra lateral novamente pela conversa.',
+  'app.refreshStopped': 'A atualização parou porque estas chamadas falharam: {{tools}}. Se o Claude as recusou, permita-as nas permissões do Claude e tente novamente.',
   'app.closeFile': 'Fechar arquivo',
   'app.connectTitle': 'Conectar a este projeto',
   'app.connectDesc': 'Envie uma mensagem ou execute /workstream no chat para vincular este painel ao projeto atual.',

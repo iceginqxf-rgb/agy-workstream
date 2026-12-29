@@ -211,6 +211,8 @@ In Claude Code the page is not an MCP App. There each `app_*` call of an app pas
 - The page starts on the project of its session, also when `open_workstream` named another one. The user can switch in Settings.
 - The watcher and the worker hosts do not know the page, so closing it changes nothing for them. `tests/claude-code.test.ts` runs this loop with a real browser when `CHROME_BIN` is set.
 
+On trial, `open_workstream_embedded` shows the same page as an MCP App beside the conversation, only when the user asks for it. `ClaudeAppHost` in `ui/utils/page-host.ts` counts failures for each tool that the page polls. After two in a row it stops calling that tool, before Claude cuts the page off, names it, and offers a retry. A poll that still waits for the person's answer is not sent again. Clicks there pass Claude's permission check, so the user decides in Claude's settings which `app_*` tools to allow. To drop the trial, remove that tool and `ClaudeAppHost`.
+
 Where the Browser pane is missing, the sidebar is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): `claude-code/hooks.json` lists `sidebar/register.ts` under `modules`, and Claude Code loads the TypeScript as it stands, without a build. Its parts:
 
 - `register.ts` is the only file that uses the mods API (`$`). It opens the page or the pane on `/workstream-sidebar` and after `open_workstream`. It polls every 3 seconds while the pane is open. A pane that opens without a press waits unseen while the window is narrow (`isPlaced: false`), so while it is not on screen `register.ts` draws a launcher row above the prompt, reads the snapshot every fifth beat for its counts, and reports the reason.
