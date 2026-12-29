@@ -2,7 +2,7 @@
 import type { StandardStatus } from '../../server/task-status';
 import type { TaskStatus, WorkerRole, WorkerRunMeta } from '../../ui/types';
 import { canonicalWorkerRole } from '../../ui/utils/worker-roles';
-import { brandSvg, statusSvg, type Icon } from './icons';
+import { ICONS, brandSvg, statusSvg, type Icon } from './icons';
 import type { Field, Sidebar } from './sidebar';
 
 /** An element built by the mods API, or text. */
@@ -72,7 +72,8 @@ const FILL = { none: '#00000000', faint: '#8b8f9a14', rest: '#8b8f9a24', on: '#8
 /** Fills, pictures and rounded corners are for the desktop app. Elsewhere glyphs and plain text do. */
 export const isDesktop = (v: View) => v.surface === 'desktop';
 
-const filled = (color: string) => ({ backgroundColor: color, borderStyle: 'round', borderColor: color });
+/** The border rounds the corners. It also pads by 12px above and below, unless the Box says otherwise. */
+const filled = (color: string) => ({ paddingY: 0 as const, backgroundColor: color, borderStyle: 'round', borderColor: color });
 
 export const picture = (v: View, source: string, alt: string, glyph: Node | null): Node | null =>
   isDesktop(v) ? v.el.Svg({ source, alt }) : glyph;
@@ -88,9 +89,14 @@ const CHIP_COLORS: Record<Tone, string> = {
 function pill(v: View, label: string, fill: string, props: Record<string, unknown>): Node {
   const shown = text(v, label, { size: 'caption', weight: 'medium', ...props });
   return isDesktop(v)
-    ? v.el.Box({ flexShrink: 0, alignSelf: 'flex-start', paddingX: 'xs', ...filled(fill), children: [shown] })
+    ? v.el.Box({ flexShrink: 0, alignSelf: 'center', paddingX: 'xs', ...filled(fill), children: [shown] })
     : shown;
 }
+
+/** The CLI that works on something, as its logo and name in a quiet frame. */
+export const cliChip = (v: View, worker: WorkerRunMeta): Node => (isDesktop(v)
+  ? row(v, [workerIcon(v, worker), dim(v, worker.provider, { size: 'caption' })], { ...filled(FILL.faint), flexShrink: 0, paddingX: 'xs', columnGap: 'xs' })
+  : row(v, [workerIcon(v, worker), dim(v, worker.provider)]));
 
 export const badge = (v: View, label: string, tone?: Tone) =>
   pill(v, label, CHIP_COLORS[tone ?? 'inactive'], tone ? { color: tone } : { dimColor: true });
@@ -130,7 +136,7 @@ export const buttonWhen = (
  */
 export function pillButton(
   v: View, key: string, label: string, act: () => void,
-  { on = false, lead, children }: { on?: boolean; lead?: Node | null; children?: Children } = {}
+  { on = false, lead, children, tight = false }: { on?: boolean; lead?: Node | null; children?: Children; tight?: boolean } = {}
 ): Node {
   const inner: Children = children ?? [lead, text(v, label, on ? { weight: 'semibold' } : { dimColor: true })];
   return v.el.Button({
@@ -140,18 +146,26 @@ export function pillButton(
     onPress: press(v, act),
     children: isDesktop(v)
       ? [row(v, inner, {
-        key: `fill:${key}`, paddingX: 'sm', ...filled(on ? FILL.on : FILL.none), hover: { backgroundColor: FILL.rest },
+        ...filled(on ? FILL.on : FILL.none), paddingX: tight ? 'xs' : 'sm', paddingY: tight ? 0 : 'xs',
       })]
       : [text(v, label, on ? { weight: 'semibold', underline: true } : { dimColor: true })],
   });
 }
+
+/** A button that is only an icon. `name` is what a screen reader says. */
+export const iconButton = (v: View, key: string, { glyph, source }: Icon, name: string, act: () => void, on = false, tight = true) =>
+  isDesktop(v)
+    ? pillButton(v, key, name, act, { on, tight, children: [v.el.Svg({ source, alt: name })] })
+    : pillButton(v, key, glyph, act, { on });
+
+export const chevron = (v: View, closed: boolean) => icon(v, closed ? ICONS.right : ICONS.down, '');
 
 /** Choices side by side in one frame, one of them on. */
 export function segmented(
   v: View, choices: ReadonlyArray<{ key: string; label: string; on: boolean; act: () => void; after?: Node }>
 ): Node {
   return row(v, choices.flatMap(({ key, label, on, act, after }) => [pillButton(v, key, label, act, { on }), after]), {
-    flexShrink: 0, ...(isDesktop(v) && filled(FILL.faint)),
+    flexShrink: 0, ...(isDesktop(v) && { ...filled(FILL.faint), paddingX: 0, columnGap: 0 }),
   });
 }
 
@@ -185,7 +199,7 @@ export function listRow(
 ): Node {
   const line = row(v, [...lead, title, ...trail], {
     width: '100%',
-    ...(isDesktop(v) && { key: `row:${key}`, paddingY: 'xs', hover: { backgroundColor: FILL.faint } }),
+    ...(isDesktop(v) && { paddingY: 'sm' }),
   });
   return v.el.Button({
     key,
@@ -197,8 +211,10 @@ export function listRow(
 }
 
 export function sectionHead(
-  v: View, key: string, label: string, count: number, collapsed: boolean, act: () => void, lead?: Node
+  v: View, key: string, label: string, count: number, collapsed: boolean, act: () => void,
+  { lead, bare = false }: { lead?: Node; bare?: boolean } = {}
 ): Node {
+  const bar = isDesktop(v) && !bare;
   return v.el.Button({
     key,
     label: `${label} ${count}`,
@@ -206,13 +222,14 @@ export function sectionHead(
     onPress: press(v, act),
     children: [
       row(v, [
-        !isDesktop(v) && dim(v, collapsed ? '▸' : '▾'),
+        !isDesktop(v) && chevron(v, collapsed),
         lead,
         text(v, label, { size: 'footnote', weight: 'semibold', ...(!isDesktop(v) && { dimColor: true }) }),
+        isDesktop(v) && bare && chevron(v, collapsed),
         dim(v, String(count), { tabular: true }),
-        isDesktop(v) && spacer(v),
-        isDesktop(v) && dim(v, collapsed ? '▸' : '▾'),
-      ], isDesktop(v) ? { width: '100%', paddingX: 'sm', ...filled(FILL.rest) } : {}),
+        bar && spacer(v),
+        bar && chevron(v, collapsed),
+      ], bar ? { ...filled(FILL.rest), width: '100%', paddingX: 'sm', paddingY: 'xs' } : isDesktop(v) ? { paddingY: 'xs' } : {}),
     ],
   });
 }

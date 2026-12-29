@@ -259,7 +259,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       return res.structuredContent as any;
     };
     const titles = async () => (await call('app_get_snapshot')).tasks.map((task: { title: string }) => task.title);
-    return { call, titles, close: () => client.close() };
+    return { call, titles, page: async () => (await client.readResource({ uri: 'ui://workstream/app.html' })).contents[0]!, close: () => client.close() };
   }
 
   it('keeps sessions in different projects apart', async (t) => {
@@ -283,6 +283,18 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.deepEqual([ofA.state.workspaceRoot, ofB.state.workspaceRoot], [project, other]);
     assert.deepEqual([ofA.profiles.delegationMode, ofB.profiles.delegationMode], ['extreme', 'default']);
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
+  });
+
+  it('asks Claude to show the page beside the conversation, in the language of the machine', async (t) => {
+    const { project, env } = setup(t);
+    const { call, page } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
+    const { text, _meta } = await page() as { text: string; _meta?: unknown };
+    assert.match(text, /<html data-host="claude" /);
+    assert.deepEqual(_meta, { ui: { prefersBorder: false, preferredDisplayMode: 'fullscreen' } });
+    const { systemLocale } = await call('app_get_snapshot');
+    // On a Mac the answer is the language set there.
+    if (process.platform === 'darwin') assert.match(systemLocale, /^[a-z]{2,3}/);
+    else assert.equal(systemLocale, 'zh-CN');
   });
 
   it('shows a new session the project as another session left it', async (t) => {

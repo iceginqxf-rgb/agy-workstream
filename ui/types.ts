@@ -322,6 +322,8 @@ export interface WorkstreamSnapshot {
   /** Shared active-context discovery needs explicit confirmation before editing project settings. */
   requiresProjectConfirmation?: boolean;
   workspaceBlockedReason?: 'non_project_dir';
+  /** The language of the machine, sent only to Claude Code, where the sidebar cannot read it. */
+  systemLocale?: string;
   state: {
     active: boolean;
     title: string;

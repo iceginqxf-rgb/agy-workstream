@@ -1,4 +1,4 @@
-import { button, callout, code, column, dim, empty, flexible, icon, listRow, markdown, row, sectionTitle, type Node, type View } from './kit';
+import { button, callout, capped, code, column, dim, empty, flexible, icon, listRow, markdown, row, sectionTitle, type Node, type View } from './kit';
 import { ICONS } from './icons';
 
 const MAX_PREVIEW = 60_000;
@@ -9,13 +9,13 @@ export function drawFiles(v: View): Node {
   const section = (title: string, none: string, files: Array<{ label: string; path: string }>) =>
     column(v, [
       sectionTitle(v, title, dim(v, String(files.length))),
-      ...(files.length === 0 ? [empty(v, none)] : files.map(({ label, path }) =>
+      ...(files.length === 0 ? [empty(v, none)] : capped(v, `files:${title}`, files, ({ label, path }) => [
         listRow(v, `file:${path}`, label, {
           lead: [icon(v, { ...ICONS.files, glyph: '▤' }, '')],
           title: flexible(v, label, { mono: true }),
           act: () => sb.openFile(path),
-        })
-      )),
+        }),
+      ])),
     ]);
   return column(v, [
     section(t('files.taskPlans'), t('files.noPlans'), snapshot.tasks.map(({ id }) => ({

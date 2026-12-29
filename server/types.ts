@@ -486,4 +486,5 @@ export interface WorkstreamSnapshot {
   requiresProjectConfirmation?: boolean;
   /** Set when the requested directory can never host a project; state.workspaceRoot is then ''. */
   workspaceBlockedReason?: WorkspaceBlockedReason;
+  systemLocale?: string;
 }

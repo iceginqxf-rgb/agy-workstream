@@ -6,7 +6,7 @@ import { WORKER_ROLES, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import { brandSvg } from './icons';
 import type { OverridableRole, RoleDrafts } from './sidebar';
 import {
-  badge, button, buttonWhen, callout, card, column, confirmation, dim, flexible, listRow, picture, pillButton, row, sectionTitle,
+  badge, button, buttonWhen, callout, card, chevron, column, confirmation, dim, flexible, listRow, picture, pillButton, row, sectionTitle,
   segmented, select, text,
   type Node, type Tone, type View,
 } from './kit';
@@ -50,7 +50,7 @@ function language(v: View): Node {
   const { t } = sb;
   return card(v, [
     select(v, 'language', sb.languagePreference, [
-      { value: 'auto', label: t('settings.languageAuto', { locale: LOCALE_NATIVE_LABELS[resolveLocale(sb.hostLocale)] }) },
+      { value: 'auto', label: t('settings.languageAuto', { locale: LOCALE_NATIVE_LABELS[resolveLocale(sb.systemLocale)] }) },
       ...SUPPORTED_LOCALES.map((value) => ({ value, label: LOCALE_NATIVE_LABELS[value] })),
     ], (value) => sb.run(sb.changeLanguage(value as UiLanguagePreference))),
     dim(v, t('settings.languageHint')),
@@ -181,7 +181,7 @@ function defaultWorker(v: View): Node {
         (effort) => edit({ ...profile, reasoningEffort: effort as ReasoningEffort }), t('settings.effort')),
     ], { flexWrap: 'wrap' }),
     listRow(v, 'roles', t('settings.roles.title'), {
-      lead: [dim(v, view.rolesOpen ? '▾' : '▸')],
+      lead: [chevron(v, !view.rolesOpen)],
       title: flexible(v, t('settings.roles.title')),
       trail: [configured > 0 && badge(v, t('settings.roles.configured', { count: configured }))],
       act: () => {
@@ -285,7 +285,7 @@ function taskSource(v: View): Node {
   ];
 
   return card(v, [
-    initialized && badge(v, t(bound ? 'settings.githubProject' : 'settings.taskSource.native'), 'suggestion'),
+    initialized && row(v, [badge(v, t(bound ? 'settings.githubProject' : 'settings.taskSource.native'), 'suggestion')]),
     initialized && dim(v, t(bound ? 'settings.taskSource.githubDesc' : 'settings.taskSource.nativeDesc')),
     initialized && busy > 0 && callout(v, t('settings.taskSource.busy', { count: busy }), 'warning'),
     ...body,

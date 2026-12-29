@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -411,6 +412,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     },
     detectedClis,
     knownProjects: listKnownProjects(dataDir),
+    ...systemLocale(),
   };
 }
 
@@ -466,7 +468,31 @@ function skillApprovals(store: WorkstreamStore): SkillApprovals {
 function buildSidebarSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const snap = buildSnapshot(runtime);
   const cards = skillApprovals(runtime.store).cards(snap.profiles.uiLanguage);
-  return { ...snap, pendingQuestions: [...snap.pendingQuestions, ...cards] };
+  return { ...snap, ...systemLocale(), pendingQuestions: [...snap.pendingQuestions, ...cards] };
+}
+
+let machineLocale: string | null | undefined;
+
+/** For Claude Code's sidebar. A mod and a server started by an app both see English on any Mac. */
+function systemLocale(): { systemLocale?: string } {
+  if (sessionDir === undefined) return {};
+  if (machineLocale === undefined) {
+    machineLocale = null;
+    if (process.platform === 'darwin') {
+      const { stdout } = spawnSync('/usr/bin/defaults', ['read', '-g', 'AppleLanguages'], { encoding: 'utf8', timeout: 2_000 });
+      machineLocale = /[a-z]{2,3}(?:-[A-Za-z0-9]+)*/.exec(stdout ?? '')?.[0] ?? null;
+    } else {
+      const { LC_ALL, LC_MESSAGES, LANG } = process.env;
+      machineLocale = /^[a-z]{2,3}(?:_[A-Z]{2})?/.exec(LC_ALL || LC_MESSAGES || LANG || '')?.[0].replace('_', '-') ?? null;
+    }
+  }
+  return machineLocale ? { systemLocale: machineLocale } : {};
+}
+
+/** The page is told when Claude shows it, because there it can also stand in the conversation, without a height. */
+function uiHtml(): string {
+  const html = readUiHtml();
+  return sessionDir === undefined ? html : html.replace('<html ', '<html data-host="claude" ');
 }
 
 function readUiHtml(): string {
@@ -544,7 +570,9 @@ server.registerResource(
       {
         uri: APP_URI,
         mimeType: 'text/html;profile=mcp-app',
-        text: readUiHtml(),
+        text: uiHtml(),
+        // Claude opens the page beside the conversation. Antigravity has its own entry point for that.
+        ...(sessionDir !== undefined && { _meta: { ui: { prefersBorder: false, preferredDisplayMode: 'fullscreen' } } }),
       },
     ],
   })

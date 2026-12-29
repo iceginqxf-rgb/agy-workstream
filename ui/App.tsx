@@ -296,7 +296,11 @@ export function App() {
         }
       }
     };
+    const showDisplayMode = (mode?: string) => {
+      if (mode) document.documentElement.dataset.displayMode = mode;
+    };
     mcpApp.onhostcontextchanged = (ctx) => {
+      showDisplayMode(ctx.displayMode);
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       if (ctx.locale) setHostRawLocale(ctx.locale);
@@ -307,6 +311,7 @@ export function App() {
       .connect()
       .then(() => {
         const ctx = mcpApp.getHostContext();
+        showDisplayMode(ctx?.displayMode);
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         if (ctx?.locale) setHostRawLocale(ctx.locale);

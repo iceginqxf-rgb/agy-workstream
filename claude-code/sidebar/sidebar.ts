@@ -172,6 +172,7 @@ export class Sidebar {
   tabs: Tab[] = defaultTabs();
   activeId: string = 'tasks';
   waveOpen = false;
+  menuOpen = false;
   /** How many rows a long group shows, once the person asked for more. */
   rowsShown = new Map<string, number>();
   /** Whether Claude Code shows the pane now. The launcher above the prompt stands in while it does not. */
@@ -209,8 +210,13 @@ export class Sidebar {
     return this.language ?? this.snapshot.profiles.uiLanguage ?? 'auto';
   }
 
+  /** A mod always sees `en-US`, so the server's answer about the machine comes first. */
+  get systemLocale(): string {
+    return this.snapshot.systemLocale ?? this.hostLocale;
+  }
+
   get locale() {
-    return resolveEffectiveLocale(this.languagePreference, this.hostLocale);
+    return resolveEffectiveLocale(this.languagePreference, this.systemLocale);
   }
 
   get delegationMode(): DelegationMode {
@@ -409,12 +415,12 @@ export class Sidebar {
   /** Pane-side only. Nothing on the server or in the project changes. */
   disconnect(): void {
     this.advance();
-    const { knownProjects, detectedClis, profiles } = this.snapshot;
+    const { knownProjects, detectedClis, profiles, systemLocale } = this.snapshot;
     this.root = null;
     this.detached = true;
     this.resetProject();
     const empty = createFallbackSnapshot();
-    this.snapshot = { ...empty, knownProjects, detectedClis, profiles: { ...empty.profiles, uiLanguage: profiles.uiLanguage } };
+    this.snapshot = { ...empty, systemLocale, knownProjects, detectedClis, profiles: { ...empty.profiles, uiLanguage: profiles.uiLanguage } };
   }
 
   // ---------------------------------------------------------------- Tabs
@@ -422,6 +428,7 @@ export class Sidebar {
   select(id: string): void {
     this.activeId = id;
     this.waveOpen = false;
+    this.menuOpen = false;
     this.tasks.query.resume();
     this.agents.query.resume();
     this.prs.query.resume();

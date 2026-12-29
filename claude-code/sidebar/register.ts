@@ -1,6 +1,6 @@
 /**
- * The Workstream sidebar for Claude Code, drawn by a mod because Claude Code does not show an MCP
- * App that comes from a plugin. This is the only file that touches the mods API: every call on `$`
+ * The Workstream sidebar for Claude Code, drawn by a mod. The desktop app can also show the web page
+ * of `ui/` beside the conversation, but only after a tool call, and other apps cannot. This is the only file that touches the mods API: every call on `$`
  * is written out in full, because Claude Code reads the calls from the source before it loads it.
  */
 import { drawLauncher, drawSidebar } from './draw';
@@ -45,7 +45,7 @@ async function openPane($: Api, asked: boolean): Promise<string | null> {
   let reason: string | null = null;
   try {
     const opened = await $.ui.open(asked ? { id: PANE, title: 'Workstream', focus: true } : { id: PANE, title: 'Workstream' });
-    if (!opened.isPlaced) reason = opened.reason || 'unknown';
+    if (opened.isPlaced === false) reason = opened.reason || 'unknown';
   } catch (err) {
     reason = errorText(err);
   }
@@ -97,8 +97,10 @@ export function register(on: On) {
     const result = await next(e);
     if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
     sidebar.launcherDismissed = false;
-    // Without a press behind it the pane may have to wait for a wider window. The launcher shows then.
-    await openPane($, false);
+    // The desktop app may show the web page of this tool beside the conversation, and does not when
+    // something else is there already. Elsewhere, and while a narrow window hides the pane, the launcher shows.
+    const surfaces: string[] = await $.session.surfaces().catch(() => []);
+    if (!surfaces.includes('desktop')) await openPane($, false);
     await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));

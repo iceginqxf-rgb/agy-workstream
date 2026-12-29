@@ -135,6 +135,9 @@ html, body, #root {
   text-rendering: optimizeLegibility;
 }
 
+/* In the conversation Claude takes the height from the page, which otherwise fills what it is given. */
+html[data-host="claude"][data-display-mode="inline"] #root { height: 560px; }
+
 pre, code { font-family: var(--ws-mono); }
 
 .ws-shell {

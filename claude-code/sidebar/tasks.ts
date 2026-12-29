@@ -14,7 +14,7 @@ import {
   type TaskSortField,
 } from '../../ui/utils/task-filter';
 import {
-  button, callout, capped, card, column, dim, empty, flexible, icon, isDesktop, link, listRow, picture, pillButton, row, search,
+  button, callout, capped, card, cliChip, column, dim, empty, flexible, icon, isDesktop, link, listRow, picture, pillButton, row, search,
   sectionHead, sectionTitle, segmented, select, spacer, statusGlyph, text, toggle, workerIcon, type Node, type View,
 } from './kit';
 import { ICONS, PRIORITY_SVG } from './icons';
@@ -127,7 +127,7 @@ function list(v: View, scope: Scope, tasks: TaskRecord[]): Node[] {
   return groups.filter((g) => g.items.length > 0).map((group) => {
     const closed = collapsed.has(group.key);
     return column(v, [
-      sectionHead(v, `group:${group.key}`, group.label, group.items.length, closed, () => toggle(collapsed, group.key), group.glyph),
+      sectionHead(v, `group:${group.key}`, group.label, group.items.length, closed, () => toggle(collapsed, group.key), { lead: group.glyph }),
       ...(closed ? [] : capped(v, `tasks:${group.key}`, group.items, (task) => {
         const [worker] = scope.workersByTask.get(task.id) ?? [];
         const done = isTerminalStatus(task.status);
@@ -139,8 +139,7 @@ function list(v: View, scope: Scope, tasks: TaskRecord[]): Node[] {
               : [statusGlyph(v, task.status, scope.waiting.has(task.id)), dim(v, task.id, { mono: true }), priorityMark(v, task)],
             title: flexible(v, task.title, { dimColor: done && !isDesktop(v) }),
             trail: [
-              worker && workerIcon(v, worker),
-              worker && dim(v, worker.provider),
+              worker && cliChip(v, worker),
               task.githubStatusPending && dim(v, '↑'),
               dim(v, date, { tabular: true }),
             ],
