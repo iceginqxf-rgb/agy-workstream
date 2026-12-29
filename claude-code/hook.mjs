@@ -66,7 +66,23 @@ async function readStdin() {
   return data;
 }
 
-function translate(payload) {
+/**
+ * The project first, as the server resolves it. After it come the session worktrees of the same
+ * repository, whose source files the Orchestrator must not edit either.
+ */
+async function workspacePaths(dirs) {
+  try {
+    const { gitCheckout, projectRoot } = await import('../dist/server/project-root.js');
+    const project = projectRoot(dirs[0]);
+    const main = gitCheckout(project)?.main;
+    const worktrees = dirs.map(gitCheckout).filter((c) => c && c.main === main && c.top !== main).map((c) => c.top);
+    return [...new Set([project, ...worktrees])];
+  } catch {
+    return dirs.slice(0, 1);
+  }
+}
+
+async function translate(payload) {
   const event = EVENTS[payload?.hook_event_name];
   const dataDir = process.env.CLAUDE_PLUGIN_DATA;
   // A claude worker loads this plugin too, but it never orchestrates.
@@ -76,11 +92,11 @@ function translate(payload) {
 
   // cwd follows `cd` and worktrees. The project directory stays where the
   // session started, which is also where the MCP server looks.
-  const projectDir = process.env.CLAUDE_PROJECT_DIR || payload.cwd;
+  const dirs = [process.env.CLAUDE_PROJECT_DIR, payload.cwd].filter(Boolean);
   const child = spawnSync(process.execPath, [fileURLToPath(new URL(`../hooks/${event.script}`, import.meta.url))], {
     input: JSON.stringify({
       conversationId: payload.session_id,
-      workspacePaths: projectDir ? [projectDir] : [],
+      workspacePaths: await workspacePaths(dirs),
       ...input,
     }),
     encoding: 'utf8',
@@ -92,7 +108,7 @@ function translate(payload) {
 
 let result = {};
 try {
-  result = translate(JSON.parse(await readStdin()));
+  result = await translate(JSON.parse(await readStdin()));
 } catch {
   // Fail open.
 }

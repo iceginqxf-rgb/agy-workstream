@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { projectRoot } from '../server/project-root.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkerRunMeta } from '../server/types.js';
 
@@ -15,6 +16,7 @@ const repoRoot = path.resolve(import.meta.dirname, '..');
 const readJson = (file: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, file), 'utf8'));
 const manifest = readJson('.claude-plugin/plugin.json');
 const SESSION = 'session-orch';
+const needsBuild = fs.existsSync(path.join(repoRoot, 'dist/server/index.js')) ? false : 'run pnpm build:server first';
 
 interface HookHandler { type: string; command: string; args: string[]; timeout: number }
 const hooks: Record<string, Array<{ matcher?: string; hooks: HookHandler[] }>> = readJson(manifest.hooks).hooks;
@@ -68,6 +70,22 @@ function fire(env: Record<string, string>, event: string, payload: Record<string
   return JSON.parse(result.stdout);
 }
 
+/** The project as a repository with one commit, and a session worktree of it elsewhere. */
+function addWorktree(tmp: string, project: string) {
+  const git = (...args: string[]) => {
+    const result = spawnSync('git', ['-C', project, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  fs.mkdirSync(path.join(project, 'src'));
+  fs.writeFileSync(path.join(project, 'src/a.ts'), '');
+  git('init', '-q');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  const worktree = path.join(tmp, 'session-worktree');
+  git('worktree', 'add', '-q', '-b', 'session', worktree);
+  return worktree;
+}
+
 function writeWorker(project: string, status: string) {
   const dir = path.join(project, '.workstream', 'runs', 'wrk_a');
   fs.mkdirSync(dir, { recursive: true });
@@ -89,6 +107,36 @@ describe('Claude Code plugin files', () => {
     for (const file of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
       assert.doesNotMatch(fs.readFileSync(path.join(repoRoot, file), 'utf8'), /claude-code\/|CLAUDE_/, file);
     }
+  });
+});
+
+describe('Claude Code project', () => {
+  it('takes a session worktree for its main checkout, folder by folder', (t) => {
+    const { tmp, project } = setup(t);
+    const worktree = addWorktree(tmp, project);
+    fs.mkdirSync(path.join(worktree, 'only-here'));
+    assert.deepEqual(
+      [project, path.join(project, 'src'), worktree, path.join(worktree, 'src'), path.join(worktree, 'only-here'), tmp].map(projectRoot),
+      [project, path.join(project, 'src'), project, path.join(project, 'src'), project, tmp]
+    );
+  });
+
+  it('keeps a worktree that has a workstream of its own, but not a copied one', (t) => {
+    const { tmp, project, dataDir } = setup(t);
+    const worktree = addWorktree(tmp, project);
+    activate(project, dataDir);
+    fs.cpSync(path.join(project, '.workstream'), path.join(worktree, '.workstream'), { recursive: true });
+    assert.equal(projectRoot(worktree), project);
+    activate(worktree, dataDir);
+    assert.equal(projectRoot(worktree), worktree);
+  });
+
+  it('leaves a submodule alone', (t) => {
+    const { tmp } = setup(t);
+    const module = path.join(tmp, 'module');
+    fs.mkdirSync(module);
+    fs.writeFileSync(path.join(module, '.git'), 'gitdir: ../.git/modules/module\n');
+    assert.equal(projectRoot(module), module);
   });
 });
 
@@ -164,6 +212,25 @@ describe('Claude Code hooks', () => {
     assert.deepEqual(fire(env, 'UserPromptSubmit', { prompt: 'again', cwd }), {});
   });
 
+  it('follows the project from a session worktree, and guards the worktree too', { skip: needsBuild }, (t) => {
+    const { tmp, project, dataDir, env } = setup(t);
+    const worktree = addWorktree(tmp, project);
+    activate(project, dataDir);
+    // Desktop names the main checkout as the project, `claude --worktree` the worktree.
+    for (const CLAUDE_PROJECT_DIR of [project, worktree]) {
+      const session = { ...env, CLAUDE_PROJECT_DIR };
+      fs.rmSync(path.join(dataDir, 'active-context.json'), { force: true });
+      fire(session, 'SessionStart', { source: 'startup', cwd: worktree });
+      const context = JSON.parse(fs.readFileSync(path.join(dataDir, 'active-context.json'), 'utf8'));
+      assert.equal(context.workspaceRoot, project);
+      for (const root of [project, worktree]) {
+        const { hookSpecificOutput: output } = fire(session, 'PreToolUse', { ...edit('Edit', path.join(root, 'src/a.ts')), cwd: worktree });
+        assert.equal(output?.permissionDecision, 'deny', `${root} from ${CLAUDE_PROJECT_DIR}`);
+      }
+      assert.deepEqual(fire(session, 'PreToolUse', { ...edit('Write', path.join(tmp, 'notes.md')), cwd: worktree }), {});
+    }
+  });
+
   it('fails open on input it cannot read', (t) => {
     const { env } = setup(t);
     for (const input of ['', 'not json', '[]', '{"hook_event_name":"Unknown"}']) {
@@ -173,13 +240,110 @@ describe('Claude Code hooks', () => {
   });
 });
 
-const built = fs.existsSync(path.join(repoRoot, 'dist/server/index.js'));
-describe('Claude Code MCP server', { skip: built ? false : 'run pnpm build:server first' }, () => {
+describe('Claude Code MCP server', { skip: needsBuild }, () => {
   const config = manifest.mcpServers.workstream as { command: string; args: string[]; env: Record<string, string> };
   const launch = (env: Record<string, string>) => ({
     command: config.command,
     args: config.args.map((arg) => expand(arg, env)),
     env: { ...env, ...Object.fromEntries(Object.entries(config.env).map(([key, value]) => [key, expand(value, env)])) },
+  });
+
+  /** One Claude Code session: a server of its own, in a data folder that all sessions share. */
+  async function session(t: TestContext, env: Record<string, string>, project: string, capabilities = {}) {
+    const client = new Client({ name: 'claude-code', version: '0.0.0' }, { capabilities });
+    await client.connect(new StdioClientTransport({ ...launch({ ...env, CLAUDE_PROJECT_DIR: project }), cwd: env.HOME }));
+    t.after(() => client.close());
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await client.callTool({ name, arguments: args });
+      assert.notEqual(res.isError, true, JSON.stringify(res.content));
+      return res.structuredContent as any;
+    };
+    const titles = async () => (await call('app_get_snapshot')).tasks.map((task: { title: string }) => task.title);
+    return { call, titles };
+  }
+
+  it('keeps sessions in different projects apart', async (t) => {
+    const { tmp, project, env } = setup(t);
+    const other = path.join(tmp, 'other');
+    fs.mkdirSync(other);
+    const a = await session(t, env, project);
+    const b = await session(t, env, other);
+    await a.call('open_workstream', { workspaceRoot: project, orchestratorConversationId: 'a' });
+    await b.call('open_workstream', { workspaceRoot: other, orchestratorConversationId: 'b' });
+    // Now the shared active-context.json names b's project.
+    await a.call('create_task', { title: 'For a' });
+    await b.call('create_task', { title: 'For b' });
+    await a.call('create_task', { title: 'Also for a', workspaceRoot: project });
+    await b.call('create_task', { title: 'Also for b' });
+    await a.call('app_update_worker_profile', { delegationMode: 'extreme', workspaceRoot: project });
+
+    assert.deepEqual((await a.titles()).sort(), ['Also for a', 'For a']);
+    assert.deepEqual((await b.titles()).sort(), ['Also for b', 'For b']);
+    const [ofA, ofB] = [await a.call('app_get_snapshot'), await b.call('app_get_snapshot')];
+    assert.deepEqual([ofA.state.workspaceRoot, ofB.state.workspaceRoot], [project, other]);
+    assert.deepEqual([ofA.profiles.delegationMode, ofB.profiles.delegationMode], ['extreme', 'default']);
+    assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
+  });
+
+  it('shows a new session the project as another session left it', async (t) => {
+    const { project, env } = setup(t);
+    const first = await session(t, env, project);
+    await first.call('open_workstream', { workspaceRoot: project, orchestratorConversationId: 'first' });
+    await first.call('create_task', { title: 'Shared' });
+    await first.call('app_update_worker_profile', { delegationMode: 'balanced', workspaceRoot: project });
+
+    const second = await session(t, env, project);
+    const [seen, own] = [await second.call('app_get_snapshot'), await first.call('app_get_snapshot')];
+    for (const key of ['state', 'tasks', 'workers', 'pendingQuestions', 'profiles']) assert.deepEqual(seen[key], own[key], key);
+    assert.equal(seen.state.orchestratorConversationId, 'first', 'Looking does not take the project over');
+    await second.call('create_task', { title: 'From the second' });
+    assert.deepEqual((await first.titles()).sort(), ['From the second', 'Shared']);
+  });
+
+  it('uses the main checkout from a session worktree, whatever root it is given', async (t) => {
+    const { tmp, project, env } = setup(t);
+    const worktree = addWorktree(tmp, project);
+    const { call } = await session(t, env, worktree);
+    const opened = await call('open_workstream', { workspaceRoot: worktree, orchestratorConversationId: SESSION });
+    assert.equal(opened.state.workspaceRoot, project);
+    await call('create_task', { title: 'One', workspaceRoot: worktree });
+    await call('create_task', { title: 'Two' });
+    await call('app_update_worker_profile', { delegationMode: 'balanced', workspaceRoot: worktree });
+    assert.equal((await call('app_init_workstream', { workspaceRoot: worktree })).tasks.length, 2);
+    assert.ok(fs.existsSync(path.join(project, '.workstream/profiles.json')));
+    assert.equal(fs.existsSync(path.join(worktree, '.workstream')), false);
+  });
+
+  it('shows no project rather than that of another session', async (t) => {
+    const { tmp, project, dataDir, env } = setup(t);
+    activate(project, dataDir);
+    const gone = path.join(tmp, 'gone');
+    for (const capabilities of [{}, { roots: {} }]) {
+      const { call } = await session(t, env, gone, capabilities);
+      await (await session(t, env, project)).call('open_workstream', { workspaceRoot: project });
+      for (const tool of ['app_get_snapshot', 'open_workstream']) assert.equal((await call(tool)).state.workspaceRoot, '');
+      assert.equal((await call('app_get_snapshot', { acceptActiveContextAfter: '2000-01-01T00:00:00Z' })).state.workspaceRoot, '');
+      await assert.rejects(call('create_task', { title: 'Lost' }), /No workstream project resolved/);
+    }
+  });
+
+  it('starts from the Antigravity template, then keeps a language of its own', async (t) => {
+    const { project, dataDir, home, env } = setup(t);
+    const folder = path.join(home, '.gemini/config/plugin-data/harness-workstream');
+    fs.mkdirSync(folder, { recursive: true });
+    const template = path.join(folder, 'profiles.json');
+    fs.writeFileSync(template, JSON.stringify({ delegationMode: 'balanced', uiLanguage: 'zh-CN' }));
+    const before = fs.readFileSync(template, 'utf8');
+    const profiles = async () => {
+      const { call } = await session(t, env, project);
+      const { profiles: seen } = await call('app_get_snapshot');
+      await call('app_update_worker_profile', { uiLanguage: 'en' });
+      return [seen.delegationMode, seen.uiLanguage];
+    };
+    assert.deepEqual(await profiles(), ['balanced', 'zh-CN']);
+    assert.deepEqual(await profiles(), ['balanced', 'en']);
+    assert.equal(fs.readFileSync(template, 'utf8'), before);
+    assert.ok(fs.existsSync(path.join(dataDir, 'profiles.json')));
   });
 
   it('binds the session project, and runs a claude worker outside the session', async (t) => {

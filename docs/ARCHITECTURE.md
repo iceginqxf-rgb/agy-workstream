@@ -191,7 +191,8 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 | Concern | Antigravity | Claude Code |
 | --- | --- | --- |
 | MCP server | `dist/server/index.js`, outlives conversations | `claude-code/mcp-server.mjs` loads the same file, one process per session |
-| Project of a call without `workspaceRoot` | Host roots, then `active-context.json` | `WORKSTREAM_PROJECT_DIR` from the manifest, before host roots, because a session worktree has other roots |
+| Project of a call without `workspaceRoot` | Host roots, then `active-context.json` | Only `WORKSTREAM_PROJECT_DIR` from the manifest. Roots can name a session worktree, and `active-context.json` a session in another project |
+| Session worktree | None | Belongs to the project of its main checkout, also when a call names it (`server/project-root.ts`), unless it has a workstream of its own |
 | Hooks | `hooks/*.mjs` | `claude-code/hook.mjs` translates and runs the same scripts |
 | Mode reminder | `PreInvocation` → `injectSteps` | `UserPromptSubmit` → `additionalContext` |
 | Edit guard | `write_file`, `edit_file` | `Write`, `Edit`, `NotebookEdit`, not in subagents |
@@ -199,6 +200,19 @@ Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code
 | Orchestrator ID | Conversation ID | Session ID, filled into `SKILL.md` by the host |
 | Watcher | `run_command` task | Bash with `run_in_background`, which wakes the session on exit |
 | Native subagent | `invoke_subagent` | Agent tool with `harness-workstream:ws-worker` |
-| Sidebar | MCP App `aux_pane` | Not shown. Decisions stay in the conversation |
+| Sidebar | MCP App `aux_pane`, `ui/App.tsx` | Mod pane, `claude-code/sidebar/` |
+
+Claude Code does not show an MCP App that comes from a plugin, so the sidebar there is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): `claude-code/hooks.json` lists `sidebar/register.ts` under `modules`, and Claude Code loads the TypeScript as it stands, without a build. Its parts:
+
+- `register.ts` is the only file that uses the mods API (`$`). It opens the pane on `/workstream-sidebar` and after `open_workstream`, and polls every 3 seconds while the pane is open.
+- `sidebar.ts` holds the state and actions, the counterpart of `ui/App.tsx`. It calls the same `app_*` tools and reaches Claude Code through the `Host` interface, so `tests/claude-sidebar.test.ts` runs it with a fake.
+- The other files draw one view each from plain element functions.
+
+Rules, wording and translations that both sidebars need live in `ui/utils/` and `ui/i18n/translate.ts`. A mod loads only its own files by relative path, so nothing reachable from `register.ts` may import a package, React or Node. A message to the Orchestrator waits until the conversation is idle, and may be refused after the user stops a turn. The sidebar therefore acknowledges a worker only once the turn has started, and keeps refused answers for "Send now".
+
+State belongs to the project on both hosts: tasks, settings, workers, Inbox and task source live in its `.workstream/`, and a session only looks at them. Claude Code has one server per session, so several servers work on one project at a time. Two consequences:
+
+- Nothing about a project may live only in the memory of a server. A worker's process is the exception: it belongs to the server that launched it. A stop from another session marks the record as `interrupted`, and the owner ends the process within a second. A resume from another session does the same first, and waits until the process is gone.
+- The global `profiles.json` holds the UI language and the template for projects without settings of their own. `mcp-server.mjs` copies it once from Antigravity's data directory, so that such a project shows the same defaults on both hosts. After that each host keeps its own language.
 
 The runner sets `WORKSTREAM_WORKER_ID` in every worker's environment. A `claude` worker loads the user's plugins, this one included, so with that variable the Claude Code hooks stay silent and the server exits without tools. `mcp-server.mjs` also removes the marks of the Orchestrator's session before workers inherit the environment.

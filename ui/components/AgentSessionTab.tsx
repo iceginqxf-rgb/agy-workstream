@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import type {
   HandoffRecord,
   ReasoningEffort,
-  TranscriptAction,
-  TranscriptActionKind,
   TranscriptRound,
   TranscriptSegment,
   TranscriptWorkStep,
@@ -11,7 +9,7 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../types';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
 import { RoleChip } from './WorkerIdentity';
@@ -26,9 +24,9 @@ import {
   replyTime,
   roundDurationMs,
   splitReply,
-  summarizeSteps,
   type ReplyState,
 } from '../utils/session-view';
+import { actionLine, receiptStatusPill, stepsSummary } from '../utils/session-labels';
 
 interface AgentSessionTabProps {
   workerId: string;
@@ -261,22 +259,6 @@ function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: Transcrip
 
 /* ---------- Worker reply: chronological process + conclusion ---------- */
 
-function actionLine(a: TranscriptAction, t: (key: MessageKey) => string): string {
-  const verb =
-    a.kind === 'create'
-      ? t('session.created')
-      : a.kind === 'edit'
-        ? t('session.edited')
-        : a.kind === 'command'
-          ? t('session.ran')
-          : a.kind === 'read'
-            ? t('session.read')
-            : a.kind === 'search'
-              ? t('session.searched')
-              : a.label;
-  return a.detail ? `${verb} ${a.detail}` : `${verb} ${a.label}`;
-}
-
 function ErrorRow({
   text,
   kindKey,
@@ -302,25 +284,10 @@ function ErrorRow({
   );
 }
 
-const GROUP_KEYS: Record<TranscriptActionKind, MessageKey> = {
-  read: 'session.group.read',
-  search: 'session.group.search',
-  command: 'session.group.command',
-  edit: 'session.group.edit',
-  create: 'session.group.create',
-  other: 'session.group.other',
-};
-
 function ActivityRow({ steps }: { steps: TranscriptWorkStep[] }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const { thinking, counts } = summarizeSteps(steps);
-  const summary = [
-    ...(thinking ? [t('session.group.thinking')] : []),
-    ...counts.map(({ kind, count }) =>
-      t((count === 1 ? `${GROUP_KEYS[kind]}_one` : GROUP_KEYS[kind]) as MessageKey, { count })
-    ),
-  ].join(' · ');
+  const summary = stepsSummary(steps, t);
   const failed = steps.some((s) => s.kind === 'action' && s.action.isError);
 
   return (
@@ -377,16 +344,6 @@ function Timeline({
       })}
     </div>
   );
-}
-
-function receiptStatusPill(handoff: HandoffRecord, t: (key: MessageKey, vars?: Record<string, string | number>) => string): { label: string; cls: string } {
-  const checks = handoff.handoff.verification.commandsRun.length;
-  const state = handoff.successState;
-  const cls = state === 'success' ? 'ok' : state === 'partial' ? 'warn' : 'danger';
-  const labelKey = state === 'success' ? 'session.receiptSuccess' : state === 'partial' ? 'session.receiptPartial' : 'session.receiptFailed';
-  const label = t(labelKey);
-  const checksKey = checks === 1 ? 'session.receiptChecks_one' : 'session.receiptChecks';
-  return { label: t(checksKey, { label, count: checks }), cls };
 }
 
 function VerificationDetails({ handoff }: { handoff: HandoffRecord }) {

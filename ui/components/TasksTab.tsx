@@ -1,4 +1,4 @@
-import { isCurrentStatus, isStandardStatus, isTerminalStatus, statusColumns, type StatusColumn } from '../../server/task-status';
+import { isCurrentStatus, isStandardStatus, isTerminalStatus, type StatusColumn } from '../../server/task-status';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
@@ -19,6 +19,8 @@ import {
   IconSearch,
   IconStatus,
 } from './Icons';
+import { extractPrNumber, formatShortDate } from '../utils/format';
+import { labelledColumns } from '../utils/task-columns';
 import {
   UNASSIGNED_AGENT_ID,
   computeAgentCounts,
@@ -41,21 +43,6 @@ interface TasksTabProps {
 }
 
 type FilterView = 'root' | 'agent' | 'ordering';
-
-function formatShortDate(iso: string, rawLocale: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  try {
-    return new Intl.DateTimeFormat(rawLocale, { month: 'short', day: 'numeric' }).format(d);
-  } catch {
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  }
-}
-
-function extractPrNumber(url: string): string {
-  const m = /\/pull\/(\d+)/.exec(url);
-  return m ? `#${m[1]}` : 'PR';
-}
 
 function Checkbox({ checked }: { checked: boolean }) {
   return (
@@ -126,20 +113,10 @@ export function TasksTab({
     }
   };
 
-  const columns = useMemo(() => {
-    const { taskSource, githubProject } = snapshot.state;
-    const project = taskSource === 'github_project' ? (githubProject.enabled ? githubProject : {}) : null;
-    const directory = statusColumns(project, snapshot.tasks);
-    const names = new Map<string, number>();
-    for (const col of directory) names.set(col.label, (names.get(col.label) ?? 0) + 1);
-    return directory.map(col => {
-      const label = isStandardStatus(col.key) ? t(`tasks.status.${col.key}`)
-        : col.unset ? t('tasks.status.unset')
-        : col.optionId ? col.label : `${t('tasks.status.unavailable')} (${col.key})`;
-      const duplicate = col.optionId && (names.get(col.label) ?? 0) > 1;
-      return { ...col, label: duplicate ? `${label} (${col.optionId})` : label };
-    });
-  }, [snapshot.state, snapshot.tasks, t]);
+  const columns = useMemo(
+    () => labelledColumns(snapshot, t),
+    [snapshot.state, snapshot.tasks, t]
+  );
   const groups = [
     { key: 'waiting', label: t('tasks.group.waiting'), statusIcon: 'in_review' as const, waiting: true },
     ...columns.map(col => ({ ...col, statusIcon: col.key, waiting: false })),

@@ -2,13 +2,13 @@
 
 last-verified: 2026-12-29
 
-The playbook in `SKILL.md` applies, except where this page says otherwise. The Workstream sidebar does not show in Claude Code yet, so the main conversation takes over what the user would do there.
+The playbook in `SKILL.md` applies, except where this page says otherwise. Claude Code draws the Workstream sidebar itself, as a pane beside the conversation. It opens with `open_workstream`, and the user can open it with `/workstream-sidebar`.
 
 ## Start
 
 The host check in `SKILL.md` shows three values. Call `open_workstream` with:
 
-- `workspaceRoot`: the project directory. In a session worktree this is usually the main checkout, so `.workstream/` survives the worktree. Use it on every other Workstream call too.
+- `workspaceRoot`: the project directory. The result names the project in `state.workspaceRoot`. Use that value on every other Workstream call and for the watcher. From a session worktree it is the main checkout, so `.workstream/` survives the worktree.
 - `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
 
 Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. A project has one Orchestrator at a time: opening it here takes it over from an Antigravity conversation, and the other way round.
@@ -23,15 +23,21 @@ node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspac
 
 - Do not add `&`, `nohup` or a sleep loop, and do not wait for it. Finish your turn. Claude Code wakes this conversation when the command exits, with the path of its output.
 - Exit code 2 means that the time limit passed while a worker still runs. Start the watcher again.
-- Workers belong to this session. Quitting the app or closing the session can stop them, so say so if the user is about to leave.
+- Every session of the project sees, stops and resumes the same workers, but a worker runs inside the session that started or last resumed it. Quitting the app or closing that session can stop it, so say so if the user is about to leave.
 
 ## Native subagent instead of `invoke_subagent`
 
 When `spawn_worker` returns a `nativeSubagentBrief` (provider `antigravity`, used when no worker CLI is found), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`. It reports back by itself, so it needs no watcher.
 
-## Decisions without the sidebar
+## Decisions
 
-- Ask in this conversation, with `AskUserQuestion` for a choice between options. Do not use `queue_ask_user`, `request_attention` or the `question` field of `finalize_task_review`: their cards only show in the sidebar.
+Queue decisions for the Inbox as `SKILL.md` describes, and name the open question in your reply with `/workstream-sidebar`, because the pane may be closed.
+
+The user may answer in this conversation instead. Then call `withdraw_ask_user` for that card and carry on with the answer.
+
+Some sessions cannot draw the sidebar: older Claude Code versions, WSL and SSH sessions, `claude -p`, or an organization that turns plugin interfaces off. If the user says that they do not see it, work without it for the rest of the session:
+
+- Ask in this conversation, with `AskUserQuestion` for a choice between options. Do not use `queue_ask_user`, `request_attention` or the `question` field of `finalize_task_review`.
 - `app_*` tools belong to the sidebar, so `app_merge_and_verify` is not available. After the user approves a specific merge in this conversation, run it yourself (`gh pr merge` for a PR, or the local squash merge that "Adaptive delivery" describes), check the result, then set the task to `done`. Never merge without that approval.
 - Settings such as the default CLI, model and mode live in `.workstream/profiles.json`. Change them only when the user asks.
 

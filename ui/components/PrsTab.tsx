@@ -1,7 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { MergeMethodUi, PullRequestSummary } from '../types';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n } from '../i18n';
+import { relativeTime } from '../utils/format';
+import { MERGE_METHOD_KEYS } from '../utils/merge-methods';
 import { IconCheck, IconChevronDown, IconPr, IconRefresh, IconSearch } from './Icons';
 
 interface PrsTabProps {
@@ -9,24 +11,6 @@ interface PrsTabProps {
   onOpenExternal: (url: string) => void;
   onMergePr: (prNumber: number, method: MergeMethodUi, deleteBranch: boolean, expectedRepo: string) => Promise<unknown>;
 }
-
-function relativeTime(iso: string): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h`;
-  const day = Math.floor(hr / 24);
-  if (day < 14) return `${day}d`;
-  return `${Math.floor(day / 7)}w`;
-}
-
-const MERGE_METHOD_KEYS: Record<MergeMethodUi, { labelKey: MessageKey; subKey: MessageKey }> = {
-  squash: { labelKey: 'prs.method.squash', subKey: 'prs.method.squashSub' },
-  merge: { labelKey: 'prs.method.merge', subKey: 'prs.method.mergeSub' },
-  rebase: { labelKey: 'prs.method.rebase', subKey: 'prs.method.rebaseSub' },
-};
 
 interface MergeState {
   method: MergeMethodUi;
