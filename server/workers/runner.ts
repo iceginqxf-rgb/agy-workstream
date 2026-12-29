@@ -31,6 +31,10 @@ import {
 import { SkillApprovals } from './skill-approvals.js';
 import type { SkillRoute } from './types.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
+import {
+  finishReleases, listAbandonedWorktrees, LOCK_TIMEOUT_MS, lockWorktree, releaseAbandonedWorktree, restoreWorktree,
+  type ReleaseResult,
+} from './worktree-release.js';
 
 export interface SpawnWorkerOptions {
   taskId: string;
@@ -404,6 +408,7 @@ export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
   private readonly stoppingWorkers = new Map<string, StoppingChild>();
   private readonly pendingResumes = new Map<string, symbol>();
+  private releasing: Promise<ReleaseResult[]> | null = null;
 
   constructor(private readonly store: WorkstreamStore) {}
 
@@ -533,6 +538,20 @@ export class WorkerRunner {
     return cleanupMergedHead(this.store, taskId, head, (id) =>
       this.processes.has(id) || this.stoppingWorkers.has(id) || this.pendingResumes.has(id)
     );
+  }
+
+  /** Frees the directories of failed, stopped and canceled workers whose task is closed. */
+  releaseAbandonedWorktrees(now?: number): Promise<ReleaseResult[]> {
+    this.releasing ??= (async () => {
+      await finishReleases(this.store);
+      const results: ReleaseResult[] = [];
+      for (const workerId of listAbandonedWorktrees(this.store)) {
+        results.push(await releaseAbandonedWorktree(this.store, workerId, (id) =>
+          this.isWorkerProcessRunning(id) || this.stoppingWorkers.has(id) || this.pendingResumes.has(id), now));
+      }
+      return results;
+    })().finally(() => { this.releasing = null; });
+    return this.releasing;
   }
 
   /** Without worktrees every writer shares one directory, so only one may run at a time. */
@@ -707,10 +726,12 @@ export class WorkerRunner {
     const token = Symbol(workerId);
     this.pendingResumes.set(workerId, token);
     const isCurrent = () => this.pendingResumes.get(workerId) === token;
+    const worktree: { unlock?: () => void } = {};
     try {
       const options = typeof opts === 'function' ? { onStatusChange: opts } : opts ?? {};
-      return await this.performResume(workerId, message, options, isCurrent);
+      return await this.performResume(workerId, message, options, isCurrent, worktree);
     } finally {
+      worktree.unlock?.();
       if (isCurrent()) this.pendingResumes.delete(workerId);
     }
   }
@@ -719,7 +740,8 @@ export class WorkerRunner {
     workerId: string,
     message: string,
     options: ResumeWorkerOptions,
-    isCurrent: () => boolean
+    isCurrent: () => boolean,
+    worktree: { unlock?: () => void }
   ): Promise<WorkerRunMeta> {
     const { onStatusChange, directUserTurn = false, autoRetry } = options;
     const stopping = this.stoppingWorkers.get(workerId);
@@ -761,6 +783,23 @@ export class WorkerRunner {
       meta = current;
       // An interrupted worker releases its write slot while the old CLI drains.
       if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+    }
+
+    // Another server may be releasing this directory. Hold it until the record
+    // says 'running'. A retry never lost that status, so it needs no lock.
+    if (!autoRetry) {
+      const deadline = Date.now() + LOCK_TIMEOUT_MS;
+      let unlock = lockWorktree(this.store.workerRunDir(workerId));
+      while (!unlock) {
+        if (Date.now() > deadline) throw new Error(`The worktree of ${workerId} is in use by another resume or cleanup. Try again.`);
+        await delay(100);
+        unlock = lockWorktree(this.store.workerRunDir(workerId));
+      }
+      worktree.unlock = unlock;
+      const current = this.store.requireActiveWorker(workerId);
+      if (!isCurrent()) return current;
+      if (current.updatedAt !== meta.updatedAt) throw new Error(`Worker ${workerId} changed while waiting to resume.`);
+      restoreWorktree(this.store, meta);
     }
 
     // A drained child can supply a late session ID. Only a new CLI start
@@ -877,6 +916,7 @@ export class WorkerRunner {
       meta.status = 'running';
       meta.archived = false;
       this.store.saveWorkerMeta(meta);
+      worktree.unlock?.();
       if (onStatusChange) {
         await onStatusChange(meta);
         // A stop during the notification must not be undone by a late launch.

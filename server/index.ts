@@ -146,7 +146,27 @@ function getOrCreateRuntime(
     new WorkstreamStore({ workspaceRoot: resolved, pluginDataDir: dataDir })
   );
   runtimes.set(resolved, runtime);
+  scheduleWorktreeRelease(runtime);
   return runtime;
+}
+
+const RELEASE_DELAY_MS = 30 * 1000;
+const RELEASE_INTERVAL_MS = 10 * 60 * 1000;
+
+// What to release follows from the records on disk, so a restart needs no queue
+// to pick up where the last server stopped. The first pass is that catch-up.
+function scheduleWorktreeRelease({ runner }: WorkstreamRuntime): void {
+  const release = async () => {
+    try {
+      for (const { workerId, status, reason } of await runner.releaseAbandonedWorktrees()) {
+        if (status === 'failed') console.error(`Worktree of ${workerId} not released: ${reason}`);
+      }
+    } catch (err) {
+      console.error('Worktree release failed:', err);
+    }
+  };
+  setTimeout(release, RELEASE_DELAY_MS).unref();
+  setInterval(release, RELEASE_INTERVAL_MS).unref();
 }
 
 // === Workspace Resolution ===
