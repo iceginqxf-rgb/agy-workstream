@@ -411,8 +411,10 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     const { call } = await session(t, { ...env, LC_ALL: 'en_US.UTF-8' }, path.join(tmp, 'gone'));
     const { url } = await call('app_open_page');
     const { stdout } = await promisify(execFile)(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking',
-      `--user-data-dir=${path.join(tmp, 'chrome')}`, '--timeout=3000', '--dump-dom', url], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
-    assert.match(stdout, /<div class="ws-card[^"]*"><div class="ws-card-title">Connect/);
+      `--user-data-dir=${path.join(tmp, 'chrome')}`, '--virtual-time-budget=5000', '--dump-dom', url], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+    // Only the drawn page. The script holds the same words.
+    const drawn = stdout.replace(/<script[\s\S]*?<\/script>/g, '').replace(/[\s\S]*<body/, '<body');
+    assert.match(drawn, /<div class="ws-card"><div class="ws-card-title">\s*Connect/);
   });
 
   it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {
