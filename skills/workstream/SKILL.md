@@ -45,7 +45,7 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
      node scripts/watch-worker.mjs <wrk1> <wrk2> ... --workspace <workspaceRoot>
      ```
 
-     Defaults: `--mode barrier`, `--fail-fast`, `--tail-grace-sec 180`, `--interval-ms 1500`, `--timeout-sec 900`. Optional flags: `--mode first` (exit on the first terminal worker), `--no-fail-fast`, `--tail-grace-sec <N>` (floats allowed; `0` disables).
+     Defaults: `--mode barrier`, `--fail-fast`, `--tail-grace-sec 180`, `--interval-ms 1500`, `--timeout-sec 900`. Optional flags: `--mode first` (exit on the first terminal worker), `--no-fail-fast`, `--tail-grace-sec <N>` (floats allowed; `0` disables). Invalid numeric values exit `1` with an error on stderr. Repeated worker ids are watched once.
    - The watcher polls `.workstream/runs/<workerId>/meta.json`. Single-worker mode prints the classic summary (`WORKER_ID`, `TASK_ID`, `STATUS`, `FAILURE_REASON`, `PROVIDER`, `MODEL`, `BRANCH`, `SALIENT_SUMMARY`, `HANDOFF_PATH`); wave mode prints `WAVE_MODE`/`WAVE_REASON`/`WAVE_TOTAL`/`WAVE_COMPLETED`/`WAVE_FAILED`/`WAVE_RUNNING` counts followed by a `---`-separated block per worker.
    - When the background task finishes, review the handoff/logs (`list_workers` / `get_worker_logs`), update task status + ledger, and decide the next step. Watchers work with the sidebar closed. Sidebar polling does not acknowledge completions. Manual Report sends the message and then acknowledges it.
    - Stop is a fallback for the active source only when `continuationActive=false`. It prioritizes unreviewed failures and reminds about unreviewed completions when no workers are running. Keep watchers active regardless of the compatibility field `autoNotifyOrchestrator`.

@@ -11,10 +11,13 @@
  *     [--mode barrier|first] [--fail-fast|--no-fail-fast]
  *     [--tail-grace-sec 180] [--interval-ms 1500] [--timeout-sec 900]
  *
+ * Repeated workerIds are watched and counted once.
+ *
  * Exit codes:
  *   0  terminal status reached (single worker) / wave settled
  *      (all_completed, fail_fast, tail_grace, first_completed)
- *   1  meta.json not found (unknown workerId / wrong --workspace)
+ *   1  usage error (missing workerId, invalid option value) or meta.json not
+ *      found (unknown workerId / wrong --workspace)
  *   2  hard timeout (wave) or timed out while worker still running (single)
  *   3  orphan_dead: meta.json still says running but the worker pid is gone
  *      on 2 consecutive polls (meta.json is never modified)
@@ -31,6 +34,8 @@ const TERMINAL_STATUSES = new Set(['completed', 'failed', 'interrupted']);
 const META_GRACE_MS = 10_000;
 const WAVE_MODES = new Set(['barrier', 'first']);
 const ORPHAN_STRIKES = 2;
+// setTimeout() treats longer delays as 1ms, which would turn polling into a busy loop.
+const MAX_INTERVAL_MS = 2 ** 31 - 1;
 
 /** true/false when the pid can be probed, null when it is unknown. */
 function isPidAlive(pid) {
@@ -59,15 +64,28 @@ function confirmOrphan(metaPath, strikes) {
   return { ...fresh, status: 'orphan_dead', failureReason: 'process_exited_unexpectedly' };
 }
 
+/** Parse a numeric option value; throws with a user-facing message when invalid. */
+function parseNumber(flag, raw, { allowZero = false, max = Infinity } = {}) {
+  const value = raw === undefined || raw.trim() === '' ? NaN : Number(raw);
+  const inRange = Number.isFinite(value) && (allowZero ? value >= 0 : value > 0) && value <= max;
+  if (!inRange) {
+    const expected =
+      (allowZero ? 'a number >= 0' : 'a number > 0') + (max === Infinity ? '' : ` and <= ${max}`);
+    const got = raw === undefined ? 'no value' : JSON.stringify(raw);
+    throw new Error(`invalid ${flag}: expected ${expected}, got ${got}`);
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const args = {
     workerIds: [],
     workspace: process.cwd(),
-    intervalMs: 1500,
-    timeoutSec: 900,
+    intervalMs: '1500',
+    timeoutSec: '900',
     mode: null, // resolved later: explicit flag wins, else barrier for 2+ ids
     failFast: null, // resolved later: default true
-    tailGraceSec: 180,
+    tailGraceSec: '180',
     help: false,
   };
   const positional = [];
@@ -76,9 +94,9 @@ function parseArgs(argv) {
     if (a === '--workspace') {
       args.workspace = argv[++i];
     } else if (a === '--interval-ms') {
-      args.intervalMs = Number(argv[++i]);
+      args.intervalMs = argv[++i];
     } else if (a === '--timeout-sec') {
-      args.timeoutSec = Number(argv[++i]);
+      args.timeoutSec = argv[++i];
     } else if (a === '--mode') {
       args.mode = argv[++i];
     } else if (a === '--fail-fast') {
@@ -86,15 +104,22 @@ function parseArgs(argv) {
     } else if (a === '--no-fail-fast') {
       args.failFast = false;
     } else if (a === '--tail-grace-sec') {
-      args.tailGraceSec = Number(argv[++i]);
+      args.tailGraceSec = argv[++i];
     } else if (a === '--help' || a === '-h') {
       args.help = true;
     } else if (!a.startsWith('-')) {
       positional.push(a);
     }
   }
-  args.workerIds = positional;
+  args.workerIds = [...new Set(positional)];
   return args;
+}
+
+/** Kept apart from parseArgs so --help works alongside invalid values. */
+function parseNumericOptions(args) {
+  args.intervalMs = parseNumber('--interval-ms', args.intervalMs, { max: MAX_INTERVAL_MS });
+  args.timeoutSec = parseNumber('--timeout-sec', args.timeoutSec);
+  args.tailGraceSec = parseNumber('--tail-grace-sec', args.tailGraceSec, { allowZero: true });
 }
 
 function printUsage() {
@@ -155,9 +180,8 @@ function emitSummary(meta, workerId, exitCode, handoffsDir) {
  * exit codes. Do not alter this path when extending wave mode.
  */
 function watchSingle(args, workerId) {
-  const intervalMs = Number.isFinite(args.intervalMs) && args.intervalMs > 0 ? args.intervalMs : 1500;
-  const timeoutMs =
-    Number.isFinite(args.timeoutSec) && args.timeoutSec > 0 ? args.timeoutSec * 1000 : 900 * 1000;
+  const intervalMs = args.intervalMs;
+  const timeoutMs = args.timeoutSec * 1000;
 
   const workspaceRoot = path.resolve(args.workspace);
   const metaPath = path.join(workspaceRoot, '.workstream', 'runs', workerId, 'meta.json');
@@ -252,13 +276,9 @@ let WAVE_MODE = 'barrier';
 function watchWave(args, workerIds) {
   WAVE_MODE = WAVE_MODES.has(args.mode) ? args.mode : 'barrier';
   const failFast = args.failFast !== false;
-  const tailGraceMs =
-    Number.isFinite(args.tailGraceSec) && args.tailGraceSec > 0
-      ? args.tailGraceSec * 1000
-      : 0; // 0 disables tail grace
-  const intervalMs = Number.isFinite(args.intervalMs) && args.intervalMs > 0 ? args.intervalMs : 1500;
-  const timeoutMs =
-    Number.isFinite(args.timeoutSec) && args.timeoutSec > 0 ? args.timeoutSec * 1000 : 900 * 1000;
+  const tailGraceMs = args.tailGraceSec * 1000; // 0 disables tail grace
+  const intervalMs = args.intervalMs;
+  const timeoutMs = args.timeoutSec * 1000;
 
   const workspaceRoot = path.resolve(args.workspace);
   const runsDir = path.join(workspaceRoot, '.workstream', 'runs');
@@ -363,6 +383,14 @@ function main() {
     process.exit(0);
   }
   if (args.workerIds.length === 0) {
+    printUsage();
+    process.exit(1);
+  }
+
+  try {
+    parseNumericOptions(args);
+  } catch (err) {
+    process.stderr.write(`watch-worker: ${err.message}\n`);
     printUsage();
     process.exit(1);
   }

@@ -2144,6 +2144,60 @@ describe('watch-worker script', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('rejects invalid numeric options with exit 1 and a message naming the option', async () => {
+    const tmp = makeTempDir('ws-watch-args-');
+    try {
+      // A terminal worker: without validation every case below would exit 0.
+      writeTerminalMeta(tmp, 'wrk_args', 'TASK-1', 'completed');
+      const cases: Array<[string[], RegExp]> = [
+        [['--interval-ms', 'abc'], /invalid --interval-ms: expected a number > 0.*got "abc"/],
+        [['--interval-ms', '0'], /invalid --interval-ms: .*got "0"/],
+        [['--interval-ms', '2147483648'], /invalid --interval-ms: .*<= 2147483647, got "2147483648"/],
+        [['--timeout-sec', '-5'], /invalid --timeout-sec: expected a number > 0, got "-5"/],
+        [['--timeout-sec', 'Infinity'], /invalid --timeout-sec: .*got "Infinity"/],
+        [['--timeout-sec', ''], /invalid --timeout-sec: .*got ""/],
+        [['--timeout-sec', '--fail-fast'], /invalid --timeout-sec: .*got "--fail-fast"/],
+        [['--tail-grace-sec', '-1'], /invalid --tail-grace-sec: expected a number >= 0, got "-1"/],
+        [['--tail-grace-sec'], /invalid --tail-grace-sec: .*got no value/],
+      ];
+      for (const [extraArgs, message] of cases) {
+        const res = await runWatcher(tmp, 'wrk_args', extraArgs);
+        assert.equal(res.code, 1, `${extraArgs.join(' ')}: expected exit 1, got ${res.code}`);
+        assert.match(res.stderr, message);
+        assert.equal(res.stdout, '');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('watches and counts repeated worker ids once', async () => {
+    const tmp = makeTempDir('ws-watch-dup-');
+    try {
+      const workerA = 'wrk_dup_a';
+      const workerB = 'wrk_dup_b';
+      writeTerminalMeta(tmp, workerA, 'TASK-1', 'completed');
+      writeTerminalMeta(tmp, workerB, 'TASK-2', 'completed');
+
+      const wave = await runWaveWatcher(tmp, [workerA, workerB, workerA]);
+      assert.equal(wave.code, 0, `stderr=${wave.stderr}`);
+      assert.match(wave.stdout, /^WAVE_TOTAL=2$/m);
+      assert.match(wave.stdout, /^WAVE_COMPLETED=2$/m);
+      assert.deepEqual(wave.stdout.match(/^WORKER_ID=.*$/gm), [
+        `WORKER_ID=${workerA}`,
+        `WORKER_ID=${workerB}`,
+      ]);
+
+      // One distinct id keeps the single-worker output contract.
+      const single = await runWaveWatcher(tmp, [workerA, workerA]);
+      assert.equal(single.code, 0, `stderr=${single.stderr}`);
+      assert.match(single.stdout, /^WORKER_ID=wrk_dup_a$/m);
+      assert.doesNotMatch(single.stdout, /^WAVE_/m);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('GitHub Project state migration', () => {
