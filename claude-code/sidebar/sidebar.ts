@@ -175,6 +175,8 @@ export class Sidebar {
   menuOpen = false;
   /** How many rows a long group shows, once the person asked for more. */
   rowsShown = new Map<string, number>();
+  /** What the person typed to narrow a list that is too long for one picker. */
+  pickers = new Map<string, Field>();
   /** Whether Claude Code shows the pane now. The launcher above the prompt stands in while it does not. */
   placed = false;
   launcherDismissed = false;
@@ -355,6 +357,7 @@ export class Sidebar {
     this.tabs = defaultTabs();
     this.activeId = 'tasks';
     this.rowsShown.clear();
+    this.pickers.clear();
     this.tasks = tasksView();
     this.agents = agentsView();
     this.inbox = inboxView();
@@ -432,7 +435,7 @@ export class Sidebar {
     this.tasks.query.resume();
     this.agents.query.resume();
     this.prs.query.resume();
-    for (const field of this.inbox.custom.values()) field.resume();
+    for (const field of [...this.inbox.custom.values(), ...this.pickers.values()]) field.resume();
     for (const session of this.sessions.values()) session.draft.resume();
     if (id === 'prs' && !this.prs.loaded && !this.prs.loading) this.run(this.loadPrs());
     if (id === 'settings') this.enterSettings();

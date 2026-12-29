@@ -15,10 +15,10 @@ import {
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import { ROUNDS_STEP, type Session } from './sidebar';
 import {
-  badge, button, callout, card, chevron, clip, code, column, dim, empty, flexible, icon, isDesktop, listRow, markdown, pillButton, roleBadge, row,
+  badge, button, callout, card, chevron, clip, code, column, dim, empty, flexible, icon, isDesktop, listRow, markdown, picture, pillButton, roleBadge, row,
   select, spacer, text, toggle, workerIcon, type Node, type Tone, type View,
 } from './kit';
-import { ICONS } from './icons';
+import { ICONS, brandSvg } from './icons';
 
 const BRIEF_LINES = 5;
 const MAX_FILES = 4;
@@ -53,7 +53,7 @@ function prompt(v: View, session: Session, { prompt: p, index }: TranscriptRound
   const frame = (children: Array<Node | false>) => (isDesktop(v) ? column(v, children, { rowGap: 'xs' }) : card(v, children));
   return frame([
     row(v, [
-      isDesktop(v) && icon(v, user ? ICONS.user : ICONS.logo, ''),
+      isDesktop(v) && (user ? icon(v, ICONS.user, '') : picture(v, brandSvg('claude'), '', null)),
       user ? badge(v, t('session.you')) : roleBadge(v, t('settings.roles.orchestrator'), 'orchestrator'),
       time && dim(v, time),
     ]),

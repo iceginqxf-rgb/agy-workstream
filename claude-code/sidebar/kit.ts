@@ -3,7 +3,7 @@ import type { StandardStatus } from '../../server/task-status';
 import type { TaskStatus, WorkerRole, WorkerRunMeta } from '../../ui/types';
 import { canonicalWorkerRole } from '../../ui/utils/worker-roles';
 import { ICONS, brandSvg, statusSvg, type Icon } from './icons';
-import type { Field, Sidebar } from './sidebar';
+import { Field, type Sidebar } from './sidebar';
 
 /** An element built by the mods API, or text. */
 export type Node = object | string;
@@ -269,6 +269,17 @@ export function search(v: View, name: string, field: Field, placeholder: string)
   });
 }
 
+/** Claude Code refuses a longer list, and with it the whole pane. */
+const MAX_OPTIONS = 64;
+
+/** What a long list shows: the picked option, then the first ones that match what the person typed. */
+function shortlist<T extends { value: string; label: string }>(all: T[], value: string, query: string): T[] {
+  const words = query.trim().toLowerCase().split(/\s+/);
+  const found = all.filter((o) => o.value !== value && words.every((w) => `${o.label} ${o.value}`.toLowerCase().includes(w)));
+  return [...all.filter((o) => o.value === value), ...found].slice(0, MAX_OPTIONS);
+}
+
+/** A picker. With more options than Claude Code takes, a search field beside it narrows them. */
 export function select(
   v: View,
   key: string,
@@ -280,16 +291,20 @@ export function select(
   // A value that is not on the list would draw as the first option, and one that is on it twice is refused.
   const listed = options.some((o) => o.value === value) ? options : [{ value, label: value || '—' }, ...options];
   const all = listed.filter((o, i) => listed.findIndex((other) => other.value === o.value) === i);
-  return v.el.Select({
+  const long = all.length > MAX_OPTIONS;
+  let field = v.sb.pickers.get(key);
+  if (long && !field) v.sb.pickers.set(key, (field = new Field()));
+  const picker = v.el.Select({
     key,
     ...(label && { label }),
     value,
-    options: all.map((o) => ({ value: o.value, label: plain(o.label) || o.value })),
+    options: (long ? shortlist(all, value, field!.text) : all).map((o) => ({ value: o.value, label: plain(o.label) || o.value })),
     onSelect: (next: string) => {
       if (next !== value) pick(next);
       v.sb.host.redraw();
     },
   });
+  return long ? row(v, [picker, search(v, `find:${key}`, field!, `${v.sb.t('select.search')} (${all.length})`)], { flexWrap: 'wrap' }) : picker;
 }
 
 const HTTPS_RE = /^https:\/\//i;

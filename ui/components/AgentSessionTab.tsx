@@ -111,6 +111,9 @@ function DisclosureRow({
 
 /* ---------- Orchestrator / user messages and system lines ---------- */
 
+/** The main conversation is the app that shows this page. The server marks the page for Claude. */
+const ORCHESTRATOR = typeof document !== 'undefined' && document.documentElement.dataset?.host === 'claude' ? 'claude' : 'antigravity';
+
 const CLAMP_LINES = 5;
 
 type PromptProps = Pick<AgentSessionTabProps, 'onOpenExternal' | 'onJumpToTask'>;
@@ -243,7 +246,7 @@ function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: Transcrip
     <div className={`ws-msg ${isUser ? 'ws-msg-user' : 'ws-msg-orchestrator'}`}>
       <div className="ws-msg-head">
         <span className="ws-msg-icon" aria-hidden="true">
-          {isUser ? <IconUser /> : <AgentBrandIcon provider="antigravity" size={14} />}
+          {isUser ? <IconUser /> : <AgentBrandIcon provider={ORCHESTRATOR} size={14} />}
         </span>
         {isUser ? <span className="ws-role-chip ws-role-user">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
         {time && <time className="ws-msg-time">{time}</time>}
