@@ -3,6 +3,7 @@ import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../t
 import { useI18n } from '../i18n';
 import { parseOption, resolveBackendAction } from '../utils/inbox-actions';
 import { AgentBrandIcon } from './Icons';
+import { ORCHESTRATOR } from '../utils/orchestrator';
 
 interface InboxTabProps {
   snapshot: WorkstreamSnapshot;
@@ -238,7 +239,7 @@ export function InboxTab({
         {/* Band 1 — Header */}
         <div className="ws-decision-head">
           <div className="ws-decision-head-left">
-            <AgentBrandIcon provider="antigravity" size={13} />
+            <AgentBrandIcon provider={ORCHESTRATOR} size={13} />
             <span className="ws-decision-author">{t('inbox.orchestrator')}</span>
             <span className="ws-decision-sep">·</span>
             {set.taskId && <span className="ws-decision-task">{set.taskId}</span>}
@@ -417,7 +418,7 @@ export function InboxTab({
       {/* Band 1 — Header */}
       <div className="ws-decision-head">
         <div className="ws-decision-head-left">
-          <AgentBrandIcon provider="antigravity" size={13} />
+          <AgentBrandIcon provider={ORCHESTRATOR} size={13} />
           <span className="ws-decision-author">{t('inbox.review')}</span>
           <span className="ws-decision-sep">·</span>
           {item.taskId && <span className="ws-decision-task">{item.taskId}</span>}

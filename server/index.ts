@@ -8,6 +8,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
+import { PageServer } from './page-server.js';
 import { projectRoot } from './project-root.js';
 import {
   AskQuestionItemSchema,
@@ -78,8 +79,10 @@ const __dirname = path.dirname(__filename);
 const APP_URI = 'ui://workstream/app.html';
 const DEFAULT_UI_HTML = path.resolve(__dirname, '..', 'ui', 'index.html');
 
+// Claude Code opens the page in its Browser pane instead (`app_open_page`). As an MCP App each of its
+// refreshes would pass Claude's permission check, and after some refusals Claude cuts the page off.
 const PANE_META = {
-  ui: { resourceUri: APP_URI },
+  ...(process.env.WORKSTREAM_PROJECT_DIR === undefined && { ui: { resourceUri: APP_URI } }),
   'com.google.antigravity/ui': {
     entrypoints: [
       { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true },
@@ -489,12 +492,6 @@ function systemLocale(): { systemLocale?: string } {
   return machineLocale ? { systemLocale: machineLocale } : {};
 }
 
-/** The page is told when Claude shows it, because there it can also stand in the conversation, without a height. */
-function uiHtml(): string {
-  const html = readUiHtml();
-  return sessionDir === undefined ? html : html.replace('<html ', '<html data-host="claude" ');
-}
-
 function readUiHtml(): string {
   const htmlPath = process.env.WORKSTREAM_UI_HTML || DEFAULT_UI_HTML;
   if (fs.existsSync(htmlPath)) {
@@ -570,9 +567,7 @@ server.registerResource(
       {
         uri: APP_URI,
         mimeType: 'text/html;profile=mcp-app',
-        text: uiHtml(),
-        // Claude opens the page beside the conversation. Antigravity has its own entry point for that.
-        ...(sessionDir !== undefined && { _meta: { ui: { prefersBorder: false, preferredDisplayMode: 'fullscreen' } } }),
+        text: readUiHtml(),
       },
     ],
   })
@@ -1818,6 +1813,84 @@ server.registerTool(
     return jsonResult(`Found ${projects.length} project(s).`, { projects });
   }
 );
+
+// === The page in Claude's Browser pane ===
+
+const PAGE_FILE_LIMIT = 2 * 1024 * 1024;
+
+/** Files of the project and of its workers, which is all the sidebar links to. */
+async function readPageFile(file: string, workspaceRoot?: string): Promise<string> {
+  const runtime = await resolveInitializedRuntime(workspaceRoot);
+  if (!runtime) throw new Error('This project has no workstream yet');
+  const { store } = runtime;
+  const roots = [store.workspaceRoot, ...store.listWorkers().map(({ worktreePath }) => worktreePath)];
+  const real = fs.realpathSync(file);
+  const inside = roots.some((root) => {
+    if (!root || !fs.existsSync(root)) return false;
+    const relative = path.relative(fs.realpathSync(root), real);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
+  if (!inside) throw new Error('The file is outside this project');
+  const { size } = fs.statSync(real);
+  if (size > PAGE_FILE_LIMIT) throw new Error('The file is too large to show here');
+  return fs.readFileSync(real, 'utf8');
+}
+
+/** The request handler checks the input and turns errors into results, as for a call from the host. */
+function callAppTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  if (!name.startsWith('app_')) throw new Error(`${name} is not a sidebar tool`);
+  const { _requestHandlers: handlers } = server.server as unknown as {
+    _requestHandlers: Map<string, (request: unknown, extra: unknown) => Promise<unknown>>;
+  };
+  return handlers.get('tools/call')!(
+    { method: 'tools/call', params: { name, arguments: args } },
+    { signal: new AbortController().signal }
+  );
+}
+
+if (sessionDir !== undefined) {
+  const page = new PageServer({
+    html: () => {
+      const locale = systemLocale().systemLocale;
+      return readUiHtml().replace('<html ', `<html data-host="claude" data-page="local"${locale ? ` data-locale="${locale}"` : ''} `);
+    },
+    callTool: callAppTool,
+    readFile: readPageFile,
+  });
+  server.registerTool(
+    'app_open_page',
+    {
+      title: 'Open Sidebar Page (UI)',
+      description: 'Serve the Workstream page on this machine and return its address.',
+      inputSchema: toolObject({}),
+      _meta: APP_ONLY_META,
+    },
+    async () => jsonResult('Page ready.', { url: await page.open() })
+  );
+  server.registerTool(
+    'app_take_page_messages',
+    {
+      title: 'Take Page Messages (UI)',
+      description: 'Hand over what the Workstream page wants said in the conversation.',
+      inputSchema: toolObject({}),
+      _meta: APP_ONLY_META,
+    },
+    async () => jsonResult('Messages.', { messages: page.takeMessages() })
+  );
+  server.registerTool(
+    'app_settle_page_message',
+    {
+      title: 'Settle Page Message (UI)',
+      description: 'Tell the Workstream page whether its message started a turn.',
+      inputSchema: toolObject({ id: IntegerSchema, refused: z.string().nullable() }),
+      _meta: APP_ONLY_META,
+    },
+    async ({ id, refused }) => {
+      page.settleMessage(id, refused);
+      return jsonResult('Settled.', {});
+    }
+  );
+}
 
 async function main() {
   const transport = new StdioServerTransport();

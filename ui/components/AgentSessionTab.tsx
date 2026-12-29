@@ -12,6 +12,7 @@ import type {
 import { useI18n } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
+import { ORCHESTRATOR } from '../utils/orchestrator';
 import { RoleChip } from './WorkerIdentity';
 import { MarkdownView } from './MarkdownView';
 import {
@@ -111,8 +112,6 @@ function DisclosureRow({
 
 /* ---------- Orchestrator / user messages and system lines ---------- */
 
-/** The main conversation is the app that shows this page. The server marks the page for Claude. */
-const ORCHESTRATOR = typeof document !== 'undefined' && document.documentElement.dataset?.host === 'claude' ? 'claude' : 'antigravity';
 
 const CLAMP_LINES = 5;
 

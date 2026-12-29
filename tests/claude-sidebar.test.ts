@@ -859,18 +859,32 @@ describe('Claude Code sidebar: module', () => {
       return { catch: (recover: (...args: any[]) => any) => { hooks[`${name} catch`] = { match: null, run: recover }; } };
     });
 
-    const log: any[] = [];
-    const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1);
+    const log: any[][] = [];
+    const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1)!;
     let beat = () => {};
     const open = new Set<string>();
     let surfaces = ['terminal'];
+    const PAGE = 'http://127.0.0.1:4000/#token';
+    const tabs: Array<{ tabId: string; origin: string }> = [];
+    const said: Array<{ id: number; text: string; from: string }> = [];
+    let browserOff = false;
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
       env: { get: async (name: string) => env[name] },
       command: { register: async (spec: any) => log.push(['command', spec.name]) },
       clock: { every: (ms: number, fn: () => void) => { beat = fn; log.push(['every', ms]); }, now: async () => 1 },
-      mcp: { call: async (...args: any[]) => { log.push(['call', ...args]); return { content: [], structuredContent: full() }; } },
+      mcp: { call: async (...args: any[]) => {
+        log.push(['call', ...args]);
+        const [server, tool] = args;
+        if (server === 'Claude Browser') {
+          if (browserOff) throw new Error('No such server');
+          return { content: [{ type: 'text', text: tool === 'tabs_context' ? JSON.stringify({ browserOpen: true, tabs }) : 'ok' }] };
+        }
+        if (tool === 'app_open_page') return { content: [], structuredContent: { url: PAGE } };
+        if (tool === 'app_take_page_messages') return { content: [], structuredContent: { messages: said.splice(0) } };
+        return { content: [], structuredContent: full() };
+      } },
       session: { surfaces: async () => surfaces },
       prompt: { submit: async (input: any) => { log.push(['submit', input]); return { text: input.text }; } },
       fs: { read: async () => '' },
@@ -925,12 +939,27 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await run($, {}, async () => result), result);
     assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
     assert.deepEqual(last('call')[3], {});
-    // On desktop the web page of the same tool gets the place beside the conversation.
+    // The desktop app gets the web page in its Browser pane, and one tab for it.
     surfaces = ['desktop'];
     const opens = () => log.filter((entry) => entry[0] === 'open').length;
+    const browser = () => log.filter(([, server]: any[]) => server === 'Claude Browser').map(([, , tool, args]: any[]) => [tool, args]);
     const opened = opens();
     await run($, {}, async () => result);
+    assert.deepEqual(browser(), [['tabs_context', {}], ['preview_start', { url: PAGE }]]);
+    tabs.push({ tabId: 't0', origin: 'http://127.0.0.1:1' }, { tabId: 't1', origin: 'http://127.0.0.1:4000' });
+    assert.deepEqual(await hooks['command.run']!.run($), {});
+    assert.deepEqual(browser().slice(2), [['tabs_context', {}], ['tabs_select', { tabId: 't1' }]]);
     assert.equal(opens(), opened);
+    // What the page wants said reaches the conversation, as the person only where the person said it.
+    said.push({ id: 1, text: 'Answer', from: 'user' }, { id: 2, text: 'Merged', from: 'sidebar' });
+    beat();
+    await settle();
+    assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [{ text: 'Answer', asUser: true }, { text: 'Merged' }]);
+    assert.deepEqual(log.filter(([, , tool]: any[]) => tool === 'app_settle_page_message').map(([, , , args]: any[]) => args), [{ id: 1, refused: null }, { id: 2, refused: null }]);
+    // Without a Browser pane the drawn sidebar stands in.
+    browserOff = true;
+    assert.deepEqual(await hooks['command.run']!.run($), {});
+    assert.equal(opens(), opened + 1);
     surfaces = ['terminal'];
     // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
     await run($, { workspaceRoot: '/work/other' }, async () => result);

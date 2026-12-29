@@ -1,17 +1,25 @@
 /**
- * The Workstream sidebar for Claude Code, drawn by a mod. The desktop app can also show the web page
- * of `ui/` beside the conversation, but only after a tool call, and other apps cannot. This is the only file that touches the mods API: every call on `$`
- * is written out in full, because Claude Code reads the calls from the source before it loads it.
+ * The Workstream sidebar for Claude Code. The desktop app gets the web page of `ui/`, the same as
+ * Antigravity, in its Browser pane. Where that is missing, a mod draws the sidebar from Claude Code's
+ * own elements. This is the only file that touches the mods API: every call on `$` is written out in full, because Claude Code reads the calls from the source before it loads it.
  */
 import { drawBroken, drawLauncher, drawSidebar } from './draw';
-import { errorText, type Host } from './host';
+import { errorText, resultData, resultText, type Host, type ToolResult } from './host';
 import type { Elements } from './kit';
 import { POLL_MS, Sidebar } from './sidebar';
 
 const PANE = 'workstream';
 const CLOSED_BEATS = 5;
 const SERVER = 'plugin:harness-workstream:workstream';
+/** The desktop app's own server for its Browser pane, absent when the person turned that off. */
+const BROWSER = 'Claude Browser';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
+
+interface PageMessage {
+  id: number;
+  text: string;
+  from: 'user' | 'sidebar';
+}
 
 const sidebar = new Sidebar();
 
@@ -55,10 +63,60 @@ async function openPane($: Api, asked: boolean): Promise<string | null> {
   return sidebar.t('app.sidebarNotShown', { reason });
 }
 
+async function onDesktop($: Api): Promise<boolean> {
+  const surfaces: string[] = await $.session.surfaces().catch(() => []);
+  return surfaces.includes('desktop');
+}
+
+/** Shows the web page in the Browser pane, in the tab that has it already if there is one. Answers why it could not. */
+async function openPage($: Api): Promise<string | null> {
+  try {
+    const page: ToolResult = await $.mcp.call(SERVER, 'app_open_page', {}, { asApp: true });
+    const url = resultData<{ url?: string }>(page)?.url;
+    if (page.isError || !url) return resultText(page) || 'The Workstream server sent no page';
+    const listed: ToolResult = await $.mcp.call(BROWSER, 'tabs_context', {});
+    const tabs = JSON.stringify(listed).replace(/\\"/g, '"').matchAll(/"tabId":\s*"([^"]+)",\s*"origin":\s*"([^"]+)"/g);
+    for (const [, tabId, origin] of tabs) {
+      if (!url.startsWith(`${origin}/`)) continue;
+      const shown: ToolResult = await $.mcp.call(BROWSER, 'tabs_select', { tabId });
+      if (!shown.isError) return null;
+    }
+    const opened: ToolResult = await $.mcp.call(BROWSER, 'preview_start', { url });
+    return opened.isError ? resultText(opened) || 'The Browser pane did not open' : null;
+  } catch (err) {
+    return errorText(err);
+  }
+}
+
+/** Opens the best sidebar this app has, and answers why none is on screen, or null when one is. */
+async function openSidebar($: Api, asked: boolean): Promise<string | null> {
+  sidebar.host = hostOf($);
+  if (await onDesktop($)) {
+    const reason = await openPage($);
+    if (reason === null) return null;
+    $.ui.log(`Workstream page not shown: ${reason}`, { to: 'debug' });
+  }
+  return openPane($, asked);
+}
+
+/** What the page wants said in the conversation. Only a mod can start a turn there. */
+async function passMessages($: Api): Promise<void> {
+  sidebar.host = hostOf($);
+  const res: ToolResult = await $.mcp.call(SERVER, 'app_take_page_messages', {}, { asApp: true });
+  for (const { id, text, from } of resultData<{ messages?: PageMessage[] }>(res)?.messages ?? []) {
+    // This can wait for minutes, until the conversation is idle. The page keeps what was refused.
+    sidebar.host.say(text, from).catch(errorText).then((refused) => {
+      if (refused) sidebar.host.toast(refused);
+      return sidebar.host.call('app_settle_page_message', { id, refused });
+    }).catch(() => undefined);
+  }
+}
+
 let beats = 0;
 
 /** The open pane is read on every beat. While it is closed, the launcher needs its counts far less often. */
 async function poll($: Api): Promise<void> {
+  if (await onDesktop($)) await passMessages($).catch(() => undefined);
   const panes: Array<{ id: string; isPlaced?: boolean }> = await $.ui.panes();
   const pane = panes.find(({ id }) => id === PANE);
   sidebar.host = hostOf($);
@@ -87,20 +145,17 @@ export function register(on: On) {
   });
 
   on('command.run', { command: 'workstream-sidebar' }, async ($: Api) => {
-    const problem = await openPane($, true);
+    const problem = await openSidebar($, true);
     await sidebar.refresh();
     return problem ? { text: problem } : {};
   });
 
-  // The tool that opens the panel in Antigravity opens this one too, on the project it was given.
+  // The tool that opens the panel in Antigravity opens the sidebar here too, on the project it was given.
   on('tool.call', { tool: OPEN_TOOL }, async ($: Api, e: Api, next: Api) => {
     const result = await next(e);
     if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
     sidebar.launcherDismissed = false;
-    // The desktop app may show the web page of this tool beside the conversation, and does not when
-    // something else is there already. Elsewhere, and while a narrow window hides the pane, the launcher shows.
-    const surfaces: string[] = await $.session.surfaces().catch(() => []);
-    if (!surfaces.includes('desktop')) await openPane($, false);
+    await openSidebar($, false);
     await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
@@ -121,7 +176,7 @@ export function register(on: On) {
     if (e.props.hasSurvey || !sidebar.launcherShown) return next(e);
     sidebar.host = hostOf($);
     const open = () => {
-      openPane($, true)
+      openSidebar($, true)
         .then((problem) => {
           if (problem) sidebar.host.toast(problem);
           return sidebar.refresh();

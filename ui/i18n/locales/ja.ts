@@ -5,6 +5,8 @@ export const ja: Messages = {
   'app.loading': 'Workstream を読み込み中...',
   'app.openSidebar': 'サイドバーを開く',
   'app.sidebarNotShown': 'Workstream サイドバーを表示できません: {{reason}}',
+  'app.pageLost': 'この Claude セッションは終了または再起動しました。会話からサイドバーを開き直してください。',
+  'app.closeFile': 'ファイルを閉じる',
   'app.connectTitle': 'このプロジェクトに接続',
   'app.connectDesc': 'チャットでメッセージを送信するか /workstream を実行して、このパネルを現在のプロジェクトにバインドします。',
   'app.connect': '現在のプロジェクトに接続',

@@ -5,6 +5,8 @@ export const ko: Messages = {
   'app.loading': 'Workstream을 불러오는 중...',
   'app.openSidebar': '사이드바 열기',
   'app.sidebarNotShown': 'Workstream 사이드바가 표시되지 않습니다: {{reason}}',
+  'app.pageLost': '이 Claude 세션이 종료되었거나 다시 시작되었습니다. 대화에서 사이드바를 다시 여세요.',
+  'app.closeFile': '파일 닫기',
   'app.connectTitle': '현재 프로젝트에 연결',
   'app.connectDesc': '채팅에서 메시지를 보내거나 /workstream을 실행하여 이 패널을 현재 프로젝트에 바인딩합니다.',
   'app.connect': '현재 프로젝트에 연결',

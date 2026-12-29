@@ -4,6 +4,8 @@ export const ru: Messages = {
   'app.loading': 'Загрузка Workstream...',
   'app.openSidebar': 'Открыть боковую панель',
   'app.sidebarNotShown': 'Боковая панель Workstream не отображается: {{reason}}',
+  'app.pageLost': 'Этот сеанс Claude завершён или перезапущен. Откройте боковую панель из беседы снова.',
+  'app.closeFile': 'Закрыть файл',
   'app.connectTitle': 'Подключить к проекту',
   'app.connectDesc': 'Отправьте сообщение или выполните /workstream в чате, чтобы привязать эту панель к текущему проекту.',
   'app.connect': 'Подключить проект',

@@ -72,13 +72,15 @@ claude plugin install harness-workstream@harness-workstream
 
 终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
 
-在桌面版里运行 `/harness-workstream:workstream` 后，Claude 可以在对话旁边显示与 Antigravity 相同的网页界面。这依据桌面版 20.3155.2 的代码，尚未在真实窗口确认。另有一个由 Claude Code 原生绘制的侧栏，可以随时用 `/workstream-sidebar` 打开。侧栏没显示时，输入框上方会出现一行 Workstream 状态，点“打开侧栏”即可。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有五处不同：
+在桌面版里，侧栏就是 Antigravity 用的同一个网页，在 Claude 的内置浏览器窗格里打开。运行 `/harness-workstream:workstream`、点输入框上方那行的“打开侧栏”，或输入 `/workstream-sidebar` 都会打开它。需要在 Claude 设置里保持“Let Claude use the built-in browser”开启。
 
-- 看板不能拖拽，在卡片的下拉框里改状态。
-- 桌面版的标签栏和 Worker 输入框随内容一起滚动。
-- 外观按 Antigravity 侧栏绘制，按钮、输入框和下拉框仍是 Claude Code 的原生控件。
-- Claude Code 不允许插件在菜单里加入口，所以没有“插件 > Workstream”。
-- 文件在侧栏内预览，不打开独立的文件窗格。
+- 网页由插件在本机 `127.0.0.1` 的随机端口提供，每个会话有自己的访问令牌。会话结束后网页失效，会提示你重新打开。
+- 网页里的操作不逐次经过 Claude 的权限检查，与在 Antigravity 侧栏里点击一样。
+- 收件箱回答和 Report 会作为消息发回主会话，等会话空闲后开始新一轮。没送达时答案留在网页上，可以点“立即发送”。
+- 关掉网页不影响 Worker 和 watcher。
+- Claude Code 不允许插件在菜单里加入口，所以没有“插件 > Workstream”。文件在网页内预览。
+
+终端、VS Code，或内置浏览器不可用时，改用 Claude Code 原生组件绘制的侧栏：看板不能拖拽，在卡片的下拉框里改状态；控件是 Claude Code 自带的样式。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。
 
 数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。
 

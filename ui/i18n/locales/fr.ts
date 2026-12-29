@@ -5,6 +5,8 @@ export const fr: Messages = {
   'app.loading': 'Chargement de Workstream...',
   'app.openSidebar': 'Ouvrir la barre latérale',
   'app.sidebarNotShown': 'La barre latérale Workstream ne s’affiche pas : {{reason}}',
+  'app.pageLost': 'Cette session Claude est terminée ou a redémarré. Rouvrez la barre latérale depuis la conversation.',
+  'app.closeFile': 'Fermer le fichier',
   'app.connectTitle': 'Se connecter à ce projet',
   'app.connectDesc': 'Envoyez un message ou exécutez /workstream dans le chat pour lier ce panneau au projet actuel.',
   'app.connect': 'Connecter le projet actuel',

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
@@ -259,7 +260,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       return res.structuredContent as any;
     };
     const titles = async () => (await call('app_get_snapshot')).tasks.map((task: { title: string }) => task.title);
-    return { call, titles, page: async () => (await client.readResource({ uri: 'ui://workstream/app.html' })).contents[0]!, close: () => client.close() };
+    return { client, call, titles, tools: async () => (await client.listTools()).tools, close: () => client.close() };
   }
 
   it('keeps sessions in different projects apart', async (t) => {
@@ -285,16 +286,66 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
   });
 
-  it('asks Claude to show the page beside the conversation, in the language of the machine', async (t) => {
-    const { project, env } = setup(t);
-    const { call, page } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
-    const { text, _meta } = await page() as { text: string; _meta?: unknown };
-    assert.match(text, /<html data-host="claude" /);
-    assert.deepEqual(_meta, { ui: { prefersBorder: false, preferredDisplayMode: 'fullscreen' } });
-    const { systemLocale } = await call('app_get_snapshot');
-    // On a Mac the answer is the language set there.
-    if (process.platform === 'darwin') assert.match(systemLocale, /^[a-z]{2,3}/);
-    else assert.equal(systemLocale, 'zh-CN');
+  it('serves the page to this machine only, in its language, for the project of the session', async (t) => {
+    const { tmp, project, dataDir, env } = setup(t);
+    activate(project, dataDir);
+    const { call, tools, close } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
+    // As an MCP App the page would lose its data once Claude has refused some of its calls.
+    assert.equal((await tools()).find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
+
+    const { url } = await call('app_open_page');
+    assert.equal((await call('app_open_page')).url, url);
+    const { origin, hash } = new URL(url);
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/#[\w-]{43}$/);
+    const page = await fetch(origin);
+    assert.match(page.headers.get('content-security-policy')!, /default-src 'none'.*frame-ancestors 'none'/);
+    const html = await page.text();
+    assert.match(html, /<html data-host="claude" data-page="local" data-locale="[\w-]+" /);
+    assert.ok(!html.includes(hash.slice(1)), 'The page is public, its token is not');
+
+    const post = async (where: string, body: unknown, headers: Record<string, string> = {}) => {
+      const res = await fetch(origin + where, {
+        method: 'POST', headers: { Origin: origin, Authorization: `Bearer ${hash.slice(1)}`, ...headers }, body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() as any };
+    };
+    const snapshot = { name: 'app_get_snapshot', arguments: {} };
+    const { status, body } = await post('/tool', snapshot);
+    assert.deepEqual([status, body.structuredContent.state.workspaceRoot], [200, project]);
+    assert.equal((await post('/tool', { name: 'app_interrupt_worker', arguments: {} })).body.isError, true);
+    for (const headers of <Record<string, string>[]>[{ Authorization: '' }, { Authorization: 'Bearer x' }, { Origin: 'http://evil.example' }]) {
+      assert.equal((await post('/tool', snapshot, headers)).status, 403, JSON.stringify(headers));
+    }
+    // fetch() does not let a caller choose Host, which is what DNS rebinding changes.
+    const { port } = new URL(origin);
+    const rebound = await new Promise<number>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, headers: { Host: `evil.example:${port}` } }, (res) => resolve(res.resume().statusCode!)).on('error', reject);
+    });
+    assert.equal(rebound, 403);
+    assert.equal((await post('/tool', { name: 'spawn_worker', arguments: {} })).status, 500, 'Only sidebar tools');
+
+    fs.writeFileSync(path.join(project, 'plan.md'), '# Plan');
+    fs.writeFileSync(path.join(tmp, 'secret'), 'no');
+    fs.symlinkSync(path.join(tmp, 'secret'), path.join(project, 'link'));
+    assert.deepEqual((await post('/file', { path: path.join(project, 'plan.md') })).body, { text: '# Plan' });
+    for (const file of ['link', '../secret']) {
+      assert.match((await post('/file', { path: `${project}/${file}` })).body.error, /outside this project/);
+    }
+
+    const said = post('/message', { text: 'Ship it', from: 'user' });
+    let messages: unknown[] = [];
+    while (messages.length === 0) ({ messages } = await call('app_take_page_messages'));
+    assert.deepEqual(messages, [{ id: 1, text: 'Ship it', from: 'user' }]);
+    await call('app_settle_page_message', { id: 1, refused: null });
+    assert.equal((await said).status, 200);
+    const refused = post('/message', { text: 'Again', from: 'user' });
+    while (!(await call('app_take_page_messages')).messages.length);
+    await call('app_settle_page_message', { id: 2, refused: 'Stopped' });
+    assert.deepEqual(await refused, { status: 409, body: { error: 'Stopped' } });
+    assert.deepEqual((await call('app_take_page_messages')).messages, []);
+
+    await close();
+    await assert.rejects(fetch(origin), 'The page ends with the session');
   });
 
   it('shows a new session the project as another session left it', async (t) => {
@@ -489,6 +540,96 @@ setInterval(() => {
       const { workers, handoffs } = await (await session(t, env, project)).call('list_workers', { workerId: id });
       assert.equal(workers[0].latestActivity, 'The long job is done.');
       assert.match(handoffs[id].handoff.whatWasImplemented, /after the session/);
+    });
+
+    const chrome = process.env.CHROME_BIN;
+    it('close the loop with the Orchestrator through the page, open or closed', { skip: chrome ? false : 'set CHROME_BIN' }, async (t) => {
+      const { tmp, project, env, store, finish, spawn } = workerProject(t);
+      // The real page, with a stand-in for the person who presses what is on it.
+      const html = fs.readFileSync(path.join(repoRoot, 'dist/ui/index.html'), 'utf8');
+      const person = (reports: boolean) => `<script>
+        let reported = false;
+        setInterval(() => {
+          const press = (selector, text = '') => [...document.querySelectorAll(selector)].find((el) => el.textContent.includes(text))?.click();
+          if (document.querySelector('.ws-inbox-batch-bar')) return press('.ws-inbox-batch-bar-send');
+          if (document.querySelector('.ws-decision-confirm')) return press('.ws-decision-confirm');
+          if (!${reports}) return press('.ws-dtab', 'Inbox');
+          if (reported) return;
+          reported = Boolean(document.querySelector('.ws-agent-menu'));
+          if (reported) press('.ws-popover-item', 'Report to');
+          else if (document.querySelector('.ws-dtab.active').textContent.includes('Agents')) press('main .ws-icon-btn');
+          else press('.ws-dtab', 'Agents');
+        }, 200);
+      </script>`;
+      env.WORKSTREAM_UI_HTML = path.join(tmp, 'page.html');
+      const serve = (reports: boolean) => fs.writeFileSync(env.WORKSTREAM_UI_HTML!, html.replace(/<\/body>\s*<\/html>\s*$/, () => `${person(reports)}</body></html>`));
+      env.LC_ALL = 'en_US.UTF-8';
+
+      const { first, id, meta } = await spawn();
+      await first.call('app_update_worker_profile', { uiLanguage: 'en' });
+      await first.call('queue_ask_user', { taskId: 'TASK-1', questions: [{ header: 'Scope', question: 'How much?', context: 'Either works.', options: ['Small', 'Large'] }] });
+
+      // Claude Code, as far as the sidebar mod uses it.
+      const turns: Array<{ text: string; asUser?: boolean }> = [];
+      let busy = true;
+      const { register } = await import('../claude-code/sidebar/register');
+      const mod: Record<string, (...args: any[]) => any> = {};
+      register((event: string, match: any, run?: any) => {
+        mod[event] = run ?? match;
+        return { catch: () => {} };
+      });
+      let url = '';
+      const $ = {
+        env: { get: async () => undefined }, command: { register: async () => {} }, session: { surfaces: async () => ['desktop'] },
+        clock: { every: (ms: number, beat: () => void) => { const timer = setInterval(beat, ms / 10); t.after(() => clearInterval(timer)); }, now: async () => Date.now() },
+        mcp: { call: async (server: string, name: string, args: Record<string, unknown>) => {
+          if (server !== 'Claude Browser') return first.client.callTool({ name, arguments: args });
+          if (name === 'preview_start') url = String(args.url);
+          return { content: [{ type: 'text', text: '{"browserOpen":false,"tabs":[]}' }] };
+        } },
+        prompt: { submit: async (input: { text: string; asUser?: boolean }) => {
+          if (busy) return { drop: 'The person stopped the turn' };
+          turns.push(input);
+          return { text: input.text };
+        } },
+        ui: { invalidate: () => {}, log: () => {}, toast: () => {}, panes: async () => [], open: assert.fail },
+      };
+      await mod['session.start']!($, {}, async () => ({}));
+      assert.deepEqual(await mod['command.run']!($), {});
+      const visit = (reports: boolean) => {
+        serve(reports);
+        const browser = spawnChild(chrome!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
+          `--user-data-dir=${path.join(tmp, `chrome-${reports}`)}`, url], { stdio: 'ignore', detached: true });
+        const leave = () => { try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ } };
+        t.after(leave);
+        return leave;
+      };
+
+      // An answer that Claude refuses at first stays on the page, and then wakes the Orchestrator once.
+      const leave = visit(false);
+      await until('the answer is recorded', () => store.readActiveSourceView().pendingQuestions.every(({ status }) => status !== 'pending'));
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      assert.equal(turns.length, 0);
+      busy = false;
+      await until('the answer starts a turn', () => turns.length > 0);
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      assert.equal(turns.length, 1);
+      assert.match(turns[0]!.text, /^\[Answered AskUser .*TASK-1.*\n- Scope: Small/);
+      assert.equal(turns[0]!.asUser, true);
+
+      // The watcher, which wakes the Orchestrator for a finished Worker, does not need the page.
+      leave();
+      finish();
+      const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), id,
+        '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });
+      assert.match(watch.stdout, /STATUS=completed/, watch.stdout + watch.stderr);
+      assert.equal(meta().orchestratorNotified, false);
+
+      // Report on the page starts a turn, and only then marks the Worker as reported.
+      visit(true);
+      await until('the report starts a turn', () => turns.length > 1);
+      assert.match(turns[1]!.text, new RegExp(`^\\[Workstream Worker completed\\] .*${id}`));
+      await until('the Worker is marked', () => meta().orchestratorNotified === true);
     });
 
     it('retry by themselves after their session has closed', async (t) => {
