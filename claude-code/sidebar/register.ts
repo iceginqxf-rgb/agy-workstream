@@ -13,6 +13,8 @@ const CLOSED_BEATS = 5;
 const SERVER = 'plugin:harness-workstream:workstream';
 /** The desktop app's own server for its Browser pane, absent when the person turned that off. */
 const BROWSER = 'Claude Browser';
+/** The desktop app's server for its own panes. The Browser tools leave a hidden pane hidden. */
+const PANES = 'ccd_view';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
 
 interface PageMessage {
@@ -74,18 +76,33 @@ async function openPage($: Api): Promise<string | null> {
     const page: ToolResult = await $.mcp.call(SERVER, 'app_open_page', {}, { asApp: true });
     const url = resultData<{ url?: string }>(page)?.url;
     if (page.isError || !url) return resultText(page) || 'The Workstream server sent no page';
-    const listed: ToolResult = await $.mcp.call(BROWSER, 'tabs_context', {});
-    const tabs = JSON.stringify(listed).replace(/\\"/g, '"').matchAll(/"tabId":\s*"([^"]+)",\s*"origin":\s*"([^"]+)"/g);
-    for (const [, tabId, origin] of tabs) {
-      if (!url.startsWith(`${origin}/`)) continue;
-      const shown: ToolResult = await $.mcp.call(BROWSER, 'tabs_select', { tabId });
-      if (!shown.isError) return null;
+    if (!(await selectTab($, url))) {
+      const opened: ToolResult = await $.mcp.call(BROWSER, 'preview_start', { url });
+      // A page that was denied is no error to the app, only `navOk: false` in the text.
+      // Its text can name the address with the token, which must not reach the log.
+      if (opened.isError || /"navOk":\s*false/.test(resultText(opened))) {
+        return resultText(opened).replaceAll(url, 'the page') || 'The Browser pane did not open';
+      }
     }
-    const opened: ToolResult = await $.mcp.call(BROWSER, 'preview_start', { url });
-    return opened.isError ? resultText(opened) || 'The Browser pane did not open' : null;
   } catch (err) {
     return errorText(err);
   }
+  // The page is open by now, so a failure here only leaves it for the person to bring forward.
+  const hidden = await $.mcp.call(PANES, 'show_pane', { pane: 'preview' })
+    .then((shown: ToolResult) => (shown.isError ? resultText(shown) : null), errorText);
+  if (hidden !== null) sidebar.host.toast(sidebar.t('app.sidebarNotShown', { reason: hidden }));
+  return null;
+}
+
+/** The tab that shows the page already. A second one would not know what the first still has to send. */
+async function selectTab($: Api, url: string): Promise<boolean> {
+  const listed: ToolResult = await $.mcp.call(BROWSER, 'tabs_context', {});
+  for (const [, tabId, origin] of resultText(listed).matchAll(/"tabId":\s*"([^"]+)",\s*"origin":\s*"([^"]+)"/g)) {
+    if (!url.startsWith(`${origin}/`)) continue;
+    const selected: ToolResult = await $.mcp.call(BROWSER, 'tabs_select', { tabId });
+    if (!selected.isError) return true;
+  }
+  return false;
 }
 
 /** Opens the best sidebar this app has, and answers why none is on screen, or null when one is. */

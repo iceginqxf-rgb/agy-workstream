@@ -868,6 +868,8 @@ describe('Claude Code sidebar: module', () => {
     const tabs: Array<{ tabId: string; origin: string }> = [];
     const said: Array<{ id: string; text: string; from: string }> = [];
     let browserOff = false;
+    let navOk = true;
+    let paneShows = true;
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
@@ -879,8 +881,13 @@ describe('Claude Code sidebar: module', () => {
         const [server, tool] = args;
         if (server === 'Claude Browser') {
           if (browserOff) throw new Error('No such server');
-          return { content: [{ type: 'text', text: tool === 'tabs_context' ? JSON.stringify({ browserOpen: true, tabs }) : 'ok' }] };
+          // As the desktop app 20.3155.2 words them.
+          const text = tool === 'tabs_context'
+            ? `${JSON.stringify({ browserOpen: true, tabs }, null, 2)}\nThe Browser pane is currently hidden.`
+            : `${JSON.stringify({ tabId: 'seed', navOk }, null, 2)}\nBrowser pane opened.`;
+          return { content: [{ type: 'text', text }] };
         }
+        if (server === 'ccd_view') return { content: [{ type: 'text', text: 'No page' }], isError: !paneShows };
         if (tool === 'app_open_page') return { content: [], structuredContent: { url: PAGE } };
         if (tool === 'app_take_page_messages') return { content: [], structuredContent: { messages: said.splice(0) } };
         return { content: [], structuredContent: full() };
@@ -949,6 +956,10 @@ describe('Claude Code sidebar: module', () => {
     tabs.push({ tabId: 't0', origin: 'http://127.0.0.1:1' }, { tabId: 't1', origin: 'http://127.0.0.1:4000' });
     assert.deepEqual(await hooks['command.run']!.run($), {});
     assert.deepEqual(browser().slice(2), [['tabs_context', {}], ['tabs_select', { tabId: 't1' }]]);
+    assert.equal(log.filter(([, server, tool]: any[]) => server === 'ccd_view' && tool === 'show_pane').length, 2, 'Both times brought forward');
+    paneShows = false;
+    assert.deepEqual(await hooks['command.run']!.run($), {});
+    assert.match(last('toast')[1], /No page/);
     assert.equal(opens(), opened);
     // What the page wants said reaches the conversation, as the person only where the person said it.
     said.push({ id: 'm1', text: 'Answer', from: 'user' }, { id: 'm2', text: 'Merged', from: 'sidebar' });
@@ -960,6 +971,11 @@ describe('Claude Code sidebar: module', () => {
     browserOff = true;
     assert.deepEqual(await hooks['command.run']!.run($), {});
     assert.equal(opens(), opened + 1);
+    browserOff = false;
+    tabs.length = 0;
+    navOk = false;
+    assert.deepEqual(await hooks['command.run']!.run($), {});
+    assert.equal(opens(), opened + 2, 'Nor where the person declined the address');
     surfaces = ['terminal'];
     // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
     await run($, { workspaceRoot: '/work/other' }, async () => result);
