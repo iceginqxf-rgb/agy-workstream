@@ -62,7 +62,7 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 `app_update_worker_profile` accepts a language change even without a binding. Project changes require an explicit, allowed absolute workspace root with `.workstream/state.json`. The first project save snapshots `delegationMode`, `defaultProfile`, `roleOverrides`, `autoNotifyOrchestrator` and a project `updatedAt`. Missing or invalid fields fall back to the template and then built-in defaults. The role table is selected as a whole so deleting an override with `null` persists. Mixed changes validate the root first and replace each file atomically, without a cross-file transaction.
 
-The project file `.workstream/profiles.json` stores mode, default CLI / model / effort and role overrides. Settings also supports known project selection and task source / board binding. `autoNotifyOrchestrator` round-trips for compatibility and does not control the watcher or Stop.
+The project file `.workstream/profiles.json` stores mode, default CLI / model / effort and role overrides. A saved model applies only to the CLI it was saved for. When `spawn_worker` names another CLI without a model, the worker gets the first model that CLI offers. Settings also supports known project selection and task source / board binding. `autoNotifyOrchestrator` round-trips for compatibility and does not control the watcher or Stop.
 
 On the first PreInvocation, the hook selects a unique active project matching the conversation and reads its mode before the template. Explicit `default` suppresses injection. Deduplication tracks the directory and mode per conversation.
 

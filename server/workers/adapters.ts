@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { ReasoningEffortSchema } from '../schemas.js';
-import type { DetectedCliInfo, WorkerProfileSelection, WorkerProvider } from '../types.js';
+import type { DetectedCliInfo, ReasoningEffort, WorkerProfileSelection, WorkerProvider } from '../types.js';
 import { renderSkillRoutes } from './skill-routing.js';
 import type { ParsedCliEvent, WorkerCliAdapter, WorkerCommandSpec, WorkerStartParams } from './types.js';
 
@@ -1276,6 +1276,37 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
 
 const PROVIDER_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
 
+/** A CLI's own first model (or the one asked for), with an effort that model accepts. */
+function selectionForCli(
+  cli: DetectedCliInfo,
+  reasoningEffort: ReasoningEffort,
+  requestedModel?: string
+): WorkerProfileSelection {
+  const model = requestedModel || cli.modelOptions?.[0]?.id || cli.suggestedModels?.[0] || 'inherit';
+  const option = cli.modelOptions?.find((m) => m.id === model);
+  if (option?.supportedReasoningEfforts?.length && !option.supportedReasoningEfforts.includes(reasoningEffort)) {
+    const fallback = ReasoningEffortSchema.safeParse(option.defaultReasoningEffort);
+    if (fallback.success) return { provider: cli.provider, model, reasoningEffort: fallback.data };
+  }
+  return { provider: cli.provider, model, reasoningEffort };
+}
+
+/**
+ * Selection for a CLI the caller named. A saved model only fits the CLI it was
+ * saved for, so `saved` (most specific first) counts only when its CLI matches.
+ */
+export function profileForProvider(
+  detectedClis: DetectedCliInfo[],
+  provider: WorkerProvider,
+  saved: [WorkerProfileSelection, ...WorkerProfileSelection[]],
+  requestedModel?: string
+): WorkerProfileSelection {
+  const match = saved.find((selection) => selection.provider === provider);
+  if (match) return requestedModel ? { ...match, model: requestedModel } : match;
+  const cli = detectedClis.find((c) => c.provider === provider) ?? WORKER_ADAPTERS[provider].detect();
+  return selectionForCli(cli, saved[0].reasoningEffort, requestedModel);
+}
+
 export function pickBestAvailableProfile(
   detectedClis: DetectedCliInfo[],
   current: WorkerProfileSelection
@@ -1288,17 +1319,7 @@ export function pickBestAvailableProfile(
   for (const provider of PROVIDER_PRIORITY) {
     const cli = byProvider.get(provider);
     if (!cli || !cli.available) continue;
-    const model =
-      cli.modelOptions && cli.modelOptions.length > 0
-        ? cli.modelOptions[0].id
-        : cli.suggestedModels && cli.suggestedModels.length > 0
-          ? cli.suggestedModels[0]
-          : 'inherit';
-    return {
-      provider,
-      model,
-      reasoningEffort: current.reasoningEffort,
-    };
+    return selectionForCli(cli, current.reasoningEffort);
   }
   return current;
 }
