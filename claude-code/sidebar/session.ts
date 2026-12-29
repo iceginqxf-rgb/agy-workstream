@@ -15,7 +15,7 @@ import {
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import { ROUNDS_STEP, type Session } from './sidebar';
 import {
-  badge, button, callout, card, clip, code, column, dim, empty, flexible, icon, isDesktop, listRow, markdown, pillButton, roleBadge, row,
+  badge, button, callout, card, chevron, clip, code, column, dim, empty, flexible, icon, isDesktop, listRow, markdown, pillButton, roleBadge, row,
   select, spacer, text, toggle, workerIcon, type Node, type Tone, type View,
 } from './kit';
 import { ICONS } from './icons';
@@ -31,7 +31,7 @@ function disclosure(v: View, session: Session, id: string, label: string, body: 
   const open = session.open.has(id);
   return column(v, [
     listRow(v, `fold:${id}`, label, {
-      lead: [dim(v, open ? '▾' : '▸')],
+      lead: [chevron(v, !open)],
       title: flexible(v, label, tone ? { color: tone, size: 'footnote' } : { dimColor: true, size: 'footnote' }),
       act: () => toggle(session.open, id),
     }),
@@ -198,7 +198,7 @@ export function drawSession(v: View, workerId: string): Node {
     row(v, [
       workerIcon(v, worker),
       flexible(v, stripDuplicatedRolePrefix(worker.title), { weight: 'semibold' }),
-      pillButton(v, 'session-task', worker.taskId, () => sb.select('tasks'), { on: isDesktop(v) }),
+      pillButton(v, 'session-task', worker.taskId, () => sb.select('tasks'), { on: isDesktop(v), tight: true }),
       done && !worker.orchestratorNotified && !sb.reporting.has(workerId) &&
         button(v, 'session-report', t('session.report'), () => sb.run(sb.report(worker)), { variant: 'primary' }),
     ]),

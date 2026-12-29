@@ -9,7 +9,7 @@ import {
 import { extractPrNumber, relativeTime } from '../../ui/utils/format';
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import {
-  button, capped, column, dim, empty, flexible, icon, isDesktop, listRow, pillButton, roleBadge, row, search, sectionHead, select, text,
+  button, capped, column, dim, empty, flexible, icon, iconButton, isDesktop, listRow, roleBadge, row, search, sectionHead, select, text,
   toggle, workerIcon, type Node, type View,
 } from './kit';
 import { ICONS } from './icons';
@@ -82,9 +82,9 @@ export function drawAgents(v: View): Node {
             }),
           ],
         }),
-        pillButton(v, `agent-menu:${workerId}`, '⋯', () => {
+        iconButton(v, `agent-menu:${workerId}`, ICONS.more, title, () => {
           view.menu = view.menu === workerId ? null : workerId;
-        }, { on: view.menu === workerId }),
+        }, view.menu === workerId),
       ]),
       view.menu === workerId && actions(v, worker, group.key === 'archived'),
     ];
@@ -99,7 +99,7 @@ export function drawAgents(v: View): Node {
         row(v, [
           v.el.Box({
             flexGrow: 1, flexDirection: 'column',
-            children: [sectionHead(v, `agents:${group.key}`, group.label, group.items.length, closed, () => toggle(view.collapsed, group.key))],
+            children: [sectionHead(v, `agents:${group.key}`, group.label, group.items.length, closed, () => toggle(view.collapsed, group.key), { bare: true })],
           }),
           filterable && windowPicker(filterable),
         ], { justifyContent: 'space-between' }),

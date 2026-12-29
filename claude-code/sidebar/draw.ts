@@ -4,7 +4,7 @@ import { drawAgents } from './agents';
 import { drawFile, drawFiles } from './files';
 import { drawInbox, queueOf } from './inbox';
 import {
-  button, card, column, dim, empty, flexible, icon, isDesktop, listRow, picture, pillButton, press, row, spacer, text, workerIcon, type Node,
+  button, card, chevron, column, dim, empty, flexible, icon, iconButton, isDesktop, listRow, picture, pillButton, press, row, spacer, text, workerIcon, type Node,
   type View,
 } from './kit';
 import { ICONS, brandSvg } from './icons';
@@ -14,7 +14,10 @@ import { drawSettings, knownProjects } from './settings';
 import type { Tab } from './sidebar';
 import { drawTasks } from './tasks';
 
-const OPENABLE: BuiltinTabKey[] = ['prs', 'files', 'settings'];
+const VIEWS: BuiltinTabKey[] = ['tasks', 'agents', 'prs', 'files', 'inbox', 'settings'];
+const MAX_TAB_LABEL = 16;
+/** With more tabs than this, only the open one keeps its name, so that it stays in sight. */
+const MAX_NAMED_TABS = 4;
 
 function tabIcon(v: View, tab: Tab): Node | null {
   if (tab.kind === 'builtin') return icon(v, ICONS[tab.id], '');
@@ -37,26 +40,51 @@ function tabBar(v: View): Node {
     if (tab.id === 'agents' && agents > 0) return ` ${agents}`;
     return tab.id === 'inbox' && inbox > 0 ? ` ${inbox}` : '';
   };
-  return column(v, [
-    row(v, sb.tabs.map((tab) => {
-      const on = tab.id === sb.activeTab.id;
-      const label = `${tab.kind === 'builtin' ? t(`tab.${tab.id}`) : tab.title}${count(tab)}`;
-      const alert = tab.id === 'inbox' ? inbox > 0 : tab.id === 'agents' && waitingCount > 0;
-      const shown = text(v, label.length > 24 ? `${label.slice(0, 23)}…` : label, {
-        ...(on ? { weight: 'semibold', ...(!isDesktop(v) && { underline: true }) } : { dimColor: true }),
-        ...(alert && { color: 'warning' }),
-      });
-      return row(v, [
-        isDesktop(v)
-          ? pillButton(v, `tab:${tab.id}`, label, () => sb.select(tab.id), { on, children: [tabIcon(v, tab), shown] })
-          : v.el.Button({ key: `tab:${tab.id}`, label, plain: true, onPress: press(v, () => sb.select(tab.id)), children: [shown] }),
-        !sb.isPinned(tab.id) && pillButton(v, `close:${tab.id}`, '×', () => sb.close(tab.id)),
-      ], { columnGap: 0 });
-    }), { flexWrap: 'wrap', columnGap: isDesktop(v) ? 'xs' : 2 }),
-    row(v, OPENABLE.filter((id) => !sb.tabs.some((tab) => tab.id === id)).map((id) =>
-      pillButton(v, `open:${id}`, `+ ${t(`tab.${id}`)}`, () => sb.open(id))
-    ), { columnGap: 2 }),
+  const strip = sb.tabs.map((tab) => {
+    const on = tab.id === sb.activeTab.id;
+    const tally = count(tab);
+    const label = `${tab.kind === 'builtin' ? t(`tab.${tab.id}`) : tab.title}${tally}`;
+    const mark = tabIcon(v, tab);
+    const named = on || !mark || sb.tabs.length <= MAX_NAMED_TABS;
+    const alert = tab.id === 'inbox' ? inbox > 0 : tab.id === 'agents' && waitingCount > 0;
+    const shown = text(v, label.length > MAX_TAB_LABEL ? `${label.slice(0, MAX_TAB_LABEL - 1)}…` : label, {
+      wrap: 'truncate-end',
+      ...(on ? { weight: 'semibold', ...(!isDesktop(v) && { underline: true }) } : { dimColor: true }),
+      ...(alert && { color: 'warning' }),
+    });
+    return row(v, [
+      isDesktop(v)
+        ? pillButton(v, `tab:${tab.id}`, label, () => sb.select(tab.id), { on, children: named ? [mark, shown] : [mark, tally && text(v, tally.trim(), alert ? { color: 'warning' } : { dimColor: true })] })
+        : v.el.Button({ key: `tab:${tab.id}`, label, plain: true, onPress: press(v, () => sb.select(tab.id)), children: [shown] }),
+      !sb.isPinned(tab.id) && iconButton(v, `close:${tab.id}`, ICONS.close, t('tabbar.closeTab'), () => sb.close(tab.id)),
+    ], { columnGap: 0, flexShrink: 0 });
+  });
+  // One line, as in Antigravity. Tabs that do not fit scroll sideways where the app can.
+  return row(v, [
+    v.el.Box({
+      flexDirection: 'row', flexGrow: 1, flexShrink: 1, minWidth: 0, alignItems: 'center', children: strip,
+      ...(isDesktop(v) ? { overflowX: 'scroll', columnGap: 0 } : { flexWrap: 'wrap', columnGap: 2 }),
+    }),
+    iconButton(v, 'tab-menu', ICONS.plus, t('tabbar.openView'), () => {
+      sb.menuOpen = !sb.menuOpen;
+    }, sb.menuOpen, false),
   ]);
+}
+
+/** What the plus button lists. It pushes the view down, because a floating box cannot follow the theme. */
+function viewMenu(v: View): Node | null {
+  const { sb } = v;
+  const { t } = sb;
+  if (!sb.menuOpen) return null;
+  return card(v, VIEWS.map((id) => listRow(v, `open:${id}`, t(`tab.${id}`), {
+    lead: [icon(v, ICONS[id], '')],
+    title: v.el.Box({
+      flexDirection: 'column', flexGrow: 1, flexShrink: 1, minWidth: 0,
+      children: [text(v, t(`tab.${id}`), { weight: 'medium' }), dim(v, t(`tabbar.${id}Desc`), { wrap: 'truncate-end' })],
+    }),
+    trail: [sb.tabs.some((tab) => tab.id === id) && dim(v, t('tabbar.open'))],
+    act: () => sb.open(id),
+  })));
 }
 
 /** Tasks under way right now, one press from their sessions. */
@@ -73,7 +101,7 @@ function wave(v: View): Node | null {
     listRow(v, 'wave', label, {
       lead: [text(v, '●', { color: hasFailed ? 'error' : 'suggestion' })],
       title: flexible(v, label, { size: 'footnote' }),
-      trail: [dim(v, sb.waveOpen ? '▾' : '▸')],
+      trail: [chevron(v, !sb.waveOpen)],
       act: () => {
         sb.waveOpen = !sb.waveOpen;
       },
@@ -171,6 +199,7 @@ export function drawSidebar(v: View): Node {
   const tab = sb.activeTab;
   return column(v, [
     tabBar(v),
+    viewMenu(v),
     wave(v),
     sb.hydrated && sb.error && text(v, sb.error, { color: 'error', size: 'footnote', maxLines: 2 }),
     // The terminal keeps what is above and below this box in place. The desktop app ignores

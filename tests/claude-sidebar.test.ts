@@ -391,6 +391,49 @@ describe('Claude Code sidebar: look', () => {
     assert.ok(size() < 1_000_000);
     sb.select('agents');
     assert.ok(size() < 1_000_000);
+    sb.open('files');
+    assert.ok(size() < 1_000_000);
+    assert.equal(show().nodes.filter((n) => /^file:.*plan\.md$/.test(n.props.key ?? '')).length, 100);
+  });
+});
+
+describe('Claude Code sidebar: tab bar', () => {
+  it('lists every view behind the plus button and closes the menu on a pick', async () => {
+    const { sb, show, press } = await start();
+    assert.equal(show().find('open:prs'), undefined);
+    await press('tab-menu');
+    for (const id of ['tasks', 'agents', 'prs', 'files', 'inbox', 'settings']) assert.ok(show().find(`open:${id}`), id);
+    await press('open:files');
+    assert.equal(sb.activeId, 'files');
+    assert.equal(show().find('open:files'), undefined);
+  });
+
+  it('names only the open tab once there are many', async () => {
+    const { sb, show } = await start();
+    sb.open('files');
+    sb.open('settings');
+    const words = (key: string) => walk(show().get(key)).flatMap((n) => n.children).filter((c) => typeof c === 'string');
+    assert.deepEqual(words('tab:settings'), ['Settings']);
+    assert.deepEqual(words('tab:tasks'), []);
+    assert.equal(show().get('tab:tasks').props.label, 'Tasks');
+  });
+
+  it('never leaves a frame with the padding that Claude Code adds to a border', async () => {
+    const { sb, show } = await start();
+    for (const tab of ['tasks', 'agents', 'inbox', 'settings'] as const) {
+      sb.open(tab);
+      for (const { type, props } of show().nodes) {
+        if (type !== 'Box' || !props.borderStyle) continue;
+        assert.ok(props.padding !== undefined || props.paddingY !== undefined);
+      }
+    }
+  });
+
+  it('speaks the language of the machine, which the mod itself cannot see', async () => {
+    const snap = full();
+    snap.systemLocale = 'zh-Hans-CN';
+    const { sb } = await start(snap);
+    assert.equal(sb.t('tab.tasks'), '任务');
   });
 });
 
@@ -782,6 +825,7 @@ describe('Claude Code sidebar: module', () => {
     const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1);
     let beat = () => {};
     const open = new Set<string>();
+    let surfaces = ['terminal'];
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
@@ -789,6 +833,7 @@ describe('Claude Code sidebar: module', () => {
       command: { register: async (spec: any) => log.push(['command', spec.name]) },
       clock: { every: (ms: number, fn: () => void) => { beat = fn; log.push(['every', ms]); }, now: async () => 1 },
       mcp: { call: async (...args: any[]) => { log.push(['call', ...args]); return { content: [], structuredContent: full() }; } },
+      session: { surfaces: async () => surfaces },
       prompt: { submit: async (input: any) => { log.push(['submit', input]); return { text: input.text }; } },
       fs: { read: async () => '' },
       ui: {
@@ -838,6 +883,13 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await run($, {}, async () => result), result);
     assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
     assert.deepEqual(last('call')[3], {});
+    // On desktop the web page of the same tool gets the place beside the conversation.
+    surfaces = ['desktop'];
+    const opens = () => log.filter((entry) => entry[0] === 'open').length;
+    const opened = opens();
+    await run($, {}, async () => result);
+    assert.equal(opens(), opened);
+    surfaces = ['terminal'];
     // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
     await run($, { workspaceRoot: '/work/other' }, async () => result);
     assert.deepEqual(last('call')[3], { workspaceRoot: '/work/other' });

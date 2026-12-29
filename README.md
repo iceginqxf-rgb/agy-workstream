@@ -72,7 +72,7 @@ claude plugin install harness-workstream@harness-workstream
 
 终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
 
-侧栏由 Claude Code 原生绘制，随 `/harness-workstream:workstream` 打开，也可以随时用 `/workstream-sidebar` 打开。侧栏没显示时，输入框上方会出现一行 Workstream 状态，点“打开侧栏”即可。窗口较窄时 Claude Code 不会自动显示侧栏，需要点这一下。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有五处不同：
+在桌面版里运行 `/harness-workstream:workstream` 后，Claude 可以在对话旁边显示与 Antigravity 相同的网页界面。这依据桌面版 20.3155.2 的代码，尚未在真实窗口确认。另有一个由 Claude Code 原生绘制的侧栏，可以随时用 `/workstream-sidebar` 打开。侧栏没显示时，输入框上方会出现一行 Workstream 状态，点“打开侧栏”即可。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。与 Antigravity 相比有五处不同：
 
 - 看板不能拖拽，在卡片的下拉框里改状态。
 - 桌面版的标签栏和 Worker 输入框随内容一起滚动。

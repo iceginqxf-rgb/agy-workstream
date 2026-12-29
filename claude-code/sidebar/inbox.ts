@@ -106,7 +106,7 @@ function decision(v: View, items: QueueItem[], index: number, set: PendingQuesti
     const typed = q.mergeAction ? custom.text : custom.text.trim();
     const chosen = picks(sb, set, qIndex, q);
     return column(v, [
-      several && badge(v, q.header),
+      several && row(v, [badge(v, q.header)]),
       text(v, q.question, { weight: 'semibold' }),
       q.context && dim(v, clip(q.context, 4_000), { size: 'body' }),
       column(v, q.options.map((raw, optionIndex) => {
