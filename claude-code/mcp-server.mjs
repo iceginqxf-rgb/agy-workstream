@@ -49,6 +49,9 @@ if (HOME && dataDir) {
     // No Antigravity template, or Claude Code already has one.
   }
 }
+// Claude prepares sessions ahead of time in a temporary folder, and fills in the manifest's
+// value there. The variable of the process itself names the folder the person chose.
+if (process.env.CLAUDE_PROJECT_DIR) process.env.WORKSTREAM_PROJECT_DIR = process.env.CLAUDE_PROJECT_DIR;
 for (const name of SESSION_VARS) delete process.env[name];
 await import(server.href);
 // Read once by the server. A worker testing this repository must not inherit it.

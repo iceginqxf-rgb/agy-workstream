@@ -189,8 +189,11 @@ function explicitRoot(workspaceRoot: string): string {
   return sessionDir === undefined ? path.resolve(workspaceRoot) : projectRoot(workspaceRoot);
 }
 
+/** The project that this session opened by name, for a session whose own folder is gone. */
+let openedProject: string | null = null;
+
 function sessionWorkspace(): string | null {
-  return sessionProject && fs.existsSync(sessionProject) ? sessionProject : null;
+  return [sessionProject, openedProject].find((root) => root && fs.existsSync(root)) ?? null;
 }
 
 let cachedHostRoot: string | null | undefined;
@@ -599,6 +602,7 @@ server.registerTool(
     if (workspaceRoot) {
       const resolved = explicitRoot(workspaceRoot);
       if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
+      openedProject = resolved;
       const runtime = getOrCreateRuntime(resolved);
       if (!runtime.store.isInitialized()) {
         runtime.store.initializeProject(title);
@@ -1868,11 +1872,17 @@ if (sessionDir !== undefined) {
     {
       title: 'Workstream (embedded trial)',
       description:
-        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏). Otherwise use open_workstream.',
-      inputSchema: toolObject({}),
+        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏). Otherwise use open_workstream. Pass workspaceRoot, the absolute path of the project that the user works on.',
+      inputSchema: toolObject({ workspaceRoot: z.string().optional() }),
       _meta: { ui: { resourceUri: APP_URI } },
     },
-    async () => sidebarSnapshot({})
+    async ({ workspaceRoot }) => {
+      if (workspaceRoot) {
+        const resolved = explicitRoot(workspaceRoot);
+        if (fs.existsSync(resolved) && !isDisallowedWorkspaceRoot(resolved)) openedProject = resolved;
+      }
+      return sidebarSnapshot({ workspaceRoot });
+    }
   );
   const page = new PageServer({
     html: () => claudeHtml(' data-page="local"'),
