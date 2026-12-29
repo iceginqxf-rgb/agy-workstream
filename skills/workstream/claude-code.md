@@ -2,7 +2,9 @@
 
 last-verified: 2026-12-29
 
-The playbook in `SKILL.md` applies, except where this page says otherwise. Claude Code draws the Workstream sidebar itself, as a pane beside the conversation. The user opens it with the row above the prompt or with `/workstream-sidebar`. In the desktop app, `open_workstream` can also show the Workstream web page beside the conversation.
+The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, shown in the Browser pane. Elsewhere Claude Code draws it as a pane of its own. `open_workstream` opens it, and so do the row above the prompt and `/workstream-sidebar`.
+
+That page is for the user. Never read, click or type in it with browser tools, because its buttons record the user's decisions.
 
 ## Start
 

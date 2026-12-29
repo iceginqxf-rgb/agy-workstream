@@ -5,6 +5,8 @@ export const de: Messages = {
   'app.loading': 'Workstream wird geladen...',
   'app.openSidebar': 'Seitenleiste öffnen',
   'app.sidebarNotShown': 'Die Workstream-Seitenleiste wird nicht angezeigt: {{reason}}',
+  'app.pageLost': 'Diese Claude-Sitzung wurde beendet oder neu gestartet. Öffne die Seitenleiste erneut aus der Unterhaltung.',
+  'app.closeFile': 'Datei schließen',
   'app.connectTitle': 'Mit diesem Projekt verbinden',
   'app.connectDesc': 'Senden Sie eine Nachricht oder führen Sie /workstream im Chat aus, um dieses Panel an das aktuelle Projekt zu binden.',
   'app.connect': 'Aktuelles Projekt verbinden',

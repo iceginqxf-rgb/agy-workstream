@@ -12,6 +12,7 @@ import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
 import { IconCheck } from './components/Icons';
 import { KnownProjectList } from './components/KnownProjectList';
+import { FileDialog } from './components/FileDialog';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
@@ -36,6 +37,7 @@ import type {
   WorkstreamSnapshot,
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
+import { isLocalPage, LocalPageHost, type SidebarHost } from './utils/page-host';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 import {
@@ -90,8 +92,10 @@ export function App() {
     };
   }, []);
 
-  const appRef = useRef<McpApp | null>(null);
+  const appRef = useRef<SidebarHost | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
+  /** Set by Disconnect on the local page, whose session would bind its own project again on the next poll. */
+  const detachedRef = useRef(false);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
   const initializedRef = useRef(false);
@@ -124,8 +128,12 @@ export function App() {
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
   const [mergingSetId, setMergingSetId] = useState<string | null>(null);
   const mergeInFlightRef = useRef(false);
+  const flushRefusedRef = useRef(false);
+  const reportingRef = useRef(new Set<string>());
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+  const [reachable, setReachable] = useState(true);
+  const [openFile, setOpenFile] = useState<{ path: string; text: string } | null>(null);
 
   const savedUiLanguage: UiLanguagePreference = snapshot.profiles.uiLanguage ?? 'auto';
   const effectivePreference: UiLanguagePreference = uiLanguageOverride ?? savedUiLanguage;
@@ -231,7 +239,10 @@ export function App() {
   const notifyOrchestratorForWorker = useCallback(
     async (worker: WorkerRunMeta) => {
       const app = appRef.current;
-      if (!app) return;
+      if (!app || reportingRef.current.has(worker.workerId)) return;
+      reportingRef.current.add(worker.workerId);
+      // There the report waits until the conversation is idle.
+      if (app instanceof LocalPageHost) flashNotice(t('app.updateSent'));
       try {
         const text = workerReportMessage(worker);
         await app.sendMessage({
@@ -242,19 +253,22 @@ export function App() {
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
-        flashNotice(t('app.updateSent'));
-      } catch {
+        if (!(app instanceof LocalPageHost)) flashNotice(t('app.updateSent'));
+      } catch (err) {
         // Surface may not support sendMessage
+        if (app instanceof LocalPageHost) flashNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        reportingRef.current.delete(worker.workerId);
       }
     },
-    [flashNotice, wsArg]
+    [flashNotice, t, wsArg]
   );
 
   const refreshSnapshot = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
     try {
-      if (selectingRef.current !== null) return;
+      if (selectingRef.current !== null || detachedRef.current) return;
       const generation = bindingRef.current;
       const poll = ++pollRef.current;
       const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
@@ -284,7 +298,10 @@ export function App() {
   }, [applySnapshot, wsArg, markHydrated]);
 
   useEffect(() => {
-    const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
+    const mcpApp: SidebarHost = isLocalPage()
+      ? new LocalPageHost()
+      : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
+    if (mcpApp instanceof LocalPageHost) mcpApp.onreachable = setReachable;
     appRef.current = mcpApp;
 
     mcpApp.ontoolinput = () => {};
@@ -296,11 +313,7 @@ export function App() {
         }
       }
     };
-    const showDisplayMode = (mode?: string) => {
-      if (mode) document.documentElement.dataset.displayMode = mode;
-    };
     mcpApp.onhostcontextchanged = (ctx) => {
-      showDisplayMode(ctx.displayMode);
       if (ctx.theme) applyDocumentTheme(ctx.theme);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
       if (ctx.locale) setHostRawLocale(ctx.locale);
@@ -311,7 +324,6 @@ export function App() {
       .connect()
       .then(() => {
         const ctx = mcpApp.getHostContext();
-        showDisplayMode(ctx?.displayMode);
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         if (ctx?.locale) setHostRawLocale(ctx.locale);
@@ -383,9 +395,18 @@ export function App() {
   const handleOpenFile = async (absPath: string) => {
     const app = appRef.current;
     if (!app) return;
+    if (app instanceof LocalPageHost) {
+      try {
+        const path = absPath.replace(/^file:\/\//, '');
+        setOpenFile({ path, text: await app.readFile(path, boundWorkspaceRef.current) });
+      } catch (err) {
+        flashNotice(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
     const uri = absPath.startsWith('file://') ? absPath : `file://${absPath}`;
     try {
-      await app.request(
+      await (app as McpApp).request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
           params: { tabType: 'fileView', uri },
@@ -507,18 +528,24 @@ export function App() {
       const app = appRef.current;
       if (!app) return;
       if (items.length === 0) return;
+      // Emptied first: Claude takes the message only once it is idle, and a poll meanwhile must not send it again.
+      setBufferedAnswers([]);
+      flushRefusedRef.current = false;
+      flashNotice(
+        items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length })
+      );
       try {
         await app.sendMessage({
           role: 'user',
           content: [{ type: 'text', text: answersMessage(items) }],
         });
-      } catch {
-        // Surface may not support sendMessage
+      } catch (err) {
+        // Surface may not support sendMessage. The local page keeps the answers for "Send now".
+        if (!(app instanceof LocalPageHost)) return;
+        flushRefusedRef.current = true;
+        setBufferedAnswers((prev) => [...items, ...prev]);
+        flashNotice(err instanceof Error ? err.message : String(err));
       }
-      setBufferedAnswers([]);
-      flashNotice(
-        items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length })
-      );
     },
     [flashNotice, t]
   );
@@ -526,7 +553,7 @@ export function App() {
   // Auto-flush: if all pending questions are gone (e.g. withdrawn externally)
   // while answers are still buffered, send them so they are not lost.
   useEffect(() => {
-    if (bufferedAnswers.length === 0) return;
+    if (bufferedAnswers.length === 0 || flushRefusedRef.current) return;
     const stillPending = snapshot.pendingQuestions.filter((q) => q.status === 'pending').length;
     if (stillPending === 0) {
       void flushBufferedAnswers(bufferedAnswers);
@@ -643,7 +670,7 @@ export function App() {
     ).length;
     const nextBuffer = [...bufferedAnswers, { setId: set.id, taskId: set.taskId, answers }];
     if (remainingPending === 0) {
-      await flushBufferedAnswers(nextBuffer);
+      void flushBufferedAnswers(nextBuffer);
     } else {
       setBufferedAnswers(nextBuffer);
       flashNotice(t('app.queuedReady', { count: nextBuffer.length }));
@@ -830,7 +857,12 @@ export function App() {
   const handleConnectCurrentProject = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
-    if (!app.getHostCapabilities()?.message) {
+    if (app instanceof LocalPageHost) {
+      detachedRef.current = false;
+      await refreshSnapshot();
+      return;
+    }
+    if (!(app as McpApp).getHostCapabilities()?.message) {
       flashNotice(t('app.connectHint'));
       return;
     }
@@ -855,7 +887,7 @@ export function App() {
     // after a fallback timeout so the button does not stay disabled forever.
     const clearTimer = setTimeout(() => setConnecting(false), 6000);
     connectClearTimerRef.current = clearTimer;
-  }, [advanceBinding, flashNotice, t]);
+  }, [advanceBinding, flashNotice, refreshSnapshot, t]);
 
   const handleBindKnownProject = useCallback(
     async (workspaceRoot: string) => {
@@ -871,6 +903,7 @@ export function App() {
         if (generation !== bindingRef.current) return;
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         if (res.isError || snap?.state.workspaceRoot !== workspaceRoot) throw new Error('Snapshot not loaded');
+        detachedRef.current = false;
         applySnapshot(snap);
       } catch {
         if (generation === bindingRef.current) flashNotice(t('app.bindProjectFailed'));
@@ -886,6 +919,7 @@ export function App() {
     // the acceptance gate to now so neither the previous project's snapshots
     // nor its pre-existing active-context.json can rebind the panel.
     advanceBinding();
+    detachedRef.current = appRef.current instanceof LocalPageHost;
     initializedRef.current = false;
     confirmationRef.current = false;
     boundWorkspaceRef.current = null;
@@ -896,6 +930,7 @@ export function App() {
     setSnapshot((prev) => {
       const next = createFallbackSnapshot();
       next.profiles.uiLanguage = prev.profiles.uiLanguage;
+      if (detachedRef.current) next.knownProjects = prev.knownProjects;
       return next;
     });
     void refreshSnapshot();
@@ -963,6 +998,9 @@ export function App() {
         onOpenBuiltin={openBuiltinTab}
         onCloseTab={closeTab}
       />
+
+      {!reachable && <div className="ws-lost" role="alert">{t('app.pageLost')}</div>}
+      {openFile && <FileDialog {...openFile} onClose={() => setOpenFile(null)} />}
 
       {notice && (
         <div className={`ws-toast-layer${showWave ? ' above-dock' : ''}`}>

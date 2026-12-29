@@ -3,6 +3,8 @@ export const en = {
   'app.loading': 'Loading Workstream...',
   'app.openSidebar': 'Open sidebar',
   'app.sidebarNotShown': 'The Workstream sidebar is not showing: {{reason}}',
+  'app.pageLost': 'This Claude session has ended or restarted. Open the sidebar again from the conversation.',
+  'app.closeFile': 'Close file',
   'app.connectTitle': 'Connect to this project',
   'app.connectDesc': 'Send a message or run /workstream in chat to bind this panel to the current project.',
   'app.connect': 'Connect Current Project',
