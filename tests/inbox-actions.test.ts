@@ -268,8 +268,8 @@ describe('structured Inbox PR approvals', () => {
     ['TASK-93', 191, 'PR #191 已通过 gates 必需检查和独立审查 PASS，是否合并到 main？'],
   ] as const) {
     it(`requires mergeAction for the status-prefixed approval of PR #${number}`, () => {
-      const repo = 'iceginqxf-rgb/agy-workstream';
-      const current = { ...context, state: { githubProject: { owner: 'iceginqxf-rgb', repo: 'agy-workstream' } } };
+      const repo = 'iceginqxf-rgb/harness-workstream';
+      const current = { ...context, state: { githubProject: { owner: 'iceginqxf-rgb', repo: 'harness-workstream' } } };
       const original = {
         question: prompt, context: `https://github.com/${repo}/pull/${number}（目标分支 main）`,
         options: [`合并 PR #${number} (Recommended)`, '暂缓'],

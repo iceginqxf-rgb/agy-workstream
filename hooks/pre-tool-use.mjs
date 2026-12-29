@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * PreToolUse lifecycle hook for agy-workstream.
+ * PreToolUse lifecycle hook for harness-workstream.
  *
  * Enforces "Orchestrator delegates, never directly edits workspace source code"
  * ONLY for conversations registered as an active Workstream orchestrator.

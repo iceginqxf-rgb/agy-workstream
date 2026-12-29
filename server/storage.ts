@@ -615,7 +615,7 @@ export class WorkstreamStore {
       options.pluginDataDir ||
       process.env.WORKSTREAM_DATA_DIR ||
       process.env.PLUGIN_DATA ||
-      path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'agy-workstream');
+      path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'harness-workstream');
     this.createIfMissing = options.createIfMissing !== false;
 
     if (options.workspaceRoot) {

@@ -32,7 +32,7 @@ function fixture(t: TestContext) {
   const worktreePath = path.join(tmp, '工作 目录');
   for (const dir of [home, pluginRoot, worktreePath]) fs.mkdirSync(dir);
   const manifest = path.join(pluginRoot, 'plugin.json');
-  fs.writeFileSync(manifest, JSON.stringify({ name: 'agy-workstream' }));
+  fs.writeFileSync(manifest, JSON.stringify({ name: 'harness-workstream' }));
   const opts = { home, pluginRoot, worktreePath, provider: 'codex', role: 'default', taskTitle: 'unrelated' } as const;
   const roots = [
     path.join(worktreePath, '.agents/skills'), path.join(home, '.agents/skills'),

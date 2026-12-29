@@ -1167,9 +1167,9 @@ export class GitHubProjectSync {
       }
       if (!ref) {
         const body = [
-          task.notes || 'Managed by agy-workstream.',
+          task.notes || 'Managed by harness-workstream.',
           '',
-          `<!-- agy-workstream:task ${task.id} -->`,
+          `<!-- harness-workstream:task ${task.id} -->`,
         ].join('\n');
         const createdUrl = await this.runGh(
           ['issue', 'create', '-R', `${gh.owner}/${gh.repo}`, '--title', `[${task.id}] ${task.title}`, '--body', body],

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Workspace tracker hook for agy-workstream.
+ * Workspace tracker hook for harness-workstream.
  *
  * Runs on SessionStart and PreInvocation. Reads stdin JSON with
  * { conversationId, workspacePaths } and maintains the machine-global
