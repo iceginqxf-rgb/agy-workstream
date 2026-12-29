@@ -77,8 +77,8 @@
   --row-h: 36px;
 }
 
-/* The page outside an MCP Apps host has no host colors. These are the ones Antigravity sends. */
-:root[data-page="local"] {
+/* In Claude the page has no colors from Antigravity. These are the ones it sends. */
+:root[data-host="claude"] {
   --color-background-primary: light-dark(#fff, #09090a);
   --color-background-secondary: light-dark(#f7f8fa, #111114);
   --color-background-tertiary: light-dark(#f2f3f5, #202021);
@@ -141,6 +141,9 @@ html, body, #root {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
+
+/* In the conversation Claude takes the height from the page, which otherwise fills what it is given. */
+html[data-host="claude"][data-display-mode="inline"] #root { height: 560px; }
 
 pre, code { font-family: var(--ws-mono); }
 

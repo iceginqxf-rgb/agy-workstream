@@ -4,6 +4,7 @@ export const en = {
   'app.openSidebar': 'Open sidebar',
   'app.sidebarNotShown': 'The Workstream sidebar is not showing: {{reason}}',
   'app.pageLost': 'This Claude session has ended or restarted. Open the sidebar again from the conversation.',
+  'app.refreshRefused': "Claude refused to refresh this view. Allow app_get_snapshot in Claude's permissions, then try again.",
   'app.closeFile': 'Close file',
   'app.connectTitle': 'Connect to this project',
   'app.connectDesc': 'Send a message or run /workstream in chat to bind this panel to the current project.',

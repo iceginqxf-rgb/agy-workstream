@@ -1,4 +1,4 @@
-import type { App as McpApp } from '@modelcontextprotocol/ext-apps';
+import { App as McpApp } from '@modelcontextprotocol/ext-apps';
 
 /** The part of an MCP Apps host that the sidebar uses. */
 export type SidebarHost = Pick<
@@ -8,6 +8,9 @@ export type SidebarHost = Pick<
 
 /** Whether the page runs in a browser, served by `server/page-server.ts`, and not inside an MCP Apps host. */
 export const isLocalPage = () => document.documentElement.dataset.page === 'local';
+
+/** Whether Claude shows the page, in its Browser pane or as an MCP App. */
+export const inClaude = () => document.documentElement.dataset.host === 'claude';
 
 const OUTCOME_POLL_MS = 1_000;
 
@@ -100,4 +103,51 @@ export class LocalPageHost implements SidebarHost {
     if (!res.ok) throw new Error(data.error);
     return data as T;
   }
+}
+
+/** After this many refusals in a row the page stops asking. Claude cuts off a page that goes on, for the whole conversation. */
+const REFUSALS = 2;
+
+/** Claude as the MCP Apps host. Each call of the page passes Claude's permission check there. */
+export class ClaudeAppHost extends McpApp implements SidebarHost {
+  /** Told when Claude refuses to refresh the page, and when it does so again. */
+  onreachable: (reachable: boolean) => void = () => {};
+  private refused = 0;
+
+  constructor() {
+    super({ name: 'Workstream', version: '0.2.0' }, { availableDisplayModes: ['inline', 'fullscreen'] });
+  }
+
+  /** Asks again, once the person has allowed it. */
+  resume(): void {
+    this.refused = 0;
+  }
+
+  override callServerTool: McpApp['callServerTool'] = async (params, options) => {
+    if (params.name !== 'app_get_snapshot') return super.callServerTool(params, options);
+    if (this.refused >= REFUSALS) throw new Error('Claude refuses to refresh this page');
+    const failed = () => {
+      this.refused += 1;
+      if (this.refused >= REFUSALS) this.onreachable(false);
+    };
+    try {
+      const result = await super.callServerTool(params, options);
+      if (result.isError) {
+        failed();
+      } else {
+        this.refused = 0;
+        this.onreachable(true);
+      }
+      return result;
+    } catch (err) {
+      failed();
+      throw err;
+    }
+  };
+
+  override sendMessage: McpApp['sendMessage'] = async (params, options) => {
+    const result = await super.sendMessage(params, options);
+    if (result.isError) throw new Error('Claude did not take the message');
+    return result;
+  };
 }

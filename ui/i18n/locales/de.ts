@@ -6,6 +6,7 @@ export const de: Messages = {
   'app.openSidebar': 'Seitenleiste öffnen',
   'app.sidebarNotShown': 'Die Workstream-Seitenleiste wird nicht angezeigt: {{reason}}',
   'app.pageLost': 'Diese Claude-Sitzung wurde beendet oder neu gestartet. Öffne die Seitenleiste erneut aus der Unterhaltung.',
+  'app.refreshRefused': 'Claude hat die Aktualisierung abgelehnt. Erlaube app_get_snapshot in den Claude-Berechtigungen und versuche es erneut.',
   'app.closeFile': 'Datei schließen',
   'app.connectTitle': 'Mit diesem Projekt verbinden',
   'app.connectDesc': 'Senden Sie eine Nachricht oder führen Sie /workstream im Chat aus, um dieses Panel an das aktuelle Projekt zu binden.',

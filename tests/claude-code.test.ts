@@ -286,6 +286,19 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
   });
 
+  it('offers the page as an MCP App on trial, apart from open_workstream', async (t) => {
+    const { project, dataDir, env } = setup(t);
+    activate(project, dataDir);
+    const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
+    const listed = await tools();
+    const { resourceUri } = listed.find(({ name }) => name === 'open_workstream_embedded')!._meta!.ui as { resourceUri: string };
+    assert.equal(listed.find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
+    assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+    const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
+    assert.match(content.text, /<html data-host="claude" data-locale="zh/);
+    assert.doesNotMatch(content.text, /<html [^>]*data-page=/, 'Not the page of the Browser pane');
+  });
+
   it('serves the page to this machine only, in its language, for the project of the session', async (t) => {
     const { tmp, project, dataDir, env } = setup(t);
     activate(project, dataDir);

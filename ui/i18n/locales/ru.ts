@@ -5,6 +5,7 @@ export const ru: Messages = {
   'app.openSidebar': 'Открыть боковую панель',
   'app.sidebarNotShown': 'Боковая панель Workstream не отображается: {{reason}}',
   'app.pageLost': 'Этот сеанс Claude завершён или перезапущен. Откройте боковую панель из беседы снова.',
+  'app.refreshRefused': 'Claude отклонил обновление данных. Разрешите app_get_snapshot в настройках Claude и повторите попытку.',
   'app.closeFile': 'Закрыть файл',
   'app.connectTitle': 'Подключить к проекту',
   'app.connectDesc': 'Отправьте сообщение или выполните /workstream в чате, чтобы привязать эту панель к текущему проекту.',

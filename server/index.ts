@@ -492,6 +492,12 @@ function systemLocale(): { systemLocale?: string } {
   return machineLocale ? { systemLocale: machineLocale } : {};
 }
 
+/** The page as Claude shows it. `marks` are more attributes for its root element. */
+function claudeHtml(marks = ''): string {
+  const locale = systemLocale().systemLocale;
+  return readUiHtml().replace('<html ', `<html data-host="claude"${marks}${locale ? ` data-locale="${locale}"` : ''} `);
+}
+
 function readUiHtml(): string {
   const htmlPath = process.env.WORKSTREAM_UI_HTML || DEFAULT_UI_HTML;
   if (fs.existsSync(htmlPath)) {
@@ -567,7 +573,9 @@ server.registerResource(
       {
         uri: APP_URI,
         mimeType: 'text/html;profile=mcp-app',
-        text: readUiHtml(),
+        text: sessionDir === undefined ? readUiHtml() : claudeHtml(),
+        // Claude opens the page beside the conversation, if there is room.
+        ...(sessionDir !== undefined && { _meta: { ui: { prefersBorder: false, preferredDisplayMode: 'fullscreen' } } }),
       },
     ],
   })
@@ -1265,6 +1273,26 @@ server.registerTool(
 );
 
 // === App-Only Tools (called exclusively by the right-sidebar MCP App) ===
+const sidebarSnapshot = async ({
+  workspaceRoot,
+  acceptActiveContextAfter,
+}: { workspaceRoot?: string; acceptActiveContextAfter?: string }) => {
+  const resolved = await resolveSidebarWorkspace(workspaceRoot, { acceptActiveContextAfter });
+  if (!resolved) {
+    const snap = buildEmptyUnboundSnapshot();
+    return jsonResult('No workstream project is bound yet.', snap);
+  }
+  if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
+  const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
+  const snap = buildSidebarSnapshot(runtime);
+  // A fresh shared context can still belong to another panel, even if
+  // another window initializes this project before the next poll.
+  if (!workspaceRoot && sessionDir === undefined && !server.server.getClientCapabilities()?.roots) {
+    snap.requiresProjectConfirmation = true;
+  }
+  return jsonResult(snap.state.initialized ? 'Snapshot loaded.' : 'Workspace is not initialized yet.', snap);
+};
+
 server.registerTool(
   'app_get_snapshot',
   {
@@ -1276,22 +1304,7 @@ server.registerTool(
     }),
     _meta: APP_ONLY_META,
   },
-  async ({ workspaceRoot, acceptActiveContextAfter }) => {
-    const resolved = await resolveSidebarWorkspace(workspaceRoot, { acceptActiveContextAfter });
-    if (!resolved) {
-      const snap = buildEmptyUnboundSnapshot();
-      return jsonResult('No workstream project is bound yet.', snap);
-    }
-    if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
-    const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-    const snap = buildSidebarSnapshot(runtime);
-    // A fresh shared context can still belong to another panel, even if
-    // another window initializes this project before the next poll.
-    if (!workspaceRoot && sessionDir === undefined && !server.server.getClientCapabilities()?.roots) {
-      snap.requiresProjectConfirmation = true;
-    }
-    return jsonResult(snap.state.initialized ? 'Snapshot loaded.' : 'Workspace is not initialized yet.', snap);
-  }
+  sidebarSnapshot
 );
 
 server.registerTool(
@@ -1849,11 +1862,20 @@ function callAppTool(name: string, args: Record<string, unknown>): Promise<unkno
 }
 
 if (sessionDir !== undefined) {
-  const page = new PageServer({
-    html: () => {
-      const locale = systemLocale().systemLocale;
-      return readUiHtml().replace('<html ', `<html data-host="claude" data-page="local"${locale ? ` data-locale="${locale}"` : ''} `);
+  // On trial beside the Browser pane, to compare. Each refresh of this view passes Claude's permission check.
+  server.registerTool(
+    'open_workstream_embedded',
+    {
+      title: 'Workstream (embedded trial)',
+      description:
+        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏). Otherwise use open_workstream.',
+      inputSchema: toolObject({}),
+      _meta: { ui: { resourceUri: APP_URI } },
     },
+    async () => sidebarSnapshot({})
+  );
+  const page = new PageServer({
+    html: () => claudeHtml(' data-page="local"'),
     callTool: callAppTool,
     readFile: readPageFile,
   });

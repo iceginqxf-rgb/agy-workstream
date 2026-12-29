@@ -6,6 +6,7 @@ export const zhCN: Messages = {
   'app.openSidebar': '打开侧栏',
   'app.sidebarNotShown': 'Workstream 侧栏没有显示：{{reason}}',
   'app.pageLost': '这个 Claude 会话已结束或重启。请回到对话重新打开侧栏。',
+  'app.refreshRefused': 'Claude 拒绝了数据刷新。请在 Claude 权限设置里允许 app_get_snapshot，然后重试。',
   'app.closeFile': '关闭文件',
   'app.connectTitle': '连接到当前项目',
   'app.connectDesc': '在聊天中发送消息或运行 /workstream，将此面板绑定到当前项目。',
