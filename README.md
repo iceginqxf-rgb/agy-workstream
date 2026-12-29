@@ -79,7 +79,7 @@ claude plugin install harness-workstream@harness-workstream
 - 外观使用 Claude Code 的原生控件。
 - 文件在侧栏内预览，不打开独立的文件窗格。
 
-数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 的进程仍运行在启动它的会话里，关闭该会话可能中断它。
+数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。
 
 两端的完整差异见[架构说明](./docs/ARCHITECTURE.md#7-hosts)。
 

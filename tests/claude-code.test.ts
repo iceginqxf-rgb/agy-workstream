@@ -259,7 +259,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       return res.structuredContent as any;
     };
     const titles = async () => (await call('app_get_snapshot')).tasks.map((task: { title: string }) => task.title);
-    return { call, titles };
+    return { call, titles, close: () => client.close() };
   }
 
   it('keeps sessions in different projects apart', async (t) => {
@@ -391,6 +391,138 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     } finally {
       await client.close();
     }
+  });
+
+  describe('workers', () => {
+    const alive = (pid: number) => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    async function until(what: string, done: () => boolean) {
+      for (const end = Date.now() + 15_000; !done(); await new Promise((resolve) => setTimeout(resolve, 50))) {
+        assert.ok(Date.now() < end, `Timed out: ${what}`);
+      }
+    }
+
+    /**
+     * A project with a stand-in for the claude CLI. It names its session and works until the test
+     * writes `finish`. Then it leaves a handoff, or on `finish` = "empty" just ends, once.
+     */
+    function workerProject(t: TestContext) {
+      const context = setup(t);
+      const { project, dataDir, home, env } = context;
+      const runs = path.join(home, 'runs.jsonl');
+      const bin = path.join(home, '.local', 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== '-p') process.exit(0);
+const id = process.env.WORKSTREAM_WORKER_ID;
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ pid: process.pid, resumed: args[args.indexOf('--resume') + 1] === 'cli-1', message: args.at(-1) }) + '\\n');
+console.log(JSON.stringify({ type: 'system', session_id: 'cli-1' }));
+setInterval(() => {
+  const finish = ${JSON.stringify(path.join(home, 'finish'))};
+  if (!fs.existsSync(finish)) return;
+  const how = fs.readFileSync(finish, 'utf8');
+  if (how === 'empty') fs.writeFileSync(finish, 'done');
+  else fs.writeFileSync(${JSON.stringify(path.join(project, '.workstream/handoffs'))} + '/' + id + '.json', JSON.stringify({
+    workerId: id, taskId: 'TASK-1', successState: 'success', returnToOrchestrator: true,
+    handoff: {
+      whatWasImplemented: 'Finished the whole job after the session that started it had been closed.', whatWasLeftUndone: '',
+      verification: { commandsRun: [] }, discoveredIssues: [], salientSummary: 'The long job is done.',
+    },
+  }));
+  process.exit(0);
+}, 20);
+`, { mode: 0o755 });
+      const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+      const started = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+      const finish = (how = 'done') => fs.writeFileSync(path.join(home, 'finish'), how);
+      t.after(() => {
+        for (const { pid } of started()) if (alive(pid)) process.kill(pid, 'SIGKILL');
+      });
+
+      const spawn = async () => {
+        const first = await session(t, env, project);
+        await first.call('open_workstream', { workspaceRoot: project, orchestratorConversationId: SESSION });
+        await first.call('create_task', { title: 'Long job' });
+        const { worker } = await first.call('spawn_worker', { taskId: 'TASK-1', title: 'Work', prompt: 'Do the long job.', provider: 'claude', model: 'sonnet', role: 'research' });
+        const id: string = worker.workerId;
+        const meta = () => store.readWorkerMeta(id)!;
+        await until('the CLI names its session', () => meta().sessionId === 'cli-1');
+        return { first, id, meta, hostFile: path.join(store.workerRunDir(id), 'host.pid') };
+      };
+      return { ...context, store, started, finish, spawn };
+    }
+
+    it('run on after their session has closed, and hand their work over', async (t) => {
+      const { project, env, store, started, finish, spawn } = workerProject(t);
+      const { first, id, meta, hostFile } = await spawn();
+      await first.close();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(alive(started()[0].pid), true);
+      assert.equal(meta().status, 'running');
+
+      finish();
+      const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), id,
+        '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });
+      assert.match(watch.stdout, /STATUS=completed/, watch.stdout + watch.stderr);
+      await until('the host ends', () => !fs.existsSync(hostFile));
+      assert.equal(store.readTask('TASK-1')?.status, 'in_review');
+
+      const { workers, handoffs } = await (await session(t, env, project)).call('list_workers', { workerId: id });
+      assert.equal(workers[0].latestActivity, 'The long job is done.');
+      assert.match(handoffs[id].handoff.whatWasImplemented, /after the session/);
+    });
+
+    it('retry by themselves after their session has closed', async (t) => {
+      const { store, started, finish, spawn } = workerProject(t);
+      store.initializeProject();
+      store.updateProfiles({ delegationMode: 'balanced' });
+      const { first, meta } = await spawn();
+      await first.close();
+      finish('empty');
+      await until('the second attempt succeeds', () => meta().status === 'completed');
+      assert.deepEqual(started().map((run) => run.resumed), [false, true]);
+      assert.equal(meta().autoRetryCount, 1);
+    });
+
+    it('take a new direction, a stop and a restart from a later session', async (t) => {
+      const { project, env, started, spawn } = workerProject(t);
+      const { first, id, meta, hostFile } = await spawn();
+      await first.close();
+      const later = await session(t, env, project);
+
+      const { worker } = await later.call('send_worker_message', { workerId: id, message: 'Use tabs' });
+      await until('the CLI resumes', () => started().length === 2);
+      assert.deepEqual(started().map((run) => alive(run.pid)), [false, true], 'Never two at a time');
+      assert.deepEqual([started()[1].resumed, started()[1].message, worker.status], [true, 'Use tabs', 'running']);
+
+      await later.call('interrupt_worker', { workerId: id });
+      await until('the CLI stops', () => !alive(started()[1].pid));
+      await until('the host ends', () => !fs.existsSync(hostFile));
+      assert.equal(meta().status, 'interrupted');
+
+      // A crash leaves the file behind, and its PID may belong to another program by now.
+      fs.writeFileSync(hostFile, String(process.pid));
+      await later.call('send_worker_message', { workerId: id, message: 'Go on' });
+      await until('the CLI restarts', () => started().length === 3);
+      assert.equal(meta().status, 'running');
+      await later.call('interrupt_worker', { workerId: id });
+      await until('the CLI stops again', () => !alive(started()[2].pid));
+    });
+
+    it('report why they could not start', async (t) => {
+      const { project, env } = workerProject(t);
+      const { call } = await session(t, env, project);
+      await call('open_workstream', { workspaceRoot: project });
+      await assert.rejects(call('spawn_worker', { taskId: 'TASK-9', title: 'x', prompt: 'Do the job.' }), /Task TASK-9 not found/);
+      await assert.rejects(call('send_worker_message', { workerId: 'wrk_none', message: 'x' }), /not found/);
+    });
   });
 
   it('offers no orchestration tools inside a claude worker', (t) => {

@@ -23,7 +23,8 @@ node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspac
 
 - Do not add `&`, `nohup` or a sleep loop, and do not wait for it. Finish your turn. Claude Code wakes this conversation when the command exits, with the path of its output.
 - Exit code 2 means that the time limit passed while a worker still runs. Start the watcher again.
-- Every session of the project sees, stops and resumes the same workers, but a worker runs inside the session that started or last resumed it. Quitting the app or closing that session can stop it, so say so if the user is about to leave.
+- Workers belong to the project. They keep running when this session or the app closes, and every session of the project sees, stops and resumes the same workers. Only the watcher ends with the session.
+- After you reopen or resume a session, call `list_workers`. Review what has finished, and start the watcher again for the workers that still run.
 
 ## Native subagent instead of `invoke_subagent`
 

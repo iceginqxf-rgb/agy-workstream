@@ -412,6 +412,10 @@ describe('WorkerRunner mid-run steering', () => {
       const saved = store.requireActiveWorker(workerId);
       assert.deepEqual([saved.status, saved.pid], ['running', resumed.pid]);
       assert.equal(readSteerLog().at(-1)?.message, 'redirect from elsewhere');
+      const events = store.readWorkerLogs(workerId, 500).join('\n');
+      assert.match(events, /"type":"orchestrator_steer"/);
+      assert.doesNotMatch(events, /"type":"interrupted"/, 'A steer is not a stop');
+      assert.equal(fs.existsSync(path.join(store.workerRunDir(workerId), 'release')), false);
     });
   });
 
