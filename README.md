@@ -72,9 +72,9 @@ claude plugin install harness-workstream@harness-workstream
 
 终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
 
-在桌面版里，侧栏就是 Antigravity 用的同一个网页，在 Claude 的内置浏览器窗格里打开。运行 `/harness-workstream:workstream` 或输入 `/workstream-sidebar` 会打开它。需要在 Claude 设置里保持“Let Claude use the built-in browser”开启。
+在桌面版里，侧栏就是 Antigravity 用的同一个网页，在 Claude 的内置浏览器窗格里打开。运行 `/harness-workstream:workstream` 或输入 `/workstream-sidebar browser` 会打开它。需要在 Claude 设置里保持“Let Claude use the built-in browser”开启。
 
-- 嵌入版：点输入框上方那行的“打开侧栏”，或对 Claude 说“打开嵌入版侧栏”。这会用掉一轮对话，对话正忙时会排队。随后对话里会出现一张小卡片，点“打开侧栏”就在右侧窗格显示同一个网页，没有地址栏。网页的每次刷新和操作都要经过 Claude 的权限检查，连续失败两次的刷新会停下，并提示是哪个工具、可以重试。打开过嵌入版的会话里，`/harness-workstream:workstream` 不再另开浏览器窗格。
+- 嵌入版：点输入框上方那行的“打开侧栏”、输入 `/workstream-sidebar`，或对 Claude 说“打开嵌入版侧栏”。这会用掉一轮对话，对话正忙时会排队。随后对话里会出现一张小卡片，点“打开侧栏”就在右侧窗格显示同一个网页，没有地址栏。网页的每次刷新和操作都要经过 Claude 的权限检查，连续失败两次的刷新会停下，并提示是哪个工具、可以重试。打开过嵌入版的会话里，`/harness-workstream:workstream` 不再另开浏览器窗格。
 - 网页由插件在本机 `127.0.0.1` 的随机端口提供，每个会话有自己的访问令牌。会话结束后网页失效，会提示你重新打开。
 - 网页里的操作不逐次经过 Claude 的权限检查，与在 Antigravity 侧栏里点击一样。
 - 收件箱回答和 Report 会作为消息发回主会话，等会话空闲后开始新一轮。没送达时答案留在网页上，可以点“立即发送”。

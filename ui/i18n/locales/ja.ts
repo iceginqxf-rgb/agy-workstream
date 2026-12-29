@@ -5,6 +5,7 @@ export const ja: Messages = {
   'app.loading': 'Workstream を読み込み中...',
   'app.openSidebar': 'サイドバーを開く',
   'app.askEmbedded': '埋め込み版の Workstream サイドバーを開いてください。workstream ツールをすぐに呼び出し、ほかのことはしないでください。',
+  'app.askQueued': '待機中です。Claude の処理が終わるとサイドバーが開きます。すぐに開くには /workstream-sidebar browser を入力してください。',
   'app.sidebarNotShown': 'Workstream サイドバーを表示できません: {{reason}}',
   'app.pageLost': 'この Claude セッションは終了または再起動しました。会話からサイドバーを開き直してください。',
   'app.refreshStopped': '次の呼び出しが続けて失敗したため、自動更新を停止しました: {{tools}}。Claude が拒否した場合は、Claude の権限で許可してから再試行してください。',

@@ -5,6 +5,7 @@ export const zhCN: Messages = {
   'app.loading': '正在加载 Workstream...',
   'app.openSidebar': '打开侧栏',
   'app.askEmbedded': '打开嵌入版 Workstream 侧栏。直接调用 workstream 工具，不用做别的。',
+  'app.askQueued': '已排队，Claude 忙完后会打开侧栏。想马上打开，请输入 /workstream-sidebar browser。',
   'app.sidebarNotShown': 'Workstream 侧栏没有显示：{{reason}}',
   'app.pageLost': '这个 Claude 会话已结束或重启。请回到对话重新打开侧栏。',
   'app.refreshStopped': '以下操作连续失败，已停止自动刷新：{{tools}}。如果是被 Claude 拒绝，请在 Claude 权限设置里允许它们，然后重试。',

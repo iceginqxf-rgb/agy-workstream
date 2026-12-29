@@ -2,7 +2,7 @@
 
 last-verified: 2026-12-29
 
-The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, shown in the Browser pane. Elsewhere Claude Code draws it as a pane of its own. `open_workstream` opens it, and so does `/workstream-sidebar`. In the desktop app the row above the prompt sends you a request instead: call the `workstream` tool, which shows the page embedded in the conversation, and reply in one short sentence. After that `open_workstream` leaves the Browser pane alone.
+The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, shown in the Browser pane. Elsewhere Claude Code draws it as a pane of its own. `open_workstream` opens it, and so does `/workstream-sidebar browser`. In the desktop app the row above the prompt and `/workstream-sidebar` send you a request instead: call the `workstream` tool, which shows the page embedded in the conversation, and reply in one short sentence. After that `open_workstream` leaves the Browser pane alone.
 
 That page is for the user. Never read, click or type in it with browser tools, because its buttons record the user's decisions.
 

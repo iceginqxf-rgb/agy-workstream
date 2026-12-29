@@ -28,8 +28,10 @@ interface PageMessage {
 const sidebar = new Sidebar();
 /** Whether this session shows the page as an MCP App. The Browser pane would take its place on the screen. */
 let embedded = false;
-/** Whether a press still waits for the conversation to be idle. */
-let asking = false;
+/** A request for the embedded page that has not shown it yet. Another one would cost another turn. */
+let request: { started: boolean } | null = null;
+const REQUEST_MS = 30_000;
+const QUEUED_MS = 1_500;
 
 // The mods API is typed by Claude Code itself, which this repository's typecheck does not have.
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -123,15 +125,28 @@ async function openSidebar($: Api, asked: boolean): Promise<string | null> {
   return openPane($, asked);
 }
 
-/** Has Claude show the page beside the conversation. Answers why it could not. */
-async function askForPage(): Promise<string | null> {
-  if (asking) return null;
-  asking = true;
-  try {
-    return await sidebar.host.say(sidebar.t('app.askEmbedded'), 'user');
-  } finally {
-    asking = false;
-  }
+/** Has Claude show the page beside the conversation, which waits until that is idle. Says so, and why it could not. */
+function askForPage($: Api): void {
+  if (request) return;
+  const mine = { started: false };
+  request = mine;
+  const done = () => {
+    if (request === mine) request = null;
+  };
+  sidebar.host = hostOf($);
+  $.clock.after(QUEUED_MS, () => {
+    if (request === mine && !mine.started) sidebar.host.toast(sidebar.t('app.askQueued'));
+  });
+  sidebar.host.say(sidebar.t('app.askEmbedded'), 'user').catch(errorText).then((refused) => {
+    if (refused) {
+      done();
+      sidebar.host.toast(refused);
+      return;
+    }
+    mine.started = true;
+    // Claude may end the turn without the call.
+    $.clock.after(REQUEST_MS, done);
+  });
 }
 
 /** How the page's messages ended, until the server knows. Without that the page would wait for good. */
@@ -188,6 +203,7 @@ export function register(on: On) {
     await $.command.register({
       name: 'workstream-sidebar',
       description: 'Open the Workstream sidebar: tasks, agents, inbox, PRs, files and settings',
+      argumentHint: '[browser]',
       immediate: true,
     });
     $.clock.every(POLL_MS, () => {
@@ -196,7 +212,11 @@ export function register(on: On) {
     return next(e);
   });
 
-  on('command.run', { command: 'workstream-sidebar' }, async ($: Api) => {
+  on('command.run', { command: 'workstream-sidebar' }, async ($: Api, e: Api) => {
+    if (e.args?.trim() !== 'browser' && await onDesktop($)) {
+      askForPage($);
+      return {};
+    }
     const problem = await openSidebar($, true);
     await sidebar.refresh();
     return problem ? { text: problem } : {};
@@ -215,6 +235,7 @@ export function register(on: On) {
   on('tool.call', { tool: EMBED_TOOL }, async ($: Api, e: Api, next: Api) => {
     const result = await next(e);
     if (e.agentId === undefined && !result.isError && result.deny === undefined) embedded = true;
+    if (e.agentId === undefined) request = null;
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 
@@ -235,10 +256,11 @@ export function register(on: On) {
     sidebar.host = hostOf($);
     const open = () => {
       onDesktop($)
-        .then((desktop) => (desktop ? askForPage() : openSidebar($, true)))
-        .then((problem) => {
+        .then(async (desktop) => {
+          if (desktop) return askForPage($);
+          const problem = await openSidebar($, true);
           if (problem) sidebar.host.toast(problem);
-          return sidebar.refresh();
+          await sidebar.refresh();
         })
         .catch((err) => sidebar.host.toast(errorText(err)));
     };

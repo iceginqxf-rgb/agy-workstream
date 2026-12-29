@@ -3,6 +3,7 @@ export const en = {
   'app.loading': 'Loading Workstream...',
   'app.openSidebar': 'Open sidebar',
   'app.askEmbedded': 'Open the embedded Workstream sidebar. Call the workstream tool right away and do nothing else.',
+  'app.askQueued': 'Queued. The sidebar opens when Claude is done. /workstream-sidebar browser opens it now.',
   'app.sidebarNotShown': 'The Workstream sidebar is not showing: {{reason}}',
   'app.pageLost': 'This Claude session has ended or restarted. Open the sidebar again from the conversation.',
   'app.refreshStopped': "Refreshing stopped because these calls failed: {{tools}}. If Claude refused them, allow them in Claude's permissions, then try again.",
