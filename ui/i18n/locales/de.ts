@@ -4,6 +4,7 @@ export const de: Messages = {
   // App shell / toasts
   'app.loading': 'Workstream wird geladen...',
   'app.openSidebar': 'Seitenleiste öffnen',
+  'app.askEmbedded': 'Öffne die eingebettete Workstream-Seitenleiste. Rufe direkt das Tool workstream auf und tu sonst nichts.',
   'app.sidebarNotShown': 'Die Workstream-Seitenleiste wird nicht angezeigt: {{reason}}',
   'app.pageLost': 'Diese Claude-Sitzung wurde beendet oder neu gestartet. Öffne die Seitenleiste erneut aus der Unterhaltung.',
   'app.refreshStopped': 'Die Aktualisierung wurde gestoppt, weil diese Aufrufe fehlschlugen: {{tools}}. Falls Claude sie abgelehnt hat, erlaube sie in den Claude-Berechtigungen und versuche es erneut.',

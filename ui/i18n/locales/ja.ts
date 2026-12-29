@@ -4,6 +4,7 @@ export const ja: Messages = {
   // App shell / toasts
   'app.loading': 'Workstream を読み込み中...',
   'app.openSidebar': 'サイドバーを開く',
+  'app.askEmbedded': '埋め込み版の Workstream サイドバーを開いてください。workstream ツールをすぐに呼び出し、ほかのことはしないでください。',
   'app.sidebarNotShown': 'Workstream サイドバーを表示できません: {{reason}}',
   'app.pageLost': 'この Claude セッションは終了または再起動しました。会話からサイドバーを開き直してください。',
   'app.refreshStopped': '次の呼び出しが続けて失敗したため、自動更新を停止しました: {{tools}}。Claude が拒否した場合は、Claude の権限で許可してから再試行してください。',
