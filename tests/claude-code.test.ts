@@ -296,9 +296,9 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     activate(project, dataDir);
     const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
     const listed = await tools();
-    const { resourceUri } = listed.find(({ name }) => name === 'open_workstream_embedded')!._meta!.ui as { resourceUri: string };
+    const { resourceUri } = listed.find(({ name }) => name === 'workstream')!._meta!.ui as { resourceUri: string };
     assert.equal(listed.find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
-    assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+    assert.equal((await call('workstream')).state.workspaceRoot, project);
     const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
     assert.match(content.text, /<html data-host="claude" data-locale="zh/);
     assert.doesNotMatch(content.text, /<html [^>]*data-page=/, 'Not the page of the Browser pane');
@@ -384,7 +384,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
   it('shows the project that the session opened, when its own folder is gone', async (t) => {
     const { tmp, project, dataDir, env } = setup(t);
     activate(project, dataDir);
-    for (const open of ['open_workstream', 'open_workstream_embedded']) {
+    for (const open of ['open_workstream', 'workstream']) {
       const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
       const { url } = await call('app_open_page');
       const onPage = async () => {
@@ -399,7 +399,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       assert.equal(await onPage(), '');
       assert.equal((await call(open, { workspaceRoot: project })).state.workspaceRoot, project);
       assert.equal(await onPage(), project, 'The open page follows');
-      assert.equal((await call('open_workstream_embedded')).state.workspaceRoot, project);
+      assert.equal((await call('workstream')).state.workspaceRoot, project);
       await call('create_task', { title: open });
       assert.ok((await titles()).includes(open));
     }

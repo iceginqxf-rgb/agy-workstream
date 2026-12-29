@@ -1867,12 +1867,13 @@ function callAppTool(name: string, args: Record<string, unknown>): Promise<unkno
 
 if (sessionDir !== undefined) {
   // On trial beside the Browser pane, to compare. Each refresh of this view passes Claude's permission check.
+  // Claude shows the tool's name as the title of the pane, and nothing else that a plugin can set.
   server.registerTool(
-    'open_workstream_embedded',
+    'workstream',
     {
-      title: 'Workstream (embedded trial)',
+      title: 'Workstream',
       description:
-        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏). Otherwise use open_workstream. Pass workspaceRoot, the absolute path of the project that the user works on.',
+        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏), and do not call open_workstream too, because it takes the same place on the screen. Otherwise use open_workstream. Pass workspaceRoot, the absolute path of the project that the user works on. If the view stays in the conversation, the user opens it beside with the button on it.',
       inputSchema: toolObject({ workspaceRoot: z.string().optional() }),
       _meta: { ui: { resourceUri: APP_URI } },
     },

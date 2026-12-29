@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -133,6 +134,13 @@ export function App() {
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [reachable, setReachable] = useState(true);
+  /** In the conversation the page is a card with one button, which opens it beside. The card asks for no data. */
+  const [card, setCard] = useState(false);
+  const cardRef = useRef(false);
+  const showCard = useCallback((on: boolean) => {
+    cardRef.current = on;
+    setCard(on);
+  }, []);
   const [stoppedTools, setStoppedTools] = useState<string[]>([]);
   const [openFile, setOpenFile] = useState<{ path: string; text: string } | null>(null);
 
@@ -269,7 +277,7 @@ export function App() {
     const app = appRef.current;
     if (!app) return;
     try {
-      if (selectingRef.current !== null || detachedRef.current) return;
+      if (selectingRef.current !== null || detachedRef.current || cardRef.current) return;
       const generation = bindingRef.current;
       const poll = ++pollRef.current;
       const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
@@ -316,7 +324,12 @@ export function App() {
       }
     };
     const showDisplayMode = (mode?: string) => {
-      if (mode) document.documentElement.dataset.displayMode = mode;
+      if (!mode || mode === document.documentElement.dataset.displayMode) return;
+      const wasCard = cardRef.current;
+      // Drawn before the page reports its height, so the conversation never makes room for the whole page.
+      flushSync(() => showCard(mcpApp instanceof ClaudeAppHost && mcpApp.canMoveBeside()));
+      document.documentElement.dataset.displayMode = mode;
+      if (wasCard && !cardRef.current) void refreshSnapshot();
     };
     const showLocale = (hostLocale?: string) => {
       // The language of the system comes first. Claude's own can differ from it.
@@ -783,7 +796,7 @@ export function App() {
 
   useEffect(() => {
     const { taskSource, githubProject } = snapshot.state;
-    if (activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
+    if (card || activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
     const timer = setInterval(() => {
       if (!document.hidden) {
         void appRef.current?.callServerTool({
@@ -793,7 +806,7 @@ export function App() {
       }
     }, 60_000);
     return () => clearInterval(timer);
-  }, [activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
+  }, [card, activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
 
   const handleListGitHubProjects = useCallback(async () => {
     const app = appRef.current;
@@ -997,6 +1010,27 @@ export function App() {
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
+  if (card) {
+    return (
+      <div className="ws-open-card">
+        <strong>Workstream</strong>
+        <button
+          type="button"
+          className="ws-btn primary"
+          onClick={async () => {
+            const app = appRef.current;
+            if (app instanceof ClaudeAppHost && (await app.moveBeside())) return;
+            // Claude refused, so the page works where it is.
+            showCard(false);
+            void refreshSnapshot();
+          }}
+        >
+          {t('app.openSidebar')}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <I18nProvider rawLocale={effectiveRawLocale}>
     <div className="ws-shell" data-wave={showWave ? 'on' : undefined}>
@@ -1064,7 +1098,7 @@ export function App() {
               </div>
             ) : !snapshot.state.workspaceRoot ? (
               <>
-                <div className="ws-card">
+                <div className="ws-open-card">
                   <div className="ws-card-title">
                     {t('app.connectTitle')}
                   </div>
@@ -1087,7 +1121,7 @@ export function App() {
                 />
               </>
             ) : (
-              <div className="ws-card">
+              <div className="ws-open-card">
                 <div className="ws-card-title">
                   {t('app.initTitle')}
                 </div>
