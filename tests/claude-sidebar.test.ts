@@ -395,6 +395,28 @@ describe('Claude Code sidebar: project', () => {
     assert.equal(sb.snapshot.state.workspaceRoot, ROOT);
     assert.deepEqual(host.of('app_get_snapshot').at(-1), { workspaceRoot: ROOT });
   });
+
+  it('drops the tabs of one project when it moves to another', async () => {
+    const { host, sb } = await start();
+    const at = (workspaceRoot: string) => ({ ...full(), state: { ...full().state, workspaceRoot } });
+    host.answers.app_get_snapshot = ({ workspaceRoot }) => ({ structuredContent: at(workspaceRoot ?? ROOT) });
+    const session = () => sb.openSession(host.snapshot.workers[0]!);
+
+    session();
+    await sb.bind('/work/other');
+    assert.equal(sb.snapshot.state.workspaceRoot, '/work/other');
+    assert.equal(sb.sessions.size, 0);
+
+    session();
+    await sb.connect();
+    assert.equal(sb.snapshot.state.workspaceRoot, ROOT);
+    assert.equal(sb.sessions.size, 0);
+    assert.equal(sb.activeId, 'tasks');
+
+    session();
+    await sb.connect();
+    assert.equal(sb.sessions.size, 1, 'The same project keeps its tabs');
+  });
 });
 
 describe('Claude Code sidebar: tasks', () => {
@@ -723,7 +745,18 @@ describe('Claude Code sidebar: module', () => {
 
     const { match, run } = hooks['tool.call']!;
     assert.equal(match.tool, `mcp__plugin_${manifest.name}_${server}__open_workstream`);
-    assert.equal(await run($, {}, async () => 'result'), 'result');
+    const result = { result: 'ready' };
+    assert.equal(await run($, {}, async () => result), result);
     assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
+    assert.deepEqual(last('call')[3], {});
+    // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
+    await run($, { workspaceRoot: '/work/other' }, async () => result);
+    assert.deepEqual(last('call')[3], { workspaceRoot: '/work/other' });
+
+    const before = log.length;
+    await run($, { agentId: 'a' }, async () => result);
+    await run($, {}, async () => ({ deny: 'No' }));
+    await run($, {}, async () => ({ ...result, isError: true }));
+    assert.equal(log.length, before);
   });
 });

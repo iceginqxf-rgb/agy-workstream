@@ -353,8 +353,10 @@ export class Sidebar {
   async connect(): Promise<void> {
     this.advance();
     this.detached = false;
+    const before = this.root;
     this.root = null;
     await this.refresh();
+    if (before && before !== this.root) this.resetProject();
     if (!this.snapshot.state.workspaceRoot) this.host.toast(this.t('app.connectHint'));
   }
 
@@ -364,7 +366,8 @@ export class Sidebar {
       const res = await this.host.call('app_get_snapshot', { workspaceRoot });
       if (generation !== this.generation) return;
       const snap = res.isError ? null : resultData<WorkstreamSnapshot>(res);
-      if (snap?.state?.workspaceRoot !== workspaceRoot) throw new Error('Snapshot not loaded');
+      // The server answers for the project, which is the main checkout when given a session worktree.
+      if (!snap?.state?.workspaceRoot) throw new Error('Snapshot not loaded');
       this.detached = false;
       this.apply(snap);
     } catch {

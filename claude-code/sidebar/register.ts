@@ -41,7 +41,6 @@ function hostOf($: Api): Host {
 async function openPane($: Api, asked: boolean): Promise<void> {
   sidebar.host = hostOf($);
   await $.ui.open(asked ? { id: PANE, title: 'Workstream', focus: true } : { id: PANE, title: 'Workstream' });
-  await sidebar.refresh();
 }
 
 async function poll($: Api): Promise<void> {
@@ -69,13 +68,17 @@ export function register(on: On) {
 
   on('command.run', { command: 'workstream-sidebar' }, async ($: Api) => {
     await openPane($, true);
+    await sidebar.refresh();
     return {};
   });
 
-  // The tool that opens the panel in Antigravity opens this one too.
+  // The tool that opens the panel in Antigravity opens this one too, on the project it was given.
   on('tool.call', { tool: OPEN_TOOL }, async ($: Api, e: Api, next: Api) => {
     const result = await next(e);
-    if (e.agentId === undefined) await openPane($, false).catch(() => undefined);
+    if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
+    await openPane($, false)
+      .then(() => (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()))
+      .catch(() => undefined);
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 

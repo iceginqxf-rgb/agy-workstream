@@ -24,7 +24,7 @@ import {
   pickBestAvailableProfile,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
+import { cleanupMergedHead, pidMayBeAlive, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
@@ -399,6 +399,10 @@ function planOutputArchive(
   };
 }
 
+// How soon a stop from another session of the project reaches the process, and how long a resume waits for it.
+const STOP_POLL_MS = 500;
+const STOP_ELSEWHERE_MS = 5000;
+
 export class WorkerRunner {
   private readonly processes = new Map<string, ChildProcess>();
   private readonly stoppingWorkers = new Map<string, StoppingChild>();
@@ -740,6 +744,12 @@ export class WorkerRunner {
     }
 
     const previous = stopping?.child ?? this.processes.get(workerId);
+    if (!previous && !native && !autoRetry && meta.status === 'running' && pidMayBeAlive(meta.pid)) {
+      await this.stopElsewhere(meta);
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      meta = this.store.requireActiveWorker(workerId);
+      this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
+    }
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
       // The close handler has committed the session header. Honor a newer
@@ -905,6 +915,30 @@ export class WorkerRunner {
     }
   }
 
+  /** Has the session that runs this worker end its process, so that two never share a worktree. */
+  private async stopElsewhere({ workerId, pid }: WorkerRunMeta): Promise<void> {
+    this.markInterrupted(this.store.requireActiveWorker(workerId));
+    const deadline = Date.now() + STOP_ELSEWHERE_MS;
+    while (pidMayBeAlive(pid)) {
+      if (Date.now() > deadline) {
+        throw new Error(`Worker ${workerId} is still running in another session. Its process ${pid} did not stop.`);
+      }
+      await delay(100);
+    }
+    if (this.store.requireActiveWorker(workerId).pid !== pid) {
+      throw new Error(`Worker ${workerId} was resumed by another session.`);
+    }
+  }
+
+  private markInterrupted(meta: WorkerRunMeta): void {
+    meta.status = 'interrupted';
+    meta.failureReason = 'interrupted';
+    meta.latestActivity = 'Interrupted by orchestrator/user.';
+    meta.finishedAt = nowIso();
+    this.store.saveWorkerMeta(meta);
+    this.store.appendWorkerEvent(meta.workerId, { type: 'interrupted' });
+  }
+
   private persistDrainedSession(workerId: string, child: ChildProcess, sessionId?: string): void {
     if (!sessionId || !child.pid || this.processes.has(workerId)) return;
     const current = this.store.readWorkerMeta(workerId);
@@ -1014,11 +1048,22 @@ export class WorkerRunner {
     }
     child.stdin.end();
 
-    // A different MCP instance may have resumed this worker while output drains.
+    // A different MCP instance may have resumed or stopped this worker while output drains.
     const readOwnedTurn = () => {
       const current = this.store.readWorkerMeta(meta.workerId);
-      return child.pid && current?.workerId === meta.workerId && current.pid === child.pid ? current : null;
+      return child.pid && current?.workerId === meta.workerId && current.pid === child.pid &&
+        current.status !== 'interrupted' ? current : null;
     };
+    // Another session of the project cannot reach this process. It marks the
+    // record as interrupted, and the owner of the process ends it here.
+    const stopWatch = setInterval(() => {
+      if (this.processes.get(meta.workerId) !== child) return clearInterval(stopWatch);
+      const current = this.store.readWorkerMeta(meta.workerId);
+      if (current?.status !== 'interrupted' || current.pid !== child.pid) return;
+      this.detachChild(meta.workerId, child);
+      child.kill('SIGTERM');
+    }, STOP_POLL_MS).unref();
+    child.once('close', () => clearInterval(stopWatch));
     const isSubmitted = (current: WorkerRunMeta) =>
       current.handoffPath === handoffOutputPath && (current.status === 'completed' || current.status === 'failed');
 
@@ -1258,20 +1303,11 @@ export class WorkerRunner {
     if (!meta) throw new Error(`Worker ${workerId} not found`);
     const child = this.processes.get(workerId);
     if (child) {
-      meta.status = 'interrupted';
-      meta.failureReason = 'interrupted';
-      meta.latestActivity = 'Interrupted by orchestrator/user.';
-      meta.finishedAt = nowIso();
-      this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
+      this.markInterrupted(meta);
       this.detachChild(workerId, child);
       child.kill('SIGTERM');
     } else if (meta.status === 'running' || meta.status === 'pending') {
-      meta.status = 'interrupted';
-      meta.failureReason = 'interrupted';
-      meta.finishedAt = nowIso();
-      this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'interrupted' });
+      this.markInterrupted(meta);
     }
     return meta;
   }

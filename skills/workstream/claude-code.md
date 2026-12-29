@@ -8,7 +8,7 @@ The playbook in `SKILL.md` applies, except where this page says otherwise. Claud
 
 The host check in `SKILL.md` shows three values. Call `open_workstream` with:
 
-- `workspaceRoot`: the project directory. In a session worktree this is usually the main checkout, so `.workstream/` survives the worktree. Use it on every other Workstream call too.
+- `workspaceRoot`: the project directory. The result names the project in `state.workspaceRoot`. Use that value on every other Workstream call and for the watcher. From a session worktree it is the main checkout, so `.workstream/` survives the worktree.
 - `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
 
 Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. A project has one Orchestrator at a time: opening it here takes it over from an Antigravity conversation, and the other way round.
@@ -23,7 +23,7 @@ node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspac
 
 - Do not add `&`, `nohup` or a sleep loop, and do not wait for it. Finish your turn. Claude Code wakes this conversation when the command exits, with the path of its output.
 - Exit code 2 means that the time limit passed while a worker still runs. Start the watcher again.
-- Workers belong to this session. Quitting the app or closing the session can stop them, so say so if the user is about to leave.
+- Every session of the project sees, stops and resumes the same workers, but a worker runs inside the session that started or last resumed it. Quitting the app or closing that session can stop it, so say so if the user is about to leave.
 
 ## Native subagent instead of `invoke_subagent`
 

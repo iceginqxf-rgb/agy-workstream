@@ -7,6 +7,7 @@
  * here: a claude worker is a session of its own, not part of the Orchestrator's.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 
 const SESSION_VARS = [
@@ -32,6 +33,21 @@ if (process.env.WORKSTREAM_WORKER_ID) {
 if (!fs.existsSync(server)) {
   console.error('harness-workstream is not built. Run "pnpm install --frozen-lockfile && pnpm build" in the plugin folder.');
   process.exit(1);
+}
+// A project without settings of its own shows the template. Each host has a data
+// folder, so start from Antigravity's or the same project would show other defaults.
+const { HOME, WORKSTREAM_DATA_DIR: dataDir } = process.env;
+if (HOME && dataDir) {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.copyFileSync(
+      path.join(HOME, '.gemini', 'config', 'plugin-data', 'harness-workstream', 'profiles.json'),
+      path.join(dataDir, 'profiles.json'),
+      fs.constants.COPYFILE_EXCL
+    );
+  } catch {
+    // No Antigravity template, or Claude Code already has one.
+  }
 }
 for (const name of SESSION_VARS) delete process.env[name];
 await import(server.href);

@@ -21,7 +21,7 @@ export interface CleanupResult extends MergedHead {
   recoveryRef?: string;
 }
 
-function pidMayBeAlive(pid?: number | null): boolean {
+export function pidMayBeAlive(pid?: number | null): boolean {
   if (pid == null) return false;
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
   try {
