@@ -156,8 +156,8 @@ After a confirmed merge, `cleanupMergedHead` removes the worktree and branch of 
 
 - **Candidates**: `failed` and `interrupted` workers of the active source whose task is `done`, `canceled` or deleted, and `completed` workers of a canceled or deleted task. While a task is open, its workers may be resumed and are left alone.
 - **Kept in any case**: a live process, a resume in progress, an active worker on the same task, a native subagent that was only marked as stopped, a worker that ended less than 10 minutes ago, uncommitted or untracked files, a locked worktree, another branch or an unfinished Git operation. Ignored files keep the directory too, except directories named `node_modules` or `dist`.
-- **Only the directory goes**, through `git worktree remove` without `--force`. The branch `ws/<workerId>` stays with all commits, pushed or not, and `scripts/cleanup-worktrees.mjs` can retire it later. The run log records `worktree_released`.
-- **Resuming** such a worker checks its branch out again at the same path. `runs/<workerId>/worktree.lock` keeps a release and a resume apart, also between servers.
+- **Only the directory goes.** It is first renamed to `worktrees/.released-<workerId>`, then unregistered and deleted, so an interrupted release never leaves half a directory at the worker's path. The next pass finishes it. The branch `ws/<workerId>` stays with all commits, pushed or not, and `scripts/cleanup-worktrees.mjs` can retire it later. The run log records `worktree_released`.
+- **Resuming** such a worker checks its branch out again at the same path. An existing directory without its own `.git` is refused, because Git commands there would reach the main checkout. `runs/<workerId>/worktree.lock` keeps a release and a resume apart, also between servers.
 
 ## 5. Non-Blocking AskUser Queue & Ownership
 

@@ -31,7 +31,7 @@ import {
 import type { SkillRoute } from './types.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 import {
-  listAbandonedWorktrees, LOCK_TIMEOUT_MS, lockWorktree, releaseAbandonedWorktree, restoreWorktree,
+  finishReleases, listAbandonedWorktrees, LOCK_TIMEOUT_MS, lockWorktree, releaseAbandonedWorktree, restoreWorktree,
   type ReleaseResult,
 } from './worktree-release.js';
 
@@ -537,6 +537,7 @@ export class WorkerRunner {
   /** Frees the directories of failed, stopped and canceled workers whose task is closed. */
   releaseAbandonedWorktrees(now?: number): Promise<ReleaseResult[]> {
     this.releasing ??= (async () => {
+      await finishReleases(this.store);
       const results: ReleaseResult[] = [];
       for (const workerId of listAbandonedWorktrees(this.store)) {
         results.push(await releaseAbandonedWorktree(this.store, workerId, (id) =>

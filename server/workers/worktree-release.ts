@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { WorkstreamStore } from '../storage.js';
 import type { WorkerRunMeta } from '../types.js';
 import { git, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } from './worktree-cleanup.js';
@@ -10,6 +8,8 @@ import { git, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } f
 const DISPOSABLE = ['node_modules', 'dist'] as const;
 /** Leaves time to undo a cancellation, and the CLI time to write its last output. */
 const RELEASE_GRACE_MS = 10 * 60 * 1000;
+/** Released directories wait here for deletion, out of reach of a resume. */
+const TRASH_PREFIX = '.released-';
 const LOCK_FILE = 'worktree.lock';
 /** How long a resume waits for a release to finish. */
 export const LOCK_TIMEOUT_MS = 30 * 1000;
@@ -75,6 +75,41 @@ export function listAbandonedWorktrees(store: WorkstreamStore): string[] {
     .map((meta) => meta.workerId);
 }
 
+const trashPath = (store: WorkstreamStore, workerId: string) => path.join(store.worktreesDir, TRASH_PREFIX + workerId);
+
+/** Drops the registration of a directory that is gone. Its branch stays. */
+function unregisterMissing(store: WorkstreamStore, workerId: string): void {
+  const wt = path.join(store.worktreesDir, workerId);
+  const record = `worktree ${path.join(fs.realpathSync(store.worktreesDir), workerId)}`;
+  if (!fs.existsSync(wt) && registry(store.workspaceRoot).some((r) => r[0] === record)) {
+    git(store.workspaceRoot, 'worktree', 'remove', wt);
+  }
+}
+
+/** The caller holds the worker's lock. */
+async function emptyTrash(store: WorkstreamStore, workerId: string): Promise<void> {
+  unregisterMissing(store, workerId);
+  await fs.promises.rm(trashPath(store, workerId), { recursive: true, force: true });
+}
+
+/** Completes releases that a server did not live to finish. */
+export async function finishReleases(store: WorkstreamStore): Promise<void> {
+  if (!fs.existsSync(store.worktreesDir)) return;
+  for (const entry of fs.readdirSync(store.worktreesDir)) {
+    const workerId = entry.startsWith(TRASH_PREFIX) ? entry.slice(TRASH_PREFIX.length) : '';
+    if (!/^wrk_[\w-]+$/.test(workerId)) continue;
+    let unlock: (() => void) | null = null;
+    try {
+      unlock = lockWorktree(store.workerRunDir(workerId));
+      if (unlock) await emptyTrash(store, workerId);
+    } catch {
+      // The next pass tries again. Nothing uses this directory meanwhile.
+    } finally {
+      unlock?.();
+    }
+  }
+}
+
 /**
  * Removes the directory of an abandoned worker and keeps its branch, so that no commit is lost and
  * `restoreWorktree` can bring the directory back.
@@ -118,9 +153,11 @@ export async function releaseAbandonedWorktree(
 
     step = 'remove worktree';
     const real = fs.realpathSync(wt);
-    // Never forced: Git itself refuses changes that appeared since the check.
-    // Asynchronous, because deleting node_modules can take a while.
-    await promisify(execFile)('git', ['-C', store.workspaceRoot, 'worktree', 'remove', wt]);
+    // Deleting files takes time and can be cut short. A half-deleted directory without
+    // its .git file would send the worker's Git commands to the main checkout, so
+    // the whole directory leaves the worker's path in one step first.
+    fs.renameSync(wt, trashPath(store, workerId));
+    await emptyTrash(store, workerId);
     if (fs.existsSync(wt) || registry(store.workspaceRoot).some((r) => r[0] === `worktree ${real}`)) {
       throw new Error('Removal not confirmed');
     }
@@ -133,11 +170,26 @@ export async function releaseAbandonedWorktree(
   }
 }
 
-/** Checks the worker's branch out again at its old path, where the CLI session expects it. */
+/**
+ * Checks the worker's branch out again at its old path, where the CLI session expects it. An existing
+ * directory must be a checkout of its own. Which branch it is on is up to its worker and the user.
+ */
 export function restoreWorktree(store: WorkstreamStore, { workerId, branchName, worktreePath }: WorkerRunMeta): void {
-  if (!branchName || !worktreePath || fs.existsSync(worktreePath)) return;
+  if (!branchName || !worktreePath) return;
   if (branchName !== `ws/${workerId}` || worktreePath !== path.join(store.worktreesDir, workerId)) return;
+  if (fs.existsSync(worktreePath)) {
+    let top: string | null = null;
+    try {
+      top = fs.realpathSync(git(worktreePath, 'rev-parse', '--show-toplevel').trim());
+    } catch { /* Not a usable checkout. */ }
+    if (top === fs.realpathSync(worktreePath)) return;
+    throw new Error(
+      `The directory of ${workerId} is no longer a Git worktree, so its commands would reach the main checkout. ` +
+        `Save what you need from ${worktreePath}, delete it and resume again to restore ${branchName}.`
+    );
+  }
   try {
+    unregisterMissing(store, workerId);
     git(store.workspaceRoot, 'worktree', 'add', worktreePath, branchName);
   } catch {
     throw new Error(`The worktree of ${workerId} is gone and could not be restored from ${branchName}. Start a new worker instead.`);

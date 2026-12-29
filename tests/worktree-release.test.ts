@@ -205,6 +205,7 @@ describe('resuming a released worker', () => {
     const w = await f.spawn();
     f.close('canceled');
     const releasing = f.release();
+    while (fs.existsSync(w.wt)) await new Promise(resolve => setImmediate(resolve));
     const resumed = f.runner.resumeWorker(w.workerId, 'continue');
     assert.deepEqual((await releasing).map(r => r.status), ['removed']);
     assert.equal((await resumed).status, 'running');
@@ -221,6 +222,52 @@ describe('resuming a released worker', () => {
     await assert.rejects(f.runner.resumeWorker(w.workerId, 'continue'), /could not be restored/);
     assert.deepEqual(f.store.requireActiveWorker(w.workerId), before);
   });
+
+  it('refuses a leftover directory whose Git commands would reach the main checkout', async t => {
+    const f = await fixture(t);
+    const w = await f.spawn();
+    fs.mkdirSync(path.join(w.wt, 'node_modules'));
+    fs.rmSync(path.join(w.wt, '.git'));
+    assert.equal(f.git('-C', w.wt, 'rev-parse', '--show-toplevel'), f.root);
+    const before = f.store.requireActiveWorker(w.workerId);
+    await assert.rejects(f.runner.resumeWorker(w.workerId, 'continue'), /no longer a Git worktree/);
+    assert.deepEqual(f.store.requireActiveWorker(w.workerId), before);
+    f.close('canceled');
+    assert.notEqual((await f.release())[0].status, 'removed');
+    assert.ok(fs.existsSync(w.wt), 'Unknown leftovers are kept');
+    fs.rmSync(w.wt, { recursive: true });
+    assert.equal((await f.runner.resumeWorker(w.workerId, 'continue')).status, 'running');
+    assert.equal(f.git('-C', w.wt, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  });
+
+  it('resumes in a directory that was switched to another branch', async t => {
+    const f = await fixture(t);
+    const w = await f.spawn();
+    f.git('-C', w.wt, 'switch', '-qc', 'other');
+    assert.equal((await f.runner.resumeWorker(w.workerId, 'continue')).status, 'running');
+    assert.equal(f.git('-C', w.wt, 'symbolic-ref', '--short', 'HEAD'), 'other');
+  });
+
+  for (const next of ['release', 'resume'] as const) {
+    it(`recovers from a release that was cut short (${next})`, async t => {
+      const f = await fixture(t);
+      const w = await f.spawn();
+      f.close('canceled');
+      // Moved away and partly deleted, but still registered.
+      const trash = path.join(f.store.worktreesDir, `.released-${w.workerId}`);
+      fs.renameSync(w.wt, trash);
+      fs.rmSync(path.join(trash, '.git'));
+      if (next === 'resume') {
+        assert.equal((await f.runner.resumeWorker(w.workerId, 'continue')).status, 'running');
+        assert.equal(f.git('-C', w.wt, 'rev-parse', '--show-toplevel'), w.wt);
+      }
+      await f.release();
+      assert.equal(fs.existsSync(trash), false);
+      assert.equal(fs.existsSync(w.wt), next === 'resume');
+      assert.equal(f.git('worktree', 'list', '--porcelain').includes(w.wt), next === 'resume');
+      assert.ok(f.git('rev-parse', w.branch));
+    });
+  }
 
   it('takes over a lock only from a process that has ended', async t => {
     const f = await fixture(t);
