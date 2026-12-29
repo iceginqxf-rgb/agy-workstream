@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn as spawnChild, spawnSync } from 'node:child_process';
+import { execFile, spawn as spawnChild, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -403,6 +404,15 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       await call('create_task', { title: open });
       assert.ok((await titles()).includes(open));
     }
+  });
+
+  it('draws the card that connects a project', { skip: process.env.CHROME_BIN ? false : 'set CHROME_BIN' }, async (t) => {
+    const { tmp, env } = setup(t);
+    const { call } = await session(t, { ...env, LC_ALL: 'en_US.UTF-8' }, path.join(tmp, 'gone'));
+    const { url } = await call('app_open_page');
+    const { stdout } = await promisify(execFile)(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking',
+      `--user-data-dir=${path.join(tmp, 'chrome')}`, '--timeout=3000', '--dump-dom', url], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+    assert.match(stdout, /<div class="ws-card[^"]*"><div class="ws-card-title">Connect/);
   });
 
   it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {

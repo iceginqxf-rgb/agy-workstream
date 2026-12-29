@@ -1019,8 +1019,10 @@ export function App() {
           className="ws-btn primary"
           onClick={async () => {
             const app = appRef.current;
-            if (app instanceof ClaudeAppHost && (await app.moveBeside())) return;
-            // Claude refused, so the page works where it is.
+            // If Claude refuses, the page works where it is.
+            if (app instanceof ClaudeAppHost && (await app.moveBeside())) {
+              document.documentElement.dataset.displayMode = 'fullscreen';
+            }
             showCard(false);
             void refreshSnapshot();
           }}
@@ -1098,7 +1100,7 @@ export function App() {
               </div>
             ) : !snapshot.state.workspaceRoot ? (
               <>
-                <div className="ws-open-card">
+                <div className="ws-card">
                   <div className="ws-card-title">
                     {t('app.connectTitle')}
                   </div>
@@ -1121,7 +1123,7 @@ export function App() {
                 />
               </>
             ) : (
-              <div className="ws-open-card">
+              <div className="ws-card">
                 <div className="ws-card-title">
                   {t('app.initTitle')}
                 </div>
