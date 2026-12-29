@@ -8,7 +8,6 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
-import { PageServer } from './page-server.js';
 import { projectRoot } from './project-root.js';
 import {
   AskQuestionItemSchema,
@@ -79,8 +78,7 @@ const __dirname = path.dirname(__filename);
 const APP_URI = 'ui://workstream/app.html';
 const DEFAULT_UI_HTML = path.resolve(__dirname, '..', 'ui', 'index.html');
 
-// Claude Code opens the page in its Browser pane instead (`app_open_page`). As an MCP App each of its
-// refreshes would pass Claude's permission check, and after some refusals Claude cuts the page off.
+// In Claude Code the tool `workstream` shows the page instead, because Claude titles the pane with the tool's name.
 const PANE_META = {
   ...(process.env.WORKSTREAM_PROJECT_DIR === undefined && { ui: { resourceUri: APP_URI } }),
   'com.google.antigravity/ui': {
@@ -495,10 +493,10 @@ function systemLocale(): { systemLocale?: string } {
   return machineLocale ? { systemLocale: machineLocale } : {};
 }
 
-/** The page as Claude shows it. `marks` are more attributes for its root element. */
-function claudeHtml(marks = ''): string {
+/** The page as Claude shows it. */
+function claudeHtml(): string {
   const locale = systemLocale().systemLocale;
-  return readUiHtml().replace('<html ', `<html data-host="claude"${marks}${locale ? ` data-locale="${locale}"` : ''} `);
+  return readUiHtml().replace('<html ', `<html data-host="claude"${locale ? ` data-locale="${locale}"` : ''} `);
 }
 
 function readUiHtml(): string {
@@ -1831,7 +1829,7 @@ server.registerTool(
   }
 );
 
-// === The page in Claude's Browser pane ===
+// === The page in Claude ===
 
 const PAGE_FILE_LIMIT = 2 * 1024 * 1024;
 
@@ -1853,27 +1851,14 @@ async function readPageFile(file: string, workspaceRoot?: string): Promise<strin
   return fs.readFileSync(real, 'utf8');
 }
 
-/** The request handler checks the input and turns errors into results, as for a call from the host. */
-function callAppTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-  if (!name.startsWith('app_')) throw new Error(`${name} is not a sidebar tool`);
-  const { _requestHandlers: handlers } = server.server as unknown as {
-    _requestHandlers: Map<string, (request: unknown, extra: unknown) => Promise<unknown>>;
-  };
-  return handlers.get('tools/call')!(
-    { method: 'tools/call', params: { name, arguments: args } },
-    { signal: new AbortController().signal }
-  );
-}
-
 if (sessionDir !== undefined) {
-  // On trial beside the Browser pane, to compare. Each refresh of this view passes Claude's permission check.
-  // Claude shows the tool's name as the title of the pane, and nothing else that a plugin can set.
+  // Each call of this view passes Claude's permission check. Claude shows the tool's name as the title of the pane, and nothing else that a plugin can set.
   server.registerTool(
     'workstream',
     {
       title: 'Workstream',
       description:
-        'Trial: show the Workstream sidebar as a view embedded beside the conversation. Call this only when the user asks for the embedded sidebar (嵌入版侧栏), and do not call open_workstream too, because it takes the same place on the screen. Otherwise use open_workstream. Pass workspaceRoot, the absolute path of the project that the user works on. If the view stays in the conversation, the user opens it beside with the button on it.',
+        'Show the Workstream sidebar beside the conversation in the Claude desktop app. Call it once after open_workstream, and whenever the user asks for the sidebar (侧栏). Pass workspaceRoot, the absolute path of the project that the user works on. If the view stays in the conversation, the user opens it beside with the button on it.',
       inputSchema: toolObject({ workspaceRoot: z.string().optional() }),
       _meta: { ui: { resourceUri: APP_URI } },
     },
@@ -1885,43 +1870,15 @@ if (sessionDir !== undefined) {
       return sidebarSnapshot({ workspaceRoot });
     }
   );
-  const page = new PageServer({
-    html: () => claudeHtml(' data-page="local"'),
-    callTool: callAppTool,
-    readFile: readPageFile,
-  });
   server.registerTool(
-    'app_open_page',
+    'app_read_file',
     {
-      title: 'Open Sidebar Page (UI)',
-      description: 'Serve the Workstream page on this machine and return its address.',
-      inputSchema: toolObject({}),
+      title: 'Read Project File (UI)',
+      description: 'Return a text file of the project or of one of its worktrees, for the sidebar to show.',
+      inputSchema: toolObject({ path: NonEmptyStringSchema, workspaceRoot: z.string().optional() }),
       _meta: APP_ONLY_META,
     },
-    async () => jsonResult('Page ready.', { url: await page.open() })
-  );
-  server.registerTool(
-    'app_take_page_messages',
-    {
-      title: 'Take Page Messages (UI)',
-      description: 'Hand over what the Workstream page wants said in the conversation.',
-      inputSchema: toolObject({}),
-      _meta: APP_ONLY_META,
-    },
-    async () => jsonResult('Messages.', { messages: page.takeMessages() })
-  );
-  server.registerTool(
-    'app_settle_page_message',
-    {
-      title: 'Settle Page Message (UI)',
-      description: 'Tell the Workstream page whether its message started a turn.',
-      inputSchema: toolObject({ id: NonEmptyStringSchema, refused: z.string().nullable() }),
-      _meta: APP_ONLY_META,
-    },
-    async ({ id, refused }) => {
-      page.settleMessage(id, refused);
-      return jsonResult('Settled.', {});
-    }
+    async ({ path: file, workspaceRoot }) => jsonResult('File.', { text: await readPageFile(file, workspaceRoot) })
   );
 }
 

@@ -2,9 +2,9 @@
 
 last-verified: 2026-12-29
 
-The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, shown in the Browser pane. Elsewhere Claude Code draws it as a pane of its own. `open_workstream` opens it, and so does `/workstream-sidebar browser`. In the desktop app the row above the prompt and `/workstream-sidebar` send you a request instead: call the `workstream` tool, which shows the page embedded in the conversation, and reply in one short sentence. After that `open_workstream` leaves the Browser pane alone.
+The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, and only your call of the `workstream` tool can show it. Elsewhere Claude Code draws a pane of its own, which `open_workstream` opens.
 
-That page is for the user. Never read, click or type in it with browser tools, because its buttons record the user's decisions.
+That page is for the user. Its buttons record the user's decisions, so never press them for the user.
 
 ## Start
 
@@ -12,6 +12,8 @@ The host check in `SKILL.md` shows three values. Call `open_workstream` with:
 
 - `workspaceRoot`: the project directory. The result names the project in `state.workspaceRoot`. Use that value on every other Workstream call and for the watcher. From a session worktree it is the main checkout, so `.workstream/` survives the worktree.
 - `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
+
+Then, unless the session runs in a terminal or an editor, call `workstream` once with the same `workspaceRoot`. The view appears as a row in the conversation, and its button moves it beside. The row above the prompt and `/workstream-sidebar` send you a request for that call too: make it and reply in one short sentence.
 
 Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. A project has one Orchestrator at a time: opening it here takes it over from an Antigravity conversation, and the other way round.
 

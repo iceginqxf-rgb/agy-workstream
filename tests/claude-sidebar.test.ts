@@ -866,14 +866,8 @@ describe('Claude Code sidebar: module', () => {
     const later: Array<[number, () => void]> = [];
     const open = new Set<string>();
     let surfaces = ['terminal'];
-    const PAGE = 'http://127.0.0.1:4000/#token';
-    const tabs: Array<{ tabId: string; origin: string }> = [];
-    const said: Array<{ id: string; text: string; from: string }> = [];
-    let browserOff = false;
     let idle: Promise<void> | undefined;
     let submitted = (input: any): any => ({ text: input.text });
-    let navOk = true;
-    let paneShows = true;
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
@@ -882,18 +876,6 @@ describe('Claude Code sidebar: module', () => {
       clock: { every: (ms: number, fn: () => void) => { beat = fn; log.push(['every', ms]); }, after: (ms: number, fn: () => void) => { later.push([ms, fn]); }, now: async () => 1 },
       mcp: { call: async (...args: any[]) => {
         log.push(['call', ...args]);
-        const [server, tool] = args;
-        if (server === 'Claude Browser') {
-          if (browserOff) throw new Error('No such server');
-          // As the desktop app 20.3155.2 words them.
-          const text = tool === 'tabs_context'
-            ? `${JSON.stringify({ browserOpen: true, tabs }, null, 2)}\nThe Browser pane is currently hidden.`
-            : `${JSON.stringify({ tabId: 'seed', navOk }, null, 2)}\nBrowser pane opened.`;
-          return { content: [{ type: 'text', text }] };
-        }
-        if (server === 'ccd_view') return { content: [{ type: 'text', text: 'No page' }], isError: !paneShows };
-        if (tool === 'app_open_page') return { content: [], structuredContent: { url: PAGE } };
-        if (tool === 'app_take_page_messages') return { content: [], structuredContent: { messages: said.splice(0) } };
         return { content: [], structuredContent: full() };
       } },
       session: { surfaces: async () => surfaces },
@@ -925,7 +907,7 @@ describe('Claude Code sidebar: module', () => {
     log.length = 2;
 
     assert.deepEqual(hooks['command.run']!.match, { command: 'workstream-sidebar' });
-    assert.deepEqual(await hooks['command.run']!.run($, { args: 'browser' }), {});
+    assert.deepEqual(await hooks['command.run']!.run($, { args: '' }), {});
     assert.deepEqual(log.slice(2), [
       ['open', 'workstream', true],
       ['call', `plugin:${manifest.name}:${server}`, 'app_get_snapshot', { workspaceRoot: ROOT }, { asApp: true }],
@@ -950,36 +932,12 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await run($, {}, async () => result), result);
     assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
     assert.deepEqual(last('call')[3], {});
-    // The desktop app gets the web page in its Browser pane, and one tab for it.
+    // In the desktop app Claude shows the page itself.
     surfaces = ['desktop'];
     const opens = () => log.filter((entry) => entry[0] === 'open').length;
-    const browser = () => log.filter(([, server]: any[]) => server === 'Claude Browser').map(([, , tool, args]: any[]) => [tool, args]);
     const opened = opens();
     await run($, {}, async () => result);
-    assert.deepEqual(browser(), [['tabs_context', {}], ['preview_start', { url: PAGE }]]);
-    tabs.push({ tabId: 't0', origin: 'http://127.0.0.1:1' }, { tabId: 't1', origin: 'http://127.0.0.1:4000' });
-    assert.deepEqual(await hooks['command.run']!.run($, { args: 'browser' }), {});
-    assert.deepEqual(browser().slice(2), [['tabs_context', {}], ['tabs_select', { tabId: 't1' }]]);
-    assert.equal(log.filter(([, server, tool]: any[]) => server === 'ccd_view' && tool === 'show_pane').length, 2, 'Both times brought forward');
-    paneShows = false;
-    assert.deepEqual(await hooks['command.run']!.run($, { args: 'browser' }), {});
-    assert.match(last('toast')[1], /No page/);
     assert.equal(opens(), opened);
-    // What the page wants said reaches the conversation, as the person only where the person said it.
-    said.push({ id: 'm1', text: 'Answer', from: 'user' }, { id: 'm2', text: 'Merged', from: 'sidebar' });
-    beat();
-    await settle();
-    assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [{ text: 'Answer', asUser: true }, { text: 'Merged' }]);
-    assert.deepEqual(log.filter(([, , tool]: any[]) => tool === 'app_settle_page_message').map(([, , , args]: any[]) => args), [{ id: 'm1', refused: null }, { id: 'm2', refused: null }]);
-    // Without a Browser pane the drawn sidebar stands in.
-    browserOff = true;
-    assert.deepEqual(await hooks['command.run']!.run($, { args: 'browser' }), {});
-    assert.equal(opens(), opened + 1);
-    browserOff = false;
-    tabs.length = 0;
-    navOk = false;
-    assert.deepEqual(await hooks['command.run']!.run($, { args: 'browser' }), {});
-    assert.equal(opens(), opened + 2, 'Nor where the person declined the address');
     surfaces = ['terminal'];
     // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
     await run($, { workspaceRoot: '/work/other' }, async () => result);
@@ -999,9 +957,9 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await run($, {}, async () => result), result);
     assert.equal(await band({ hasSurvey: true }), null);
     const launcher = walk(await band()).find((n) => n.props.key === 'launcher-open')!;
-    assert.match((await hooks['command.run']!.run($, { args: 'browser' })).text, /not showing: unasked below 144 columns/);
+    assert.match((await hooks['command.run']!.run($, { args: '' })).text, /not showing: unasked below 144 columns/);
     answer = () => { throw new Error('refused'); };
-    assert.match((await hooks['command.run']!.run($, { args: 'browser' })).text, /not showing: refused/);
+    assert.match((await hooks['command.run']!.run($, { args: '' })).text, /not showing: refused/);
     launcher.props.onPress();
     await settle();
     assert.match(last('toast')[1], /refused/);
@@ -1021,9 +979,8 @@ describe('Claude Code sidebar: module', () => {
     press();
     await settle();
     assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [
-      { text: 'Open the embedded Workstream sidebar. Call the workstream tool right away and do nothing else.', asUser: true },
+      { text: 'Open the Workstream sidebar. Call the workstream tool right away and do nothing else.', asUser: true },
     ]);
-    assert.deepEqual(browser(), []);
     // The command does the same. The turn that runs already will show the page, so nothing more is sent.
     const submits = () => log.filter(([kind]: any[]) => kind === 'submit').length;
     const command = async () => { assert.deepEqual(await hooks['command.run']!.run($, { args: '' }), {}); await settle(); };
@@ -1044,16 +1001,18 @@ describe('Claude Code sidebar: module', () => {
     submitted = (input) => ({ text: input.text });
     await command();
     assert.equal(submits(), 3, 'A refused one can be repeated');
-    // From then on the Browser pane does not take its place, unless the person asks.
+    // The drawn sidebar stands in where the page cannot open, and where the person asks for it.
     const embed = hooks[`tool.call mcp__plugin_${manifest.name}_${server}__workstream`]!;
-    assert.deepEqual(await embed.run($, {}, async () => ({ isError: true })), { isError: true });
-    await run($, {}, async () => result);
-    assert.equal(browser().length, 2, 'A failed call shows nothing');
+    answer = () => ({ isPlaced: true });
     log.length = 0;
     assert.equal(await embed.run($, {}, async () => result), result);
-    await run($, {}, async () => result);
-    assert.deepEqual(browser(), []);
-    await hooks['command.run']!.run($, { args: 'browser' });
-    assert.equal(browser().length, 2);
+    assert.equal(opens(), 0);
+    await embed.run($, { agentId: 'a' }, async () => ({ isError: true }));
+    assert.equal(opens(), 0);
+    assert.deepEqual(await embed.run($, {}, async () => ({ isError: true })), { isError: true });
+    assert.equal(opens(), 1);
+    await hooks['command.run']!.run($, { args: 'simple' });
+    assert.equal(opens(), 2);
+    assert.equal(submits(), 0);
   });
 });

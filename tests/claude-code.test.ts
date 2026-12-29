@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn as spawnChild, spawnSync } from 'node:child_process';
+import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { build, type Rollup } from 'vite';
 import { projectRoot } from '../server/project-root.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkerRunMeta } from '../server/types.js';
@@ -247,6 +248,59 @@ describe('Claude Code hooks', () => {
   });
 });
 
+async function until(what: string, done: () => boolean) {
+  for (const end = Date.now() + 15_000; !done(); await new Promise((resolve) => setTimeout(resolve, 50))) {
+    assert.ok(Date.now() < end, `Timed out: ${what}`);
+  }
+}
+
+let hostScript: Promise<string> | undefined;
+
+/** The Claude desktop app with the page of `workstream` in a real browser. `script` runs in the page. */
+async function claudeApp({ tmp, stops }: ReturnType<typeof setup>, client: Client, { script, onMessage = () => true, onDrawn = () => {} }: {
+  script: string; onMessage?: (text: string) => boolean; onDrawn?: (html: string) => void;
+}) {
+  hostScript ??= build({
+    configFile: false, root: repoRoot, logLevel: 'error',
+    build: { write: false, target: 'es2022', lib: { entry: path.join(repoRoot, 'tests/fixtures/claude-host.ts'), formats: ['es'] } },
+  }).then((out) => ([out].flat()[0] as Rollup.RollupOutput).output[0].code);
+  const js = await hostScript;
+  const result = await client.callTool({ name: 'workstream', arguments: {} });
+  const [{ text: html }] = (await client.readResource({ uri: 'ui://workstream/app.html' })).contents as { text: string }[];
+  const routes: Record<string, (body: any) => unknown> = {
+    '/page': () => ({ result, html: html.replace(/<\/body>\s*<\/html>\s*$/, () => `<script>${script}</script></body></html>`) }),
+    '/tool': (params) => client.callTool(params),
+    '/message': ({ content }) => ({ isError: !onMessage(content[0].text) }),
+    '/drawn': ({ drawn }) => { onDrawn(drawn); return {}; },
+  };
+  const app = http.createServer(async (req, res) => {
+    const answer = routes[req.url!];
+    if (!answer) {
+      res.setHeader('content-type', req.url === '/host.js' ? 'text/javascript' : 'text/html');
+      return res.end(req.url === '/host.js' ? js : `<iframe></iframe>
+        <script>addEventListener('message', ({ data }) => data.drawn && fetch('/drawn', { method: 'POST', body: JSON.stringify(data) }));</script>
+        <script type="module" src="/host.js"></script>`);
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.end(JSON.stringify(await answer(JSON.parse(body))));
+  });
+  await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve));
+  const visit = () => {
+    const browser = spawnChild(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
+      `--user-data-dir=${fs.mkdtempSync(path.join(tmp, 'chrome-'))}`, `http://127.0.0.1:${(app.address() as AddressInfo).port}/`], { stdio: 'ignore', detached: true });
+    const gone = new Promise((resolve) => browser.once('exit', resolve).once('error', resolve));
+    const leave = () => {
+      try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ }
+      return gone;
+    };
+    stops.push(leave);
+    return leave;
+  };
+  stops.push(async () => { app.close(); app.closeAllConnections(); });
+  return { visit };
+}
+
 describe('Claude Code MCP server', { skip: needsBuild }, () => {
   const config = manifest.mcpServers.workstream as { command: string; args: string[]; env: Record<string, string> };
   const launch = (env: Record<string, string>) => ({
@@ -292,8 +346,8 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
   });
 
-  it('offers the page as an MCP App on trial, apart from open_workstream', async (t) => {
-    const { project, dataDir, env } = setup(t);
+  it('offers the page as an MCP App, apart from open_workstream', async (t) => {
+    const { tmp, project, dataDir, env } = setup(t);
     activate(project, dataDir);
     const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
     const listed = await tools();
@@ -302,69 +356,14 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal((await call('workstream')).state.workspaceRoot, project);
     const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
     assert.match(content.text, /<html data-host="claude" data-locale="zh/);
-    assert.doesNotMatch(content.text, /<html [^>]*data-page=/, 'Not the page of the Browser pane');
-  });
-
-  it('serves the page to this machine only, in its language, for the project of the session', async (t) => {
-    const { tmp, project, dataDir, env } = setup(t);
-    activate(project, dataDir);
-    const { call, tools, close } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
-    // As an MCP App the page would lose its data once Claude has refused some of its calls.
-    assert.equal((await tools()).find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
-
-    const { url } = await call('app_open_page');
-    assert.equal((await call('app_open_page')).url, url);
-    const { origin, hash } = new URL(url);
-    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/#[\w-]{43}$/);
-    const page = await fetch(origin);
-    assert.match(page.headers.get('content-security-policy')!, /default-src 'none'.*frame-ancestors 'none'/);
-    const html = await page.text();
-    assert.match(html, /<html data-host="claude" data-page="local" data-locale="[\w-]+" /);
-    assert.ok(!html.includes(hash.slice(1)), 'The page is public, its token is not');
-
-    const post = async (where: string, body: unknown, headers: Record<string, string> = {}) => {
-      const res = await fetch(origin + where, {
-        method: 'POST', headers: { Origin: origin, Authorization: `Bearer ${hash.slice(1)}`, ...headers }, body: JSON.stringify(body),
-      });
-      return { status: res.status, body: await res.json() as any };
-    };
-    const snapshot = { name: 'app_get_snapshot', arguments: {} };
-    const { status, body } = await post('/tool', snapshot);
-    assert.deepEqual([status, body.structuredContent.state.workspaceRoot], [200, project]);
-    assert.equal((await post('/tool', { name: 'app_interrupt_worker', arguments: {} })).body.isError, true);
-    for (const headers of <Record<string, string>[]>[{ Authorization: '' }, { Authorization: 'Bearer x' }, { Origin: 'http://evil.example' }]) {
-      assert.equal((await post('/tool', snapshot, headers)).status, 403, JSON.stringify(headers));
-    }
-    // fetch() does not let a caller choose Host, which is what DNS rebinding changes.
-    const { port } = new URL(origin);
-    const rebound = await new Promise<number>((resolve, reject) => {
-      http.get({ host: '127.0.0.1', port, headers: { Host: `evil.example:${port}` } }, (res) => resolve(res.resume().statusCode!)).on('error', reject);
-    });
-    assert.equal(rebound, 403);
-    assert.equal((await post('/tool', { name: 'spawn_worker', arguments: {} })).status, 500, 'Only sidebar tools');
 
     fs.writeFileSync(path.join(project, 'plan.md'), '# Plan');
     fs.writeFileSync(path.join(tmp, 'secret'), 'no');
     fs.symlinkSync(path.join(tmp, 'secret'), path.join(project, 'link'));
-    assert.deepEqual((await post('/file', { path: path.join(project, 'plan.md') })).body, { text: '# Plan' });
+    assert.deepEqual(await call('app_read_file', { path: path.join(project, 'plan.md') }), { text: '# Plan' });
     for (const file of ['link', '../secret']) {
-      assert.match((await post('/file', { path: `${project}/${file}` })).body.error, /outside this project/);
+      await assert.rejects(call('app_read_file', { path: `${project}/${file}` }), /outside this project/);
     }
-
-    // A page keeps six connections at most, so no message may hold one until its turn starts.
-    const said: string[] = [];
-    for (const n of [1, 2, 3, 4, 5, 6, 7]) said.push((await post('/message', { text: `Ship ${n}`, from: 'user' })).body.id);
-    const { messages } = await call('app_take_page_messages');
-    assert.deepEqual(messages, said.map((id, i) => ({ id, text: `Ship ${i + 1}`, from: 'user' })));
-    assert.deepEqual((await call('app_take_page_messages')).messages, []);
-    const outcomes = async () => (await post('/outcomes', { ids: said })).body.outcomes;
-    assert.deepEqual(await outcomes(), []);
-    await call('app_settle_page_message', { id: said[0], refused: null });
-    await call('app_settle_page_message', { id: said[1], refused: 'Stopped' });
-    assert.deepEqual(await outcomes(), [{ id: said[0], refused: null }, { id: said[1], refused: 'Stopped' }]);
-
-    await close();
-    await assert.rejects(fetch(origin), 'The page ends with the session');
   });
 
   it('shows a new session the project as another session left it', async (t) => {
@@ -387,16 +386,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     activate(project, dataDir);
     for (const open of ['open_workstream', 'workstream']) {
       const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
-      const { url } = await call('app_open_page');
-      const onPage = async () => {
-        const { origin, hash } = new URL(url);
-        const res = await fetch(`${origin}/tool`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', origin, authorization: `Bearer ${hash.slice(1)}` },
-          body: JSON.stringify({ name: 'app_get_snapshot', arguments: {} }),
-        });
-        return (await res.json()).structuredContent.state.workspaceRoot;
-      };
+      const onPage = async () => (await call('app_get_snapshot')).state.workspaceRoot;
       assert.equal(await onPage(), '');
       assert.equal((await call(open, { workspaceRoot: project })).state.workspaceRoot, project);
       assert.equal(await onPage(), project, 'The open page follows');
@@ -407,14 +397,21 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
   });
 
   it('draws the card that connects a project', { skip: process.env.CHROME_BIN ? false : 'set CHROME_BIN' }, async (t) => {
-    const { tmp, env } = setup(t);
-    const { call } = await session(t, { ...env, LC_ALL: 'en_US.UTF-8' }, path.join(tmp, 'gone'));
-    const { url } = await call('app_open_page');
-    const { stdout } = await promisify(execFile)(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking',
-      `--user-data-dir=${path.join(tmp, 'chrome')}`, '--virtual-time-budget=5000', '--dump-dom', url], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
-    // Only the drawn page. The script holds the same words.
-    const drawn = stdout.replace(/<script[\s\S]*?<\/script>/g, '').replace(/[\s\S]*<body/, '<body');
-    assert.match(drawn, /<div class="ws-card"><div class="ws-card-title">\s*Connect/);
+    const context = setup(t);
+    const { client, call } = await session(t, { ...context.env, LC_ALL: 'en_US.UTF-8' }, path.join(context.tmp, 'gone'));
+    let drawn = '';
+    const { visit } = await claudeApp(context, client, {
+      script: `setInterval(() => {
+        document.querySelector('.ws-open-card button')?.click();
+        const card = document.querySelector('.ws-card');
+        if (card) parent.postMessage({ drawn: card.outerHTML }, '*');
+      }, 200);`,
+      onDrawn: (html) => { drawn = html; },
+    });
+    assert.equal((await call('app_get_snapshot')).state.workspaceRoot, '');
+    visit();
+    await until('the card is drawn', () => drawn !== '');
+    assert.match(drawn, /^<div class="ws-card"><div class="ws-card-title">\s*Connect/);
   });
 
   it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {
@@ -530,12 +527,6 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
         return false;
       }
     };
-    async function until(what: string, done: () => boolean) {
-      for (const end = Date.now() + 15_000; !done(); await new Promise((resolve) => setTimeout(resolve, 50))) {
-        assert.ok(Date.now() < end, `Timed out: ${what}`);
-      }
-    }
-
     /**
      * A project with a stand-in for the claude CLI. It names its session and works until the test
      * writes `finish`. Then it leaves a handoff, or on `finish` = "empty" just ends, once.
@@ -610,13 +601,15 @@ setInterval(() => {
 
     const chrome = process.env.CHROME_BIN;
     it('close the loop with the Orchestrator through the page, open or closed', { skip: chrome ? false : 'set CHROME_BIN' }, async (t) => {
-      const { tmp, project, env, stops, store, finish, spawn } = workerProject(t);
-      // The real page, with a stand-in for the person who presses what is on it.
-      const html = fs.readFileSync(path.join(repoRoot, 'dist/ui/index.html'), 'utf8');
-      const person = (reports: boolean) => `<script>
+      const context = workerProject(t);
+      const { project, env, store, finish, spawn } = context;
+      env.LC_ALL = 'en_US.UTF-8';
+      // A stand-in for the person who presses what is on the page.
+      const person = (reports: boolean) => `
         let reported = false;
         setInterval(() => {
           const press = (selector, text = '') => [...document.querySelectorAll(selector)].find((el) => el.textContent.includes(text))?.click();
+          if (document.querySelector('.ws-open-card')) return press('.ws-open-card button');
           if (document.querySelector('.ws-inbox-batch-bar')) return press('.ws-inbox-batch-bar-send');
           if (document.querySelector('.ws-decision-confirm')) return press('.ws-decision-confirm');
           if (!${reports}) return press('.ws-dtab', 'Inbox');
@@ -625,60 +618,24 @@ setInterval(() => {
           if (reported) press('.ws-popover-item', 'Report to');
           else if (document.querySelector('.ws-dtab.active').textContent.includes('Agents')) press('main .ws-icon-btn');
           else press('.ws-dtab', 'Agents');
-        }, 200);
-      </script>`;
-      env.WORKSTREAM_UI_HTML = path.join(tmp, 'page.html');
-      const serve = (reports: boolean) => fs.writeFileSync(env.WORKSTREAM_UI_HTML!, html.replace(/<\/body>\s*<\/html>\s*$/, () => `${person(reports)}</body></html>`));
-      env.LC_ALL = 'en_US.UTF-8';
+        }, 200);`;
 
       const { first, id, meta } = await spawn();
       await first.call('app_update_worker_profile', { uiLanguage: 'en' });
       await first.call('queue_ask_user', { taskId: 'TASK-1', questions: [{ header: 'Scope', question: 'How much?', context: 'Either works.', options: ['Small', 'Large'] }] });
 
-      // Claude Code, as far as the sidebar mod uses it.
-      const turns: Array<{ text: string; asUser?: boolean }> = [];
+      const turns: string[] = [];
       let busy = true;
-      const { register } = await import('../claude-code/sidebar/register');
-      const mod: Record<string, (...args: any[]) => any> = {};
-      register((event: string, match: any, run?: any) => {
-        mod[event] = run ?? match;
-        return { catch: () => {} };
-      });
-      let url = '';
-      let settleFailures = 2;
-      const $ = {
-        env: { get: async () => undefined }, command: { register: async () => {} }, session: { surfaces: async () => ['desktop'] },
-        clock: { every: (ms: number, beat: () => void) => { const timer = setInterval(beat, ms / 10); t.after(() => clearInterval(timer)); }, now: async () => Date.now() },
-        mcp: { call: async (server: string, name: string, args: Record<string, unknown>) => {
-          if (name === 'app_settle_page_message' && settleFailures-- > 0) throw new Error('Busy');
-          if (server !== 'Claude Browser') return first.client.callTool({ name, arguments: args });
-          if (name === 'preview_start') url = String(args.url);
-          return { content: [{ type: 'text', text: '{"browserOpen":false,"tabs":[]}' }] };
-        } },
-        prompt: { submit: async (input: { text: string; asUser?: boolean }) => {
-          if (busy) return { drop: 'The person stopped the turn' };
-          turns.push(input);
-          return { text: input.text };
-        } },
-        ui: { invalidate: () => {}, log: () => {}, toast: () => {}, panes: async () => [], open: assert.fail },
-      };
-      await mod['session.start']!($, {}, async () => ({}));
-      assert.deepEqual(await mod['command.run']!($), {});
-      const visit = (reports: boolean) => {
-        serve(reports);
-        const browser = spawnChild(chrome!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
-          `--user-data-dir=${path.join(tmp, `chrome-${reports}`)}`, url], { stdio: 'ignore', detached: true });
-        const gone = new Promise((resolve) => browser.once('exit', resolve).once('error', resolve));
-        const leave = () => {
-          try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ }
-          return gone;
-        };
-        stops.push(leave);
-        return leave;
-      };
+      const visit = async (reports: boolean) => (await claudeApp(context, first.client, {
+        script: person(reports),
+        onMessage: (text) => {
+          if (!busy) turns.push(text);
+          return !busy;
+        },
+      })).visit();
 
       // An answer that Claude refuses at first stays on the page, and then wakes the Orchestrator once.
-      const leave = visit(false);
+      const leave = await visit(false);
       await until('the answer is recorded', () => store.readActiveSourceView().pendingQuestions.every(({ status }) => status !== 'pending'));
       await new Promise((resolve) => setTimeout(resolve, 1_500));
       assert.equal(turns.length, 0);
@@ -686,8 +643,7 @@ setInterval(() => {
       await until('the answer starts a turn', () => turns.length > 0);
       await new Promise((resolve) => setTimeout(resolve, 1_500));
       assert.equal(turns.length, 1);
-      assert.match(turns[0]!.text, /^\[Answered AskUser .*TASK-1.*\n- Scope: Small/);
-      assert.equal(turns[0]!.asUser, true);
+      assert.match(turns[0]!, /^\[Answered AskUser .*TASK-1.*\n- Scope: Small/);
 
       // The watcher, which wakes the Orchestrator for a finished Worker, does not need the page.
       await leave();
@@ -698,9 +654,9 @@ setInterval(() => {
       assert.equal(meta().orchestratorNotified, false);
 
       // Report on the page starts a turn, and only then marks the Worker as reported.
-      visit(true);
+      await visit(true);
       await until('the report starts a turn', () => turns.length > 1);
-      assert.match(turns[1]!.text, new RegExp(`^\\[Workstream Worker completed\\] .*${id}`));
+      assert.match(turns[1]!, new RegExp(`^\\[Workstream Worker completed\\] .*${id}`));
       await until('the Worker is marked', () => meta().orchestratorNotified === true);
     });
 

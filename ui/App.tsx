@@ -38,7 +38,7 @@ import type {
   WorkstreamSnapshot,
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
-import { ClaudeAppHost, inClaude, isLocalPage, LocalPageHost, type SidebarHost } from './utils/page-host';
+import { ClaudeAppHost, inClaude, type SidebarHost } from './utils/page-host';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 import {
@@ -133,7 +133,6 @@ export function App() {
   const reportingRef = useRef(new Set<string>());
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
-  const [reachable, setReachable] = useState(true);
   /** In the conversation the page is a card with one button, which opens it beside. The card asks for no data. */
   const [card, setCard] = useState(false);
   const cardRef = useRef(false);
@@ -307,10 +306,9 @@ export function App() {
   }, [applySnapshot, wsArg, markHydrated]);
 
   useEffect(() => {
-    const mcpApp: SidebarHost = isLocalPage()
-      ? new LocalPageHost()
-      : inClaude() ? new ClaudeAppHost() : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
-    if (mcpApp instanceof LocalPageHost) mcpApp.onreachable = setReachable;
+    const mcpApp: SidebarHost = inClaude()
+      ? new ClaudeAppHost()
+      : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
     if (mcpApp instanceof ClaudeAppHost) mcpApp.onstopped = setStoppedTools;
     appRef.current = mcpApp;
 
@@ -421,7 +419,7 @@ export function App() {
   const handleOpenFile = async (absPath: string) => {
     const app = appRef.current;
     if (!app) return;
-    if (app instanceof LocalPageHost) {
+    if (app instanceof ClaudeAppHost) {
       try {
         const path = absPath.replace(/^file:\/\//, '');
         setOpenFile({ path, text: await app.readFile(path, boundWorkspaceRef.current) });
@@ -1048,7 +1046,6 @@ export function App() {
         onCloseTab={closeTab}
       />
 
-      {!reachable && <div className="ws-lost" role="alert">{t('app.pageLost')}</div>}
       {stoppedTools.length > 0 && (
         <div className="ws-lost" role="alert">
           {t('app.refreshStopped', { tools: stoppedTools.join(', ') })}{' '}
