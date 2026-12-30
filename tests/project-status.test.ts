@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it, type TestContext } from 'node:test';
 import { GitHubProjectSync, selectTasksNeedingPush } from '../server/github/github-sync.js';
+import { adoptIssueIds } from '../server/renumber.js';
 import { TaskRefSchema, TaskStatusSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkerRunMeta } from '../server/types.js';
@@ -903,6 +904,27 @@ it('numbers a task on the board by its Issue, whatever its title says', async t 
   assert.equal(store.taskLabel('GH-1'), 'TASK-1');
   assert.equal(store.resolveTaskId('TASK-1'), 'GH-1', 'The active source comes first');
   assert.equal((await sync.syncAllTasks()).pulledCreated, 0);
+});
+
+it('migrates GH and custom IDs with their records and references in one pass', async t => {
+  const { store } = await fixture(t);
+  const issue = (number: number) => ({ owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` });
+  store.createTask({ id: 'GH-1', title: 'Parent', importedIssue: issue(1) });
+  store.createTask({ id: 'GH-old_repo-r-2', title: 'Child', importedIssue: issue(2), parentTaskId: 'GH-1' });
+  store.createTask({ id: 'id', title: 'Leaf', importedIssue: issue(3), parentTaskId: 'GH-old_repo-r-2' });
+  store.postThreadUpdate({ text: 'GH-1\nGH-old_repo-r-2 id GH-10 GH-1-notes pre-GH-1' });
+  assert.equal(adoptIssueIds(store), 3);
+  assert.deepEqual(readdirSync(store.tasksDir).sort(), ['TASK-1', 'TASK-2', 'TASK-3']);
+  for (const number of [1, 2, 3]) {
+    const id = `TASK-${number}`;
+    const task = store.requireActiveTask(id);
+    assert.equal(task.id, id);
+    assert.equal(task.parentTaskId, number === 1 ? null : `TASK-${number - 1}`);
+    assert.ok(task.links.some(link => 'document' in link && link.document.path === `tasks/${id}/plan.md`));
+    assert.ok(readFileSync(store.taskPlanPath(id), 'utf8').startsWith(`# ${id}:`));
+  }
+  assert.equal(store.listThreadPosts(1)[0].text, 'TASK-1\nTASK-2 TASK-3 GH-10 GH-1-notes pre-GH-1');
+  assert.equal(adoptIssueIds(store), 0);
 });
 
 it('moves older local numbers to those of the Issues, with everything that names them', async t => {

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST } from './data-dir.js';
-import { HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
+import { claimOnOpen, HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -46,7 +46,6 @@ import {
   listKnownProjects,
   readActiveWorkspaceContext,
   readGlobalProfiles,
-  recordConversationWorkspace,
   resolveWorkspaceFromActiveContext,
   updateGlobalProfiles,
   writeActiveWorkspaceContext,
@@ -590,13 +589,6 @@ if (sessionDir === undefined) {
   );
 }
 
-/** Opening shows the project. It makes the conversation its Orchestrator only while the other host is not. */
-function claimOnOpen(store: WorkstreamStore, conversationId?: string): string | undefined {
-  if (!conversationId || otherOrchestrator(store)) return undefined;
-  store.saveState({ orchestratorHost: HOST });
-  return conversationId;
-}
-
 function elsewhereNote(store: WorkstreamStore): string {
   const other = otherOrchestrator(store);
   return other ? ` ${HOST_NAMES[other]} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
@@ -622,33 +614,17 @@ server.registerTool(
       if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
       openedProject = resolved;
       const runtime = getOrCreateRuntime(resolved);
-      if (!runtime.store.isInitialized()) {
-        runtime.store.initializeProject(title);
-      } else if (title) {
-        runtime.store.saveState({ title });
-      }
-      const orchestratorConversationId = claimOnOpen(runtime.store, conversationId);
-      runtime.store.saveState({
-        active: true,
-        ...(orchestratorConversationId ? { orchestratorConversationId } : {}),
-      });
+      if (!runtime.store.isInitialized()) runtime.store.initializeProject(title);
+      const state = claimOnOpen(runtime.store, conversationId, title);
       try {
         writeActiveWorkspaceContext(pluginDataDir(), {
           workspaceRoot: resolved,
-          conversationId:
-            orchestratorConversationId ?? runtime.store.getState().orchestratorConversationId ?? null,
+          conversationId: state.orchestratorConversationId ?? null,
         });
       } catch {
         // Non-fatal
       }
-      if (orchestratorConversationId) {
-        try {
-          recordConversationWorkspace(pluginDataDir(), orchestratorConversationId, resolved);
-        } catch {
-          // Non-fatal
-        }
-      }
-      const ghProject = runtime.store.getState().githubProject;
+      const ghProject = state.githubProject;
       if (ghProject.enabled) {
         runtime.github.maybeAutoSync();
       }
@@ -675,20 +651,7 @@ server.registerTool(
       );
     }
     const runtime = getOrCreateRuntime(resolved);
-    const orchestratorConversationId = claimOnOpen(runtime.store, conversationId);
-    runtime.store.saveState({
-      active: true,
-      ...(title ? { title } : {}),
-      ...(orchestratorConversationId ? { orchestratorConversationId } : {}),
-    });
-    if (orchestratorConversationId) {
-      try {
-        recordConversationWorkspace(pluginDataDir(), orchestratorConversationId, resolved);
-      } catch {
-        // Non-fatal
-      }
-    }
-    const ghProject = runtime.store.getState().githubProject;
+    const { githubProject: ghProject } = claimOnOpen(runtime.store, conversationId, title);
     if (ghProject.enabled) {
       runtime.github.maybeAutoSync();
     }

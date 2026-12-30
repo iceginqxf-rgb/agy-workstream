@@ -6,6 +6,7 @@ import {
   DelegationModeSchema, RoleOverrideKeySchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema,
 } from './schemas.js';
 import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
+import { withStateLock } from './state-lock.js';
 import { issueTaskId, taskLabel } from './task-label.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -649,27 +650,7 @@ export class WorkstreamStore {
 
   initializeProject(title?: string): WorkstreamState {
     this.ensureLayout();
-    const current = this.getState();
-    const timestamp = nowIso();
-    const next: WorkstreamState = {
-      ...current,
-      active: true,
-      initialized: true,
-      title: title || current.title,
-      workspaceRoot: this.workspaceRoot,
-      workstreamDir: this.workstreamDir,
-      createdAt: current.createdAt || timestamp,
-      updatedAt: timestamp,
-    };
-    writeJsonAtomic(this.statePath, next);
-    try {
-      registerKnownProject(this.pluginDataDir, {
-        workspaceRoot: this.workspaceRoot,
-        title: next.title,
-      });
-    } catch {
-      // Non-fatal registry update
-    }
+    const next = this.saveState({ active: true, initialized: true, ...(title && { title }) });
     this.excludeWorkstreamDirFromGit();
     return next;
   }
@@ -739,7 +720,20 @@ export class WorkstreamStore {
   }
 
   saveState(partial: Partial<WorkstreamState>): WorkstreamState {
-    const current = this.getState();
+    return this.updateState(() => partial);
+  }
+
+  /** Decide and commit against one locked snapshot. Returning null leaves it untouched. */
+  updateState(change: (current: Readonly<WorkstreamState>) => Partial<WorkstreamState> | null): WorkstreamState {
+    ensureDir(this.workstreamDir);
+    return withStateLock(this.statePath, () => {
+      const current = this.getState();
+      const partial = change(current);
+      return partial ? this.writeState(current, partial) : current;
+    });
+  }
+
+  private writeState(current: WorkstreamState, partial: Partial<WorkstreamState>): WorkstreamState {
     const githubProject = partial.githubProject
       ? { ...current.githubProject, ...partial.githubProject }
       : current.githubProject;
@@ -869,7 +863,10 @@ export class WorkstreamStore {
   resolveTaskId(ref: string): string {
     const { githubProject } = this.getState();
     if (!ref.includes('#')) {
-      const labeled = this.listTasks().tasks.find((task) => taskLabel(task, githubProject) === ref);
+      // Both sidebars send IDs. While renumbering waits, another Issue may display that same ID.
+      const { tasks } = this.listTasks();
+      if (tasks.some((task) => task.id === ref)) return ref;
+      const labeled = tasks.find((task) => taskLabel(task, githubProject) === ref);
       if (labeled) return labeled.id;
       return fs.existsSync(this.taskJsonPath(ref)) ? ref : this.formerDrafts().get(ref) ?? ref;
     }

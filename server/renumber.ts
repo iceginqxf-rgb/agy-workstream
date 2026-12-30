@@ -6,10 +6,29 @@ import type { TaskRecord } from './types.js';
 import { lockWorktree } from './workers/worktree-release.js';
 
 /** Task IDs in running text. An ID is never part of a longer word or path segment such as TASK-1-notes. */
-const ID_RE = /(?<![A-Za-z0-9_-])(?:TASK|DRAFT)-\d+(?![A-Za-z0-9_-])/g;
+const ID_RE = /[A-Za-z0-9_-]+/g;
 
 export function replaceTaskIds(text: string, ids: ReadonlyMap<string, string>): string {
   return text.replace(ID_RE, (id) => ids.get(id) ?? id);
+}
+
+function replaceRecordIds(file: string, text: string, ids: ReadonlyMap<string, string>): string {
+  // Legal IDs include "id" and numbers. Only replace text in JSON string values,
+  // leaving keys and literal values intact and treating escaped newlines as boundaries.
+  const json = (record: string, indent?: number) => {
+    if (!record.trim()) return record;
+    let changed = false;
+    const data = JSON.parse(record, (_key, value) => {
+      if (typeof value !== 'string') return value;
+      const next = replaceTaskIds(value, ids);
+      if (next !== value) changed = true;
+      return next;
+    });
+    return changed ? JSON.stringify(data, null, indent) + (record.endsWith('\n') ? '\n' : '') : record;
+  };
+  if (file.endsWith('.jsonl')) return text.split('\n').map(line => json(line)).join('\n');
+  if (file.endsWith('.json')) return json(text, 2);
+  return replaceTaskIds(text, ids);
 }
 
 function recordFiles(dir: string): string[] {
@@ -43,15 +62,16 @@ export function renumberTasks(dir: string, ids: ReadonlyMap<string, string>): st
     if (!fs.existsSync(path.join(tasks, from))) throw new Error(`Task ${from} not found`);
     if (fs.existsSync(path.join(tasks, to)) && !ids.has(to)) throw new Error(`Task ${to} already exists`);
   }
+  const changed = recordFiles(dir).flatMap((file) => {
+    const before = fs.readFileSync(path.join(dir, file), 'utf8');
+    const after = replaceRecordIds(file, before, ids);
+    return after === before ? [] : [{ file, before, after }];
+  });
+  // Only publish a map for former drafts once every record was readable.
   const backup = path.join(dir, 'renumbered', new Date().toISOString().replace(/[:.]/g, '-'));
   fs.mkdirSync(backup, { recursive: true });
   fs.writeFileSync(path.join(backup, 'ids.json'), JSON.stringify(Object.fromEntries(ids), null, 2) + '\n');
 
-  const changed = recordFiles(dir).flatMap((file) => {
-    const before = fs.readFileSync(path.join(dir, file), 'utf8');
-    const after = replaceTaskIds(before, ids);
-    return after === before ? [] : [{ file, before, after }];
-  });
   for (const { file, before } of changed) {
     fs.mkdirSync(path.dirname(path.join(backup, file)), { recursive: true });
     fs.writeFileSync(path.join(backup, file), before);

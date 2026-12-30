@@ -1,6 +1,7 @@
 import './fixtures/claude-data-dir.js';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { projectRoot } from '../server/project-root.js';
+import { claimOnOpen, requireOrchestrator, takeOver } from '../server/orchestrator.js';
+import { adoptIssueIds } from '../server/renumber.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkerRunMeta } from '../server/types.js';
 
@@ -438,6 +441,87 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.deepEqual([kinds(a).antigravity, kinds(a).claude, kinds(c).antigravity, kinds(c).claude], [true, false, false, true]);
     const refused = await antigravity.callTool({ name: 'create_task', arguments: { title: 'Too late', workspaceRoot: project } });
     assert.equal(refused.isError, true);
+  });
+
+  it('targets the exact task ID from both sidebars while Issue renumbering waits', async (t) => {
+    const { project, dataDir, env } = setup(t);
+    const store = activate(project, dataDir);
+    store.saveState({ githubProject: {
+      ...store.getState().githubProject, enabled: true, owner: 'org', repo: 'r', autoSyncOnTaskUpdate: false,
+      projectId: 'P', statusFieldId: 'F', statusColumns: [{ name: 'Staging', id: 'S' }, { name: 'Done', id: 'D' }],
+    } });
+    for (const [id, number] of [['TASK-1', 2], ['TASK-2', 9]] as const) {
+      store.createTask({ id, title: id, importedIssue: { owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` } });
+    }
+    writeWorker(project, 'running');
+    assert.equal(adoptIssueIds(store), 0);
+    const ag = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
+    await ag.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env, cwd: project }));
+    t.after(() => ag.close());
+    const claude = await session(t, env, project);
+    for (const [client, status] of [[ag, 'staging'], [claude.client, 'done']] as const) {
+      const result = await client.callTool({ name: 'app_update_task_status', arguments: { workspaceRoot: project, taskId: 'TASK-2', status } });
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      assert.equal(store.readTask('TASK-2')?.status, status);
+      assert.equal(store.readTask('TASK-1')?.status, 'todo');
+    }
+    assert.equal(store.resolveTaskId('#2'), 'TASK-1');
+    assert.equal(store.resolveTaskId('TASK-9'), 'TASK-2');
+  });
+
+  it('serializes first claims across hosts even when the first reader pauses', async (t) => {
+    const { project, dataDir, env, stops } = setup(t);
+    const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+    store.initializeProject();
+    // Pause Antigravity after reading unclaimed state. Claude Code tries to claim in that gap.
+    const ag = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { WorkstreamStore } from './dist/server/storage.js';
+      import { requireOrchestrator } from './dist/server/orchestrator.js';
+      const store = new WorkstreamStore({ workspaceRoot: process.env.CLAUDE_PROJECT_DIR });
+      const read = store.getState.bind(store);
+      store.getState = () => {
+        const state = read();
+        store.getState = read;
+        console.log('read');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        return state;
+      };
+      requireOrchestrator(store);
+    `], { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'inherit'] });
+    const closed = once(ag, 'close');
+    stops.push(() => closed);
+    await Promise.race([once(ag.stdout, 'data'), closed]);
+    assert.throws(() => requireOrchestrator(store), /Antigravity orchestrates this project/);
+    assert.equal((await closed)[0], 0);
+    assert.equal(store.getState().orchestratorHost, 'antigravity');
+    assert.equal(fs.existsSync(`${store.statePath}.lock`), false, 'A refused claim releases the lock');
+  });
+
+  it('recovers a crashed opener and keeps the host and conversation together through takeover', (t) => {
+    const { project, dataDir, env } = setup(t);
+    const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+    store.initializeProject();
+    store.saveState({ orchestratorHost: 'antigravity', orchestratorConversationId: 'first' });
+    const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { WorkstreamStore } from './dist/server/storage.js';
+      import { claimOnOpen } from './dist/server/orchestrator.js';
+      const store = new WorkstreamStore({ workspaceRoot: process.env.CLAUDE_PROJECT_DIR });
+      store.getState = () => process.exit(42);
+      claimOnOpen(store, 'interrupted');
+    `], { cwd: repoRoot, env, encoding: 'utf8' });
+    assert.equal(crashed.status, 42, crashed.stderr);
+    assert.ok(fs.existsSync(`${store.statePath}.lock`));
+    const owner = () => {
+      const state = store.getState();
+      return [state.orchestratorHost, state.orchestratorConversationId];
+    };
+    claimOnOpen(store, SESSION);
+    assert.deepEqual(owner(), ['antigravity', 'first']);
+    assert.match(takeOver(store), /Took over from Antigravity/);
+    assert.deepEqual(owner(), ['claude-code', null]);
+    claimOnOpen(store, SESSION);
+    assert.deepEqual(owner(), ['claude-code', SESSION]);
+    assert.equal(fs.existsSync(`${store.statePath}.lock`), false);
   });
 
   it('takes and names a task on a board by its Issue', async (t) => {

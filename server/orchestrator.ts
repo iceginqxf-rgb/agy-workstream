@@ -1,12 +1,15 @@
 import { HOST, type OrchestratorHost } from './data-dir.js';
 import type { WorkstreamStore } from './storage.js';
-import { hasWorkerResult, isNativeWorker } from './types.js';
+import { hasWorkerResult, isNativeWorker, type WorkstreamState } from './types.js';
 
 export const HOST_NAMES: Record<OrchestratorHost, string> = { antigravity: 'Antigravity', 'claude-code': 'Claude Code' };
 
 /** The other host, while it orchestrates this project. A project nobody claimed yet is free. */
 export function otherOrchestrator(store: WorkstreamStore): OrchestratorHost | null {
-  const { orchestratorHost } = store.getState();
+  return otherHost(store.getState());
+}
+
+function otherHost({ orchestratorHost }: WorkstreamState): OrchestratorHost | null {
   return orchestratorHost && orchestratorHost !== HOST ? orchestratorHost : null;
 }
 
@@ -15,20 +18,36 @@ export function otherOrchestrator(store: WorkstreamStore): OrchestratorHost | nu
  * holds the project until the other one takes over. Looking, and the sidebar, are free to both.
  */
 export function requireOrchestrator(store: WorkstreamStore): void {
-  const other = otherOrchestrator(store);
-  if (other) {
-    throw new Error(`${HOST_NAMES[other]} orchestrates this project now. Nothing was changed. Ask the user whether to continue here, and call take_over_workstream only after they agree.`);
-  }
-  if (!store.getState().orchestratorHost && store.isInitialized()) store.saveState({ orchestratorHost: HOST });
+  store.updateState((current) => {
+    const other = otherHost(current);
+    if (other) {
+      throw new Error(`${HOST_NAMES[other]} orchestrates this project now. Nothing was changed. Ask the user whether to continue here, and call take_over_workstream only after they agree.`);
+    }
+    return current.orchestratorHost ? null : { orchestratorHost: HOST };
+  });
+}
+
+/** Opening can bind a conversation only when the other host does not own this project. */
+export function claimOnOpen(store: WorkstreamStore, conversationId?: string, title?: string): WorkstreamState {
+  return store.updateState((current) => ({
+    active: true,
+    ...(title && { title }),
+    ...(conversationId && !otherHost(current) && {
+      orchestratorHost: HOST, orchestratorConversationId: conversationId,
+    }),
+  }));
 }
 
 /** Moves the project to this host, and says what the new Orchestrator has to know. */
 export function takeOver(store: WorkstreamStore, conversationId?: string): string {
-  const from = otherOrchestrator(store);
-  // The hooks follow the conversation. Without an ID the former one must still stop being it.
-  store.saveState({
-    active: true, orchestratorHost: HOST,
-    ...((from || conversationId) && { orchestratorConversationId: conversationId ?? null }),
+  let from: OrchestratorHost | null = null;
+  store.updateState((current) => {
+    from = otherHost(current);
+    // The hooks follow the conversation. Without an ID the former one must still stop being it.
+    return {
+      active: true, orchestratorHost: HOST,
+      ...((from || conversationId) && { orchestratorConversationId: conversationId ?? null }),
+    };
   });
   const { tasks, workers, pendingQuestions } = store.readActiveSourceView();
   const label = (id: string) => store.taskLabel(id);
