@@ -413,11 +413,9 @@ export function paneRenderer() {
         body = undefined;
         sb.host.redraw();
       });
-      if (sb.floating) {
-        // Page pickers live inside the cached body. The tab menu, wave and composer do not.
-        if (!current && sb.menuOpenForPage && !sb.menuOpen) body = undefined;
-        sb.closeFloating();
-      }
+      // Only dismiss menus attached to floating controls. A row menu can extend below
+      // the page, so the person must be able to scroll down to its last choice.
+      if (sb.menuOpen || sb.waveOpen || (current && sb.popup)) sb.closeFloating();
       // The render carrying this offset may already have finished.
       if (first && viewport.offset === e.offset) sb.host.redraw();
     },
@@ -446,7 +444,7 @@ export function paneRenderer() {
 // Keep the original row in flow during a gesture, so it scrolls back into place at zero.
 // At rest replace it with an equal spacer. The host rounds scrollTop to the nearest row.
 function pinnedTabs(v: View, offset: number, rows: number): Node {
-  const strip = column(v, [
+  return column(v, [
     // As at the top, blank space dismisses the menu and its positioned choices sit above the backdrop.
     v.sb.menuOpen && backdrop(v, 0, -rows),
     tabBar(v),
@@ -455,8 +453,6 @@ function pinnedTabs(v: View, offset: number, rows: number): Node {
     position: 'absolute', left: 0, right: 0, top: offset - 1,
     backgroundColor: 'userMessageBackground', paddingTop: py(30),
   });
-  // Heights use rows, spacing uses half rows. Reserve the controls, gap and hairline.
-  return column(v, [strip], { height: SIZE.control + SPACE.blocks / 2 + ph(1), flexShrink: 0 });
 }
 
 export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
@@ -469,11 +465,15 @@ export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
   const overlay = floating && dockComposer(v, composer, scrolling);
   const covered = sb.floating && !sb.popup;
   const pinned = isDesktop(v) && !scrolling && v.rows && v.scrollOffset ? pinnedTabs(v, v.scrollOffset, v.rows) : null;
+  // Only the open tab menu needs a page-sized layer. Clip its backdrop at the
+  // content edge without covering the list's buttons when the menu is closed.
+  const tabMenu = pinned && sb.menuOpen;
   const children = [
     covered && overlay,
-    pinned,
-    !(floating && sb.popup) && !(pinned && sb.menuOpen) && backdrop(v),
-    !pinned && tabBar(v),
+    tabMenu ? column(v, [pinned], { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, overflow: 'hidden' }) : pinned,
+    !(floating && sb.popup) && !tabMenu && backdrop(v),
+    // Heights use rows, spacing uses half rows. Reserve the controls, gap and hairline.
+    pinned ? v.el.Box({ height: SIZE.control + SPACE.blocks / 2 + ph(1), flexShrink: 0, children: [] }) : tabBar(v),
     viewMenu(v),
     elsewhere(v),
     progress,
@@ -490,7 +490,7 @@ export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
     }),
     floating ? !covered && overlay : composer,
   ];
-  // Clip stale offsets when a page shrinks, so the overlay never extends the scroll range.
-  return floating || pinned ? column(v, children, { rowGap: SPACE.blocks, minHeight: v.rows, overflow: 'hidden' })
-    : page(v, children, dock || sb.floating);
+  // Sessions clip stale composer offsets. Lists let anchored menus extend the scroll range.
+  return floating ? column(v, children, { rowGap: SPACE.blocks, minHeight: v.rows, overflow: 'hidden' })
+    : page(v, children, !!pinned || dock || sb.floating);
 }

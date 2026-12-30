@@ -670,7 +670,8 @@ describe('Claude Code sidebar: look', () => {
       const strip = tabDock(screen.tree)!;
       assert.deepEqual([strip.props.top, strip.props.left, strip.props.right], [11, 0, 0]);
       assert.equal(strip.props.top + strip.props.paddingTop / 2, 12.5);
-      assert.equal(Math.round(screen.parent(strip).props.height * 20), 37);
+      assert.ok(screen.tree.children.some(child => typeof child !== 'string' && Math.round(child.props.height * 20) === 37));
+      if (page !== 'session') assert.notEqual(screen.tree.props.overflow, 'hidden');
       assert.equal(screen.nodes.filter(n => n.props.key === 'tab-menu').length, 1);
       assert.ok(walk(strip).includes(screen.get('tab-menu')));
       assert.ok(walk(strip).some(n => n.props.height === ph(1)));
@@ -684,6 +685,9 @@ describe('Claude Code sidebar: look', () => {
     const menu = draw();
     assert.ok(menu.nodes.some(n => n.props.top === ph(32) && walk(n).includes(menu.get('open:files'))));
     assert.equal(menu.parent(menu.get('close-floating')).props.bottom, -28);
+    const layer = menu.parent(tabDock(menu.tree)!);
+    assert.equal(layer.props.overflow, 'hidden');
+    assert.deepEqual([layer.props.top, layer.props.bottom], [0, 0]);
     menu.press('close-floating');
     assert.equal(draw().find('open:files'), undefined);
     draw().press('tab-menu');
@@ -693,6 +697,49 @@ describe('Claude Code sidebar: look', () => {
     assert.ok(!sb.tabs.some(t => t.id === 'files'));
     draw().press('tab:tasks');
     assert.equal(sb.activeId, 'tasks');
+  });
+
+  for (const tab of ['prs', 'agents'] as const) it(`keeps the last ${tab} menu reachable past the end of a long page`, async () => {
+    const workers = Array.from({ length: 20 }, (_, i) => worker(`w${i + 1}`, 'TASK-1', {
+      status: 'completed', orchestratorNotified: true,
+    }));
+    const { sb, host } = await start(project({ workers }));
+    host.answers.app_list_prs = () => ({ structuredContent: {
+      repo: PRS.repo, prs: workers.map((_, i) => ({ ...PRS.prs[0]!, number: i + 1 })),
+    } });
+    sb.open(tab);
+    await settle();
+    surface = 'desktop';
+    const pane = paneRenderer();
+    const draw = (scrollOffset: number) => pane.render({ sb, el, surface, rows: 20, columns: 36, scrollOffset }) as Drawn;
+    const trigger = tab === 'prs' ? 'method:20' : 'agent-menu:w20';
+    const last = tab === 'prs' ? 'pick:method:20:rebase' : 'agent-archive:w20';
+    const press = (tree: Drawn, key: string) => walk(tree).find(n => n.props.key === key)!.props.onPress();
+    const check = (tree: Drawn) => {
+      const menu = walk(tree).find(n => n.props.top === ph(32) && walk(n).some(c => c.props.key === last));
+      assert.ok(menu, 'last choice is still drawn below the trigger');
+      for (const ancestor of walk(tree).filter(n => n.props.overflow === 'hidden')) {
+        assert.ok(!walk(ancestor).includes(menu), 'no ancestor clips the options below the last row');
+      }
+    };
+    press(draw(60), trigger);
+    const open = draw(60);
+    assert.ok(tabDock(open));
+    check(open);
+    let rest!: () => void;
+    pane.scroll(sb, { offset: 65, by: 5, bodyRows: 20, contentRows: 85, origin: { kind: 'person' } }, (_, finish) => {
+      rest = finish;
+      return { cancel() {} };
+    });
+    check(draw(65));
+    rest();
+    const settled = draw(65);
+    assert.ok(tabDock(settled));
+    check(settled);
+    press(settled, last);
+    assert.equal(sb.floating, false);
+    if (tab === 'prs') assert.equal(sb.prs.method.get(20), 'rebase');
+    else assert.deepEqual(host.of('app_archive_worker'), [{ workerId: 'w20', archived: true, workspaceRoot: ROOT }]);
   });
 
   it('shares the scroll pause with the wave page without redrawing its body or folding on sync', async () => {
