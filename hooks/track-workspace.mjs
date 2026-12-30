@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pluginDataDir } from './plugin-data.mjs';
+import { DATA_DIR, isOrchestrator, pluginDataDir, PROFILES_FILE } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -116,28 +116,28 @@ function isWorkspacePath(value) {
 function activeWorkstreamDir(dataDir, conversationId, workspacePaths, workspaceRoot) {
   // Explicit host paths constrain the search. Stale registrations outside
   // that set must never supply a different project's instructions.
-  const candidates = new Set(workspacePaths.map((ws) => path.resolve(ws, '.workstream')));
+  const candidates = new Set(workspacePaths.map((ws) => path.resolve(ws, DATA_DIR)));
   if (!candidates.size) {
     const registered = readJsonSafe(path.join(dataDir, 'active-orchestrators.json'), null)?.[conversationId];
-    if (workspaceRoot) candidates.add(path.resolve(workspaceRoot, '.workstream'));
+    if (workspaceRoot) candidates.add(path.resolve(workspaceRoot, DATA_DIR));
     if (isWorkspacePath(registered)) candidates.add(path.resolve(registered));
   }
   const matches = [...candidates].filter((dir) => {
     const state = readJsonSafe(path.join(dir, 'state.json'), null);
-    return state?.active === true && state.orchestratorConversationId === conversationId;
+    return isOrchestrator(state, conversationId);
   });
   return matches.length === 1 ? matches[0] : null;
 }
 
-function readMode(dir) {
-  const mode = readJsonSafe(path.join(dir, 'profiles.json'), null)?.delegationMode;
+function readMode(dir, file = 'profiles.json') {
+  const mode = readJsonSafe(path.join(dir, file), null)?.delegationMode;
   return ['default', 'balanced', 'extreme'].includes(mode) ? mode : null;
 }
 
 function delegationModeResult(dataDir, conversationId, workstreamDir) {
   if (!workstreamDir) return {};
 
-  const mode = readMode(workstreamDir) ?? readMode(dataDir) ?? 'default';
+  const mode = readMode(workstreamDir, PROFILES_FILE) ?? readMode(dataDir) ?? 'default';
   const message = mode === 'balanced' || mode === 'extreme' ? MODE_MESSAGES[mode] : null;
   const statePath = path.join(dataDir, 'mode-inject-state.json');
   const stored = readJsonSafe(statePath, {});

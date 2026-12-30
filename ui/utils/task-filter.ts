@@ -45,6 +45,7 @@ function taskMatchesText(task: TaskRecord, query: string): boolean {
   if (!query) return true;
   return (
     task.id.toLowerCase().includes(query) ||
+    (task.githubIssue ? `#${task.githubIssue.number}`.includes(query) : false) ||
     task.title.toLowerCase().includes(query) ||
     (task.notes || '').toLowerCase().includes(query)
   );

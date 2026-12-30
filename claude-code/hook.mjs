@@ -11,6 +11,9 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+// As in mcp-server.mjs. The scripts in hooks/ inherit it.
+process.env.WORKSTREAM_HOST = 'claude-code';
+
 const EDIT_TOOLS = { Write: 'write_file', Edit: 'edit_file', NotebookEdit: 'edit_file' };
 
 const EVENTS = {

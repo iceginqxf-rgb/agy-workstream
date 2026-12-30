@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { DATA_DIR, HOST, NATIVE_PROVIDER } from '../data-dir.js';
+import { isNativeWorker } from '../types.js';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema, WorkerSkillsSchema } from '../schemas.js';
 import type { WorkstreamStore } from '../storage.js';
 import type {
@@ -23,9 +25,10 @@ import {
   invalidateCliCache,
   pickBestAvailableProfile,
   profileForProvider,
+  CLI_ADAPTERS,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { findOwner, isReleaseRequested, releaseWorker } from './worker-owner.js';
+import { claimServer, clearServer, findOwner, isReleaseRequested, releaseWorker } from './worker-owner.js';
 import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
@@ -133,7 +136,7 @@ export function shouldAutoRetryWorker(
     failureReason !== null &&
     AUTO_RETRY_REASONS.includes(failureReason) &&
     meta.role !== 'review' &&
-    meta.provider !== 'antigravity' &&
+    !isNativeWorker(meta) &&
     !meta.directUserTurn &&
     (meta.autoRetryCount ?? 0) < getAutoRetryLimit(mode)
   );
@@ -420,7 +423,6 @@ export class WorkerRunner {
   private readonly pendingResumes = new Map<string, symbol>();
   private releasing: Promise<ReleaseResult[]> | null = null;
 
-  /** `claim` is set in a worker host, which owns its worker from here until it exits. */
   constructor(protected readonly store: WorkstreamStore, private readonly claim?: (runDir: string) => void) {}
 
   isWorkerProcessRunning(workerId: string): boolean {
@@ -523,7 +525,7 @@ export class WorkerRunner {
         const wt = tree.worktreePath;
         const root = this.store.workspaceRoot;
         try {
-          if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), '.workstream', 'worktrees', workerId) &&
+          if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) &&
               git(wt, 'symbolic-ref', 'HEAD') === ref && git(wt, 'rev-parse', 'HEAD') === tree.baseCommit &&
               !git(wt, 'status', '--porcelain', '--ignored', '--untracked-files=all')) {
             git(root, 'worktree', 'remove', wt);
@@ -583,7 +585,7 @@ export class WorkerRunner {
       );
     if (!holder) return;
     throw new Error(
-      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${holder.taskId}) is still ${holder.status}. ` +
+      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${this.store.taskLabel(holder.taskId)}) is still ${holder.status}. ` +
         'Wait for it to finish or stop it with interrupt_worker, then retry. Read-only research/review workers can run in parallel.'
     );
   }
@@ -627,7 +629,8 @@ export class WorkerRunner {
         : mergePromptWithPlan(opts.prompt, this.readTaskPlan(opts.taskId));
 
     const workerId = opts.workerId ?? createWorkerId();
-    const available = provider === 'antigravity' || adapter.detect().available;
+    const native = provider === NATIVE_PROVIDER;
+    const available = native || adapter.detect().available;
     const skills = WorkerSkillsSchema.parse(opts.skills);
     // A missing CLI has no checkout to authorize an explicit request against.
     if (!available && skills?.length) throw new Error(SKILLS_UNAVAILABLE);
@@ -640,7 +643,6 @@ export class WorkerRunner {
       ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
       : brief;
     const paths = this.getStartPaths(workerId);
-    this.claim?.(paths.runDir);
 
     const meta: WorkerRunMeta = {
       workerId,
@@ -649,6 +651,8 @@ export class WorkerRunner {
       title: opts.title,
       role,
       provider,
+      // Noted only where the provider alone would say otherwise, see isNativeWorker.
+      ...(native !== (provider === 'antigravity') && { native }),
       model,
       reasoningEffort,
       sessionId: null,
@@ -675,19 +679,19 @@ export class WorkerRunner {
     });
 
     const publicPrompt = skillRoutes.length ? new SkillRedactor(skillRoutes).text(prompt) : prompt;
-    if (provider === 'antigravity') {
+    if (native) {
       meta.status = 'running';
-      meta.latestActivity = 'Prepared native Antigravity subagent brief (call invoke_subagent).';
+      meta.latestActivity = 'Prepared the brief for a native subagent.';
       const params = {
         workerId,
-        taskId: opts.taskId,
+        taskId: this.store.taskLabel(opts.taskId),
         prompt,
         sharedDir: this.store.sharedDir,
         handoffOutputPath: paths.handoffOutputPath,
       };
       meta.nativeSubagentBrief = buildWorkerBrief({ ...params, prompt: publicPrompt });
       this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: publicPrompt });
+      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
       this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
       await opts.onStatusChange?.(meta);
       return { ...meta, nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }) };
@@ -708,7 +712,7 @@ export class WorkerRunner {
     const spec = adapter.buildStartCommand({
       skillRoutes,
       workerId,
-      taskId: opts.taskId,
+      taskId: this.store.taskLabel(opts.taskId),
       prompt,
       model,
       reasoningEffort,
@@ -720,11 +724,17 @@ export class WorkerRunner {
     });
 
     meta.status = 'running';
+    (this.claim ?? claimServer)(paths.runDir);
     meta.latestActivity = `Starting ${adapter.label} (${model} · ${reasoningEffort})...`;
     this.store.saveWorkerMeta(meta);
     await opts.onStatusChange?.(meta);
+    const current = this.store.readWorkerMeta(workerId);
+    if (current?.status === 'interrupted') {
+      this.clearIdleServer(workerId);
+      return current;
+    }
 
-    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', text: publicPrompt });
+    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
     this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
     return meta;
   }
@@ -747,6 +757,7 @@ export class WorkerRunner {
     } finally {
       worktree.unlock?.();
       if (isCurrent()) this.pendingResumes.delete(workerId);
+      this.clearIdleServer(workerId);
     }
   }
 
@@ -770,8 +781,11 @@ export class WorkerRunner {
       this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
-    const native = meta.provider === 'antigravity';
-    const adapter = WORKER_ADAPTERS[meta.provider];
+    const native = isNativeWorker(meta);
+    if (native && meta.provider !== NATIVE_PROVIDER) {
+      throw new Error(`Worker ${workerId} is a subagent of the other host and cannot be continued here. Dispatch a new worker for its task.`);
+    }
+    const adapter = CLI_ADAPTERS[meta.provider];
     if (!native && !adapter.detect().available) {
       invalidateCliCache();
       meta.failureReason = 'cli_not_found';
@@ -796,7 +810,7 @@ export class WorkerRunner {
         meta = this.store.requireActiveWorker(workerId);
         this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
       }
-      this.claim?.(runDir);
+      (this.claim ?? claimServer)(runDir);
     }
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
@@ -936,13 +950,13 @@ export class WorkerRunner {
       } else if (wasRunning) {
         meta.latestActivity = 'Steering agent with updated direction...';
       } else if (native) {
-        meta.latestActivity = 'Use send_message to continue the native Antigravity subagent conversation.';
+        meta.latestActivity = 'Continue the native subagent with the message of this result.';
       } else {
         meta.latestActivity = meta.sessionId
           ? `Resuming session ${meta.sessionId}...`
           : 'Restarting worker with follow-up instructions...';
       }
-      this.store.appendWorkerEvent(workerId, { type: eventType, text: message });
+      this.store.appendWorkerEvent(workerId, { type: eventType, text: message, ...(!directUserTurn && { host: HOST }) });
       meta.status = 'running';
       meta.archived = false;
       this.store.saveWorkerMeta(meta);
@@ -1080,7 +1094,7 @@ export class WorkerRunner {
     onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>,
     rollbackStart?: () => void
   ): void {
-    const adapter = WORKER_ADAPTERS[provider];
+    const adapter = CLI_ADAPTERS[provider];
     const redactor = SkillRedactor.load(this.intentFile(meta.workerId));
     let candidateHandoffText = '';
 
@@ -1119,7 +1133,11 @@ export class WorkerRunner {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }, STOP_GRACE_MS).unref();
     }, STOP_POLL_MS).unref();
-    child.once('close', () => clearInterval(stopWatch));
+    child.once('close', () => {
+      clearInterval(stopWatch);
+      // A close handler can start the next attempt synchronously.
+      queueMicrotask(() => this.clearIdleServer(meta.workerId));
+    });
     const isSubmitted = (current: WorkerRunMeta) =>
       current.handoffPath === handoffOutputPath && (current.status === 'completed' || current.status === 'failed');
 
@@ -1261,6 +1279,12 @@ export class WorkerRunner {
         void onStatusChange?.(meta);
       }
     });
+  }
+
+  private clearIdleServer(workerId: string) {
+    if (!this.claim && !this.processes.has(workerId) && !this.stoppingWorkers.has(workerId) && !this.pendingResumes.has(workerId)) {
+      clearServer(this.store.workerRunDir(workerId));
+    }
   }
 
   private autoRetryWorker(

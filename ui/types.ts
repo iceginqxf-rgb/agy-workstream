@@ -1,3 +1,4 @@
+import type { OrchestratorHost } from '../server/data-dir.js';
 import type { StatusOption, TaskStatus } from '../server/task-status.js';
 export type { StatusOption, TaskStatus };
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
@@ -194,7 +195,7 @@ export interface TranscriptAction {
 }
 
 export type TranscriptEntry =
-  | { type: 'orchestrator_brief'; text: string; ts?: string }
+  | { type: 'orchestrator_brief'; host?: OrchestratorHost; text: string; ts?: string }
   | { type: 'user_followup'; text: string; ts?: string }
   | {
       type: 'action_group';
@@ -231,6 +232,7 @@ export interface TranscriptRound {
   index: number; // 1-based
   prompt: {
     kind: 'orchestrator' | 'user' | 'auto_retry';
+    host?: OrchestratorHost;
     /** Empty when the event stream never recorded the brief. */
     text: string;
     ts?: string;
@@ -286,6 +288,7 @@ export type CliInstallState = 'idle' | 'installing' | 'installed' | 'error';
 
 export interface DetectedCliInfo {
   provider: WorkerProvider;
+  native?: boolean;
   label: string;
   binary: string | null;
   available: boolean;
@@ -322,6 +325,8 @@ export interface WorkstreamSnapshot {
   /** Shared active-context discovery needs explicit confirmation before editing project settings. */
   requiresProjectConfirmation?: boolean;
   workspaceBlockedReason?: 'non_project_dir';
+  /** The host this sidebar runs in. */
+  host?: OrchestratorHost;
   /** The language of the machine, sent only to Claude Code, where the sidebar cannot read it. */
   systemLocale?: string;
   state: {
@@ -330,6 +335,7 @@ export interface WorkstreamSnapshot {
     workspaceRoot: string;
     workstreamDir: string;
     orchestratorConversationId?: string | null;
+    orchestratorHost?: OrchestratorHost | null;
     initialized?: boolean;
     taskSource: TaskSource;
     githubProject: {

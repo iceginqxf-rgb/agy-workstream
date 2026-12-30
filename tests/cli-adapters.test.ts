@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  CLI_ADAPTERS,
   detectAllClis,
   installStates,
   invalidateCliCache,
   mapClaudeEffort,
+  parseAntigravityModels,
   parseCliVersionOutput,
   parseCodexConfigToml,
   parseCodexModelsCacheJson,
@@ -206,6 +208,16 @@ describe('pickBestAvailableProfile', () => {
     assert.equal(result.provider, 'antigravity');
     assert.equal(result.model, 'inherit');
     assert.equal(result.reasoningEffort, 'high');
+  });
+
+  it('keeps the saved provider while it is there, the CLI of the other host included', () => {
+    const builtin = makeCli({ provider: 'antigravity', available: true, suggestedModels: ['inherit'] });
+    const claude = makeCli({ provider: 'claude', available: true });
+    const pick = (clis: DetectedCliInfo[], provider: 'claude' | 'antigravity' | 'pi') =>
+      pickBestAvailableProfile(clis, { ...base, provider }).provider;
+    assert.equal(pick([claude, builtin], 'claude'), 'claude');
+    assert.equal(pick([claude, builtin], 'antigravity'), 'antigravity');
+    assert.equal(pick([claude, builtin], 'pi'), 'claude', 'Its own subagents come last');
   });
 
   it('prefers modelOptions[0] over suggestedModels[0]', () => {
@@ -643,5 +655,43 @@ describe('dynamic model options in detection', () => {
       const ids = droid.modelOptions.map((m) => m.id);
       assert.equal(new Set(ids).size, ids.length, 'no duplicate model ids');
     }
+  });
+});
+
+describe('Antigravity CLI', () => {
+  const agy = CLI_ADAPTERS.antigravity;
+  const id = '6a0e6e92-9b18-4336-bfb0-1ed12cc2676c';
+  const read = (event: unknown) => agy.parseEventLine(JSON.stringify(event));
+
+  it('reads the session, the tools and the final answer', () => {
+    assert.equal(read({ event: 'init', conversation_id: id, init: {} }).sessionId, id);
+    const step = { conversation_id: id, step_index: 7, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command' };
+    assert.equal(read({ event: 'step_update', step_update: step }).activity, 'tool: run_command');
+    const handoff = '{"whatWasImplemented":"x"}';
+    const done = read({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', response: `${handoff}\n` } });
+    assert.deepEqual([done.sessionId, done.isError, done.candidateHandoffJson], [id, false, handoff]);
+  });
+
+  it('reports a failed run without taking its session', () => {
+    const result = { conversation_id: id, status: 'ERROR', response: '', error: 'conversation not found' };
+    const parsed = read({ event: 'result', result });
+    assert.deepEqual([parsed.sessionId, parsed.isError, parsed.errorMessage], [undefined, true, 'conversation not found']);
+  });
+
+  it('passes the effort only when the model does not name it', () => {
+    const args = (model: string) => agy.buildStartCommand(makeStartParams({ model, reasoningEffort: 'high' })).args;
+    assert.ok(!args('gemini-4-neon-low').includes('--effort'));
+    assert.deepEqual(args('inherit').slice(args('inherit').indexOf('--effort')).slice(0, 2), ['--effort', 'high']);
+    assert.ok(!args('inherit').includes('--model'));
+    const resume = agy.buildResumeCommand(makeStartParams(), id, 'go on').args;
+    assert.equal(resume[resume.indexOf('--conversation') + 1], id);
+  });
+
+  it('reads the model list, and nothing from a sign-in notice', () => {
+    assert.deepEqual(parseAntigravityModels('gemini-4-neon-high\tGemini Neon (High)\nplain\tPlain\n'), [
+      { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high' },
+      { id: 'plain', label: 'Plain' },
+    ]);
+    assert.deepEqual(parseAntigravityModels('Error: Please sign in to view available models.'), []);
   });
 });

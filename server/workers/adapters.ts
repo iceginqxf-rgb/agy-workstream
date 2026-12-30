@@ -1,8 +1,9 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
+import { NATIVE_PROVIDER } from '../data-dir.js';
 import { ReasoningEffortSchema } from '../schemas.js';
 import type { DetectedCliInfo, ReasoningEffort, WorkerProfileSelection, WorkerProvider } from '../types.js';
 import { renderSkillRoutes } from './skill-routing.js';
@@ -510,7 +511,8 @@ function probeAuthStatus(provider: WorkerProvider, binPath: string | null): CliA
     case 'pi':
       return probePiAuth();
     default:
-      return { authStatus: 'unknown', authDetail: null, loginCommand: null };
+      // The Antigravity CLI has no command that tells without starting a sign-in.
+      return { authStatus: 'unknown', authDetail: null, loginCommand: binPath ? 'agy' : null };
   }
 }
 
@@ -518,23 +520,25 @@ function makeDetect(
   adapter: WorkerCliAdapter,
   modelOptions?: ModelOptionEntry[]
 ): DetectedCliInfo {
-  const foundPath = adapter.provider === 'antigravity' ? 'builtin' : resolveBinary(adapter.binary);
+  const native = adapter.binary === null;
+  const foundPath = native ? 'builtin' : resolveBinary(adapter.binary);
   const suggestedModels = modelOptions?.map((m) => m.id) ?? adapter.suggestedModels;
   const spec = CLI_INSTALL_SPECS[adapter.provider];
   const installState = installStates.get(adapter.provider);
   const version =
-    adapter.provider !== 'antigravity' && foundPath && foundPath !== 'builtin'
+    !native && foundPath
       ? readCliVersion(foundPath, false)
       : null;
   const auth =
-    adapter.provider === 'antigravity'
+    native
       ? { authStatus: 'unknown' as const, authDetail: null, loginCommand: null }
       : probeAuthStatus(adapter.provider, foundPath);
   return {
     provider: adapter.provider,
     label: adapter.label,
     binary: adapter.binary,
-    available: adapter.provider === 'antigravity' ? true : Boolean(foundPath),
+    available: Boolean(foundPath),
+    ...(native && { native }),
     path: foundPath,
     version,
     installCommand: spec?.command ?? null,
@@ -1076,32 +1080,123 @@ const claudeAdapter: WorkerCliAdapter = {
   },
 };
 
+const ANTIGRAVITY_EFFORT_RE = /-(low|medium|high|xhigh|max)$/;
+
+/** `agy models` prints one "id<TAB>label" per line. Most IDs end with their one effort. */
+export function parseAntigravityModels(output: string): ModelOptionEntry[] {
+  return output.split('\n').flatMap((line) => {
+    const [id, label] = line.split('\t').map((part) => part.trim());
+    if (!id || !label) return [];
+    const effort = ANTIGRAVITY_EFFORT_RE.exec(id)?.[1];
+    return [{ id, label, ...(effort && { supportedReasoningEfforts: [effort], defaultReasoningEffort: effort }) }];
+  });
+}
+
+let antigravityModels: ModelOptionEntry[] = [];
+let antigravityModelsLoading: Promise<void> | null = null;
+
+/** Starts agy, which goes online. So only what shows the list asks for it, never a plain scan. */
+export function loadAntigravityModels(): Promise<void> {
+  const binPath = NATIVE_PROVIDER === 'antigravity' ? null : resolveBinary('agy');
+  if (!binPath || antigravityModels.length > 0) return Promise.resolve();
+  antigravityModelsLoading ??= new Promise<void>((resolve) => {
+    // Not signed in, or offline: the list stays empty, and the next call asks again.
+    execFile(binPath, ['models'], { timeout: 15_000 }, (err, stdout) => {
+      antigravityModels = err ? [] : parseAntigravityModels(stdout);
+      antigravityModelsLoading = null;
+      cachedClis = null;
+      resolve();
+    });
+  });
+  return antigravityModelsLoading;
+}
+
+function antigravityArgs(params: WorkerStartParams, prompt: string, sessionId?: string): WorkerCommandSpec {
+  return {
+    command: resolveBinary('agy') || 'agy',
+    cwd: params.worktreePath,
+    args: [
+      '--output-format', 'stream-json',
+      '--dangerously-skip-permissions',
+      ...(sessionId ? ['--conversation', sessionId] : []),
+      ...(params.model && params.model !== 'inherit' ? ['--model', params.model] : []),
+      // A model that names its effort has no other.
+      ...(!ANTIGRAVITY_EFFORT_RE.test(params.model) && ANTIGRAVITY_EFFORT_RE.test(`-${params.reasoningEffort}`)
+        ? ['--effort', params.reasoningEffort] : []),
+      '-p', prompt,
+    ],
+  };
+}
+
+const asObject = (value: unknown) =>
+  value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+
 const antigravityAdapter: WorkerCliAdapter = {
   provider: 'antigravity',
-  label: 'Antigravity Subagent',
-  binary: null,
-  suggestedModels: ['inherit', 'flash', 'pro'],
+  label: 'Antigravity CLI',
+  binary: 'agy',
+  suggestedModels: ['inherit'],
   supportsResume: true,
   supportsOutputSchema: false,
-  notes: 'Native fallback: returns a prepared brief for invoke_subagent inside Antigravity.',
-  detect() { return makeDetect(this); },
-  buildStartCommand(params: WorkerStartParams): WorkerCommandSpec {
-    return { command: '', args: [], cwd: params.worktreePath };
+  notes: 'Uses agy -p --output-format stream-json with --conversation support.',
+  detect() {
+    return makeDetect(this, antigravityModels.length > 0 ? [{ id: 'inherit', label: 'Default' }, ...antigravityModels] : undefined);
   },
-  buildResumeCommand(params: WorkerStartParams): WorkerCommandSpec {
-    return { command: '', args: [], cwd: params.worktreePath };
-  },
+  buildStartCommand: (params) => antigravityArgs(params, buildWorkerBrief(params)),
+  buildResumeCommand: (params, sessionId, message) => antigravityArgs(params, message, sessionId),
   parseEventLine(line: string): ParsedCliEvent {
-    return { activity: line.trim().slice(0, 140) || undefined };
+    const obj = safeJsonParse(line);
+    if (!obj) return { activity: line.trim().slice(0, 140) || undefined };
+    const step = asObject(obj.step_update);
+    const result = asObject(obj.result);
+    const id = obj.conversation_id ?? step?.conversation_id ?? result?.conversation_id;
+    const sessionId = typeof id === 'string' && id ? id : undefined;
+    if (result) {
+      const text = typeof result.response === 'string' ? result.response.trim() : '';
+      const isError = result.status !== 'SUCCESS';
+      return {
+        // An error can name a conversation that was never there.
+        sessionId: isError ? undefined : sessionId,
+        textChunk: text || undefined,
+        activity: text.slice(0, 140) || undefined,
+        isError,
+        errorMessage: isError ? String(result.error || 'Antigravity error') : undefined,
+        candidateHandoffJson: text.includes('"whatWasImplemented"') ? text : undefined,
+      };
+    }
+    if (step?.step_type === 'tool') return { sessionId, activity: `tool: ${step.tool_name}` };
+    // Replies arrive in pieces. The result has the whole.
+    return { sessionId, activity: step ? undefined : 'session started' };
   },
 };
 
-export const WORKER_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
+/** The host's own subagents: the server only writes their brief, and the conversation starts them. */
+function nativeAdapter(cli: WorkerCliAdapter, label: string, suggestedModels: string[]): WorkerCliAdapter {
+  const none = (params: WorkerStartParams): WorkerCommandSpec => ({ command: '', args: [], cwd: params.worktreePath });
+  return {
+    ...cli, label, suggestedModels, binary: null,
+    notes: 'Returns a prepared brief for a subagent of the conversation.',
+    buildStartCommand: none,
+    buildResumeCommand: none,
+    parseEventLine: (line) => ({ activity: line.trim().slice(0, 140) || undefined }),
+  };
+}
+
+/** Every provider as a CLI. A worker that one host started this way can be resumed from the other. */
+export const CLI_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
   codex: codexAdapter,
   droid: droidAdapter,
   pi: piAdapter,
   claude: claudeAdapter,
   antigravity: antigravityAdapter,
+};
+
+/** What this host dispatches to: itself natively, the others as CLIs. */
+export const WORKER_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
+  ...CLI_ADAPTERS,
+  [NATIVE_PROVIDER]: NATIVE_PROVIDER === 'claude'
+    ? nativeAdapter(claudeAdapter, 'Claude Subagent', ['inherit', 'sonnet', 'opus', 'haiku'])
+    : nativeAdapter(antigravityAdapter, 'Antigravity Subagent', ['inherit', 'flash', 'pro']),
 };
 
 // Process-level cache of the last full CLI scan. The UI polls snapshots every
@@ -1162,12 +1257,12 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
     supportsOutputSchema: adapter?.supportsOutputSchema ?? false,
   };
 
-  if (!adapter || provider === 'antigravity') {
+  if (!adapter || adapter.binary === null) {
     return {
       started: false,
       error:
-        provider === 'antigravity'
-          ? 'Antigravity subagent is built in and does not require installation.'
+        adapter
+          ? `${adapter.label} is built in and does not require installation.`
           : `No installer available for provider "${provider}".`,
       cli,
     };
@@ -1274,7 +1369,11 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
 
 // === Auto-connect profile fallback ===
 
-const PROVIDER_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antigravity'];
+/** The host's own subagents come last, because they are always there. */
+const PROVIDER_PRIORITY: WorkerProvider[] = [
+  ...(['droid', 'codex', 'claude', 'pi', 'antigravity'] as const).filter((provider) => provider !== NATIVE_PROVIDER),
+  NATIVE_PROVIDER,
+];
 
 /** A CLI's own first model (or the one asked for), with an effort that model accepts. */
 function selectionForCli(

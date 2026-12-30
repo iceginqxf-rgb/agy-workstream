@@ -1,10 +1,14 @@
 # Workstream in Claude Code
 
-last-verified: 2026-12-29
+last-verified: 2026-12-30
 
-The playbook in `SKILL.md` applies, except where this page says otherwise. In the desktop app the sidebar is the same web page as in Antigravity, and only your call of the `workstream` tool can show it. Elsewhere Claude Code draws a pane of its own, which `open_workstream` opens.
+The playbook in `SKILL.md` applies, except where this page says otherwise. Claude Code draws the sidebar itself, as a pane beside the conversation, and `open_workstream` opens it.
 
-That page is for the user. Its buttons record the user's decisions, so never press them for the user.
+The sidebar is for the user. Its buttons record the user's decisions, so never press them for the user.
+
+## Data
+
+Claude Code and Antigravity work on the same `.workstream/` in the project: tasks, plans, workers, Inbox and documents. Only the settings are separate, in `.workstream/profiles.claude-code.json` here. One host orchestrates at a time, see `take_over_workstream` in `SKILL.md`.
 
 ## Start
 
@@ -13,9 +17,7 @@ The host check in `SKILL.md` shows three values. Call `open_workstream` with:
 - `workspaceRoot`: the project directory. The result names the project in `state.workspaceRoot`. Use that value on every other Workstream call and for the watcher. From a session worktree it is the main checkout, so `.workstream/` survives the worktree.
 - `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
 
-Then, unless the session runs in a terminal or an editor, call `workstream` once with the same `workspaceRoot`. The view appears as a row in the conversation, and its button moves it beside. The row above the prompt and `/workstream-sidebar` send you a request for that call too: make it and reply in one short sentence.
-
-Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. A project has one Orchestrator at a time: opening it here takes it over from an Antigravity conversation, and the other way round.
+Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. Opening a project takes it over from another Claude Code session, but not from Antigravity.
 
 ## Watch workers
 
@@ -30,9 +32,13 @@ node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspac
 - Workers belong to the project. They keep running when this session or the app closes, and every session of the project sees, stops and resumes the same workers. Only the watcher ends with the session.
 - After you reopen or resume a session, call `list_workers`. Review what has finished, and start the watcher again for the workers that still run.
 
+## Worker CLIs
+
+Leave `provider` out to use the user's settings. The default is `claude`, a subagent of this conversation. `antigravity` is the Antigravity CLI here (`agy`), and `codex`, `droid` and `pi` are CLIs as well.
+
 ## Native subagent instead of `invoke_subagent`
 
-When `spawn_worker` returns a `nativeSubagentBrief` (provider `antigravity`, used when no worker CLI is found), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`. It reports back by itself, so it needs no watcher.
+When `spawn_worker` returns a `nativeSubagentBrief` (provider `claude`), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`, and with the worker's `model` unless that is `inherit`. It reports back by itself, so it needs no watcher. After `send_worker_message` for such a worker, continue the same agent with `SendMessage`. A native worker of Antigravity cannot be continued here.
 
 ## Decisions
 
@@ -44,7 +50,7 @@ Some sessions cannot draw the sidebar: older Claude Code versions, WSL and SSH s
 
 - Ask in this conversation, with `AskUserQuestion` for a choice between options. Do not use `queue_ask_user`, `request_attention` or the `question` field of `finalize_task_review`.
 - `app_*` tools belong to the sidebar, so `app_merge_and_verify` is not available. After the user approves a specific merge in this conversation, run it yourself (`gh pr merge` for a PR, or the local squash merge that "Adaptive delivery" describes), check the result, then set the task to `done`. Never merge without that approval.
-- Settings such as the default CLI, model and mode live in `.workstream/profiles.json`. Change them only when the user asks.
+- Settings such as the default CLI, model and mode live in `.workstream/profiles.claude-code.json`. Change them only when the user asks.
 
 ## Guardrail
 

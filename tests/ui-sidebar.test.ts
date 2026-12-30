@@ -4,11 +4,13 @@ import { it } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nProvider } from '../ui/i18n/index.js';
-import type { HandoffRecord, TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../ui/types.js';
+import type { HandoffRecord, TaskRecord, TranscriptRound, WorkerRunMeta, WorkstreamSnapshot } from '../ui/types.js';
 
 registerHooks({
   load: (url, context, next) =>
-    url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context),
+    url.endsWith('.svg')
+      ? { format: 'module', source: `export default ${JSON.stringify(url.split('/').pop())}`, shortCircuit: true }
+      : next(url, context),
 });
 const { SessionConversation } = await import('../ui/components/AgentSessionTab.js');
 const { getWaveState } = await import('../ui/utils/agent-groups.js');
@@ -51,15 +53,16 @@ it('shows the task number and date without the linked issue in collapsed list ro
 it('renders all project tasks once including waiting, missing and unset groups', () => {
   const snap = snapshot(worker);
   snap.state.taskSource = 'github_project';
+  const issue = task.githubIssue!;
   snap.state.githubProject = { enabled: true, autoSyncOnTaskUpdate: false, projectId: 'P', statusFieldId: 'F',
-    statusColumns: [{ id: 'Q', name: 'QA' }] };
+    owner: issue.owner, repo: issue.repo, statusColumns: [{ id: 'Q', name: 'QA' }] };
   snap.tasks = (['staging', 'gh:P:Q', 'gh:P:', 'gh:P:old', 'canceled'] as const)
-    .map((status, i) => ({ ...task, status, id: i ? 'TASK-' + i : task.id }));
+    .map((status, i) => ({ ...task, status, id: i ? 'TASK-' + i : task.id, githubIssue: { ...issue, number: 200 + i } }));
   snap.waitingTaskIds = [task.id];
   const html = renderToStaticMarkup(createElement(TasksTab, {
     snapshot: snap, onOpenAgentSession: noop, onOpenExternal: noop, onOpenFile: noop, onUpdateTaskStatus: noop,
   }));
-  for (const t of snap.tasks) assert.equal(html.split('>' + t.id + '<').length, 2);
+  for (const t of snap.tasks) assert.equal(html.split(`>TASK-${t.githubIssue!.number}<`).length, 2);
   assert.match(html, />QA</);
   assert.match(html, />Unset</);
   assert.equal(getWaveState(snap).activeWorkers.length, 1);
@@ -82,6 +85,25 @@ it('derives Wave visibility from the latest eligible non-archived run per task',
   assert.equal(wave.visible, true);
   assert.equal(wave.hasFailed, false);
   assert.deepEqual(wave.activeWorkers.map(w => w.workerId), ['b', 'c']);
+});
+
+it('shows unexpected interruptions in the agent list and wave until reviewed', async () => {
+  const { AgentsTab } = await import('../ui/components/AgentsTab.js');
+  const { workerStatusLabelKey } = await import('../ui/utils/agent-groups.js');
+  const lost = { ...worker, status: 'interrupted' as const, failureReason: 'process_exited_unexpectedly' };
+  const snap = snapshot(lost);
+  assert.deepEqual(countActiveAgents(snap), { waitingCount: 1, runningCount: 0 });
+  assert.equal(getWaveState(snap).hasFailed, true);
+  assert.equal(workerStatusLabelKey(lost.status), 'session.status.interrupted');
+  const html = renderToStaticMarkup(createElement(I18nProvider, {
+    rawLocale: 'zh-CN',
+    children: createElement(AgentsTab, {
+      snapshot: snap, onOpenSession: noop, onInterrupt: noop, onNotifyOrchestrator: noop, onArchiveWorker: noop,
+    }),
+  }));
+  assert.match(html, /意外中断/);
+  lost.orchestratorNotified = true;
+  assert.equal(getWaveState(snap).visible, false);
 });
 
 it('shares safe Markdown between both prompts and unfinished items', () => {
@@ -118,15 +140,29 @@ it('shares safe Markdown between both prompts and unfinished items', () => {
   }
 });
 
-function renderPrompt(text: string) {
+function renderPrompt(text: string, kind: 'user' | 'orchestrator' = 'user', host?: TranscriptRound['prompt']['host']) {
   return renderToStaticMarkup(createElement(I18nProvider, {
     rawLocale: 'zh-CN',
     children: createElement(SessionConversation, {
       worker, handoff: null, onOpenFile: noop, onOpenExternal: noop, onJumpToTask: noop,
-      rounds: [{ index: 1, prompt: { kind: 'user', text }, segments: [], producedFiles: [] }],
+      rounds: [{ index: 1, prompt: { kind, text, host }, segments: [], producedFiles: [] }],
     }),
   }));
 }
+
+it('shows the sending host’s icon and name, with Antigravity for legacy and unknown hosts', () => {
+  for (const host of ['claude-code', 'antigravity', undefined, 'other'] as const) {
+    const html = renderPrompt('Review', 'orchestrator', host as TranscriptRound['prompt']['host']);
+    const header = html.split('class="ws-msg ws-msg-orchestrator"')[1].split('class="ws-msg-body')[0];
+    const [name, icon] = host === 'claude-code' ? ['Claude Code', 'claude.svg'] : ['Antigravity', 'antigravity.svg'];
+    assert.ok(header.includes(`aria-label="${name}"`) && header.includes(`title="${name}"`));
+    assert.ok(header.includes(`<img src="${icon}"`));
+    assert.match(header, /width:14px;height:14px/);
+  }
+  const user = renderPrompt('Hello').split('class="ws-msg ws-msg-user"')[1].split('class="ws-msg-body')[0];
+  assert.match(user, /<svg/);
+  assert.doesNotMatch(user, /<img|Claude Code|Antigravity/);
+});
 
 it('only applies backslash escapes outside single-backtick code', () => {
   const code = (value: string) => '<code class="ws-inline-code">' + value + '</code>';

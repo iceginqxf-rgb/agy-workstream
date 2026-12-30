@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkstreamStore } from '../storage.js';
+import { isNativeWorker } from '../types.js';
 import type { WorkerRunMeta } from '../types.js';
 import { git, hasSubmoduleRepos, pidMayBeAlive, registry, worktreeObstacle, type ResourceResult } from './worktree-cleanup.js';
 
@@ -148,7 +149,7 @@ export async function releaseAbandonedWorktree(
     if (!isAbandoned(store, meta)) return blocked('Worker may still be resumed');
     if (busy(workerId) || pidMayBeAlive(meta.pid)) return blocked('Worker not idle');
     // Stopping a native subagent only changes the record. The host may still run it.
-    if (meta.provider === 'antigravity' && meta.status === 'interrupted') return blocked('Native subagent may still run');
+    if (isNativeWorker(meta) && meta.status === 'interrupted') return blocked('Native subagent may still run');
     if (store.listWorkers().some((w) => w.taskId === meta.taskId && ['running', 'pending', 'waiting'].includes(w.status))) {
       return blocked('Another worker of the task is active');
     }

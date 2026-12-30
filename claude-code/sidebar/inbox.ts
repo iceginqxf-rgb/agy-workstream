@@ -1,8 +1,10 @@
 import type { AttentionItem, PendingQuestionSet } from '../../ui/types';
 import { parseOption, resolveBackendAction } from '../../ui/utils/inbox-actions';
+import { ICONS, brandSvg } from './icons';
 import { Field, type Sidebar } from './sidebar';
 import {
-  badge, button, card, clip, column, dim, empty, flexible, listRow, row, text, type Node, type View,
+  FILL, SIZE, SPACE, badge, button, buttonWhen, card, check, clip, column, dim, dot, empty, fixed, flexible, framed, hairline,
+  hint, icon, iconButton, isDesktop, listRow, oneLine, page, picture, px, py, row, shrinking, soft, spacer, text, type Node, type View,
 } from './kit';
 
 type QueueItem =
@@ -80,6 +82,22 @@ function heading(v: View, items: QueueItem[], index: number, author: string, tas
   const move = (delta: number) => () => {
     sb.inbox.activeId = items[(index + delta + items.length) % items.length]!.id;
   };
+  if (isDesktop(v)) {
+    return column(v, [
+      row(v, [
+        items[index]!.kind === 'decision' ? picture(v, brandSvg('claude'), '', null) : icon(v, ICONS.files, ''),
+        fixed(v, author, { weight: 'medium', dimColor: false }),
+        taskId && fixed(v, taskId, { tabular: true }),
+        label ? flexible(v, label, { size: 'caption', dimColor: true }) : spacer(v),
+        items.length > 1 && fixed(v, `${index + 1}/${items.length}`, { tabular: true }),
+        items.length > 1 && row(v, [
+          iconButton(v, 'inbox-previous', ICONS.left, '‹', move(-1), false, 'small', '['),
+          iconButton(v, 'inbox-next', ICONS.right, '›', move(1), false, 'small', ']'),
+        ], { columnGap: 0, flexShrink: 0 }),
+      ], { height: SIZE.inner, columnGap: SPACE.gap }),
+      hairline(v),
+    ], { rowGap: SPACE.blocks });
+  }
   return row(v, [
     text(v, author, { size: 'footnote', weight: 'semibold' }),
     taskId && dim(v, taskId, { mono: true }),
@@ -95,68 +113,87 @@ function decision(v: View, items: QueueItem[], index: number, set: PendingQuesti
   const { sb } = v;
   const { t } = sb;
   const { action, merging, blocked, accept } = stateOf(sb, set);
+  const flat = isDesktop(v);
   const several = set.questions.length > 1;
   const pending = sb.pendingQuestions().length;
   const label = merging ? t(accept ? 'inbox.accepting' : 'inbox.mergingAndVerifying')
     : action ? t(accept ? 'inbox.acceptAndDone' : 'inbox.mergeAndVerify')
     : t(pending > 1 ? 'inbox.next' : 'inbox.confirm');
 
+  const reply = (q: Question, qIndex: number) => {
+    const custom = customField(sb, set, qIndex);
+    const input = v.el.Input({
+      ...(flat && { rows: 2 }),
+      key: custom.key(`custom:${slot(set, qIndex)}`),
+      ...(!flat && { placeholder: t('inbox.customPlaceholder') }),
+      value: custom.seed,
+      // The desktop app draws a second button for this name, beside the one below.
+      ...(!flat && { submitLabel: label }),
+      onInput: (value: string) => {
+        custom.text = value;
+        sb.host.redraw();
+      },
+      onSubmit: (value: string) => {
+        custom.set(value);
+        submit(sb, set);
+        sb.host.redraw();
+      },
+    });
+    return flat ? oneLine(v, input, hint(v, `custom:${slot(set, qIndex)}`, custom, t('inbox.customPlaceholder'))) : input;
+  };
+
   const question = (q: Question, qIndex: number) => {
     const custom = customField(sb, set, qIndex);
     const typed = q.mergeAction ? custom.text : custom.text.trim();
     const chosen = picks(sb, set, qIndex, q);
+    const options = q.options.map((raw, optionIndex) => {
+      const option = parseOption(raw, optionIndex);
+      const on = !typed && chosen.includes(raw);
+      // Hotkeys reach the first question only, as the digits do in the original panel.
+      const hotkey = qIndex === 0 && option.shortcut <= 9 ? String(option.shortcut) : undefined;
+      const mark = check(v, on, q.multiSelect === true);
+      return v.el.Button({
+        key: `option:${slot(set, qIndex)}:${optionIndex}`,
+        label: option.label,
+        plain: true,
+        ...(hotkey && { hotkey }),
+        onPress: () => {
+          pick(sb, set, qIndex, q, raw);
+          sb.host.redraw();
+        },
+        children: [flat ? row(v, [
+          mark,
+          // An option may take several lines, because the person has to read all of it.
+          v.el.Box({ flexShrink: 1, minWidth: 0, children: [text(v, option.label, { size: 'footnote', ...(on && { weight: 'medium' }) })] }),
+          option.recommended && fixed(v, t('inbox.recommended')),
+          spacer(v),
+          hotkey && fixed(v, hotkey, { tabular: true }),
+        ], { width: '100%', paddingX: px(10), paddingY: py(8), columnGap: SPACE.gap }) : row(v, [
+          mark,
+          v.el.Box({ flexShrink: 1, minWidth: 0, children: [text(v, option.label, on ? { weight: 'medium' } : {})] }),
+          option.recommended && badge(v, t('inbox.recommended'), 'success'),
+        ])],
+      });
+    });
     return column(v, [
       several && row(v, [badge(v, q.header)]),
       text(v, q.question, { weight: 'semibold' }),
-      q.context && dim(v, clip(q.context, 4_000), { size: 'body' }),
-      column(v, q.options.map((raw, optionIndex) => {
-        const option = parseOption(raw, optionIndex);
-        const on = !typed && chosen.includes(raw);
-        const [marked, unmarked] = q.multiSelect === true ? ['☑', '☐'] : ['●', '○'];
-        // Hotkeys reach the first question only, as the digits do in the original panel.
-        const hotkey = qIndex === 0 && option.shortcut <= 9 ? { hotkey: String(option.shortcut) } : {};
-        return v.el.Button({
-          key: `option:${slot(set, qIndex)}:${optionIndex}`,
-          label: option.label,
-          plain: true,
-          ...hotkey,
-          onPress: () => {
-            pick(sb, set, qIndex, q, raw);
-            sb.host.redraw();
-          },
-          children: [
-            row(v, [
-              text(v, on ? marked! : unmarked!, on ? { color: 'suggestion' } : { dimColor: true }),
-              v.el.Box({ flexShrink: 1, minWidth: 0, children: [text(v, option.label, on ? { weight: 'medium' } : {})] }),
-              option.recommended && badge(v, t('inbox.recommended'), 'success'),
-            ]),
-          ],
-        });
-      })),
-      v.el.Input({
-        key: custom.key(`custom:${slot(set, qIndex)}`),
-        placeholder: t('inbox.customPlaceholder'),
-        value: custom.seed,
-        submitLabel: label,
-        onInput: (value: string) => {
-          custom.text = value;
-          sb.host.redraw();
-        },
-        onSubmit: (value: string) => {
-          custom.set(value);
-          submit(sb, set);
-          sb.host.redraw();
-        },
-      }),
-    ], { rowGap: 'xs' });
+      q.context && (flat
+        ? column(v, [dim(v, clip(q.context, 4_000))], { ...soft(FILL.faint, px(10)), paddingY: py(8) })
+        : dim(v, clip(q.context, 4_000), { size: 'body' })),
+      flat ? framed(v, options) : column(v, options),
+      (!flat || several) && reply(q, qIndex),
+    ], { rowGap: flat ? SPACE.blocks : 'xs' });
   };
 
   return card(v, [
-    heading(v, items, index, t('inbox.orchestrator'), set.taskId ?? '', several ? '' : (set.questions[0]?.header ?? '')),
+    heading(v, items, index, t('inbox.orchestrator'), set.taskId ? sb.taskLabel(set.taskId) : '', several ? '' : (set.questions[0]?.header ?? '')),
     action?.kind === 'pr' && dim(v, `${action.expectedRepo} ${action.prNumbers.map((n) => `#${n}`).join(', ')}`, { mono: true }),
     ...set.questions.map(question),
     row(v, [
-      blocked ? dim(v, label) : button(v, `submit:${set.id}`, label, () => submit(sb, set), { variant: 'primary' }),
+      // One question leaves room for the field beside the button.
+      flat && !several && shrinking(v, reply(set.questions[0]!, 0)),
+      buttonWhen(v, !blocked, `submit:${set.id}`, label, () => submit(sb, set), { variant: 'primary' }),
     ], { justifyContent: 'flex-end' }),
   ]);
 }
@@ -165,9 +202,9 @@ function attention(v: View, items: QueueItem[], index: number, item: AttentionIt
   const { sb } = v;
   const { t } = sb;
   return card(v, [
-    heading(v, items, index, t('inbox.review'), item.taskId ?? '', ''),
+    heading(v, items, index, t('inbox.review'), item.taskId ? sb.taskLabel(item.taskId) : '', ''),
     text(v, item.note, { weight: 'semibold' }),
-    dim(v, item.resolvedPath || item.target, { mono: true }),
+    dim(v, item.resolvedPath || item.target, { mono: true, ...(isDesktop(v) && { size: 'caption' }) }),
     row(v, [
       button(v, `attention-open:${item.id}`, t('inbox.open'), () => sb.openFile(item.resolvedPath)),
       button(v, `attention-done:${item.id}`, t('inbox.done'), () => sb.run(sb.dismissAttention(item.id)), { variant: 'primary' }),
@@ -185,24 +222,32 @@ export function drawInbox(v: View): Node {
     item.kind === 'attention' ? item.item.note || item.item.target || t('inbox.reviewRequested')
       : item.set.questions[0]?.question || item.set.questions[0]?.header || t('inbox.decisionNeeded');
 
-  return column(v, [
+  const flat = isDesktop(v);
+  return page(v, [
     sb.buffered.length > 0 && row(v, [
       flexible(v, t('inbox.batchQueued', { count: sb.buffered.length }), { size: 'footnote' }),
       button(v, 'inbox-send', t('inbox.sendNow'), () => sb.flushAnswers(), { variant: 'primary' }),
     ]),
     items.length > 1 && column(v, items.map((item) => {
-      const taskId = (item.kind === 'attention' ? item.item.taskId : item.set.taskId) ?? '';
+      const ref = item.kind === 'attention' ? item.item.taskId : item.set.taskId;
+      const taskId = ref ? sb.taskLabel(ref) : '';
       const on = item === active;
       return listRow(v, `queue:${item.id}`, title(item), {
-        lead: [text(v, on ? '▸' : ' ', { color: 'suggestion' }), text(v, '●', { color: item.kind === 'decision' ? 'warning' : 'suggestion' }), taskId && dim(v, taskId, { mono: true })],
-        title: flexible(v, title(item), { dimColor: !on }),
+        on,
+        height: SIZE.control,
+        lead: [
+          !flat && text(v, on ? '▸' : ' ', { color: 'suggestion' }),
+          item.kind === 'decision' ? dot(v, 'waiting', 'warning') : dot(v, 'running', 'suggestion'),
+          taskId && (flat ? fixed(v, taskId, { tabular: true }) : dim(v, taskId, { mono: true })),
+        ],
+        title: flexible(v, title(item), { dimColor: !on, ...(flat && { size: 'footnote', weight: 'medium' }) }),
         act: () => {
           sb.inbox.activeId = item.id;
         },
       });
-    })),
+    }), flat ? { rowGap: SPACE.rows } : {}),
     !active ? empty(v, t('inbox.empty'))
       : active.kind === 'decision' ? decision(v, items, index, active.set)
       : attention(v, items, index, active.item),
-  ], { rowGap: 'xs' });
+  ]);
 }

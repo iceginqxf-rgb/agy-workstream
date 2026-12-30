@@ -1,18 +1,27 @@
-import { fork, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { HOST as ORCHESTRATOR_HOST } from '../data-dir.js';
 import type { WorkerRunMeta } from '../types.js';
 import { createWorkerId, WorkerRunner, type ResumeWorkerOptions, type SpawnWorkerOptions } from './runner.js';
 import type { HostReply, HostRequest } from './worker-host.js';
+import { launchdChannel } from './launchd.js';
 import { readHost } from './worker-owner.js';
 
-const HOST = fileURLToPath(new URL('./worker-host.js', import.meta.url));
+interface Launch {
+  channel?: Duplex;
+  interrupted?: boolean;
+}
+
+const RELAY = fileURLToPath(new URL('./worker-relay.js', import.meta.url));
 
 /**
  * The runner of a server that ends with its session, as in Claude Code. It hands every CLI to a
  * detached worker host, and reaches it afterwards through the files in the run directory.
  */
 export class HostedWorkerRunner extends WorkerRunner {
-  private readonly launching = new Map<string, ChildProcess>();
+  private readonly launching = new Map<string, Launch>();
   private lastSpawn: Promise<unknown> = Promise.resolve();
 
   override isWorkerProcessRunning(workerId: string): boolean {
@@ -38,29 +47,50 @@ export class HostedWorkerRunner extends WorkerRunner {
 
   override interruptWorker(workerId: string): WorkerRunMeta {
     // A host that is still preparing the launch has not looked at the record for a stop yet.
-    this.launching.get(workerId)?.send({ op: 'interrupt' } satisfies HostRequest, () => undefined);
+    const launch = this.launching.get(workerId);
+    if (launch) {
+      launch.interrupted = true;
+      launch.channel?.write('{"op":"interrupt"}\n');
+    }
     return super.interruptWorker(workerId);
   }
 
-  private launch(workerId: string, request: HostRequest): Promise<WorkerRunMeta> {
-    const host = fork(HOST, [this.store.workspaceRoot, workerId], {
-      cwd: this.store.workspaceRoot,
-      env: { ...process.env, WORKSTREAM_DATA_DIR: this.store.pluginDataDir },
-      detached: true,
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    });
-    this.launching.set(workerId, host);
-    return new Promise<WorkerRunMeta>((resolve, reject) => {
-      host.once('message', (reply: HostReply) => {
-        if ('error' in reply) reject(new Error(reply.error));
-        else resolve(reply.meta);
+  private async launch(workerId: string, request: HostRequest): Promise<WorkerRunMeta> {
+    const root = this.store.workspaceRoot;
+    const env = { ...process.env, WORKSTREAM_DATA_DIR: this.store.pluginDataDir, WORKSTREAM_HOST: ORCHESTRATOR_HOST };
+    const launch: Launch = {};
+    this.launching.set(workerId, launch);
+    try {
+      const socket = await launchdChannel(workerId, root);
+      return await new Promise<WorkerRunMeta>((resolve, reject) => {
+        if (socket) launch.channel = socket;
+        else {
+          const relay = spawn(process.execPath, [RELAY, workerId], {
+            cwd: root, env: {}, stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+          });
+          relay.once('error', reject);
+          launch.channel = relay.stdio[3] as Duplex;
+        }
+        const channel = launch.channel;
+        channel.once('error', reject);
+        const replies = createInterface({ input: channel });
+        replies.once('error', reject);
+        replies.once('close', () => reject(new Error(`Worker ${workerId} could not be started (host disconnected).`)));
+        replies.once('line', (line) => {
+          try {
+            const reply: HostReply = JSON.parse(line);
+            if ('error' in reply) reject(new Error(reply.error));
+            else resolve(reply.meta);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        channel.write(JSON.stringify({ root, request, env }) + '\n');
+        if (launch.interrupted) channel.write('{"op":"interrupt"}\n');
       });
-      host.once('error', reject);
-      host.once('exit', (code) => reject(new Error(`Worker ${workerId} could not be started (host exited with ${code}).`)));
-      host.send(request, (err) => err && reject(err));
-    }).finally(() => {
+    } finally {
       this.launching.delete(workerId);
-      host.unref();
-    });
+      launch.channel?.destroy();
+    }
   }
 }

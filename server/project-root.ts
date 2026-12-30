@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DATA_DIR } from './data-dir.js';
 
-// Loaded by claude-code/hook.mjs on every prompt, so keep it free of other imports.
+// Loaded by claude-code/hook.mjs on every prompt, so import nothing heavier.
 
 interface GitCheckout {
   /** The folder that holds `.git`. */
@@ -34,7 +35,7 @@ export function gitCheckout(dir: string): GitCheckout | null {
 /** A copied `.workstream/` still names the project it came from. */
 function ownsWorkstream(dir: string): boolean {
   try {
-    const { workspaceRoot } = JSON.parse(fs.readFileSync(path.join(dir, '.workstream', 'state.json'), 'utf8'));
+    const { workspaceRoot } = JSON.parse(fs.readFileSync(path.join(dir, DATA_DIR, 'state.json'), 'utf8'));
     return fs.realpathSync(workspaceRoot) === fs.realpathSync(dir);
   } catch {
     return false;

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -11,9 +10,8 @@ import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
 import { FilesTab } from './components/FilesTab';
 import { InboxTab } from './components/InboxTab';
-import { IconCheck } from './components/Icons';
+import { AgentBrandIcon, IconCheck } from './components/Icons';
 import { KnownProjectList } from './components/KnownProjectList';
-import { FileDialog } from './components/FileDialog';
 import { MilestoneBar } from './components/MilestoneBar';
 import { PrsTab } from './components/PrsTab';
 import { SettingsTab } from './components/SettingsTab';
@@ -38,8 +36,8 @@ import type {
   WorkstreamSnapshot,
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
-import { ClaudeAppHost, inClaude, type SidebarHost } from './utils/page-host';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
+import { taskLabels } from '../server/task-label';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 import {
   answersMessage,
@@ -47,6 +45,8 @@ import {
   mergeFailureSummary,
   workerReportMessage,
   type BufferedInboxAnswer,
+  otherHostName,
+  takeOverMessage,
 } from './utils/orchestrator-messages';
 
 // Merging and then running typecheck/build/test outlasts the SDK's 60s default.
@@ -93,10 +93,8 @@ export function App() {
     };
   }, []);
 
-  const appRef = useRef<SidebarHost | null>(null);
+  const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
-  /** Set by Disconnect in Claude, whose session would bind its own project again on the next poll. */
-  const detachedRef = useRef(false);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
   const initializedRef = useRef(false);
@@ -122,6 +120,9 @@ export function App() {
   const [uiLanguageOverride, setUiLanguageOverride] = useState<UiLanguagePreference | null>(null);
   const [delegationModeOverride, setDelegationModeOverride] = useState<DelegationMode | null>(null);
   const [snapshot, setSnapshot] = useState<WorkstreamSnapshot>(createFallbackSnapshot);
+  // Read when a message is sent, which can be long after the callback was made.
+  const taskLabelRef = useRef<(taskId: string) => string>((taskId) => taskId);
+  taskLabelRef.current = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
@@ -129,19 +130,9 @@ export function App() {
   const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
   const [mergingSetId, setMergingSetId] = useState<string | null>(null);
   const mergeInFlightRef = useRef(false);
-  const flushRefusedRef = useRef(false);
   const reportingRef = useRef(new Set<string>());
   const [connecting, setConnecting] = useState(false);
   const [hydrated, setHydrated] = useState(false);
-  /** In the conversation the page is a card with one button, which opens it beside. The card asks for no data. */
-  const [card, setCard] = useState(false);
-  const cardRef = useRef(false);
-  const showCard = useCallback((on: boolean) => {
-    cardRef.current = on;
-    setCard(on);
-  }, []);
-  const [stoppedTools, setStoppedTools] = useState<string[]>([]);
-  const [openFile, setOpenFile] = useState<{ path: string; text: string } | null>(null);
 
   const savedUiLanguage: UiLanguagePreference = snapshot.profiles.uiLanguage ?? 'auto';
   const effectivePreference: UiLanguagePreference = uiLanguageOverride ?? savedUiLanguage;
@@ -249,10 +240,8 @@ export function App() {
       const app = appRef.current;
       if (!app || reportingRef.current.has(worker.workerId)) return;
       reportingRef.current.add(worker.workerId);
-      // There the report waits until the conversation is idle.
-      if (inClaude()) flashNotice(t('app.updateSent'));
       try {
-        const text = workerReportMessage(worker);
+        const text = workerReportMessage(worker, taskLabelRef.current);
         await app.sendMessage({
           role: 'user',
           content: [{ type: 'text', text }],
@@ -261,10 +250,9 @@ export function App() {
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
-        if (!inClaude()) flashNotice(t('app.updateSent'));
-      } catch (err) {
+        flashNotice(t('app.updateSent'));
+      } catch {
         // Surface may not support sendMessage
-        if (inClaude()) flashNotice(err instanceof Error ? err.message : String(err));
       } finally {
         reportingRef.current.delete(worker.workerId);
       }
@@ -272,11 +260,24 @@ export function App() {
     [flashNotice, t, wsArg]
   );
 
+  // The conversation takes the project over, because only it knows its own ID.
+  const otherHost = otherHostName(snapshot);
+  const takeOver = async () => {
+    try {
+      await appRef.current?.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: takeOverMessage(snapshot.state.workspaceRoot) }],
+      });
+    } catch {
+      flashNotice(t('app.connectHint'));
+    }
+  };
+
   const refreshSnapshot = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
     try {
-      if (selectingRef.current !== null || detachedRef.current || cardRef.current) return;
+      if (selectingRef.current !== null) return;
       const generation = bindingRef.current;
       const poll = ++pollRef.current;
       const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
@@ -306,10 +307,7 @@ export function App() {
   }, [applySnapshot, wsArg, markHydrated]);
 
   useEffect(() => {
-    const mcpApp: SidebarHost = inClaude()
-      ? new ClaudeAppHost()
-      : new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
-    if (mcpApp instanceof ClaudeAppHost) mcpApp.onstopped = setStoppedTools;
+    const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
     appRef.current = mcpApp;
 
     mcpApp.ontoolinput = () => {};
@@ -321,25 +319,10 @@ export function App() {
         }
       }
     };
-    const showDisplayMode = (mode?: string) => {
-      if (!mode || mode === document.documentElement.dataset.displayMode) return;
-      const wasCard = cardRef.current;
-      // Drawn before the page reports its height, so the conversation never makes room for the whole page.
-      flushSync(() => showCard(mcpApp instanceof ClaudeAppHost && mcpApp.canMoveBeside()));
-      document.documentElement.dataset.displayMode = mode;
-      if (wasCard && !cardRef.current) void refreshSnapshot();
-    };
-    const showLocale = (hostLocale?: string) => {
-      // The language of the system comes first. Claude's own can differ from it.
-      const locale = document.documentElement.dataset.locale ?? hostLocale;
-      if (locale) setHostRawLocale(locale);
-    };
     mcpApp.onhostcontextchanged = (ctx) => {
-      showDisplayMode(ctx.displayMode);
       if (ctx.theme) applyDocumentTheme(ctx.theme);
-      // In Claude the page keeps the colors it has in Antigravity.
-      if (ctx.styles?.variables && !inClaude()) applyHostStyleVariables(ctx.styles.variables);
-      showLocale(ctx.locale);
+      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      if (ctx.locale) setHostRawLocale(ctx.locale);
     };
 
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -347,10 +330,9 @@ export function App() {
       .connect()
       .then(() => {
         const ctx = mcpApp.getHostContext();
-        showDisplayMode(ctx?.displayMode);
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
-        if (ctx?.styles?.variables && !inClaude()) applyHostStyleVariables(ctx.styles.variables);
-        showLocale(ctx?.locale);
+        if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+        if (ctx?.locale) setHostRawLocale(ctx.locale);
         // Delay the first refresh so the open_workstream tool result
         // (delivered via ontoolresult) can bind the workspace first; a
         // premature app_get_snapshot could otherwise clobber it.
@@ -419,18 +401,9 @@ export function App() {
   const handleOpenFile = async (absPath: string) => {
     const app = appRef.current;
     if (!app) return;
-    if (app instanceof ClaudeAppHost) {
-      try {
-        const path = absPath.replace(/^file:\/\//, '');
-        setOpenFile({ path, text: await app.readFile(path, boundWorkspaceRef.current) });
-      } catch (err) {
-        flashNotice(err instanceof Error ? err.message : String(err));
-      }
-      return;
-    }
     const uri = absPath.startsWith('file://') ? absPath : `file://${absPath}`;
     try {
-      await (app as McpApp).request(
+      await app.request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
           params: { tabType: 'fileView', uri },
@@ -552,23 +525,18 @@ export function App() {
       const app = appRef.current;
       if (!app) return;
       if (items.length === 0) return;
-      // Emptied first: Claude takes the message only once it is idle, and a poll meanwhile must not send it again.
+      // Emptied first, so that a poll meanwhile does not send them again.
       setBufferedAnswers([]);
-      flushRefusedRef.current = false;
       flashNotice(
         items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length })
       );
       try {
         await app.sendMessage({
           role: 'user',
-          content: [{ type: 'text', text: answersMessage(items) }],
+          content: [{ type: 'text', text: answersMessage(items, taskLabelRef.current) }],
         });
-      } catch (err) {
-        // Surface may not support sendMessage. In Claude the page keeps the answers for "Send now".
-        if (!inClaude()) return;
-        flushRefusedRef.current = true;
-        setBufferedAnswers((prev) => [...items, ...prev]);
-        flashNotice(err instanceof Error ? err.message : String(err));
+      } catch {
+        // Surface may not support sendMessage
       }
     },
     [flashNotice, t]
@@ -577,7 +545,7 @@ export function App() {
   // Auto-flush: if all pending questions are gone (e.g. withdrawn externally)
   // while answers are still buffered, send them so they are not lost.
   useEffect(() => {
-    if (bufferedAnswers.length === 0 || flushRefusedRef.current) return;
+    if (bufferedAnswers.length === 0) return;
     const stillPending = snapshot.pendingQuestions.filter((q) => q.status === 'pending').length;
     if (stillPending === 0) {
       void flushBufferedAnswers(bufferedAnswers);
@@ -595,7 +563,7 @@ export function App() {
     setMergingSetId(set.id);
     const ws = wsArg();
     const accept = action.kind === 'accept';
-    const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : action.taskId;
+    const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : taskLabelRef.current(action.taskId);
     const target = mergeAndVerifyTarget(action);
     // Computed before the pipeline runs, while the snapshot still matches the decision.
     const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
@@ -794,7 +762,7 @@ export function App() {
 
   useEffect(() => {
     const { taskSource, githubProject } = snapshot.state;
-    if (card || activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
+    if (activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
     const timer = setInterval(() => {
       if (!document.hidden) {
         void appRef.current?.callServerTool({
@@ -804,7 +772,7 @@ export function App() {
       }
     }, 60_000);
     return () => clearInterval(timer);
-  }, [card, activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
+  }, [activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
 
   const handleListGitHubProjects = useCallback(async () => {
     const app = appRef.current;
@@ -881,12 +849,7 @@ export function App() {
   const handleConnectCurrentProject = useCallback(async () => {
     const app = appRef.current;
     if (!app) return;
-    if (inClaude()) {
-      detachedRef.current = false;
-      await refreshSnapshot();
-      return;
-    }
-    if (!(app as McpApp).getHostCapabilities()?.message) {
+    if (!app.getHostCapabilities()?.message) {
       flashNotice(t('app.connectHint'));
       return;
     }
@@ -911,7 +874,7 @@ export function App() {
     // after a fallback timeout so the button does not stay disabled forever.
     const clearTimer = setTimeout(() => setConnecting(false), 6000);
     connectClearTimerRef.current = clearTimer;
-  }, [advanceBinding, flashNotice, refreshSnapshot, t]);
+  }, [advanceBinding, flashNotice, t]);
 
   const handleBindKnownProject = useCallback(
     async (workspaceRoot: string) => {
@@ -927,7 +890,6 @@ export function App() {
         if (generation !== bindingRef.current) return;
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         if (res.isError || snap?.state.workspaceRoot !== workspaceRoot) throw new Error('Snapshot not loaded');
-        detachedRef.current = false;
         applySnapshot(snap);
       } catch {
         if (generation === bindingRef.current) flashNotice(t('app.bindProjectFailed'));
@@ -943,7 +905,6 @@ export function App() {
     // the acceptance gate to now so neither the previous project's snapshots
     // nor its pre-existing active-context.json can rebind the panel.
     advanceBinding();
-    detachedRef.current = inClaude();
     initializedRef.current = false;
     confirmationRef.current = false;
     boundWorkspaceRef.current = null;
@@ -954,7 +915,6 @@ export function App() {
     setSnapshot((prev) => {
       const next = createFallbackSnapshot();
       next.profiles.uiLanguage = prev.profiles.uiLanguage;
-      if (detachedRef.current) next.knownProjects = prev.knownProjects;
       return next;
     });
     void refreshSnapshot();
@@ -1008,29 +968,6 @@ export function App() {
     activeTab.kind !== 'agent_session' && activeTab.id !== 'settings' &&
     (!snapshot.state.workspaceRoot || snapshot.state.initialized === false);
 
-  if (card) {
-    return (
-      <div className="ws-open-card">
-        <strong>Workstream</strong>
-        <button
-          type="button"
-          className="ws-btn primary"
-          onClick={async () => {
-            const app = appRef.current;
-            // If Claude refuses, the page works where it is.
-            if (app instanceof ClaudeAppHost && (await app.moveBeside())) {
-              document.documentElement.dataset.displayMode = 'fullscreen';
-            }
-            showCard(false);
-            void refreshSnapshot();
-          }}
-        >
-          {t('app.openSidebar')}
-        </button>
-      </div>
-    );
-  }
-
   return (
     <I18nProvider rawLocale={effectiveRawLocale}>
     <div className="ws-shell" data-wave={showWave ? 'on' : undefined}>
@@ -1046,23 +983,6 @@ export function App() {
         onCloseTab={closeTab}
       />
 
-      {stoppedTools.length > 0 && (
-        <div className="ws-lost" role="alert">
-          {t('app.refreshStopped', { tools: stoppedTools.join(', ') })}{' '}
-          <button
-            type="button"
-            className="ws-btn ws-btn-sm"
-            onClick={() => {
-              if (appRef.current instanceof ClaudeAppHost) appRef.current.resume();
-              void refreshSnapshot();
-            }}
-          >
-            {t('settings.retry')}
-          </button>
-        </div>
-      )}
-      {openFile && <FileDialog {...openFile} onClose={() => setOpenFile(null)} />}
-
       {notice && (
         <div className={`ws-toast-layer${showWave ? ' above-dock' : ''}`}>
           <div className="ws-toast" role="status" aria-live="polite">
@@ -1071,6 +991,16 @@ export function App() {
             </span>
             <span>{notice}</span>
           </div>
+        </div>
+      )}
+
+      {otherHost && activeTab.kind !== 'agent_session' && (
+        <div className="ws-inline-callout ws-take-over">
+          <span className="ws-inline-callout-text">
+            <AgentBrandIcon provider={otherHost === 'Claude Code' ? 'claude' : 'antigravity'} size={14} />
+            <span className="ws-take-over-text">{t('takeOver.by', { host: otherHost })}</span>
+          </span>
+          <button type="button" className="ws-btn ws-btn-sm" onClick={() => void takeOver()}>{t('takeOver.action')}</button>
         </div>
       )}
 
@@ -1219,7 +1149,7 @@ export function App() {
         )}
       </main>
 
-      {showWave && <MilestoneBar wave={wave} onOpenAgentSession={openAgentSession} />}
+      {showWave && <MilestoneBar wave={wave} taskLabel={taskLabelRef.current} onOpenAgentSession={openAgentSession} />}
     </div>
     </I18nProvider>
   );

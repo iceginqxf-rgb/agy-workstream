@@ -1,4 +1,5 @@
 import React from 'react';
+import { taskLabels } from '../../server/task-label';
 import type { WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
 import { IconFile } from './Icons';
@@ -10,9 +11,10 @@ interface FilesTabProps {
 
 export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
   const { t } = useI18n();
+  const taskLabel = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const planFiles = snapshot.tasks.map((t) => ({
     id: t.id,
-    label: `${t.id} / plan.md`,
+    label: `${taskLabel(t.id)} / plan.md`,
     absPath: `${snapshot.state.workstreamDir}/tasks/${t.id}/plan.md`,
   }));
 

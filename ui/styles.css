@@ -77,13 +77,6 @@
   --row-h: 36px;
 }
 
-/* In Claude the page has no colors from Antigravity. These are the ones it sends. */
-:root[data-host="claude"] {
-  --color-background-primary: light-dark(#fff, #09090a);
-  --color-background-secondary: light-dark(#f7f8fa, #111114);
-  --color-background-tertiary: light-dark(#f2f3f5, #202021);
-}
-
 :root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { color-scheme: dark; }
@@ -140,17 +133,6 @@ html, body, #root {
   line-height: var(--leading-title);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-}
-
-/* In the conversation Claude takes the height from the page, which otherwise fills what it is given. */
-html[data-host="claude"][data-display-mode="inline"] #root { height: 560px; }
-html[data-host="claude"][data-display-mode="inline"] #root:has(> .ws-open-card) { height: auto; }
-.ws-open-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
 }
 
 pre, code { font-family: var(--ws-mono); }
@@ -2136,7 +2118,7 @@ pre, code { font-family: var(--ws-mono); }
 /* === Common Utilities === */
 .ws-gate-center { text-align: center; }
 .ws-card.ws-gate-center { padding: 24px 16px; }
-.ws-card-head, .ws-card-status {
+.ws-card-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -2149,16 +2131,42 @@ pre, code { font-family: var(--ws-mono); }
   font-weight: var(--weight-strong);
 }
 .ws-card > .ws-card-title { margin-bottom: var(--space-2); }
-.ws-description, .ws-card-status, .ws-field-help {
+.ws-description, .ws-field-help {
   font-size: var(--text-ui-size);
   line-height: var(--leading-ui);
   color: var(--text-secondary);
 }
 .ws-description { margin-bottom: var(--space-6); }
-.ws-card-status { margin-top: var(--space-5); }
 .ws-field-help { margin-top: var(--space-3); }
 .ws-card-path, .ws-gate-path { color: var(--text-tertiary); }
 .ws-card-path { margin-top: var(--space-2); }
+
+/* Task source card foot: sync status left, unbind right; wraps when narrow. */
+.ws-source-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-4);
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-primary);
+}
+/* Same type colour and size as the project card's path, so the two read as one line of meta. */
+.ws-source-status {
+  font-size: var(--text-meta-size);
+  line-height: var(--leading-meta);
+  color: var(--text-tertiary);
+  min-width: 0;
+}
+/* Mode description under the task source card, aligned with the card's text inset. */
+.ws-source-desc {
+  font-size: var(--text-ui-size);
+  line-height: var(--leading-ui);
+  color: var(--text-secondary);
+  margin-top: var(--space-3);
+  padding-left: 12px;
+}
 .ws-gate-path { margin-bottom: var(--space-5); }
 .ws-empty.compact { padding: 14px 0; }
 .ws-notice { overflow-wrap: anywhere; margin-inline: var(--space-5); }
@@ -2841,6 +2849,7 @@ pre, code { font-family: var(--ws-mono); }
 
 .ws-source-busy {
   margin-top: var(--space-4);
+  margin-bottom: var(--space-3);
   overflow-wrap: anywhere;
   color: var(--warning);
   font-size: var(--text-meta-size);
@@ -2880,6 +2889,32 @@ pre, code { font-family: var(--ws-mono); }
   font-size: var(--text-ui-size);
   line-height: var(--leading-ui);
   color: var(--text-secondary);
+}
+.ws-take-over {
+  flex: none;
+  flex-wrap: nowrap;
+  margin: var(--space-4) var(--space-5) 0;
+  height: var(--control-md);
+  padding: 2px 2px 2px 8px;
+  border-radius: var(--radius-sm);
+}
+.ws-take-over .ws-btn {
+  flex: none;
+  white-space: nowrap;
+  border: none;
+  border-radius: var(--radius-xs);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.ws-take-over .ws-inline-callout-text {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ws-take-over-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ws-inline-callout-warn {
   background: var(--warning-bg);
@@ -3409,36 +3444,6 @@ pre, code { font-family: var(--ws-mono); }
 .ws-modal::backdrop {
   background: var(--scrim);
 }
-.ws-file {
-  width: min(860px, calc(100vw - 24px));
-  max-width: min(860px, calc(100vw - 24px));
-}
-.ws-file-head {
-  position: sticky;
-  top: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: 8px 8px 8px 16px;
-  border-bottom: var(--line-subtle);
-  background: var(--bg-elevated);
-  font-size: var(--text-ui-size);
-}
-.ws-file-body { padding: 12px 16px; }
-.ws-file-body > pre {
-  margin: 0;
-  font-size: var(--text-ui-size);
-  line-height: var(--leading-ui);
-  white-space: pre-wrap;
-}
-.ws-lost {
-  padding: 8px 12px;
-  background: var(--warning-bg);
-  color: var(--warning);
-  font-size: var(--text-ui-size);
-  line-height: var(--leading-ui);
-}
 .ws-modal-body {
   padding: 12px 16px;
 }
@@ -3525,6 +3530,7 @@ pre, code { font-family: var(--ws-mono); }
 }
 
 @media (width < 320px) {
+  .ws-take-over { margin-inline: 6px; }
   .ws-session-head { padding-inline: 8px; gap: var(--space-2); }
   .ws-session-scroll { padding-inline: 10px; }
   .ws-mode-seg { flex-wrap: wrap; }

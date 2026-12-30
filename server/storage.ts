@@ -1,15 +1,20 @@
+import { reconcileWorkers } from './workers/worker-owner.js';
+import { hasWorkerResult } from './types.js';
 import { z } from 'zod';
 import { normalizeQuestionAnswers } from './question-answers.js';
 import {
   DelegationModeSchema, RoleOverrideKeySchema, UiLanguagePreferenceSchema, WorkerProfileSelectionSchema,
 } from './schemas.js';
 import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
+import { issueTaskId, taskLabel } from './task-label.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR, NATIVE_PROVIDER, PROFILES_FILE } from './data-dir.js';
 import type {
   AttentionItem,
+  GitHubIssueRef,
   AskQuestionItem,
   DelegationMode,
   GitHubProjectConfig,
@@ -77,8 +82,8 @@ export function linkKey(link: TaskLink): string {
 export function defaultWorkerProfiles(): WorkerProfilesConfig {
   return {
     defaultProfile: {
-      provider: 'droid',
-      model: 'custom:magpie/devin/swe-2-flash',
+      provider: NATIVE_PROVIDER,
+      model: 'inherit',
       reasoningEffort: 'high',
     },
     roleOverrides: {},
@@ -217,9 +222,9 @@ function projectTitleFor(workspaceRoot: string): string {
 function countTaskDirs(workspaceRoot: string): number {
   try {
     const active = inferStateTaskSource(
-      readJsonSafe(path.join(workspaceRoot, '.workstream', 'state.json'), {})
+      readJsonSafe(path.join(workspaceRoot, DATA_DIR, 'state.json'), {})
     );
-    const tasksDir = path.join(workspaceRoot, '.workstream', 'tasks');
+    const tasksDir = path.join(workspaceRoot, DATA_DIR, 'tasks');
     if (!fs.existsSync(tasksDir)) return 0;
     return fs.readdirSync(tasksDir).filter((entry) => {
       const p = path.join(tasksDir, entry);
@@ -238,7 +243,7 @@ function countTaskDirs(workspaceRoot: string): number {
 
 function countRunningWorkers(workspaceRoot: string): number {
   try {
-    const runsDir = path.join(workspaceRoot, '.workstream', 'runs');
+    const runsDir = path.join(workspaceRoot, DATA_DIR, 'runs');
     if (!fs.existsSync(runsDir)) return 0;
     let count = 0;
     for (const entry of fs.readdirSync(runsDir)) {
@@ -287,7 +292,7 @@ export function listKnownProjects(pluginDataDir: string): KnownProjectSummary[] 
   for (const rec of records) {
     if (!rec || typeof rec.workspaceRoot !== 'string' || !rec.workspaceRoot) continue;
     const workspaceRoot = path.resolve(rec.workspaceRoot);
-    const stateFile = path.join(workspaceRoot, '.workstream', 'state.json');
+    const stateFile = path.join(workspaceRoot, DATA_DIR, 'state.json');
     if (!fs.existsSync(workspaceRoot) || !fs.existsSync(stateFile)) continue;
     if (isDisallowedWorkspaceRoot(workspaceRoot)) continue;
     out.push({
@@ -620,13 +625,13 @@ export class WorkstreamStore {
 
     if (options.workspaceRoot) {
       this.workspaceRoot = path.resolve(options.workspaceRoot);
-      this.workstreamDir = path.join(this.workspaceRoot, '.workstream');
+      this.workstreamDir = path.join(this.workspaceRoot, DATA_DIR);
     } else {
       const cwd = process.cwd();
-      const cwdState = path.join(cwd, '.workstream', 'state.json');
+      const cwdState = path.join(cwd, DATA_DIR, 'state.json');
       if (fs.existsSync(cwdState)) {
         this.workspaceRoot = cwd;
-        this.workstreamDir = path.join(cwd, '.workstream');
+        this.workstreamDir = path.join(cwd, DATA_DIR);
       } else {
         const hash = crypto.createHash('sha1').update(cwd).digest('hex').slice(0, 12);
         this.workspaceRoot = cwd;
@@ -684,12 +689,11 @@ export class WorkstreamStore {
       const gitignorePath = path.join(this.workspaceRoot, '.gitignore');
       const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
       const gitignore = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
-      const covered =
-        /^\.workstream\/?\s*$/m.test(existing) || /^\.workstream\/?\s*$/m.test(gitignore);
+      const covered = `${existing}\n${gitignore}`.split('\n').some((line) => line.trim().replace(/\/$/, '') === DATA_DIR);
       if (covered) return;
       const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
       const suffix = existing.length > 0 && !existing.endsWith('\n\n') && existing.length > 0 ? '\n' : '';
-      fs.appendFileSync(excludePath, `${prefix}${suffix}.workstream/\n`, 'utf8');
+      fs.appendFileSync(excludePath, `${prefix}${suffix}${DATA_DIR}/\n`, 'utf8');
     } catch {
       // Non-fatal git exclude update
     }
@@ -716,7 +720,7 @@ export class WorkstreamStore {
   get threadsPath(): string { return path.join(this.workstreamDir, 'threads.jsonl'); }
   get questionsPath(): string { return path.join(this.workstreamDir, 'pending-questions.json'); }
   get attentionPath(): string { return path.join(this.workstreamDir, 'attention-requests.json'); }
-  get profilesPath(): string { return path.join(this.workstreamDir, 'profiles.json'); }
+  get profilesPath(): string { return path.join(this.workstreamDir, PROFILES_FILE); }
 
   getState(): WorkstreamState {
     const existing = readJsonSafe<WorkstreamState | null>(this.statePath, null);
@@ -795,7 +799,7 @@ export class WorkstreamStore {
   assertTaskSourceSwitchable(): void {
     const busy = this.listAllWorkers().filter((w) => w.status === 'running' || w.status === 'pending');
     if (busy.length === 0) return;
-    const names = busy.map((w) => `${w.workerId} (${w.taskId}, ${w.status})`).join(', ');
+    const names = busy.map((w) => `${w.workerId} (${this.taskLabel(w.taskId)}, ${w.status})`).join(', ');
     throw new Error(
       `Cannot bind or unbind the task source while workers are running or pending: ${names}. ` +
         'Wait for them to finish or stop them with interrupt_worker, then retry.'
@@ -855,6 +859,45 @@ export class WorkstreamStore {
     return path.join(this.taskDir(taskId), 'plan.md');
   }
 
+  /** What people and agents call the task: its Issue number on a GitHub board. */
+  taskLabel(taskId: string): string {
+    const task = this.readTask(taskId);
+    return task ? taskLabel(task, this.getState().githubProject) : taskId;
+  }
+
+  /** The local ID of a task named by its label, its Issue, its ID, or the draft ID it had before its Issue. */
+  resolveTaskId(ref: string): string {
+    const { githubProject } = this.getState();
+    if (!ref.includes('#')) {
+      const labeled = this.listTasks().tasks.find((task) => taskLabel(task, githubProject) === ref);
+      if (labeled) return labeled.id;
+      return fs.existsSync(this.taskJsonPath(ref)) ? ref : this.formerDrafts().get(ref) ?? ref;
+    }
+    const name = (ref.startsWith('#') ? `${githubProject.owner}/${githubProject.repo}${ref}` : ref).toLowerCase();
+    const task = this.listTasks().tasks.find(({ githubIssue: issue }) =>
+      issue && `${issue.owner}/${issue.repo}#${issue.number}`.toLowerCase() === name);
+    if (!task) throw new Error(`No task for Issue ${ref} in the active task source. Sync the board with github_sync_tasks, then retry.`);
+    return task.id;
+  }
+
+  /** What became of the drafts that got an Issue. */
+  private formerDrafts(): Map<string, string> {
+    const drafts = new Map<string, string>();
+    const dir = path.join(this.workstreamDir, 'renumbered');
+    if (!fs.existsSync(dir)) return drafts;
+    for (const entry of fs.readdirSync(dir).sort()) {
+      const ids = readJsonSafe<Record<string, string>>(path.join(dir, entry, 'ids.json'), {});
+      for (const [from, to] of Object.entries(ids)) if (from.startsWith('DRAFT-')) drafts.set(from, to);
+    }
+    return drafts;
+  }
+
+  /** The ID of a board task until its Issue is open. Never one that another task had. */
+  nextDraftId(taken: ReadonlySet<string> = new Set()): string {
+    const used = [...taken, ...this.formerDrafts().keys(), ...(fs.existsSync(this.tasksDir) ? fs.readdirSync(this.tasksDir) : [])];
+    return `DRAFT-${Math.max(0, ...used.map((id) => Number(/^DRAFT-(\d+)$/.exec(id)?.[1] ?? 0))) + 1}`;
+  }
+
   private nextTaskId(): string {
     let maxNum = 0;
     if (fs.existsSync(this.tasksDir)) {
@@ -864,6 +907,14 @@ export class WorkstreamStore {
       }
     }
     return `TASK-${maxNum + 1}`;
+  }
+
+  private newTaskId(source: TaskSource, issue?: GitHubIssueRef | null): string {
+    if (source === 'native') return this.nextTaskId();
+    if (!issue) return this.nextDraftId();
+    // Another task may hold the number until adoptIssueIds sorts it out.
+    const wanted = issueTaskId(issue, this.getState().githubProject);
+    return fs.existsSync(this.taskDir(wanted)) ? `GH-${issue.number}` : wanted;
   }
 
   getStatusColumns() {
@@ -904,12 +955,12 @@ export class WorkstreamStore {
   }
 
   createTask(input: CreateTaskInput): TaskRecord {
-    const id = input.id || this.nextTaskId();
+    const taskSource = input.taskSource ?? this.getTaskSource();
+    const id = input.id || this.newTaskId(taskSource, input.importedIssue);
     const tDir = this.taskDir(id);
     if (fs.existsSync(this.taskJsonPath(id))) {
       throw new Error(`Task ${id} already exists`);
     }
-    const taskSource = input.taskSource ?? this.getTaskSource();
     const status = input.status ?? 'todo';
     const change = this.statusChange(taskSource, status, !input.importedIssue);
     this.assertParentSource(input.parentTaskId, taskSource);
@@ -1207,7 +1258,7 @@ export class WorkstreamStore {
   ackTerminalWorker(workerId: string, finishedAt?: string | null): WorkerRunMeta {
     const meta = this.requireActiveWorker(workerId);
     if (
-      (meta.status === 'completed' || meta.status === 'failed') &&
+      hasWorkerResult(meta) &&
       !meta.orchestratorNotified &&
       (finishedAt === undefined || (meta.finishedAt ?? null) === finishedAt)
     ) {
@@ -1258,8 +1309,9 @@ export class WorkstreamStore {
         path.join(this.runsDir, entry, 'meta.json'),
         null
       );
-      if (meta) workers.push(this.withTaskSource(meta, active));
+      if (meta && meta.workerId === entry) workers.push(this.withTaskSource(meta, active));
     }
+    reconcileWorkers(this, workers.filter(w => w.taskSource === active && w.status === 'running'));
     workers.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return workers;
   }

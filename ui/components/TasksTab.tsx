@@ -1,6 +1,7 @@
 import { isCurrentStatus, isStandardStatus, isTerminalStatus, type StatusColumn } from '../../server/task-status';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
+import { taskLabels } from '../../server/task-label';
 import type { TaskRecord, TaskStatus, WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { WorkerTitle } from './WorkerIdentity';
 import { useI18n } from '../i18n';
@@ -83,6 +84,7 @@ export function TasksTab({
   githubSyncing,
 }: TasksTabProps) {
   const { t, rawLocale } = useI18n();
+  const taskLabel = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const [view, setView] = useState<'list' | 'board'>('list');
   const [query, setQuery] = useState('');
   const [showFilter, setShowFilter] = useState(false);
@@ -284,7 +286,7 @@ export function TasksTab({
     return filterableAgents
       .filter((w) => {
         const title = (w.title || '').toLowerCase();
-        const tid = (w.taskId || '').toLowerCase();
+        const tid = taskLabel(w.taskId || '').toLowerCase();
         const provider = (w.provider || '').toLowerCase();
         return title.includes(fs) || tid.includes(fs) || provider.includes(fs);
       })
@@ -296,7 +298,7 @@ export function TasksTab({
     if (!agentQuery) return filterableAgents;
     return filterableAgents.filter((w) => {
       const title = (w.title || '').toLowerCase();
-      const tid = (w.taskId || '').toLowerCase();
+      const tid = taskLabel(w.taskId || '').toLowerCase();
       const provider = (w.provider || '').toLowerCase();
       return title.includes(agentQuery) || tid.includes(agentQuery) || provider.includes(agentQuery);
     });
@@ -644,7 +646,7 @@ export function TasksTab({
         >
           <IconStatus status={st.status} waiting={waitingSet.has(st.id)} size={13} />
           <span className="ws-entity-label">
-            {st.id} {st.title}
+            {taskLabel(st.id)} {st.title}
           </span>
         </button>
       );
@@ -782,7 +784,7 @@ export function TasksTab({
                           onClick={() => setExpanded((p) => ({ ...p, [task.id]: !p[task.id] }))}
                         >
                           <IconPriorityBars priority={task.priority} />
-                          <span className="ws-task-id" title={task.id}>{task.id}</span>
+                          <span className="ws-task-id" title={task.id}>{taskLabel(task.id)}</span>
                           <div style={{ position: 'relative', display: 'inline-flex' }}>
                             <button
                               className="ws-status-btn"
@@ -897,7 +899,7 @@ export function TasksTab({
                       >
                         {parent && (
                           <div className="ws-board-breadcrumb">
-                            {parent.id} › {parent.title}
+                            {taskLabel(parent.id)} › {parent.title}
                           </div>
                         )}
                         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
@@ -923,7 +925,7 @@ export function TasksTab({
 
                         <div className="ws-board-card-chips">
                           <IconPriorityBars priority={task.priority} />
-                          <span className="ws-task-id" title={task.id}>{task.id}</span>
+                          <span className="ws-task-id" title={task.id}>{taskLabel(task.id)}</span>
                           {latestWorker && (
                             <button
                               className="ws-agent-pill-mini"

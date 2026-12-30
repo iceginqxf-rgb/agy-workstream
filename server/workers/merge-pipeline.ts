@@ -65,6 +65,8 @@ export interface MergePipelineDeps {
   postThreadUpdate(input: { text: string; author: 'system' }): void;
   updateLedger(input: { current: string; historyEntry: string }): void;
   prefersChinese?(taskIds: string[]): boolean;
+  /** What to call the task in text, its local ID by default. */
+  taskLabel?(taskId: string): string;
 }
 
 const COMMAND_TIMEOUT_MS = 180_000;
@@ -164,7 +166,7 @@ function report(
   input: { zh: boolean; current: string; taskIds: string[] }
 ): MergeAndVerifyResult {
   const { zh, current } = input;
-  const tasks = input.taskIds.map((id) => `\`${id}\``).join(' ');
+  const tasks = input.taskIds.map((id) => `\`${deps.taskLabel?.(id) ?? id}\``).join(' ');
   const checks = result.verifyResults.map((r) => r.command).join(', ');
   result.needsPluginReload =
     deps.fileExists(inRoot('plugin.json')) && deps.fileExists(inRoot('mcp_config.json'));
@@ -320,9 +322,10 @@ async function selectWorkerBranch(
   base: string,
   workerId: string | undefined
 ): Promise<{ error: string } | BranchCandidate> {
+  const label = deps.taskLabel?.(task.id) ?? task.id;
   const completed = writers.filter((w) => w.status === 'completed' && (!workerId || w.workerId === workerId));
   if (workerId && completed.length === 0) {
-    return { error: `${workerId} is not a completed writing worker of ${task.id}.` };
+    return { error: `${workerId} is not a completed writing worker of ${label}.` };
   }
   const candidates: BranchCandidate[] = [];
   for (const worker of completed) {
@@ -343,10 +346,10 @@ async function selectWorkerBranch(
   }
 
   const [pick] = candidates;
-  if (!pick) return { error: `No committed changes on the worker branches of ${task.id} to merge into ${base}.` };
+  if (!pick) return { error: `No committed changes on the worker branches of ${label} to merge into ${base}.` };
   if (candidates.length > 1) {
     return {
-      error: `More than one worker branch of ${task.id} holds work (${candidates.map((c) => c.branch).join(', ')}); only the approved one may be merged. Name it (ws/<workerId>) in a new merge card.`,
+      error: `More than one worker branch of ${label} holds work (${candidates.map((c) => c.branch).join(', ')}); only the approved one may be merged. Name it (ws/<workerId>) in a new merge card.`,
     };
   }
   if (!workerId) {
@@ -372,7 +375,7 @@ async function selectWorkerBranch(
 
 /** Squash-merges one worker branch into `base` as a single commit. */
 async function squashLocalBranch(
-  { result, run }: PipelineContext,
+  { deps, result, run }: PipelineContext,
   task: TaskRecord,
   { branch, headSha }: BranchCandidate,
   base: string
@@ -393,7 +396,7 @@ async function squashLocalBranch(
   }
   const staged = await run('git', ['diff', '--cached', '--quiet']);
   if (staged.exitCode !== 0) {
-    const commit = await run('git', ['commit', '-m', `${task.title} (${task.id})`]);
+    const commit = await run('git', ['commit', '-m', `${task.title} (${deps.taskLabel?.(task.id) ?? task.id})`]);
     if (commit.exitCode !== 0) {
       await run('git', ['reset', '--merge']);
       return { error: `git commit of ${branch} failed: ${summarize(commit)}` };
@@ -416,6 +419,7 @@ async function deliverTask(
     return fail(errorMessage(err));
   }
   if (!task) return fail(`Task ${taskId} not found.`);
+  const label = deps.taskLabel?.(taskId) ?? taskId;
 
   const capabilities = deps.capabilities();
   const action: TaskDeliveryAction = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
@@ -425,7 +429,7 @@ async function deliverTask(
   }
   const writers = deps.listWorkers().filter((w) => w.taskId === taskId && isWritingRole(w.role));
   const busy = writers.find((w) => w.status === 'running' || w.status === 'pending');
-  if (busy) return fail(`${busy.workerId} is still ${busy.status} on ${taskId}.`);
+  if (busy) return fail(`${busy.workerId} is still ${busy.status} on ${label}.`);
 
   if (action === 'local_merge') {
     if (capabilities.hasGitHubRemote) return fail('This repository has a GitHub remote; merge its pull request instead.');
@@ -448,7 +452,7 @@ async function deliverTask(
   try {
     await deps.completeTask(taskId);
   } catch (err) {
-    return fail(`Could not mark ${taskId} done: ${errorMessage(err)}`);
+    return fail(`Could not mark ${label} done: ${errorMessage(err)}`);
   }
 
   const zh = deps.prefersChinese?.([taskId]) ?? false;
@@ -457,8 +461,8 @@ async function deliverTask(
   const current =
     action === 'accept'
       ? zh
-        ? `${taskId} 已验收并标记完成（无 Git，跳过合并）。`
-        : `Accepted ${taskId} and marked it done (no Git worktree, nothing to merge).`
+        ? `${label} 已验收并标记完成（无 Git，跳过合并）。`
+        : `Accepted ${label} and marked it done (no Git worktree, nothing to merge).`
       : zh
         ? `已将 ${branches} 本地 squash 合并到 ${result.baseBranch}（${commit}）。`
         : `Squash-merged ${branches} into ${result.baseBranch}, now at ${commit}.`;
@@ -557,6 +561,7 @@ export function createDefaultMergePipelineDeps(runtime: {
     updateLedger: (input) => {
       store.updateLedger(input);
     },
+    taskLabel: (taskId) => store.taskLabel(taskId),
     prefersChinese: (taskIds) =>
       Boolean(store.getProfiles().uiLanguage?.startsWith('zh')) ||
       taskIds.some((id) => /[\u4e00-\u9fff]/.test(store.readTask(id)?.title ?? '')),
