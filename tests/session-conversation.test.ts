@@ -749,10 +749,10 @@ describe('session typography and reading width', () => {
     return values;
   }
 
-  it('uses system text and monospace stacks independent of host font variables', () => {
+  it('prefers the host sans font with a system fallback and keeps the monospace stack independent', () => {
     const root = declarations(':root');
     assert.equal(root.get('--ws-sans'),
-      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif');
+      'var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif)');
     assert.equal(root.get('--ws-mono'), 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace');
     const body = declarations('body');
     assert.equal(body.get('font-family'), 'var(--ws-sans)');
