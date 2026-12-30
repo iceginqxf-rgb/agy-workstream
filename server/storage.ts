@@ -1,3 +1,4 @@
+import { lockFileSync } from './file-lock.js';
 import { reconcileWorkers } from './workers/worker-owner.js';
 import { hasWorkerResult } from './types.js';
 import { z } from 'zod';
@@ -590,6 +591,8 @@ export interface CreateTaskInput {
 }
 
 export interface UpdateTaskInput {
+  /** Dispatch advances only a task that is still todo when the lock is acquired. */
+  startIfTodo?: boolean;
   title?: string;
   notes?: string;
   status?: TaskStatus;
@@ -1082,6 +1085,16 @@ export class WorkstreamStore {
   }
 
   updateTask(taskId: string, input: UpdateTaskInput): TaskRecord {
+    const safeId = /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : crypto.createHash('sha256').update(taskId).digest('hex');
+    const unlock = lockFileSync(this.workstreamDir, 'task-' + safeId);
+    try {
+      return this.updateTaskLocked(taskId, input);
+    } finally {
+      unlock();
+    }
+  }
+
+  private updateTaskLocked(taskId: string, input: UpdateTaskInput): TaskRecord {
     const existing = this.readTask(taskId);
     if (!existing) throw new Error(`Task ${taskId} not found`);
 
@@ -1110,6 +1123,9 @@ export class WorkstreamStore {
 
     if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
+    if (input.startIfTodo && existing.status === 'todo' && input.status === undefined) {
+      input = { ...input, status: 'in_progress' };
+    }
     const status = input.status ?? existing.status;
     // Only an explicit selection can replace a pinned ID for the same key.
     const reselect = existing.taskSource === 'github_project' && input.status === existing.status &&

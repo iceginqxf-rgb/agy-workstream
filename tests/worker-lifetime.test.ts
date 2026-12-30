@@ -72,6 +72,14 @@ function project(t: TestContext, gated = false, mode = '') {
     }
     if (process.argv[1]?.endsWith('/worker-host.js')) {
       if (mode === 'preflight') pause();
+      if (mode === 'other-os') {
+        // Widen the read/modify/write window without serializing CLI probes.
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          if (String(to).endsWith('/task.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+          return rename(from, to);
+        };
+      }
       registerHooks({ resolve(specifier, context, next) {
         if (specifier === '../storage.js' && context.parentURL.endsWith('/worker-host.js')) {
           fs.appendFileSync(home + '/dispatched', String(process.pid) + ' ');
@@ -131,6 +139,16 @@ if (process.argv[2] === '--version' && fs.existsSync(probes)) {
 if (process.argv[2] !== 'exec') process.exit(0);
 const id = process.env.WORKSTREAM_WORKER_ID;
 const home = process.env.HOME;
+if (fs.existsSync(home + '/watch-writes')) {
+  const write = () => fs.appendFileSync('writes', id + '\\n');
+  write();
+  setInterval(write, 25);
+  process.once('SIGTERM', () => setTimeout(() => process.exit(0), 1100));
+  process.once('exit', () => {
+    const marker = '.workstream/runs/' + id + '/host.pid';
+    fs.writeFileSync(home + '/owner-at-exit-' + id, fs.existsSync(marker) ? fs.readFileSync(marker) : 'missing');
+  });
+}
 if (!process.env.PATH.includes(home + '/.local/bin') || process.env.HTTPS_PROXY !== 'http://example.invalid:1234' ||
     process.env.CODEX_HOME !== home + '/codex' || process.env.TEST_SECRET !== 'test-' + require('node:path').basename(home)) process.exit(2);
 fs.appendFileSync(home + '/runs', JSON.stringify([process.pid, ...process.argv.slice(3, 5)]) + '\\n');
@@ -278,6 +296,51 @@ setTimeout(() => process.exit(1), 30000);
 }
 
 describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform === 'win32', concurrency: 3 }, () => {
+  it('does not overlap a draining writer with its replacement after interrupt', async t => {
+    const { open, home, store } = project(t, false, 'other-os');
+    const { launch, call } = await open(true);
+    fs.writeFileSync(path.join(home, 'watch-writes'), '');
+    const writes = () => fs.readFileSync(path.join(store.workspaceRoot, 'writes'), 'utf8').trim().split('\n');
+    const first = await launch('implementation');
+    await call('interrupt_worker', { workerId: first.id });
+    assert.equal(first.meta().status, 'interrupted');
+    const replace = () => call('spawn_worker', {
+      taskId: 'TASK-1', role: 'implementation', provider: 'codex', model: 'gpt-5',
+      title: 'Second', prompt: 'Work until finished.',
+    });
+    const immediate = await replace().catch(error => {
+      assert.match(String(error), /writing workers run one at a time/);
+      return null;
+    });
+    await until('first CLI stopped and ownership released', () => !alive(first.cli) && !fs.existsSync(first.marker));
+    assert.equal(Number(fs.readFileSync(path.join(home, 'owner-at-exit-' + first.id), 'utf8')), first.host);
+    const { worker } = immediate ?? await replace();
+    await until('second CLI wrote to workspace', () => writes().includes(worker.workerId));
+    const log = writes();
+    const late = log.slice(log.indexOf(worker.workerId)).filter(id => id === first.id);
+    t.diagnostic('old CLI writes after replacement: ' + late.length);
+    assert.equal(late.length, 0);
+    await call('interrupt_worker', { workerId: worker.workerId });
+  });
+
+  it('retains all session links from eight concurrent research workers on one task', async t => {
+    const { open, store } = project(t, true, 'other-os');
+    const { call } = await open(true);
+    const replies = await Promise.all(Array.from({ length: 8 }, (_, index) => call('spawn_worker', {
+      taskId: 'TASK-1', role: 'research', provider: 'codex', model: 'gpt-5',
+      title: 'Research ' + index, prompt: 'Research the same task.',
+    })));
+    assert.ok(replies.every(({ worker }) => worker.status === 'running' && worker.pid));
+    const ids = replies.map(({ worker }) => worker.workerId);
+    assert.equal(new Set(ids).size, 8);
+    const sessions = store.requireActiveTask('TASK-1').links.flatMap(l => 'session_id' in l ? [l.session_id] : []);
+    t.diagnostic('successful dispatches: ' + ids.length + ', session links: ' + sessions.length);
+    await Promise.all(ids.map(workerId => call('interrupt_worker', { workerId })));
+    await until('all readers stopped', () => ids.every(id => !fs.existsSync(path.join(store.workerRunDir(id), 'host.pid'))));
+    assert.equal(sessions.length, 8);
+    assert.deepEqual(sessions.sort(), ids.sort());
+  });
+
   for (const scenario of ['resume + resume', 'spawn + resume', 'research + review'] as const) {
     it('concurrent hosted ' + scenario, async t => {
       const { open, home, store, runs } = project(t, false, 'other-os');

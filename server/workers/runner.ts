@@ -29,8 +29,8 @@ import {
   CLI_ADAPTERS,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { claimServer, clearServer, findOwner, isReleaseRequested, releaseWorker } from './worker-owner.js';
-import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
+import { claimServer, clearServer, findOwner, isReleaseRequested, readHost, releaseWorker } from './worker-owner.js';
+import { cleanupMergedHead, pidMayBeAlive, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
@@ -583,19 +583,20 @@ export class WorkerRunner {
   }
 
   /** Called under the workspace lock, immediately before publishing running. */
-  private assertWriteSlot(workerId: string): void {
-    // An auto-retrying worker stays 'running' on disk, so it keeps the slot between attempts.
-    const holder = this.store
-      .listAllWorkers()
-      .find(
-        (w) =>
-          w.workerId !== workerId &&
-          this.sharesWriteSlot(w) &&
-          (w.status === 'running' || w.status === 'pending')
-      );
+  private assertWriteSlot(workerId: string, allowDrain = true): void | Promise<void> {
+    const holder = this.store.listAllWorkers().find(w =>
+      w.workerId !== workerId && this.sharesWriteSlot(w) && (
+        w.status === 'running' || w.status === 'pending' ||
+        pidMayBeAlive(w.pid) || readHost(this.store.workerRunDir(w.workerId)) !== null
+      )
+    );
     if (!holder) return;
+    // A handoff or interrupt can precede CLI exit. Give a promptly stopping
+    // child a chance to close its streams, then recheck both PID and owner.
+    const draining = holder.status !== 'running' && holder.status !== 'pending';
+    if (draining && allowDrain) return delay(200).then(() => this.assertWriteSlot(workerId, false));
     throw new Error(
-      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${this.store.taskLabel(holder.taskId)}) is still ${holder.status}. ` +
+      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${this.store.taskLabel(holder.taskId)}) is still ${draining ? 'stopping' : holder.status}. ` +
         'Wait for it to finish or stop it with interrupt_worker, then retry. Read-only research/review workers can run in parallel.'
     );
   }
@@ -738,10 +739,11 @@ export class WorkerRunner {
     const slot = available && this.sharesWriteSlot(meta) ? lockWorkspaceWriteSlot(this.store.workstreamDir) : undefined;
     const unlock = slot instanceof Promise ? await slot : slot;
     try {
-      if (unlock) this.assertWriteSlot(workerId);
+      const drain = unlock && this.assertWriteSlot(workerId);
+      if (drain) await drain;
       if (spec) (this.claim ?? claimServer)(paths.runDir);
       this.store.updateTask(opts.taskId, {
-        status: task.status === 'todo' ? 'in_progress' : undefined,
+        startIfTodo: true,
         addLinks: [{ session_id: workerId }],
       });
       this.store.saveWorkerMeta(meta);
@@ -966,13 +968,15 @@ export class WorkerRunner {
     let started = false;
     try {
       if (!isCurrent()) return this.store.requireActiveWorker(workerId);
-      if (slot instanceof Promise) {
+      const drain = unlock && this.assertWriteSlot(workerId);
+      if (drain) await drain;
+      if (slot instanceof Promise || drain) {
         const current = this.store.requireActiveWorker(workerId);
+        if (!isCurrent()) return current;
         if (current.status !== meta.status || current.updatedAt !== meta.updatedAt) {
           throw new Error(`Worker ${workerId} changed while waiting for the write slot.`);
         }
       }
-      if (unlock) this.assertWriteSlot(workerId);
       if (needsClaim) (this.claim ?? claimServer)(paths.runDir);
       started = true;
       const spec = native

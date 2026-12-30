@@ -174,6 +174,9 @@ describe('WorkerRunner mid-run steering', () => {
     const { workerId } = await spawnPiWorker(runner, task.id);
     t.after(async () => {
       if (runner.isWorkerProcessRunning(workerId)) await interruptAndWait(runner, workerId);
+      // A few tests simulate a replacement owner with the long-lived test PID.
+      const meta = store.requireActiveWorker(workerId);
+      if (meta.pid === process.pid) store.saveWorkerMeta({ ...meta, pid: null });
     });
     // Keep the header in the pipe until the test explicitly releases it.
     const { processes } = runner as unknown as { processes: Map<string, ChildProcessWithoutNullStreams> };

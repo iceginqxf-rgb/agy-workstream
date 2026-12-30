@@ -17,6 +17,7 @@ import {
   createDefaultMergePipelineDeps,
   runMergeAndVerifyPipeline,
 } from '../server/workers/merge-pipeline';
+import { claimServer, clearServer } from '../server/workers/worker-owner';
 import { lockWorkspaceWriteSlot } from '../server/workers/workspace-write-slot';
 import { buildValidatorPrompt, WorkerRunner } from '../server/workers/runner';
 import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types';
@@ -300,6 +301,46 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
     assert.equal((await runner.resumeWorker(second.workerId, 'steer')).status, 'running');
     runner.interruptWorker(second.workerId);
     assert.equal((await runner.resumeWorker(first.workerId, 'more')).status, 'running');
+  });
+
+  it('recovers a dead task lock and releases it even if a task edit fails', () => {
+    const { store, task } = setup(tmpDir('ws-task-lock-'));
+    const dir = path.join(store.workstreamDir, 'locks', 'task-' + task.id + '.lock');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '2147483647-dead'), JSON.stringify({ pid: 2147483647, createdAt: Date.now() }));
+    const old = { session_id: 'old' };
+    store.updateTask(task.id, { status: 'in_review', addLinks: [old], fields: { keep: 'yes', remove: 'yes' } });
+    assert.ok(!fs.existsSync(dir));
+    const fields = Object.fromEntries(Array.from({ length: 25 }, (_, i) => ['field-' + i, i]));
+    assert.throws(() => store.updateTask(task.id, { fields }), /24 keys/);
+    assert.ok(!fs.existsSync(dir));
+    const next = store.updateTask(task.id, {
+      startIfTodo: true, removeLinks: [old], addLinks: [{ session_id: 'new' }], fields: { remove: null },
+    });
+    assert.equal(next.status, 'in_review');
+    assert.deepEqual(next.fields, { keep: 'yes' });
+    assert.deepEqual(next.links, [...task.links, { session_id: 'new' }]);
+  });
+
+  it('keeps the slot for a terminal writer with either a live CLI or a live owner', async () => {
+    const { store, task, spawn } = setup(tmpDir('ws-drain-'));
+    const now = new Date().toISOString();
+    const writer: ServerWorkerRunMeta = {
+      workerId: 'wrk_done', taskId: task.id, title: 'writer', taskSource: 'native', status: 'completed',
+      role: 'implementation', provider: 'pi', model: 'm', reasoningEffort: 'low', worktreePath: store.workspaceRoot,
+      orchestratorNotified: true, createdAt: now, updatedAt: now, finishedAt: now,
+    };
+    store.saveWorkerMeta({ ...writer, pid: process.pid });
+    await assert.rejects(spawn(), LOCKED);
+    store.saveWorkerMeta(writer);
+    const dir = store.workerRunDir(writer.workerId);
+    claimServer(dir);
+    try {
+      await assert.rejects(spawn(), LOCKED);
+    } finally {
+      clearServer(dir);
+    }
+    assert.equal((await spawn()).status, 'running');
   });
 
   it('holds the write slot lock only during shared writer registration, reclaiming a dead owner', async () => {
