@@ -57,7 +57,7 @@ function probe(pids: number[], field: 'command' | 'lstart' = 'command') {
 function ownerGone(marker: string, runDir: string, command: string | null | undefined) {
   if (!command) return command === null;
   if (marker.startsWith('server:')) return marker !== SERVER && !command.includes('server/index.js');
-  return !command.includes('worker-host.js') || !command.includes(path.basename(runDir));
+  return !/worker-host\.[jt]s\b/.test(command) || !command.includes(path.basename(runDir));
 }
 
 export function readHost(runDir: string): number | null {

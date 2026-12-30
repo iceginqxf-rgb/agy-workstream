@@ -128,6 +128,7 @@ if ('WORKSTREAM_HOST' in process.env) fs.writeFileSync(home + '/leaked-host', pr
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'probe' }));
 setInterval(() => {
   if (!fs.existsSync(home + '/' + id)) return;
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'after-disconnect' } }));
   fs.writeFileSync(home + '/project/.workstream/handoffs/' + id + '.json', JSON.stringify({
     workerId: id, taskId: 'TASK-1', successState: 'success', returnToOrchestrator: true,
     handoff: {
@@ -225,21 +226,19 @@ setTimeout(() => process.exit(1), 30000);
       const marker = path.join(store.workerRunDir(id), 'host.pid');
       const meta = () => store.readWorkerMeta(id)!;
       const owner = fs.readFileSync(marker, 'utf8');
-      const host = ag ? child.pid! : Number(owner);
-      if (ag) assert.equal(owner, 'server:' + child.pid);
-      else {
-        owned.add(host);
-        if (mac && ['', 'tree', 'dock', 'after-spawn'].includes(mode)) {
-          const job = jobs().at(-1)!;
-          assert.ok(job?.label.includes(id), 'expected a launchd job for ' + id);
-          assert.equal(job.mode, 0o700);
-          assert.ok(job.once && !job.exposed && !fs.existsSync(job.dir));
-          const info = JSON.parse(fs.readFileSync(home + '/job-' + job.label, 'utf8'));
-          assert.ok(info.interactive && info.abandon && info.relay && !info.exposed);
-          assert.ok(info.pid > 1 && info.pid !== host && !alive(info.pid));
-          assert.match(printJob(job).stderr, /Could not find service/);
-          assert.ok(!fs.existsSync(home + '/relays'));
-        }
+      const host = Number(owner);
+      assert.ok(host > 1 && host !== child.pid);
+      owned.add(host);
+      if (mac && ['', 'tree', 'dock', 'after-spawn'].includes(mode)) {
+        const job = jobs().at(-1)!;
+        assert.ok(job?.label.includes(id), 'expected a launchd job for ' + id);
+        assert.equal(job.mode, 0o700);
+        assert.ok(job.once && !job.exposed && !fs.existsSync(job.dir));
+        const info = JSON.parse(fs.readFileSync(home + '/job-' + job.label, 'utf8'));
+        assert.ok(info.interactive && info.abandon && info.relay && !info.exposed);
+        assert.ok(info.pid > 1 && info.pid !== host && !alive(info.pid));
+        assert.match(printJob(job).stderr, /Could not find service/);
+        assert.ok(!fs.existsSync(home + '/relays'));
       }
       await until('session ID', () => meta().sessionId === 'probe');
       const cli = meta().pid!;
@@ -493,7 +492,26 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
     }
   });
 
-  it('tracks each server-owned CLI separately across hosts and reconciles on list_workers', async t => {
+  for (const mode of ['', 'other-os']) {
+    it('keeps Antigravity CLI output and handoff after MCP disconnect ' + (mode || 'default'), async t => {
+      const { open, start, store, jobs } = project(t, false, mode);
+      const { child, launch } = await open(true);
+      const { id, host, cli, finish } = await launch();
+      if (mode) assert.equal(jobs().length, 0);
+      if (mode) process.kill(-child.pid!, 'SIGTERM');
+      else child.stdin.end();
+      await until('MCP closed', () => !alive(child.pid!));
+      assert.ok(alive(host) && alive(cli));
+      const { call } = await start(true);
+      const list = async () => (await call('list_workers', { workerId: id })).workers[0];
+      assert.equal((await list()).status, 'running');
+      await finish();
+      assert.equal((await list()).status, 'completed');
+      assert.match(store.readWorkerLogs(id).join(''), /after-disconnect/);
+    });
+  }
+
+  it('tracks each detached CLI separately across hosts and reconciles on list_workers', async t => {
     const { start, open, terminate, store } = project(t);
     const { child, launch } = await open(true);
     const first = await launch();
@@ -509,6 +527,8 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
     child.kill('SIGKILL');
     await until('dead server', () => !alive(child.pid!));
     assert.equal((await list()).status, 'running');
+    terminate(second.host);
+    await until('dead host', () => !alive(second.host));
     terminate(second.cli);
     await until('dead CLI', () => !alive(second.cli));
     assert.equal((await list()).status, 'interrupted');

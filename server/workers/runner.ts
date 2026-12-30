@@ -1316,7 +1316,7 @@ export class WorkerRunner {
 
   private readOriginalBrief(workerId: string): string | null {
     try {
-      const file = path.join(this.store.workerRunDir(workerId), 'events.jsonl');
+      const file = this.store.workerEventsPath(workerId);
       for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
         if (!line.includes('"orchestrator_brief"')) continue;
         const event = JSON.parse(line) as { type?: string; text?: unknown };

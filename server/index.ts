@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST } from './data-dir.js';
 import { claimOnOpen, HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
+  jsonBytes, KiB, logTail, preview, taskSummary, workerSummary,
+} from './mcp-frame.js';
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
@@ -66,7 +69,7 @@ import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './wor
 import {
   buildValidatorPrompt,
   selectWorkersForListing,
-  WorkerRunner,
+  type WorkerRunner,
 } from './workers/runner.js';
 import { HostedWorkerRunner } from './workers/hosted-runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
@@ -127,8 +130,8 @@ const runtimes = new Map<string, WorkstreamRuntime>();
 function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
     store,
-    // In Claude Code this server ends with its session, and the workers must not.
-    runner: sessionDir === undefined ? new WorkerRunner(store) : new HostedWorkerRunner(store),
+    // Both stdio servers can disappear while the CLI still needs a reader for its pipes.
+    runner: new HostedWorkerRunner(store),
     github: new GitHubProjectSync(store),
   };
 }
@@ -439,7 +442,7 @@ function nonProjectResult(dir: string) {
   return jsonResult(nonProjectMessage(dir), snap);
 }
 
-function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
+function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamSnapshot {
   const { store } = runtime;
   const state = store.getState();
   const ghProject = {
@@ -452,7 +455,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const profiles = store.getProfiles();
   const detectedClis = detectAllClis();
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
-  return {
+  return compactSnapshot({
     state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
     tasks,
     waitingTaskIds,
@@ -461,7 +464,9 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     handoffs: Object.fromEntries(Object.entries(handoffs)
       .filter(([, record]) => record.workerId)
       .map(([id, record]) => [id, runtime.runner.publicHandoff(id, record)])),
-    pendingQuestions,
+    pendingQuestions: sidebar
+      ? [...pendingQuestions, ...skillApprovals(store).cards(profiles.uiLanguage)]
+      : pendingQuestions,
     attentionItems,
     threads,
     sharedFiles,
@@ -473,7 +478,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     knownProjects: listKnownProjects(pluginDataDir()),
     capabilities: detectWorkspaceCapabilities(store.workspaceRoot),
     host: HOST,
-  };
+  });
 }
 
 function skillApprovals(store: WorkstreamStore): SkillApprovals {
@@ -482,9 +487,7 @@ function skillApprovals(store: WorkstreamStore): SkillApprovals {
 
 // Only for app-only tools. The cards show skills that no model may see yet.
 function buildSidebarSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
-  const snap = buildSnapshot(runtime);
-  const cards = skillApprovals(runtime.store).cards(snap.profiles.uiLanguage);
-  return { ...snap, ...systemLocale(), pendingQuestions: [...snap.pendingQuestions, ...cards] };
+  return { ...buildSnapshot(runtime, true), ...systemLocale() };
 }
 
 let machineLocale: string | null | undefined;
@@ -518,6 +521,16 @@ function jsonResult(text: string, data: unknown) {
     content: [{ type: 'text' as const, text }],
     structuredContent: data as Record<string, unknown>,
   };
+}
+
+function acknowledgeIncluded(store: WorkstreamStore, workers: WorkerRunMeta[]) {
+  for (const worker of workers) {
+    try {
+      store.ackTerminalWorker(worker.workerId, worker.finishedAt ?? null);
+    } catch {
+      // The task source may have changed before the SDK accepted the result. Leave the result pending.
+    }
+  }
 }
 
 function ackTerminalWorkersForTask(store: WorkstreamStore, taskId: string): void {
@@ -558,6 +571,7 @@ function reviewedPredecessor(store: WorkstreamStore, taskId: string, role: Worke
   return worker && successfulPredecessor(store, worker, taskId) ? worker : null;
 }
 
+const transport = new FrameLimitedTransport();
 const server = new McpServer({
   name: 'harness-workstream',
   version: '0.1.0',
@@ -749,7 +763,14 @@ server.registerTool(
     const task = publicTask(store, store.requireActiveTask(taskId));
     const planPath = store.taskPlanPath(taskId);
     const plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-    return jsonResult(`${task.id} (${task.status}): ${task.title}`, { task, planPath, plan });
+    const title = `${task.id} (${task.status}): ${task.title}`;
+    if (jsonBytes({ task, plan, title }) > 460 * KiB) {
+      const hint = 'Task summarized. Read the full plan at planPath.';
+      return jsonResult(preview(title, 1024) + '\n' + hint, {
+        task: taskSummary(task), planPath, plan: preview(plan, 320 * KiB), truncated: true, hint,
+      });
+    }
+    return jsonResult(title, { task, planPath, plan });
   }
 );
 
@@ -773,7 +794,13 @@ server.registerTool(
     const { githubProject } = store.getState();
     const tasks = records.map(task => publicTask(store, task, githubProject));
     const summary = tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
-    return jsonResult(summary, { tasks, unreadable, columns });
+    const result = { tasks, unreadable, columns };
+    if (jsonBytes(result) + jsonBytes(summary) <= 460 * KiB) return jsonResult(summary, result);
+    const visible = boundedList(tasks.map(taskSummary), 320 * KiB, Infinity, true);
+    const hint = 'Task list summarized. Filter by status or use read_task with a taskId for details.';
+    return jsonResult(preview(summary, 64 * KiB, true) + '\n' + hint, {
+      ...result, tasks: visible, tasksTotal: tasks.length, truncated: true, hint,
+    });
   }
 );
 
@@ -983,27 +1010,52 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }) => {
+  async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }, request) => {
     const { store, runner } = await resolveRuntime(workspaceRoot);
     if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
     const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
-    const workers = selected.map((w) => store.ackTerminalWorker(w.workerId, w.finishedAt ?? null));
+    const workers: WorkerRunMeta[] = [];
     const handoffs: Record<string, HandoffRecord> = {};
-    if (workerId || includeHandoffs) {
-      for (const w of workers) {
-        const handoff = store.readHandoff(w.workerId);
-        if (handoff) handoffs[w.workerId] = runner.publicHandoff(w.workerId, handoff);
+    const pending: WorkerRunMeta[] = [];
+    const summary: string[] = [];
+    let remaining = 460 * KiB;
+    let truncated = false;
+    for (const meta of selected) {
+      const record = workerId || includeHandoffs ? runner.publicHandoff(meta.workerId, store.readHandoff(meta.workerId)) : null;
+      let worker = meta;
+      let handoff = record;
+      if (jsonBytes(meta) > (workerId ? 96 : 2) * KiB) {
+        worker = workerSummary(meta);
+        truncated = true;
       }
+      if (record && jsonBytes(record) > (workerId ? 350 : 2) * KiB) {
+        handoff = handoffSummary(record);
+        truncated = true;
+      }
+      const activity = (worker.latestActivity || '').replace(/\s+/g, ' ').trim();
+      const line = preview(`${worker.workerId} [${worker.status}] ${store.taskLabel(worker.taskId)} (${worker.provider}/${worker.model}) ${activity}`.trimEnd(), 512);
+      remaining -= jsonBytes(worker) + jsonBytes(line) + jsonBytes(meta.workerId) + jsonBytes(handoff) + 8;
+      if (remaining < 0) {
+        truncated = true;
+        break;
+      }
+      // An omitted result must remain pending for the Stop hook.
+      if (hasWorkerResult(meta) && !meta.orchestratorNotified) {
+        pending.push(meta);
+        worker = { ...worker, orchestratorNotified: true };
+      }
+      workers.push(worker);
+      if (handoff) handoffs[meta.workerId] = handoff;
+      summary.push(line);
     }
-    const summary =
-      workers
-        .map((w) => {
-          const activity = (w.latestActivity || '').replace(/\s+/g, ' ').trim();
-          return `${w.workerId} [${w.status}] ${store.taskLabel(w.taskId)} (${w.provider}/${w.model}) ${activity}`.trimEnd();
-        })
-        .join('\n') || '(no workers)';
-    return jsonResult(summary, { workers, handoffs });
+    if (pending.length) transport.beforeSend(request, () => acknowledgeIncluded(store, pending));
+    const hint = workerId ? 'Large worker details summarized. See the worker files for the original.'
+      : 'Worker list summarized. Request a single workerId for details.';
+    if (truncated) summary.push(hint);
+    return jsonResult(summary.join('\n') || '(no workers)', {
+      workers, handoffs, ...(truncated && { truncated, hint, workersTotal: selected.length }),
+    });
   }
 );
 
@@ -1047,19 +1099,31 @@ server.registerTool(
   'get_worker_logs',
   {
     title: 'Get Worker Logs',
-    description: 'Fetch the tail of normalized JSONL logs for a worker run.',
+    description: 'Fetch JSONL in content text (48 KiB default, 8 KiB per line). Large lines become JSON preview records. structuredContent.lines is a short preview only.',
     inputSchema: toolObject({
       workerId: NonEmptyStringSchema,
       tail: IntegerSchema.min(1).max(500).optional(),
+      maxBytes: IntegerSchema.min(64).max(65536).optional(),
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ workerId, tail, workspaceRoot }) => {
+  async ({ workerId, tail, maxBytes, workspaceRoot }, request) => {
     const { store, runner } = await resolveRuntime(workspaceRoot);
-    if (store.readWorkerMeta(workerId)) store.ackTerminalWorker(workerId);
-    const lines = store.readWorkerLogs(workerId, tail ?? 80);
+    const worker = store.readWorkerMeta(workerId) && store.requireActiveWorker(workerId);
+    const logs = logTail(store.workerEventsPath(workerId), tail ?? 80, maxBytes ?? 48 * KiB);
     const handoff = runner.publicHandoff(workerId, store.readHandoff(workerId));
-    return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
+    const summarize = handoff && jsonBytes(handoff) > 32 * KiB;
+    const text = logs.lines.join('\n');
+    const lines = logs.truncated ? [] : boundedList(logs.lines, 1024, 4, true);
+    const result = jsonResult(text || '(no logs yet)', {
+      workerId, lines, lineCount: logs.lines.length, bytes: Buffer.byteLength(text),
+      linesPreview: lines.length < logs.lines.length, handoff: summarize ? handoffSummary(handoff) : handoff,
+      ...(logs.truncated || summarize ? { truncated: true, hint: 'Recent logs only. Use list_workers with workerId for handoff details.' } : {}),
+    });
+    if (worker && hasWorkerResult(worker) && !worker.orchestratorNotified) {
+      transport.beforeSend(request, () => acknowledgeIncluded(store, [worker]));
+    }
+    return result;
   }
 );
 
@@ -1330,7 +1394,7 @@ server.registerTool(
   'app_get_snapshot',
   {
     title: 'Get Workstream Snapshot',
-    description: 'Return the complete current Workstream state for the sidebar UI.',
+    description: 'Return the current Workstream state for the sidebar UI. Large snapshots include totals and a truncation hint.',
     inputSchema: toolObject({
       workspaceRoot: z.string().optional(),
       acceptActiveContextAfter: z.string().optional(),
@@ -1616,19 +1680,24 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     const worker = store.requireActiveWorker(workerId);
-    const eventsPath = path.join(store.workerRunDir(workerId), 'events.jsonl');
-    const transcript = parseWorkerTranscript(
+    const eventsPath = store.workerEventsPath(workerId);
+    const transcript = compactTranscript(parseWorkerTranscript(
       workerId,
       eventsPath,
       worker.worktreePath,
       store.workspaceRoot,
-      worker.provider
-    );
+      worker.provider,
+      4 * 1024 * KiB
+    ));
     const handoff = runtime.runner.publicHandoff(workerId, store.readHandoff(workerId));
+    const trimWorker = jsonBytes(worker) > 48 * KiB;
+    const trimHandoff = handoff && jsonBytes(handoff) > 64 * KiB;
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
-      worker,
-      handoff,
+      worker: trimWorker ? workerSummary(worker) : worker,
+      handoff: trimHandoff ? handoffSummary(handoff) : handoff,
       transcript,
+      ...(transcript.truncated || trimWorker || trimHandoff
+        ? { truncated: true, hint: 'Showing recent activity only. Full history remains in the worker event log.' } : {}),
     });
   }
 );
@@ -1838,7 +1907,6 @@ server.registerTool(
 );
 
 async function main() {
-  const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 

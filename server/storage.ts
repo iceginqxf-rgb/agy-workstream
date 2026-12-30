@@ -1332,14 +1332,18 @@ export class WorkstreamStore {
     return archived;
   }
 
+  workerEventsPath(workerId: string): string {
+    return path.join(this.workerRunDir(workerId), 'events.jsonl');
+  }
+
   appendWorkerEvent(workerId: string, event: Record<string, unknown>): void {
-    const file = path.join(this.workerRunDir(workerId), 'events.jsonl');
+    const file = this.workerEventsPath(workerId);
     ensureDir(path.dirname(file));
     fs.appendFileSync(file, JSON.stringify({ ts: nowIso(), ...event }) + '\n', 'utf8');
   }
 
   readWorkerLogs(workerId: string, tail = 80): string[] {
-    const file = path.join(this.workerRunDir(workerId), 'events.jsonl');
+    const file = this.workerEventsPath(workerId);
     if (!fs.existsSync(file)) return [];
     const lines = fs
       .readFileSync(file, 'utf8')
