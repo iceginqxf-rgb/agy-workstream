@@ -8,7 +8,7 @@ import { claimOnOpen, HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOv
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
-  jsonBytes, KiB, logTail, preview, taskSummary, workerSummary,
+  jsonBytes, KiB, logTail, preview, taskSummary, workerPriority, workerSummary,
 } from './mcp-frame.js';
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
@@ -420,6 +420,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     workers: [],
     handoffs: {},
     pendingQuestions: [],
+    pendingQuestionsTotal: 0,
     attentionItems: [],
     threads: [],
     sharedFiles: [],
@@ -523,12 +524,12 @@ function jsonResult(text: string, data: unknown) {
   };
 }
 
-function acknowledgeIncluded(store: WorkstreamStore, workers: WorkerRunMeta[]) {
+function acknowledgeDelivered(store: WorkstreamStore, workers: WorkerRunMeta[]) {
   for (const worker of workers) {
     try {
       store.ackTerminalWorker(worker.workerId, worker.finishedAt ?? null);
     } catch {
-      // The task source may have changed before the SDK accepted the result. Leave the result pending.
+      // The task source may have changed during the write. Leave the result pending.
     }
   }
 }
@@ -1014,7 +1015,8 @@ server.registerTool(
     const { store, runner } = await resolveRuntime(workspaceRoot);
     if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
-    const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
+    const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived })
+      .sort((a, b) => workerPriority(a) - workerPriority(b));
     const workers: WorkerRunMeta[] = [];
     const handoffs: Record<string, HandoffRecord> = {};
     const pending: WorkerRunMeta[] = [];
@@ -1049,7 +1051,7 @@ server.registerTool(
       if (handoff) handoffs[meta.workerId] = handoff;
       summary.push(line);
     }
-    if (pending.length) transport.beforeSend(request, () => acknowledgeIncluded(store, pending));
+    if (pending.length) transport.afterSend(request, () => acknowledgeDelivered(store, pending));
     const hint = workerId ? 'Large worker details summarized. See the worker files for the original.'
       : 'Worker list summarized. Request a single workerId for details.';
     if (truncated) summary.push(hint);
@@ -1121,7 +1123,7 @@ server.registerTool(
       ...(logs.truncated || summarize ? { truncated: true, hint: 'Recent logs only. Use list_workers with workerId for handoff details.' } : {}),
     });
     if (worker && hasWorkerResult(worker) && !worker.orchestratorNotified) {
-      transport.beforeSend(request, () => acknowledgeIncluded(store, [worker]));
+      transport.afterSend(request, () => acknowledgeDelivered(store, [worker]));
     }
     return result;
   }

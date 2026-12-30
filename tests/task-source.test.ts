@@ -1,6 +1,7 @@
 import { after, describe, it } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -394,6 +395,12 @@ describe('task source over MCP', () => {
       const spawn = async (role: string) => (await invoke('spawn_worker', { ...dispatch, taskId, role })).worker as WorkerRunMeta;
       const { workerId } = await spawn('research');
       const read = () => store.requireActiveWorker(workerId);
+      // The client can read the frame before the server's successful write callback runs.
+      const afterDelivery = async () => {
+        const deadline = Date.now() + 2000;
+        while (!read().orchestratorNotified && Date.now() < deadline) await delay(10);
+        return read();
+      };
       const submit = () => invoke('submit_handoff', { workerId, taskId, ...success });
       await submit();
       assert.equal(store.readTask(taskId)?.status, 'in_review');
@@ -427,7 +434,8 @@ describe('task source over MCP', () => {
             header: 'Review', context: 'Result ready', question: 'Accept?', options: ['Yes', 'No'],
           } } : { workerId };
         await invoke(name, args);
-        assert.deepEqual(read(), { ...current, orchestratorNotified: true });
+        const delivered = name === 'list_workers' || name === 'get_worker_logs' ? await afterDelivery() : read();
+        assert.deepEqual(delivered, { ...current, orchestratorNotified: true });
         assert.equal(store.requireActiveWorker(next.workerId).orchestratorNotified, false);
       }
       assert.deepEqual(countActiveAgents(await invoke('app_get_snapshot') as unknown as UiSnapshot),
@@ -438,7 +446,7 @@ describe('task source over MCP', () => {
       const archived = read();
       assert.equal(archived.orchestratorNotified, false);
       await invoke('list_workers');
-      assert.deepEqual(read(), { ...archived, orchestratorNotified: true });
+      assert.deepEqual(await afterDelivery(), { ...archived, orchestratorNotified: true });
     });
   });
 

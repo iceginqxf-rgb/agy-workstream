@@ -1,7 +1,12 @@
+import { type Readable, Writable } from 'node:stream';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { hasWorkerResult } from './types.js';
+import { isTerminalStatus } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
-import type { HandoffRecord, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment } from './types.js';
+import type {
+  HandoffRecord, PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment,
+} from './types.js';
 
 export const KiB = 1024;
 export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -67,36 +72,117 @@ export function handoffSummary(record: HandoffRecord): HandoffRecord {
   };
 }
 
+function compactInbox(pending: PendingQuestionSet[]) {
+  const budget = 96 * KiB;
+  if (jsonBytes(pending) <= budget) return pending;
+
+  // Both sidebars flush buffered replies when the last visible decision is
+  // answered. Leave room for at least two cards if there are more to answer.
+  const perCard = Math.min(budget / 3, Math.max(2 * KiB, budget / pending.length - 1));
+  const cards = pending.map(set => {
+    if (jsonBytes(set) <= perCard) return set;
+    const card = {
+      ...set, truncated: true,
+      questions: set.questions.map(q => ({
+        ...q, context: preview(q.context, 1024), detailedContext: undefined,
+      })),
+    };
+    // Preserve the exact question, choices and merge metadata for answer validation.
+    if (jsonBytes(card) <= budget / 3) return card;
+    // Never offer a partial choice or approval. A preview cannot match the stored question.
+    return {
+      id: set.id, status: set.status, createdAt: set.createdAt, owner: preview(set.owner, 128),
+      taskId: set.taskId, truncated: true,
+      questions: [{
+        header: set.questions[0].header, question: '… ' + preview(set.questions[0].question, 512),
+        context: 'Question too large. Ask the orchestrator to shorten it.', options: [],
+      }],
+    };
+  });
+  return boundedList(cards, budget, Infinity, true);
+}
+
+export function workerPriority(w: WorkerRunMeta) {
+  if (w.status === 'running' || w.status === 'waiting' || w.status === 'pending') return 0;
+  if (hasWorkerResult(w) && !w.orchestratorNotified) return 1;
+  return w.archived ? 3 : 2;
+}
+
 export function compactSnapshot(snap: WorkstreamSnapshot) {
   const { tasks, workers, handoffs, sharedFiles, threads, ledger } = snap;
   const files = boundedList(sharedFiles, 32 * KiB, 150);
-  const base = { ...snap, sharedFiles: files, sharedFilesTotal: sharedFiles.length };
+  const pending = snap.pendingQuestions.filter(q => q.status === 'pending');
+  const base = {
+    ...snap, pendingQuestionsTotal: pending.length, sharedFiles: files, sharedFilesTotal: sharedFiles.length,
+  };
   if (jsonBytes(base) < 460 * KiB) {
     return files.length === sharedFiles.length ? base :
       { ...base, truncated: true, hint: 'Only the latest shared files are shown.' };
   }
-  const summaries = Object.values(handoffs)
-    .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
-    .map(h => [h.workerId, handoffSummary(h)] as const);
+  const pendingQuestions = compactInbox(pending);
+  const prioritized = [...workers].sort((a, b) => workerPriority(a) - workerPriority(b));
+  const important = prioritized.filter(w => workerPriority(w) <= 1);
+  const related = new Set(important.map(w => w.taskId));
+  for (const q of pending) if (q.taskId) related.add(q.taskId);
+  const activeTasks = tasks.filter(t => related.has(t.id) || !isTerminalStatus(t.status));
+  const history = tasks.filter(t => !related.has(t.id) && isTerminalStatus(t.status));
   const core = {
     ...base,
     tasks: [], tasksTotal: tasks.length,
     workers: [], workersTotal: workers.length,
-    handoffs: {}, handoffsTotal: summaries.length,
-    pendingQuestions: boundedList(snap.pendingQuestions.filter(q => q.status === 'pending'), 32 * KiB, Infinity, true),
+    handoffs: {}, handoffsTotal: Object.keys(handoffs).length,
+    pendingQuestions,
+    knownProjects: boundedList(snap.knownProjects ?? [], 24 * KiB),
     attentionItems: boundedList(snap.attentionItems.filter(a => !a.dismissed), 8 * KiB, Infinity, true),
     threads: boundedList(threads, 12 * KiB, 50, true),
     ledger: { ...ledger, current: preview(ledger.current, 2048), history: boundedList(ledger.history, 8 * KiB, 50, true) },
     truncated: true,
     hint: 'Snapshot summarized. Use read_task or list_workers with workerId for details.',
   };
-  // Reserve room for the inbox and settings before sharing space between the lists.
+  // Spend one shared budget on live work before admitting any history. Fixed
+  // per-list quotas can evict a running worker even when the other list is empty.
   const available = 480 * KiB - jsonBytes(core);
-  const recentTasks = boundedList(tasks.map(taskSummary), available * 0.42, Infinity, true);
-  const recentWorkers = boundedList(workers.map(workerSummary), available * 0.36);
-  const remaining = available - jsonBytes(recentTasks) - jsonBytes(recentWorkers);
+  let live: WorkerRunMeta[] = important.map(workerSummary);
+  let open = activeTasks.map(taskSummary);
+  if (jsonBytes(live) + jsonBytes(open) > available) {
+    live = live.map(w => ({
+      workerId: w.workerId, taskId: w.taskId, taskSource: w.taskSource, title: preview(w.title, 80),
+      role: w.role, provider: w.provider, native: w.native, model: preview(w.model, 128),
+      reasoningEffort: w.reasoningEffort, status: w.status, failureReason: w.failureReason,
+      orchestratorNotified: w.orchestratorNotified, archived: w.archived, finishedAt: w.finishedAt,
+      createdAt: w.createdAt, updatedAt: w.updatedAt,
+    }));
+    open = open.map(t => ({ ...t, title: preview(t.title, 80), notes: '', fields: {} }));
+  }
+  // If even compact active records exceed a single frame, keep worker/task pairs together.
+  const byTask = new Map(open.map(t => [t.id, t]));
+  const selectedTasks = new Map<string, TaskRecord>();
+  const selectedWorkers: WorkerRunMeta[] = [];
+  let remaining = available;
+  function include(taskId: string, worker?: WorkerRunMeta) {
+    const task = !selectedTasks.has(taskId) && byTask.get(taskId);
+    const size = (task ? jsonBytes(task) + 1 : 0) + (worker ? jsonBytes(worker) + 1 : 0);
+    if (size > remaining) return;
+    remaining -= size;
+    if (task) selectedTasks.set(taskId, task);
+    if (worker) selectedWorkers.push(worker);
+  }
+  for (const worker of live) include(worker.taskId, worker);
+  for (const id of related) include(id);
+  for (const task of open) include(task.id);
+  const complete = selectedTasks.size === open.length && selectedWorkers.length === live.length;
+  const pastTasks = complete ? boundedList(history.map(taskSummary), remaining * 0.42, Infinity, true) : [];
+  remaining -= jsonBytes(pastTasks);
+  const pastWorkers = complete ? boundedList(prioritized.slice(live.length).map(workerSummary), remaining * 0.62) : [];
+  remaining -= jsonBytes(pastWorkers);
+  for (const task of pastTasks) selectedTasks.set(task.id, task);
+  selectedWorkers.push(...pastWorkers);
+  const summaries = selectedWorkers.flatMap(w => {
+    const record = handoffs[w.workerId];
+    return record ? [[w.workerId, handoffSummary(record)] as const] : [];
+  });
   return {
-    ...core, tasks: recentTasks, workers: recentWorkers,
+    ...core, tasks: tasks.flatMap(t => selectedTasks.get(t.id) ?? []), workers: selectedWorkers,
     handoffs: Object.fromEntries(boundedList(summaries, remaining)),
   };
 }
@@ -104,37 +190,82 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
 // Inspect the SDK's final envelope, including errors, id, JSON escaping and the newline.
 // The indivisible HTML resource has its own limit. Never send a partial page.
 export class FrameLimitedTransport extends StdioServerTransport {
-  private readonly onAccepted = new Map<string | number, () => void>();
+  private readonly acknowledgements = new Map<string | number, () => void>();
+  private readonly writes = new Set<(error: Error) => void>();
+  private closed?: Error;
 
-  beforeSend(request: { requestId: string | number; signal: AbortSignal }, callback: () => void) {
-    if (request.signal.aborted) return;
-    this.onAccepted.set(request.requestId, callback);
-    request.signal.addEventListener('abort', () => this.onAccepted.delete(request.requestId), { once: true });
+  constructor(input: Readable = process.stdin, output: Writable = process.stdout) {
+    // The SDK resolves immediately when write() returns true, even if the write
+    // later fails. Force it to wait for drain after the actual stdout callback.
+    const sink = new Writable({
+      highWaterMark: 1,
+      write(chunk, _encoding, done) { output.write(chunk, done); },
+    });
+    super(input, sink);
+    const disconnected = (error?: Error) => this.disconnect(error);
+    sink.once('error', disconnected);
+    output.once('error', disconnected);
+    output.once('close', disconnected);
+    input.once('error', disconnected);
+    input.once('end', disconnected);
+    input.once('close', disconnected);
   }
 
-  override send(message: JSONRPCMessage) {
+  private disconnect(error = new Error('MCP transport closed')) {
+    this.closed ??= error;
+    this.acknowledgements.clear();
+    // A failed stream may never emit the drain that the SDK is waiting for.
+    for (const reject of this.writes) reject(this.closed);
+    this.writes.clear();
+  }
+
+  override close() {
+    this.disconnect();
+    return super.close();
+  }
+
+  afterSend(request: { requestId: string | number; signal: AbortSignal }, callback: () => void) {
+    if (this.closed || request.signal.aborted) return;
+    this.acknowledgements.set(request.requestId, () => {
+      if (!request.signal.aborted) callback();
+    });
+    request.signal.addEventListener('abort', () => this.acknowledgements.delete(request.requestId), { once: true });
+  }
+
+  private writeFrame(message: JSONRPCMessage) {
+    return new Promise<void>((resolve, reject) => {
+      if (this.closed) return reject(this.closed);
+      this.writes.add(reject);
+      super.send(message).then(() => {
+        this.writes.delete(reject);
+        resolve();
+      }, error => this.disconnect(error));
+    });
+  }
+
+  override async send(message: JSONRPCMessage) {
     const result = 'result' in message ? message.result : undefined;
     const resource = result && 'contents' in result;
     const id = 'id' in message && !('method' in message) ? message.id : undefined;
-    const accepted = id === undefined ? undefined : this.onAccepted.get(id);
-    if (id !== undefined) this.onAccepted.delete(id);
+    const acknowledge = id === undefined ? undefined : this.acknowledgements.get(id);
+    if (id !== undefined) this.acknowledgements.delete(id);
     if (jsonBytes(message) + 1 < (resource ? 1024 : 512) * KiB) {
-      // Commit only included acknowledgements, before the client can observe the reply.
-      if (result && !result.isError) accepted?.();
-      return super.send(message);
+      await this.writeFrame(message);
+      if (!this.closed && result && !result.isError) acknowledge?.();
+      return;
     }
 
     const hint = 'Response truncated to protect the MCP connection. Request a smaller selection.';
     if (id !== undefined && jsonBytes(id) < 480 * KiB) {
       if (result && 'content' in result) {
-        return super.send({ jsonrpc: '2.0', id, result: {
+        return this.writeFrame({ jsonrpc: '2.0', id, result: {
           content: [{ type: 'text', text: hint }], structuredContent: { truncated: true, hint },
           isError: result.isError,
         } });
       }
-      return super.send({ jsonrpc: '2.0', id, error: { code: -32603, message: hint, data: { truncated: true } } });
+      return this.writeFrame({ jsonrpc: '2.0', id, error: { code: -32603, message: hint, data: { truncated: true } } });
     }
-    return super.send({ jsonrpc: '2.0', error: { code: -32600, message: hint } });
+    return this.writeFrame({ jsonrpc: '2.0', error: { code: -32600, message: hint } });
   }
 }
 

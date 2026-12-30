@@ -496,6 +496,8 @@ export interface WorkstreamSnapshot {
   workers: WorkerRunMeta[];
   handoffs: Record<string, HandoffRecord>;
   pendingQuestions: PendingQuestionSet[];
+  /** Number of pending sets before snapshot compaction, excluding resolved sets. */
+  pendingQuestionsTotal?: number;
   attentionItems: AttentionItem[];
   threads: ThreadPost[];
   sharedFiles: SharedFileEntry[];

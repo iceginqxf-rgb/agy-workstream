@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { it } from 'node:test';
-import { WorkstreamStore } from '../server/storage.js';
+import { PassThrough, Writable } from 'node:stream';
+import { defaultGitHubProjectConfig, defaultLedger, defaultWorkerProfiles, WorkstreamStore } from '../server/storage.js';
+import { compactSnapshot, FrameLimitedTransport, jsonBytes } from '../server/mcp-frame.js';
+import { QuestionsSchema } from '../server/schemas.js';
+import type { PendingQuestionSet, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
+import { getWaveState } from '../ui/utils/agent-groups.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const html = path.join(root, 'dist/ui/index.html');
@@ -57,6 +62,8 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
     append({ type: 'turn.completed' });
     assert.ok(fs.statSync(store.workerEventsPath(id)).size > 1024 ** 2);
   }
+  store.queueQuestions({ questions: questionSet('first', '这是第一个问题').questions });
+  store.queueQuestions({ questions: questionSet('second', long).questions });
   const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), path.join(root, 'server/index.ts')], {
     cwd: workspaceRoot, stdio: ['pipe', 'pipe', 'inherit'],
     env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html },
@@ -83,7 +90,10 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
   for (const name of ['open_workstream', 'app_get_snapshot']) {
     const snap = (await call(name)).structuredContent;
     assert.equal(snap.truncated, true);
+    assert.equal(snap.pendingQuestionsTotal, 2);
+    assert.equal(snap.pendingQuestions.length, 2);
     assert.equal(snap.tasks.length, 220);
+    assert.equal(snap.workers.length, 310);
     assert.ok(snap.tasks[0].links.some((link: object) => 'document' in link));
     assert.equal(snap.sharedFilesTotal, 3101);
     assert.equal(snap.sharedFiles[0].relativePath, 'latest');
@@ -144,4 +154,128 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
     const resource = await rpc('resources/read', { uri: 'ui://workstream/app.html' });
     assert.equal(resource.contents[0].text, fs.readFileSync(html, 'utf8'));
   }
+});
+
+function largeSnapshot(): WorkstreamSnapshot {
+  const createdAt = '2026-01-01T00:00:00Z';
+  const timestamps = { createdAt, updatedAt: createdAt };
+  return {
+    state: {
+      ...timestamps, active: true, title: 'test', workspaceRoot: '/project', workstreamDir: '/project/.workstream',
+      taskSource: 'native', githubProject: defaultGitHubProjectConfig(),
+    },
+    tasks: Array.from({ length: 650 }, (_, i) => ({
+      ...timestamps, id: 'TASK-' + i, taskSource: 'native', status: 'done', stage: null,
+      title: '历史记录', notes: special.repeat(150), fields: {}, links: [],
+    })),
+    pendingQuestions: [], workers: [], handoffs: {}, waitingTaskIds: [], sharedFiles: [],
+    attentionItems: [], threads: [], ledger: defaultLedger(), profiles: defaultWorkerProfiles(), detectedClis: [],
+  };
+}
+
+function questionSet(id: string, context: string): PendingQuestionSet {
+  const questions = QuestionsSchema.parse([{ header: '选择', question: '准备好了吗？', context, options: ['是', '否'] }]);
+  return { id, owner: 'orchestrator', status: 'pending', taskId: 'TASK-0', createdAt: new Date().toISOString(), questions };
+}
+
+it('#214 keeps the Inbox pending when the newest valid question exceeds the old budget', () => {
+  const source = largeSnapshot();
+  source.pendingQuestions = [
+    { ...questionSet('old', '这是历史问题'), status: 'answered' },
+    questionSet('first', '这是第一个问题'), questionSet('new', '大'.repeat(11000)),
+  ];
+  const snap = compactSnapshot(source);
+  assert.deepEqual(snap.pendingQuestions.map(q => q.id), ['first', 'new']);
+  assert.equal(snap.pendingQuestionsTotal, 2);
+  assert.ok(snap.tasks.some(t => t.id === 'TASK-0'));
+  assert.ok(jsonBytes(snap) <= 480 * 1024);
+});
+
+it('#214 prioritizes older running, waiting, pending and unacknowledged workers and their tasks over history', () => {
+  const source = largeSnapshot();
+  const worker = (i: number, status: WorkerRunMeta['status'], archived: boolean): WorkerRunMeta => {
+    const createdAt = new Date(1_700_000_000_000 + i * 1000).toISOString();
+    return {
+      workerId: 'wrk_' + i, taskId: 'TASK-' + i, taskSource: 'native', role: 'research',
+      status, archived, orchestratorNotified: archived, model: 'gpt-5', reasoningEffort: 'high',
+      title: 'test', provider: 'codex', latestActivity: special.repeat(80), createdAt, updatedAt: createdAt,
+    };
+  };
+  const important = [worker(0, 'running', false), worker(1, 'waiting', false),
+    worker(2, 'completed', false), worker(3, 'pending', false), worker(4, 'failed', false)];
+  const history = Array.from({ length: 310 }, (_, i) => worker(314 - i, 'completed', true));
+  source.workers = [...history, ...important];
+  const snap = compactSnapshot(source);
+  assert.equal(getWaveState(source).visible, true);
+  assert.equal(getWaveState(snap).visible, true);
+  for (const { workerId, taskId } of important) {
+    assert.ok(snap.workers.some(w => w.workerId === workerId), workerId);
+    assert.ok(snap.tasks.some(t => t.id === taskId), taskId);
+  }
+  assert.ok(jsonBytes(snap) <= 480 * 1024);
+});
+
+const response = { jsonrpc: '2.0' as const, id: 1, result: { content: [] } };
+it('#214 never acknowledges a failed stdout write', async () => {
+  const output = new Writable({ write() { throw new Error('write failed'); } });
+  const transport = new FrameLimitedTransport(new PassThrough(), output);
+  let acknowledged = false;
+  transport.afterSend({ requestId: 1, signal: new AbortController().signal }, () => { acknowledged = true; });
+  await assert.rejects(transport.send(response), /write failed/);
+  assert.equal(acknowledged, false);
+});
+
+for (const outcome of ['success', 'async error', 'disconnect', 'abort', 'closed transport'] as const) {
+  it('#214 gates acknowledgement on completion of stdout write: ' + outcome, async () => {
+    let finish!: (error?: Error) => void;
+    const output = new Writable({ write(_chunk, _encoding, done) { finish = done; } });
+    const transport = new FrameLimitedTransport(new PassThrough(), output);
+    const request = new AbortController();
+    let count = 0;
+    transport.afterSend({ requestId: 1, signal: request.signal }, () => count++);
+    const sent = transport.send(response);
+    await Promise.resolve();
+    assert.equal(count, 0);
+    if (outcome === 'async error') {
+      finish(new Error('EPIPE'));
+      await assert.rejects(sent, /EPIPE/);
+    } else if (outcome === 'disconnect') {
+      output.destroy();
+      await assert.rejects(sent, /closed/);
+    } else if (outcome === 'closed transport') {
+      await transport.close();
+      finish();
+      await assert.rejects(sent, /closed/);
+    } else {
+      if (outcome === 'abort') request.abort();
+      finish();
+      await sent;
+    }
+    assert.equal(count, outcome === 'success' ? 1 : 0);
+  });
+}
+
+it('#214 preserves answer identity, pending totals and multiple cards under extreme Inbox pressure', () => {
+  const source = largeSnapshot();
+  const last = questionSet('latest', long);
+  source.pendingQuestions = Array.from({ length: 40 }, (_, i) => questionSet(String(i), special.repeat(1300)));
+  source.pendingQuestions.push(last);
+  const snap = compactSnapshot(source);
+  assert.equal(snap.pendingQuestions.length, 41);
+  assert.equal(snap.pendingQuestionsTotal, 41);
+  const question = snap.pendingQuestions.at(-1)!.questions[0];
+  assert.equal(question.question, last.questions[0].question);
+  assert.deepEqual(question.options, last.questions[0].options);
+  assert.ok(jsonBytes(snap) <= 480 * 1024);
+  last.questions[0].options = [long];
+  const preview = compactSnapshot(source).pendingQuestions.at(-1)!;
+  assert.equal(preview.id, last.id);
+  assert.deepEqual(preview.questions[0].options, []);
+  assert.equal(preview.status, 'pending');
+  const crowded = largeSnapshot();
+  crowded.pendingQuestions = Array.from({ length: 500 }, (_, i) => questionSet(String(i), special.repeat(100)));
+  const bounded = compactSnapshot(crowded);
+  assert.equal(bounded.pendingQuestionsTotal, 500);
+  assert.ok(bounded.pendingQuestions.length >= 2 && bounded.pendingQuestions.length < 500);
+  assert.ok(jsonBytes(bounded) <= 480 * 1024);
 });
