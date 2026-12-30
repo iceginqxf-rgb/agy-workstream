@@ -463,21 +463,62 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     const ag = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
     await ag.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env, cwd: project }));
     t.after(() => ag.close());
-    return { store, ag, project, env };
-  }
-
-  it('round-trips the public label through orchestrator tools and the internal ID through the sidebar', async (t) => {
-    const { store, ag, project } = await deferredBoard(t);
     const call = async (name: string, args = {}) => {
       const result = await ag.callTool({ name, arguments: { workspaceRoot: project, ...args } });
       assert.notEqual(result.isError, true, JSON.stringify(result.content));
       return result;
     };
+    return { store, ag, project, env, call };
+  }
+
+  it('round-trips structured list_tasks IDs through public tools while snapshots keep internal IDs', async (t) => {
+    const { store, call } = await deferredBoard(t);
+    store.updateTask('TASK-2', { parentTaskId: 'TASK-1' });
+    const listed = await call('list_tasks');
+    const { tasks } = listed.structuredContent as { tasks: TaskRecord[] };
+    const taskId = tasks[1].id;
+    const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord; planPath: string };
+    assert.equal(read.task.githubIssue?.number, 9);
+    assert.deepEqual(tasks.map(t => [t.id, t.parentTaskId]), [['TASK-2', null], ['TASK-9', 'TASK-2']]);
+    assert.deepEqual(read.task, tasks[1]);
+    assert.equal(read.planPath, store.taskPlanPath('TASK-2'));
+    const updated = (await call('update_task', { taskId, notes: 'Issue 9' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([updated.task.id, updated.task.parentTaskId, updated.task.githubIssue?.number], ['TASK-9', 'TASK-2', 9]);
+    assert.equal(store.readTask('TASK-2')?.notes, 'Issue 9');
+    assert.equal(store.readTask('TASK-1')?.notes, '');
+
+    for (const name of ['open_workstream', 'app_get_snapshot']) {
+      const snap = (await call(name)).structuredContent as { tasks: TaskRecord[] };
+      assert.deepEqual(snap.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-1', null], ['TASK-2', 'TASK-1']], name);
+    }
+    const sidebar = (await call('app_update_task_status', { taskId: 'TASK-2', status: 'staging' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([sidebar.task.id, sidebar.task.githubIssue?.number], ['TASK-2', 9]);
+    const filtered = (await call('list_tasks', { statuses: ['staging'] })).structuredContent as { tasks: TaskRecord[] };
+    assert.deepEqual(filtered.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-9', 'TASK-2']]);
+
+    const created = (await call('create_task', { title: 'Draft', parentTaskId: tasks[0].id })).structuredContent as { task: TaskRecord };
+    assert.equal(created.task.parentTaskId, 'TASK-2');
+    assert.equal(store.readTask(created.task.id)?.parentTaskId, 'TASK-1');
+    const finalized = (await call('finalize_task_review', {
+      taskId, summary: 'Reviewed', question: { header: 'Next', question: 'Accept?', context: 'Review', options: ['Yes', 'No'] },
+    })).structuredContent as { task: TaskRecord; questionSet: { taskId: string } };
+    assert.deepEqual([finalized.task.id, finalized.task.parentTaskId, finalized.questionSet.taskId], ['TASK-9', 'TASK-2', 'TASK-9']);
+    assert.equal(store.listQuestionSets()[0].taskId, 'TASK-2');
+
+    const deleted = await call('delete_task', { taskId });
+    assert.match((deleted.content as { text: string }[])[0].text, /^Deleted TASK-9 /);
+    assert.equal((deleted.structuredContent as { id: string }).id, taskId);
+    assert.equal(store.readTask('TASK-2'), null);
+    assert.equal(store.readTask('TASK-1')?.githubIssue?.number, 2);
+  });
+
+  it('round-trips the public label through orchestrator tools and the internal ID through the sidebar', async (t) => {
+    const { store, call } = await deferredBoard(t);
     const listed = (await call('list_tasks')).content as { text: string }[];
     const taskId = /^- `([^`]+)` \[todo\] TASK-1$/m.exec(listed[0].text)?.[1];
     assert.equal(taskId, 'TASK-2');
     const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord };
-    assert.deepEqual([read.task.id, read.task.githubIssue?.number], ['TASK-1', 2]);
+    assert.deepEqual([read.task.id, read.task.githubIssue?.number], ['TASK-2', 2]);
     await call('update_task', { taskId, notes: 'Issue 2' });
     assert.equal(store.readTask('TASK-1')?.notes, 'Issue 2');
     assert.equal(store.readTask('TASK-2')?.notes, '');

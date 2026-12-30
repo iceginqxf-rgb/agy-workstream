@@ -51,7 +51,6 @@ import {
   writeActiveWorkspaceContext,
   WorkstreamStore,
 } from './storage.js';
-import { taskLabel } from './task-label.js';
 import { hasWorkerResult, isNativeWorker } from './types.js';
 import type { HandoffRecord, TaskRecord, WorkerRole, WorkerRunMeta, WorkstreamSnapshot } from './types.js';
 import {
@@ -682,6 +681,16 @@ server.registerTool(
 );
 
 // === Task Management Tools ===
+
+/** Public task references round-trip through resolveTaskId. Paths and sidebar snapshots keep local IDs. */
+function publicTask(store: WorkstreamStore, task: TaskRecord, project = store.getState().githubProject): TaskRecord {
+  return {
+    ...task,
+    id: store.taskLabel(task, project),
+    parentTaskId: task.parentTaskId ? store.taskLabel(task.parentTaskId, project) : null,
+  };
+}
+
 server.registerTool(
   'create_task',
   {
@@ -714,11 +723,12 @@ server.registerTool(
       fields: args.research ? { ...args.fields, research: true } : args.fields,
       links: args.links,
     });
-    const { task, syncError } = await syncLocalChange(runtime, created);
-    return jsonResult(`Created ${store.taskLabel(task.id)}: ${task.title} (${task.status})`, {
+    const { task: saved, syncError } = await syncLocalChange(runtime, created);
+    const task = publicTask(store, saved);
+    return jsonResult(`Created ${task.id}: ${task.title} (${task.status})`, {
       task,
       syncError,
-      planPath: store.taskPlanPath(task.id),
+      planPath: store.taskPlanPath(saved.id),
     });
   }
 );
@@ -736,11 +746,10 @@ server.registerTool(
   async ({ taskId: ref, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
     const taskId = store.resolveTaskId(ref);
-    const label = store.taskLabel(taskId);
-    const task = store.requireActiveTask(taskId);
+    const task = publicTask(store, store.requireActiveTask(taskId));
     const planPath = store.taskPlanPath(taskId);
     const plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-    return jsonResult(`${label} (${task.status}): ${task.title}`, { task, planPath, plan });
+    return jsonResult(`${task.id} (${task.status}): ${task.title}`, { task, planPath, plan });
   }
 );
 
@@ -760,10 +769,11 @@ server.registerTool(
     for (const key of statuses ?? []) {
       if (!columns.some(column => column.key === key)) throw new Error(`Unknown task status: ${key}`);
     }
-    const result = { ...store.listTasks(statuses), columns };
+    const { tasks: records, unreadable } = store.listTasks(statuses);
     const { githubProject } = store.getState();
-    const summary = result.tasks.map((t) => `- \`${taskLabel(t, githubProject)}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
-    return jsonResult(summary, result);
+    const tasks = records.map(task => publicTask(store, task, githubProject));
+    const summary = tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
+    return jsonResult(summary, { tasks, unreadable, columns });
   }
 );
 
@@ -804,8 +814,9 @@ server.registerTool(
     if (patch.status === 'done' || patch.status === 'canceled') {
       store.archiveTerminalWorkersForTask(taskId);
     }
-    const { task, syncError } = await syncLocalChange(runtime, updated, !!patch.parentTaskId);
-    return jsonResult(`Updated ${store.taskLabel(task.id)}: ${task.status}`, { task, syncError });
+    const { task: saved, syncError } = await syncLocalChange(runtime, updated, !!patch.parentTaskId);
+    const task = publicTask(store, saved);
+    return jsonResult(`Updated ${task.id}: ${task.status}`, { task, syncError });
   }
 );
 
@@ -826,7 +837,7 @@ server.registerTool(
     // An unreadable or missing task.json has no source to protect.
     if (store.readTask(taskId)) store.requireActiveTask(taskId);
     const res = store.deleteTask(taskId);
-    return jsonResult(res.deleted ? `Deleted ${label} (${res.files.length} files).` : `${label} not found.`, res);
+    return jsonResult(res.deleted ? `Deleted ${label} (${res.files.length} files).` : `${label} not found.`, { id: label, ...res });
   }
 );
 
@@ -1103,7 +1114,7 @@ server.registerTool(
     const { store } = runtime;
     const taskId = store.resolveTaskId(ref);
     const current = store.requireActiveTask(taskId);
-    const task = store.updateTask(taskId, {
+    const updated = store.updateTask(taskId, {
       status: current.status === 'in_review' ? undefined : 'in_review',
       addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
     });
@@ -1117,9 +1128,10 @@ server.registerTool(
       store.updateLedger({ current: ledgerCurrent, historyEntry: ledgerHistoryEntry, progressEstimate });
     }
     const questionSet = question ? store.queueQuestions({ taskId, questions: [question] }) : null;
+    const task = publicTask(store, updated);
     return jsonResult(
-      `Finalized ${store.taskLabel(task.id)} (${task.status})${questionSet ? `; queued ${questionSet.id}` : ''}.`,
-      { task, questionSet }
+      `Finalized ${task.id} (${task.status})${questionSet ? `; queued ${questionSet.id}` : ''}.`,
+      { task, questionSet: questionSet && { ...questionSet, taskId: task.id } }
     );
   }
 );

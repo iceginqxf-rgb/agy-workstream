@@ -854,9 +854,10 @@ export class WorkstreamStore {
   }
 
   /** What people and agents call the task: its Issue number on a GitHub board. */
-  taskLabel(taskId: string): string {
-    const task = this.readTask(taskId);
-    return task ? taskLabel(task, this.getState().githubProject) : taskId;
+  taskLabel(ref: string | TaskRecord, project = this.getState().githubProject): string {
+    if (typeof ref !== 'string') return taskLabel(ref, project);
+    const task = this.readTask(ref);
+    return task ? taskLabel(task, project) : ref;
   }
 
   /** Public tools round-trip list_tasks labels. Sidebars send the IDs in their snapshots. */
