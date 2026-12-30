@@ -1747,7 +1747,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    if (input.taskId) input.taskId = runtime.store.resolveTaskId(input.taskId);
+    if (input.taskId) input.taskId = runtime.store.resolveTaskId(input.taskId, { preferInternalId: true });
     // Validate the original card before the pipeline records any answers or runs gh.
     const readCard = () => runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
     let set = input.questionSetId ? readCard() : undefined;
@@ -1795,7 +1795,7 @@ server.registerTool(
   async ({ taskId: ref, status, workspaceRoot }) => {
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
-    const taskId = store.resolveTaskId(ref);
+    const taskId = store.resolveTaskId(ref, { preferInternalId: true });
     store.requireActiveTask(taskId);
     store.assertWritableStatus(status);
     const updated = store.updateTask(taskId, { status });

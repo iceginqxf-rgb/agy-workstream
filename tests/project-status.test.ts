@@ -906,13 +906,66 @@ it('numbers a task on the board by its Issue, whatever its title says', async t 
   assert.equal((await sync.syncAllTasks()).pulledCreated, 0);
 });
 
+it('renumbers only structured references when an ID is also a status and GitHub owner', async t => {
+  const { store } = await fixture(t);
+  store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'todo', repo: 'repo' } });
+  const issue = (number: number) => ({
+    owner: 'todo', repo: 'repo', number, nodeId: 'GH-1', projectItemId: 'todo',
+    url: `https://github.com/todo/repo/issues/${number}`,
+  });
+  const task = store.createTask({
+    id: 'todo', title: 'todo', notes: 'GH-1 todo', importedIssue: issue(7),
+    fields: { taskId: 'todo', path: 'tasks/todo/plan.md', tags: ['GH-1', 'todo'] },
+    links: [
+      { url: { url: issue(7).url, label: 'todo' } }, { pr_url: 'https://github.com/todo/repo/pull/1' },
+      { document: { path: 'shared/tasks/todo/plan.md' } }, { document: { path: 'tasks/todo-notes' } },
+      { experiment: { path: 'tasks/GH-1/todo/test', label: 'GH-1' } },
+      { document: { path: 'tasks/todo' } },
+    ],
+  });
+  store.createTask({ id: 'GH-1', parentTaskId: 'todo', title: 'GH-1', importedIssue: issue(1) });
+  const plan = readFileSync(store.taskPlanPath('todo'), 'utf8');
+  store.saveWorkerMeta({ workerId: 'wrk_a', taskId: 'todo', taskSource: 'github_project',
+    title: 'todo GH-1', status: 'completed', latestActivity: issue(7).url } as WorkerRunMeta);
+  const question = store.queueQuestions({ taskId: 'todo', owner: 'todo', questions: [
+    { header: 'todo', context: issue(7).url, question: 'GH-1', options: ['todo', 'GH-1'] },
+  ] });
+  const attention = store.addAttentionItem({ taskId: 'GH-1', target: 'tasks/todo/plan.md', note: 'todo' });
+  const post = store.postThreadUpdate({ text: 'todo GH-1', attachments: ['tasks/GH-1/plan.md', issue(7).url] });
+  const handoff = { taskId: 'GH-1', workerId: 'todo', handoff: { salientSummary: 'todo GH-1' } };
+  writeFileSync(join(store.handoffsDir, 'todo.json'), JSON.stringify(handoff));
+  const state = { ...store.getState(), taskId: 'todo', title: 'GH-1 todo' };
+  writeFileSync(store.statePath, JSON.stringify(state));
+
+  assert.equal(adoptIssueIds(store), 2);
+  assert.deepEqual(readdirSync(store.tasksDir).sort(), ['TASK-1', 'TASK-7']);
+  const moved = store.requireActiveTask('TASK-7');
+  assert.equal(moved.status, 'todo');
+  assert.deepEqual(moved.githubIssue, issue(7));
+  assert.deepEqual(moved, { ...task, id: 'TASK-7', links: [
+    ...task.links.slice(0, 4), { experiment: { path: 'tasks/TASK-1/todo/test', label: 'GH-1' } },
+    { document: { path: 'tasks/TASK-7' } }, { document: { path: 'tasks/TASK-7/plan.md', label: 'plan.md' } },
+  ] });
+  assert.equal(readFileSync(store.taskPlanPath('TASK-7'), 'utf8'), plan);
+  const child = store.requireActiveTask('TASK-1');
+  assert.deepEqual([child.id, child.parentTaskId, child.title], ['TASK-1', 'TASK-7', 'GH-1']);
+  const worker = store.readWorkerMeta('wrk_a')!;
+  assert.deepEqual([worker.taskId, worker.title, worker.latestActivity], ['TASK-7', 'todo GH-1', issue(7).url]);
+  assert.deepEqual(store.listQuestionSets(), [{ ...question, taskId: 'TASK-7' }]);
+  assert.deepEqual(store.listAttentionItems(), [{ ...attention, taskId: 'TASK-1', target: 'tasks/TASK-7/plan.md' }]);
+  assert.deepEqual(store.listThreadPosts(1), [{ ...post, attachments: ['tasks/TASK-1/plan.md', issue(7).url] }]);
+  assert.deepEqual(store.readHandoff('todo'), { ...handoff, taskId: 'TASK-1' });
+  assert.deepEqual(JSON.parse(readFileSync(store.statePath, 'utf8')), { ...state, taskId: 'TASK-7' });
+});
+
 it('migrates GH and custom IDs with their records and references in one pass', async t => {
   const { store } = await fixture(t);
   const issue = (number: number) => ({ owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` });
   store.createTask({ id: 'GH-1', title: 'Parent', importedIssue: issue(1) });
   store.createTask({ id: 'GH-old_repo-r-2', title: 'Child', importedIssue: issue(2), parentTaskId: 'GH-1' });
   store.createTask({ id: 'id', title: 'Leaf', importedIssue: issue(3), parentTaskId: 'GH-old_repo-r-2' });
-  store.postThreadUpdate({ text: 'GH-1\nGH-old_repo-r-2 id GH-10 GH-1-notes pre-GH-1' });
+  const post = store.postThreadUpdate({ text: 'GH-1\nGH-old_repo-r-2 id GH-10 GH-1-notes pre-GH-1' });
+  const plans = ['GH-1', 'GH-old_repo-r-2', 'id'].map(id => readFileSync(store.taskPlanPath(id), 'utf8'));
   assert.equal(adoptIssueIds(store), 3);
   assert.deepEqual(readdirSync(store.tasksDir).sort(), ['TASK-1', 'TASK-2', 'TASK-3']);
   for (const number of [1, 2, 3]) {
@@ -921,20 +974,21 @@ it('migrates GH and custom IDs with their records and references in one pass', a
     assert.equal(task.id, id);
     assert.equal(task.parentTaskId, number === 1 ? null : `TASK-${number - 1}`);
     assert.ok(task.links.some(link => 'document' in link && link.document.path === `tasks/${id}/plan.md`));
-    assert.ok(readFileSync(store.taskPlanPath(id), 'utf8').startsWith(`# ${id}:`));
+    assert.equal(readFileSync(store.taskPlanPath(id), 'utf8'), plans[number - 1]);
   }
-  assert.equal(store.listThreadPosts(1)[0].text, 'TASK-1\nTASK-2 TASK-3 GH-10 GH-1-notes pre-GH-1');
+  assert.equal(store.listThreadPosts(1)[0].text, post.text);
   assert.equal(adoptIssueIds(store), 0);
 });
 
-it('moves older local numbers to those of the Issues, with everything that names them', async t => {
+it('moves older local numbers and their structured references without rewriting prose', async t => {
   const { board, sync, store } = await fixture(t);
   board.nodes = [item('A', 'T', 'org/r', 2), item('B', 'T', 'org/r', 9)];
   // As an earlier version left it: TASK-1 is Issue 2, and TASK-2 is Issue 9.
   const issue = (number: number, projectItemId: string) => ({ owner: 'org', repo: 'r', number, projectItemId, url: `https://github.com/org/r/issues/${number}` });
   store.createTask({ id: 'TASK-1', title: 'Title', importedIssue: issue(2, 'A') });
   store.createTask({ id: 'TASK-2', title: 'Title', importedIssue: issue(9, 'B'), parentTaskId: 'TASK-1' });
-  store.postThreadUpdate({ text: 'See `TASK-1` and `TASK-2`, not TASK-1-notes.' });
+  const post = store.postThreadUpdate({ text: 'See `TASK-1` and `TASK-2`, not TASK-1-notes.' });
+  const plan = readFileSync(store.taskPlanPath('TASK-2'), 'utf8');
   const meta = { workerId: 'wrk_a', taskId: 'TASK-1', taskSource: 'github_project', title: 'Review TASK-1', status: 'running' } as WorkerRunMeta;
   store.saveWorkerMeta(meta);
 
@@ -944,11 +998,13 @@ it('moves older local numbers to those of the Issues, with everything that names
   await sync.syncAllTasks();
   assert.deepEqual(store.listTasks().tasks.map(task => [task.id, task.githubIssue?.number, task.parentTaskId]).sort(),
     [['TASK-2', 2, null], ['TASK-9', 9, 'TASK-2']]);
-  assert.match(readFileSync(store.taskPlanPath('TASK-9'), 'utf8'), /^# TASK-9:/);
+  assert.equal(readFileSync(store.taskPlanPath('TASK-9'), 'utf8'), plan);
   assert.ok(store.readTask('TASK-2')!.links.some(link => 'document' in link && link.document.path === 'tasks/TASK-2/plan.md'));
   const [worker] = store.listAllWorkers();
-  assert.deepEqual([worker.taskId, worker.title], ['TASK-2', 'Review TASK-2']);
-  assert.equal(store.listThreadPosts(1)[0].text, 'See `TASK-2` and `TASK-9`, not TASK-1-notes.');
+  assert.deepEqual([worker.taskId, worker.title], ['TASK-2', meta.title]);
+  const [thread] = store.listThreadPosts(1);
+  assert.equal(thread.text, post.text);
+  assert.deepEqual(thread.taskIds, ['TASK-2', 'TASK-9']);
   const [backup] = readdirSync(join(store.workstreamDir, 'renumbered'));
   assert.ok(readFileSync(join(store.workstreamDir, 'renumbered', backup, 'tasks/TASK-1/task.json'), 'utf8').includes('"TASK-1"'));
   await sync.syncAllTasks();

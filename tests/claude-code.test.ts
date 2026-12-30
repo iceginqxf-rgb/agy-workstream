@@ -14,7 +14,7 @@ import { projectRoot } from '../server/project-root.js';
 import { claimOnOpen, requireOrchestrator, takeOver } from '../server/orchestrator.js';
 import { adoptIssueIds } from '../server/renumber.js';
 import { WorkstreamStore } from '../server/storage.js';
-import type { WorkerRunMeta } from '../server/types.js';
+import type { TaskRecord, WorkerRunMeta } from '../server/types.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const readJson = (file: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, file), 'utf8'));
@@ -443,7 +443,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal(refused.isError, true);
   });
 
-  it('targets the exact task ID from both sidebars while Issue renumbering waits', async (t) => {
+  async function deferredBoard(t: TestContext) {
     const { project, dataDir, env } = setup(t);
     const store = activate(project, dataDir);
     store.saveState({ githubProject: {
@@ -453,11 +453,51 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     for (const [id, number] of [['TASK-1', 2], ['TASK-2', 9]] as const) {
       store.createTask({ id, title: id, importedIssue: { owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` } });
     }
-    writeWorker(project, 'running');
+    const now = new Date().toISOString();
+    store.saveWorkerMeta({
+      workerId: 'wrk_a', taskId: 'TASK-1', taskSource: 'github_project', title: 'Research', role: 'research',
+      provider: 'claude', native: true, model: 'inherit', reasoningEffort: 'low', status: 'running',
+      orchestratorNotified: false, createdAt: now, updatedAt: now,
+    });
     assert.equal(adoptIssueIds(store), 0);
     const ag = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
     await ag.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env, cwd: project }));
     t.after(() => ag.close());
+    return { store, ag, project, env };
+  }
+
+  it('round-trips the public label through orchestrator tools and the internal ID through the sidebar', async (t) => {
+    const { store, ag, project } = await deferredBoard(t);
+    const call = async (name: string, args = {}) => {
+      const result = await ag.callTool({ name, arguments: { workspaceRoot: project, ...args } });
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      return result;
+    };
+    const listed = (await call('list_tasks')).content as { text: string }[];
+    const taskId = /^- `([^`]+)` \[todo\] TASK-1$/m.exec(listed[0].text)?.[1];
+    assert.equal(taskId, 'TASK-2');
+    const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([read.task.id, read.task.githubIssue?.number], ['TASK-1', 2]);
+    await call('update_task', { taskId, notes: 'Issue 2' });
+    assert.equal(store.readTask('TASK-1')?.notes, 'Issue 2');
+    assert.equal(store.readTask('TASK-2')?.notes, '');
+    const spawned = (await call('spawn_worker', {
+      taskId, provider: 'antigravity', role: 'review', title: 'Review', prompt: 'Review this task.',
+    })).structuredContent as { worker: WorkerRunMeta };
+    assert.equal(spawned.worker.taskId, 'TASK-1');
+    assert.equal(store.readWorkerMeta(spawned.worker.workerId)?.taskId, 'TASK-1');
+    const updated = (await call('app_update_task_status', { taskId, status: 'staging' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([updated.task.id, updated.task.githubIssue?.number], ['TASK-2', 9]);
+    assert.equal(store.readTask('TASK-1')?.status, 'in_progress');
+    assert.equal(store.readTask('TASK-2')?.status, 'staging');
+    const accepted = await call('app_merge_and_verify', { taskId, action: 'accept' });
+    assert.equal((accepted.structuredContent as { ok: boolean }).ok, true, JSON.stringify(accepted.content));
+    assert.equal(store.readTask('TASK-2')?.status, 'done');
+    assert.equal(store.readTask('TASK-1')?.status, 'in_progress');
+  });
+
+  it('targets the exact task ID from both sidebars while Issue renumbering waits', async (t) => {
+    const { store, ag, project, env } = await deferredBoard(t);
     const claude = await session(t, env, project);
     for (const [client, status] of [[ag, 'staging'], [claude.client, 'done']] as const) {
       const result = await client.callTool({ name: 'app_update_task_status', arguments: { workspaceRoot: project, taskId: 'TASK-2', status } });
@@ -466,6 +506,9 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       assert.equal(store.readTask('TASK-1')?.status, 'todo');
     }
     assert.equal(store.resolveTaskId('#2'), 'TASK-1');
+    assert.equal(store.resolveTaskId('org/r#9'), 'TASK-2');
+    assert.equal(store.resolveTaskId('TASK-1'), 'TASK-1');
+    assert.equal(store.resolveTaskId('TASK-9', { preferInternalId: true }), 'TASK-2');
     assert.equal(store.resolveTaskId('TASK-9'), 'TASK-2');
   });
 

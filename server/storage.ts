@@ -859,13 +859,13 @@ export class WorkstreamStore {
     return task ? taskLabel(task, this.getState().githubProject) : taskId;
   }
 
-  /** The local ID of a task named by its label, its Issue, its ID, or the draft ID it had before its Issue. */
-  resolveTaskId(ref: string): string {
+  /** Public tools round-trip list_tasks labels. Sidebars send the IDs in their snapshots. */
+  resolveTaskId(ref: string, { preferInternalId = false } = {}): string {
     const { githubProject } = this.getState();
     if (!ref.includes('#')) {
-      // Both sidebars send IDs. While renumbering waits, another Issue may display that same ID.
+      // While renumbering waits, one task's label can be another task's ID.
       const { tasks } = this.listTasks();
-      if (tasks.some((task) => task.id === ref)) return ref;
+      if (preferInternalId && tasks.some((task) => task.id === ref)) return ref;
       const labeled = tasks.find((task) => taskLabel(task, githubProject) === ref);
       if (labeled) return labeled.id;
       return fs.existsSync(this.taskJsonPath(ref)) ? ref : this.formerDrafts().get(ref) ?? ref;

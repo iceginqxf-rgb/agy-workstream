@@ -1,34 +1,51 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorkstreamStore } from './storage.js';
+import { withStateLock } from './state-lock.js';
 import { issueTaskId } from './task-label.js';
 import type { TaskRecord } from './types.js';
 import { lockWorktree } from './workers/worktree-release.js';
 
-/** Task IDs in running text. An ID is never part of a longer word or path segment such as TASK-1-notes. */
-const ID_RE = /[A-Za-z0-9_-]+/g;
-
-export function replaceTaskIds(text: string, ids: ReadonlyMap<string, string>): string {
-  return text.replace(ID_RE, (id) => ids.get(id) ?? id);
-}
-
+/** Only stored references move. An ID may also be a status, repository name or ordinary word. */
 function replaceRecordIds(file: string, text: string, ids: ReadonlyMap<string, string>): string {
-  // Legal IDs include "id" and numbers. Only replace text in JSON string values,
-  // leaving keys and literal values intact and treating escaped newlines as boundaries.
   const json = (record: string, indent?: number) => {
     if (!record.trim()) return record;
     let changed = false;
-    const data = JSON.parse(record, (_key, value) => {
-      if (typeof value !== 'string') return value;
-      const next = replaceTaskIds(value, ids);
+    const taskId = (value: string) => {
+      const next = ids.get(value) ?? value;
       if (next !== value) changed = true;
       return next;
-    });
+    };
+    const taskPath = (value: string) =>
+      value.replace(/^tasks\/([^/]+)(?=\/|$)/, (_, id: string) => `tasks/${taskId(id)}`);
+
+    const data = JSON.parse(record);
+    if (file.startsWith(`tasks${path.sep}`)) {
+      const task = data as TaskRecord;
+      task.id = taskId(task.id);
+      if (task.parentTaskId) task.parentTaskId = taskId(task.parentTaskId);
+      for (const link of task.links ?? []) {
+        if ('document' in link) link.document.path = taskPath(link.document.path);
+        if ('experiment' in link) link.experiment.path = taskPath(link.experiment.path);
+      }
+    } else {
+      // Inbox and attention files contain arrays. Each thread is a separate JSON line.
+      for (const item of Array.isArray(data) ? data : [data]) {
+        if (!item || typeof item !== 'object') continue;
+        if (typeof item.taskId === 'string') item.taskId = taskId(item.taskId);
+        for (const key of ['path', 'target', 'resolvedPath', 'handoffPath', 'worktreePath', 'repoPath']) {
+          if (typeof item[key] === 'string') item[key] = taskPath(item[key]);
+        }
+        if (file === 'threads.jsonl') {
+          if (Array.isArray(item.taskIds)) item.taskIds = item.taskIds.map(taskId);
+          if (Array.isArray(item.attachments)) item.attachments = item.attachments.map(taskPath);
+        }
+      }
+    }
     return changed ? JSON.stringify(data, null, indent) + (record.endsWith('\n') ? '\n' : '') : record;
   };
   if (file.endsWith('.jsonl')) return text.split('\n').map(line => json(line)).join('\n');
-  if (file.endsWith('.json')) return json(text, 2);
-  return replaceTaskIds(text, ids);
+  return json(text, 2);
 }
 
 function recordFiles(dir: string): string[] {
@@ -39,11 +56,11 @@ function recordFiles(dir: string): string[] {
       return [];
     }
   };
-  // Transcripts (runs/*/events.jsonl) and shared documents stay as they were written.
+  // Plans move with their directories. Leave their contents, transcripts and shared documents intact.
   return [
-    'pending-questions.json', 'attention-requests.json', 'threads.jsonl',
-    ...list('ledger'),
-    ...list('tasks').flatMap((task) => [path.join(task, 'task.json'), path.join(task, 'plan.md')]),
+    'pending-questions.json', 'attention-requests.json', 'attention.json', 'threads.jsonl', 'state.json',
+    ...list('ledger').filter((file) => /\.jsonl?$/.test(file)),
+    ...list('tasks').map((task) => path.join(task, 'task.json')),
     ...list('runs').map((run) => path.join(run, 'meta.json')),
     ...list('handoffs').filter((file) => file.endsWith('.json')),
   ].filter((file) => fs.statSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile());
@@ -135,7 +152,7 @@ export function adoptIssueIds(store: WorkstreamStore): number {
   try {
     const ids = plan();
     if (ids.size === 0 || isBusy()) return 0;
-    renumberTasks(store.workstreamDir, ids);
+    withStateLock(store.statePath, () => renumberTasks(store.workstreamDir, ids));
     return ids.size;
   } finally {
     unlock();
