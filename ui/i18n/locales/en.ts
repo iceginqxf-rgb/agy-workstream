@@ -65,7 +65,6 @@ export const en = {
   'tasks.status.staging': 'Staging',
   'tasks.status.unset': 'Unset',
   'tasks.status.unavailable': 'Unavailable status',
-  'tasks.status.failed': 'Status update failed. Refresh and try again.',
   'tasks.status.pending': 'Pending GitHub sync',
   'tasks.status.todo': 'Todo',
   'tasks.status.in_progress': 'In Progress',

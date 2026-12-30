@@ -77,7 +77,7 @@ describe('dictionaries', () => {
 
   it('includes all status and sync messages', () => {
     for (const locale of ALL_LOCALES) {
-      for (const key of ['backlog', 'staging', 'pending', 'unset', 'failed', 'unavailable'] as const) {
+      for (const key of ['backlog', 'staging', 'pending', 'unset', 'unavailable'] as const) {
         assert.ok(DICTIONARIES[locale][`tasks.status.${key}`].trim());
       }
     }

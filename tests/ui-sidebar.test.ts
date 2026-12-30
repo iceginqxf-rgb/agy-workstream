@@ -42,12 +42,14 @@ it('shows the task number and date without the linked issue in collapsed list ro
     rawLocale: 'zh-CN',
     children: createElement(TasksTab, {
       snapshot: snapshot(worker), onOpenAgentSession: noop, onOpenExternal: noop,
-      onOpenFile: noop, onUpdateTaskStatus: noop,
+      onOpenFile: noop,
     }),
   }));
   assert.match(html, />TASK-74<\/span>/);
   assert.match(html, /class="ws-task-date">[^<]+/);
   assert.doesNotMatch(html, /#151/);
+  assert.match(html, /<span class="ws-task-status" title="[^"]+"><svg/);
+  assert.doesNotMatch(html, /ws-status-btn|ws-status-menu/);
 });
 
 it('renders all project tasks once including waiting, missing and unset groups', () => {
@@ -60,7 +62,7 @@ it('renders all project tasks once including waiting, missing and unset groups',
     .map((status, i) => ({ ...task, status, id: i ? 'TASK-' + i : task.id, githubIssue: { ...issue, number: 200 + i } }));
   snap.waitingTaskIds = [task.id];
   const html = renderToStaticMarkup(createElement(TasksTab, {
-    snapshot: snap, onOpenAgentSession: noop, onOpenExternal: noop, onOpenFile: noop, onUpdateTaskStatus: noop,
+    snapshot: snap, onOpenAgentSession: noop, onOpenExternal: noop, onOpenFile: noop,
   }));
   for (const t of snap.tasks) assert.equal(html.split(`>TASK-${t.githubIssue!.number}<`).length, 2);
   assert.match(html, />QA</);

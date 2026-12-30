@@ -523,7 +523,7 @@ describe('task source over MCP', () => {
     }, home, setup);
   });
 
-  it('checks source, membership and read-only status keys at all four task endpoints', async () => {
+  it('checks source, membership and read-only status keys at the task endpoints', async () => {
     const store = newStore();
     const workspaceRoot = store.workspaceRoot;
     const native = store.createTask({ title: 'native' });
@@ -531,7 +531,7 @@ describe('task source over MCP', () => {
       const invoke = (name: string, args: Record<string, unknown>) =>
         call({ name, arguments: { workspaceRoot, ...args } });
       const reject = async (taskId: string, status: string, visible = false) => {
-        for (const name of ['create_task', 'update_task', 'app_update_task_status', 'list_tasks']) {
+        for (const name of ['create_task', 'update_task', 'list_tasks']) {
           const res = await invoke(name, name === 'create_task' ? { title: 'invalid', status }
             : name === 'list_tasks' ? { statuses: [status] } : { taskId, status });
           assert.equal(Boolean(res.isError), !(visible && name === 'list_tasks'), name + ' ' + status);
@@ -549,7 +549,7 @@ describe('task source over MCP', () => {
       const created = await invoke('create_task', { title: 'QA task', status: 'gh:P:Q', stage: 'test' });
       assert.notEqual(created.isError, true);
       const taskId = (created.structuredContent as { task: TaskRecord }).task.id;
-      const update = await invoke('app_update_task_status', { taskId, status: 'staging' });
+      const update = await invoke('update_task', { taskId, status: 'staging' });
       assert.notEqual(update.isError, true);
       assert.equal(store.readTask(taskId)?.githubStatusPending, true);
       assert.equal(store.readTask(taskId)?.stage, 'test');
@@ -1097,7 +1097,6 @@ echo codex-cli 1.0.0
         ['send_worker_message', { workerId, message: 'a follow-up that is long enough' }],
         ['get_worker_logs', { workerId }],
         ['app_get_worker_transcript', { workerId }],
-        ['app_update_task_status', { taskId, status: 'done' }],
         ['app_merge_and_verify', { taskId, action: 'accept' }],
       ];
       for (const [name, args] of rejected) {

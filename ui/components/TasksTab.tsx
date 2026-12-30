@@ -1,4 +1,4 @@
-import { isCurrentStatus, isStandardStatus, isTerminalStatus, type StatusColumn } from '../../server/task-status';
+import { isStandardStatus, isTerminalStatus } from '../../server/task-status';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import { taskLabels } from '../../server/task-label';
@@ -39,7 +39,6 @@ interface TasksTabProps {
   onOpenFile: (absPath: string) => void;
   onOpenExternal: (url: string) => void;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
-  onUpdateTaskStatus: (taskId: string, status: TaskStatus) => void | Promise<void>;
   githubSyncing?: boolean;
 }
 
@@ -80,7 +79,6 @@ export function TasksTab({
   onOpenFile,
   onOpenExternal,
   onOpenAgentSession,
-  onUpdateTaskStatus,
   githubSyncing,
 }: TasksTabProps) {
   const { t, rawLocale } = useI18n();
@@ -98,23 +96,6 @@ export function TasksTab({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [showAllEntities, setShowAllEntities] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
-  const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
-
-  const [failed, setFailed] = useState(false);
-  const canSelect = (task: TaskRecord, column: StatusColumn) =>
-    column.writable && (!isCurrentStatus(task, column) || task.githubStatusPending === true);
-  const updateStatus = async (task: TaskRecord, column: StatusColumn) => {
-    if (!canSelect(task, column)) return;
-    setFailed(false);
-    try {
-      await onUpdateTaskStatus(task.id, column.key);
-    } catch {
-      setFailed(true);
-    }
-  };
-
   const columns = useMemo(
     () => labelledColumns(snapshot, t),
     [snapshot.state, snapshot.tasks, t]
@@ -241,15 +222,6 @@ export function TasksTab({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [showFilter, filterView]);
-
-  useEffect(() => {
-    if (!pickerTaskId) return;
-    const dismiss = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setPickerTaskId(null);
-    };
-    document.addEventListener('keydown', dismiss);
-    return () => document.removeEventListener('keydown', dismiss);
-  }, [pickerTaskId]);
 
   const toggleStatus = (st: TaskStatus) => {
     setSelectedStatuses((prev) =>
@@ -548,31 +520,11 @@ export function TasksTab({
     );
   };
 
-  const renderStatusPopover = (task: TaskRecord) => (
-    <div
-      ref={(menu) => positionMenu(menu, () => setPickerTaskId(null))}
-      className="ws-popover ws-status-menu"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {columns.map(col => (
-        <button
-          key={col.key}
-          disabled={!canSelect(task, col)}
-          title={col.writable ? col.label : t('tasks.status.unavailable')}
-          className="ws-popover-item"
-          onClick={() => {
-            void updateStatus(task, col);
-            setPickerTaskId(null);
-          }}
-        >
-          <IconStatus status={col.key} size={13} />
-          <span className="ws-popover-title">
-            {col.label}
-          </span>
-          {isCurrentStatus(task, col) && <span className="ws-popover-open">✓</span>}
-        </button>
-      ))}
-    </div>
+  const renderStatus = (task: TaskRecord) => (
+    <span className="ws-task-status" title={statusTitle(task)}>
+      <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
+      {task.githubStatusPending && '↑'}
+    </span>
   );
 
   const renderEntityTree = (task: TaskRecord) => {
@@ -682,10 +634,7 @@ export function TasksTab({
   const dateField: 'createdAt' | 'updatedAt' = sortField === 'createdAt' ? 'createdAt' : 'updatedAt';
 
   return (
-    <div
-      className="ws-list-page"
-      onClick={() => setPickerTaskId(null)}
-    >
+    <div className="ws-list-page">
       <div className="ws-toolbar">
         <div ref={filterWrapRef} style={{ position: 'relative' }}>
           <button
@@ -739,7 +688,6 @@ export function TasksTab({
         )}
       </div>
 
-      {failed && <div role="alert" className="ws-status-notice">{t('tasks.status.failed')}</div>}
       {view === 'list' && snapshot.tasks.length === 0 ? (
         <div className="ws-empty">{t('tasks.empty')}</div>
       ) : view === 'list' && filteredTasks.length === 0 ? (
@@ -785,21 +733,7 @@ export function TasksTab({
                         >
                           <IconPriorityBars priority={task.priority} />
                           <span className="ws-task-id" title={task.id}>{taskLabel(task.id)}</span>
-                          <div style={{ position: 'relative', display: 'inline-flex' }}>
-                            <button
-                              className="ws-status-btn"
-                              aria-label={statusTitle(task)}
-                              title={statusTitle(task)}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPickerTaskId((cur) => (cur === task.id ? null : task.id));
-                              }}
-                            >
-                              <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
-                            </button>
-                            {pickerTaskId === task.id && renderStatusPopover(task)}
-                            {task.githubStatusPending && <span title={t('tasks.status.pending')}>↑</span>}
-                          </div>
+                          {renderStatus(task)}
                           <span title={task.title} className={`ws-task-title ${isClosed ? 'closed' : ''}`}>
                             {task.title}
                           </span>
@@ -835,40 +769,11 @@ export function TasksTab({
           })}
         </div>
       ) : (
-        <div className="ws-board" onDragOver={event => {
-          if (!draggingId) return;
-          const board = event.currentTarget;
-          const { left, right } = board.getBoundingClientRect();
-          if (event.clientX < left + 32) board.scrollLeft -= 32;
-          if (event.clientX > right - 32) board.scrollLeft += 32;
-        }}>
+        <div className="ws-board">
           {columns.map((col) => {
-            const dragged = draggingId ? taskById.get(draggingId) : undefined;
-            const canDrop = dragged && dragged.status !== col.key && col.writable;
             const items = filteredTasks.filter((t) => t.status === col.key);
-            const isDragOver = canDrop && dragOverCol === col.key;
             return (
-              <div
-                key={col.key}
-                className={`ws-board-col ${isDragOver ? 'drag-over' : ''}`}
-                onDragOver={(e) => {
-                  if (!canDrop) return;
-                  e.preventDefault();
-                  if (dragOverCol !== col.key) setDragOverCol(col.key);
-                }}
-                onDragLeave={() => {
-                  if (dragOverCol === col.key) setDragOverCol(null);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const taskId = e.dataTransfer.getData('text/plain');
-                  setDragOverCol(null);
-                  setDraggingId(null);
-                  if (canDrop && taskId === dragged.id) {
-                    void updateStatus(dragged, col);
-                  }
-                }}
-              >
+              <div key={col.key} className="ws-board-col">
                 <div className="ws-board-col-head">
                   <IconStatus status={col.key} size={14} />
                   <span className="ws-status-label" title={col.label}>{col.label}</span>
@@ -883,16 +788,7 @@ export function TasksTab({
                     return (
                       <div
                         key={task.id}
-                        draggable
-                        onDragStart={(e) => {
-                          setDraggingId(task.id);
-                          e.dataTransfer.setData('text/plain', task.id);
-                        }}
-                        onDragEnd={() => {
-                          setDraggingId(null);
-                          setDragOverCol(null);
-                        }}
-                        className={`ws-board-card ${draggingId === task.id ? 'dragging' : ''}`}
+                        className="ws-board-card"
                         onClick={() => {
                           if (latestWorker) onOpenAgentSession(latestWorker);
                         }}
@@ -903,21 +799,7 @@ export function TasksTab({
                           </div>
                         )}
                         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
-                          <div style={{ position: 'relative', marginTop: 1.5 }}>
-                            <button
-                              className="ws-status-btn"
-                              aria-label={statusTitle(task)}
-                              title={statusTitle(task)}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPickerTaskId((cur) => (cur === task.id ? null : task.id));
-                              }}
-                            >
-                              <IconStatus status={task.status} waiting={waitingSet.has(task.id)} size={14} />
-                            </button>
-                            {pickerTaskId === task.id && renderStatusPopover(task)}
-                            {task.githubStatusPending && <span title={t('tasks.status.pending')}>↑</span>}
-                          </div>
+                          {renderStatus(task)}
                           <div className="ws-board-title">
                             {task.title}
                           </div>

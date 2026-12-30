@@ -343,7 +343,7 @@ interface Scroll {
   origin: { kind: 'person' | 'plugin' };
 }
 
-// Following new output changes the render offset without a scroll event. Only a person's gesture folds the field.
+// Following new output changes the render offset without a scroll event. Only a person's gesture folds the controls.
 export function paneRenderer() {
   let id: string | undefined;
   let page: Session['page'] | undefined;
@@ -383,7 +383,8 @@ export function paneRenderer() {
       atEnd = true;
     },
     scroll(sb: Sidebar, e: Scroll, after: After) {
-      if (!session(sb) || !viewport) return;
+      const current = session(sb);
+      if (!viewport) return;
       const person = e.origin.kind === 'person';
       const left = e.contentRows - e.offset - e.bodyRows;
       // A shorter page can clamp the old offset from beyond its new end before ResizeObserver runs.
@@ -396,7 +397,7 @@ export function paneRenderer() {
       }
       // The app rounds the offset but rounds content rows up. An upward step leaves the end.
       const wasPinned = atEnd;
-      atEnd = left <= 0 || (left === 1 && (!person || e.by >= 0));
+      atEnd = !!current && (left <= 0 || (left === 1 && (!person || e.by >= 0)));
       if (!person) {
         const redraw = timer || wasPinned !== atEnd;
         cancel();
@@ -412,14 +413,18 @@ export function paneRenderer() {
         body = undefined;
         sb.host.redraw();
       });
-      if (sb.popup) sb.closeFloating();
+      if (sb.floating) {
+        // Page pickers live inside the cached body. The tab menu, wave and composer do not.
+        if (!current && sb.menuOpenForPage && !sb.menuOpen) body = undefined;
+        sb.closeFloating();
+      }
       // The render carrying this offset may already have finished.
       if (first && viewport.offset === e.offset) sb.host.redraw();
     },
     render(v: View) {
-      if (!isDesktop(v) || !session(v.sb)) return drawSidebar(v);
+      const current = session(v.sb);
       const { rows, columns, scrollOffset: offset } = v;
-      if (!rows || offset === undefined) {
+      if (!isDesktop(v) || !rows || offset === undefined) {
         cancel();
         viewport = undefined;
         return drawSidebar(v);
@@ -427,15 +432,31 @@ export function paneRenderer() {
       if (viewport && (viewport.rows !== rows || viewport.columns !== columns)) cancel();
       const moved = viewport && viewport.offset !== offset;
       viewport = { rows, columns, offset };
-      if (timer) {
+      if (timer && current) {
         folded ??= drawSidebar(v, true, body);
         return folded;
       }
-      // Offset-only renders can beat ui.scroll. Model changes invalidate the conversation separately.
-      if (!moved || !body) body = content(v, v.sb.activeTab);
-      return drawSidebar({ ...v, atEnd }, false, body);
+      // Offset-only renders can beat ui.scroll. Keep the page while the wave moves independently.
+      if (!body || (!timer && !moved)) body = content(v, v.sb.activeTab);
+      return drawSidebar({ ...v, atEnd }, !!timer, body);
     },
   };
+}
+
+// Keep the original row in flow during a gesture, so it scrolls back into place at zero.
+// At rest replace it with an equal spacer. The host rounds scrollTop to the nearest row.
+function pinnedTabs(v: View, offset: number, rows: number): Node {
+  const strip = column(v, [
+    // As at the top, blank space dismisses the menu and its positioned choices sit above the backdrop.
+    v.sb.menuOpen && backdrop(v, 0, -rows),
+    tabBar(v),
+  ], {
+    // Extend the fill a row up for rounding and the pane inset. Leave half a row above the buttons.
+    position: 'absolute', left: 0, right: 0, top: offset - 1,
+    backgroundColor: 'userMessageBackground', paddingTop: py(30),
+  });
+  // Heights use rows, spacing uses half rows. Reserve the controls, gap and hairline.
+  return column(v, [strip], { height: SIZE.control + SPACE.blocks / 2 + ph(1), flexShrink: 0 });
 }
 
 export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
@@ -447,10 +468,12 @@ export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
   const floating = composer && isDesktop(v) && !!v.rows && v.scrollOffset !== undefined;
   const overlay = floating && dockComposer(v, composer, scrolling);
   const covered = sb.floating && !sb.popup;
+  const pinned = isDesktop(v) && !scrolling && v.rows && v.scrollOffset ? pinnedTabs(v, v.scrollOffset, v.rows) : null;
   const children = [
     covered && overlay,
-    !(floating && sb.popup) && backdrop(v),
-    tabBar(v),
+    pinned,
+    !(floating && sb.popup) && !(pinned && sb.menuOpen) && backdrop(v),
+    !pinned && tabBar(v),
     viewMenu(v),
     elsewhere(v),
     progress,
@@ -468,6 +491,6 @@ export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
     floating ? !covered && overlay : composer,
   ];
   // Clip stale offsets when a page shrinks, so the overlay never extends the scroll range.
-  return floating ? column(v, children, { rowGap: SPACE.blocks, minHeight: v.rows, overflow: 'hidden' })
+  return floating || pinned ? column(v, children, { rowGap: SPACE.blocks, minHeight: v.rows, overflow: 'hidden' })
     : page(v, children, dock || sb.floating);
 }

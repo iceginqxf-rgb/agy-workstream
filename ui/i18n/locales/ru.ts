@@ -63,7 +63,6 @@ export const ru: Messages = {
   'tasks.status.staging': 'Ожидает приёмки',
   'tasks.status.unset': 'Не задано',
   'tasks.status.unavailable': 'Статус недоступен',
-  'tasks.status.failed': 'Не удалось изменить статус. Обновите страницу и повторите попытку.',
   'tasks.status.pending': 'Ожидается синхронизация с GitHub',
   'tasks.status.todo': 'К выполнению',
   'tasks.status.in_progress': 'В работе',

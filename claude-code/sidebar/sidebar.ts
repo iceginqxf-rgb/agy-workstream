@@ -111,9 +111,6 @@ const tasksView = () => ({
   expanded: new Set<string>(),
   allEntities: new Set<string>(),
   collapsed: new Set<string>(),
-  failed: false,
-  /** Bumped when an update fails, so the picker shows the real status again. */
-  pickerRevision: 0,
 });
 
 const agentsView = () => ({
@@ -543,18 +540,6 @@ export class Sidebar {
     const task = this.snapshot.tasks.find(({ id }) => id === taskId);
     return task ? taskLabel(task, this.snapshot.state.githubProject) : taskId;
   };
-
-  async updateTaskStatus(taskId: string, status: TaskStatus): Promise<void> {
-    this.tasks.failed = false;
-    try {
-      const res = await this.call('app_update_task_status', { taskId, status });
-      if (res.isError || resultData<{ syncError?: unknown }>(res)?.syncError) throw new Error(resultText(res));
-    } catch {
-      this.tasks.failed = true;
-      this.tasks.pickerRevision += 1;
-    }
-    await this.refresh();
-  }
 
   // ---------------------------------------------------------------- Workers
 

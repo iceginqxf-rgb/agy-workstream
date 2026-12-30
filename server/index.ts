@@ -1792,33 +1792,6 @@ server.registerTool(
   }
 );
 
-server.registerTool(
-  'app_update_task_status',
-  {
-    title: 'Update Task Status (UI)',
-    description: 'Update a task status from the sidebar Tasks Board/List view and sync to GitHub Project if enabled.',
-    inputSchema: toolObject({
-      taskId: TaskRefSchema,
-      status: TaskStatusSchema,
-      workspaceRoot: z.string().optional(),
-    }),
-    _meta: APP_ONLY_META,
-  },
-  async ({ taskId: ref, status, workspaceRoot }) => {
-    const runtime = await resolveRuntime(workspaceRoot);
-    const { store } = runtime;
-    const taskId = store.resolveTaskId(ref, { preferInternalId: true });
-    store.requireActiveTask(taskId);
-    store.assertWritableStatus(status);
-    const updated = store.updateTask(taskId, { status });
-    if (status === 'done' || status === 'canceled') {
-      store.archiveTerminalWorkersForTask(taskId);
-    }
-    const { task, syncError } = await syncLocalChange(runtime, updated);
-    return jsonResult(`Updated ${store.taskLabel(task.id)} -> ${task.status}`, { task, syncError });
-  }
-);
-
 // === Project Management Tools (sidebar project picker / switcher) ===
 server.registerTool(
   'app_init_workstream',

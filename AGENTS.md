@@ -1,6 +1,6 @@
 # AGENTS.md — harness-workstream
 
-last-verified: 2026-12-29
+last-verified: 2026-12-30
 
 Instructions and engineering guardrails for coding agents working in this repository.
 
@@ -98,6 +98,7 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
    - Preserve the seven canonical mappings in `server/task-status.ts` (`backlog` → Backlog, `todo` → Todo, `in_progress` → In Progress, `in_review` → In Review, `staging` → Staging, `done` → Done, `canceled` → Canceled). Preserve custom IDs as `gh:<project>:<option>`. Unset and missing columns are read-only. Waiting is derived.
+   - Keep task status read-only in both sidebars. Lists and boards display and filter status. Only the workflow and GitHub Projects sync change it.
    - Do NOT hardcode agent-attribution HTML comments (e.g. `<!-- rail:agent ... -->`) inside the plugin; that belongs in user-controlled skills such as `rail-kanban`.
 5. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.

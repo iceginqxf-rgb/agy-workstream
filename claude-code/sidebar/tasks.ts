@@ -1,4 +1,4 @@
-import { isCurrentStatus, isTerminalStatus, type StatusColumn } from '../../server/task-status';
+import { isTerminalStatus, type StatusColumn } from '../../server/task-status';
 import type { TaskRecord, WorkerRunMeta } from '../../ui/types';
 import { extractPrNumber, formatShortDate } from '../../ui/utils/format';
 import { labelledColumns } from '../../ui/utils/task-columns';
@@ -15,7 +15,7 @@ import {
 } from '../../ui/utils/task-filter';
 import { stripDuplicatedRolePrefix, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import {
-  FILL, LINE, SIZE, SPACE, button, callout, caption, capped, card, check, chevron, cliChip, column, dim, empty, fixed, flatButton, flexible, floatingToggle, hairline, hung,
+  FILL, LINE, SIZE, SPACE, button, caption, capped, card, check, chevron, cliChip, column, dim, empty, fixed, flatButton, flexible, floatingToggle, hairline, hung,
   icon, inset, isDesktop, isNarrow, link, listRow, menuItem, menuLabel, page, picture, pillButton, px, py, roleBadge, row, search, sectionHead, sectionTitle, segmented, select,
   shrinking, soft, spacer, statusGlyph, text, textButton, toggle, toolbar, workerIcon, type Node, type View,
 } from './kit';
@@ -52,30 +52,6 @@ interface Scope {
 function priorityMark(v: View, { priority }: TaskRecord): Node | null {
   const [mark, color] = priority ? PRIORITY_MARKS[priority] : [];
   return picture(v, PRIORITY_SVG[priority ?? 'none'], priority ?? '', mark ? text(v, mark, { color, size: 'caption' }) : null);
-}
-
-/** Stands in for dragging a card: any column the board can write is one pick away. */
-function statusPicker(v: View, { columns }: Scope, task: TaskRecord, inline = false): Node {
-  const { sb } = v;
-  const current = columns.find((col) => isCurrentStatus(task, col)) ?? columns.find((col) => col.key === task.status);
-  const id = (col: StatusColumn) => `${col.key}|${col.optionId ?? ''}`;
-  const options = columns.filter((col) => col.writable || col === current);
-  const pending = task.githubStatusPending ? dim(v, sb.t('tasks.status.pending')) : null;
-  return row(v, [
-    select(
-      v,
-      `status:${task.id}:${sb.tasks.pickerRevision}`,
-      current ? id(current) : task.status,
-      options.map((col) => ({ value: id(col), label: col.label })),
-      (value) => {
-        const col = options.find((c) => id(c) === value);
-        if (col?.writable) sb.run(sb.updateTaskStatus(task.id, col.key));
-      },
-      sb.t('tasks.filterSection.status'),
-      { inline }
-    ),
-    pending,
-  ]);
 }
 
 function entities(v: View, scope: Scope, task: TaskRecord): Node[] {
@@ -129,13 +105,13 @@ function entities(v: View, scope: Scope, task: TaskRecord): Node[] {
   return items;
 }
 
-function taskDetails(v: View, scope: Scope, task: TaskRecord): Node {
+function taskDetails(v: View, scope: Scope, task: TaskRecord): Node | null {
   const { sb } = v;
   const items = entities(v, scope, task);
+  if (!items.length) return null;
   const all = sb.tasks.allEntities.has(task.id);
   const hidden = items.length - MAX_VISIBLE_ENTITIES;
   const details = [
-    statusPicker(v, scope, task),
     ...(all ? items : items.slice(0, MAX_VISIBLE_ENTITIES)),
     hidden > 0 && inset(v, textButton(
       v, `entities:${task.id}`, all ? sb.t('tasks.showLess') : sb.t('tasks.showMore', { count: hidden }),
@@ -146,7 +122,7 @@ function taskDetails(v: View, scope: Scope, task: TaskRecord): Node {
   return row(v, [
     v.el.Box({ width: px(1), flexShrink: 0, backgroundColor: LINE, children: [] }),
     column(v, details, { flexGrow: 1, flexShrink: 1, minWidth: 0, rowGap: SPACE.rows }),
-  ], { alignItems: 'stretch', columnGap: SPACE.tight, paddingLeft: px(14), paddingTop: py(4), paddingBottom: py(8) });
+  ], { alignItems: 'stretch', columnGap: SPACE.tight, paddingLeft: px(14), paddingBottom: py(6) });
 }
 
 /** The bar over a group, as in `.ws-task-group`. */
@@ -234,6 +210,7 @@ function board(v: View, scope: Scope, tasks: TaskRecord[]): Node {
           row(v, [
             priorityMark(v, task),
             isDesktop(v) ? fixed(v, sb.taskLabel(task.id), { tabular: true }) : dim(v, sb.taskLabel(task.id), { mono: true }),
+            task.githubStatusPending && caption(v, '↑'),
             worker && (isDesktop(v)
               ? flatButton(v, `card-worker:${task.id}`, worker.provider, () => sb.openSession(worker), [
                 cliChip(v, worker),
@@ -241,8 +218,6 @@ function board(v: View, scope: Scope, tasks: TaskRecord[]): Node {
               : button(v, `card-worker:${task.id}`, worker.provider, () => sb.openSession(worker), { plain: true })),
             pr && link(v, pr.pr_url, extractPrNumber(pr.pr_url)),
           ]),
-          // The board cuts off what floats past its edge, because it scrolls sideways.
-          statusPicker(v, scope, task, true),
         ])];
       }),
     ], { width: BOARD_COLUMN_WIDTH, flexShrink: 0, rowGap: isDesktop(v) ? SPACE.blocks : 'xs' });
@@ -447,7 +422,6 @@ export function drawTasks(v: View): Node {
   return page(v, [
     ...head,
     view.filterOpen && !flat && filters(v, scope, false),
-    view.failed && callout(v, t('tasks.status.failed'), 'error'),
     ...(view.view === 'board' ? [board(v, scope, found)]
       : snapshot.tasks.length === 0 ? [empty(v, t('tasks.empty'))]
       : found.length === 0 ? [empty(v, t('tasks.emptyFiltered')), flat && !view.filterOpen && clearButton && row(v, [clearButton], { justifyContent: 'center' })]

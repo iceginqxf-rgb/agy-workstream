@@ -545,15 +545,13 @@ describe('Claude Code sidebar: look', () => {
   for (const [tab, key] of [
     ['tasks', 'filter'], ['tasks', 'tab-menu'], ['tasks', 'wave'], ['agents', 'wave'], ['agents', 'window-archived'], ['agents', 'agent-menu:w1'],
     ['settings', 'default-cli'], ['settings', 'mode-help:balanced'], ['settings', 'mode:extreme'], ['prs', 'method:7'],
-    ['session', 'model:w1'], ['session', 'effort:w1'], ['board', /^status:TASK-2:/], ['tasks', /^status:TASK-2:/],
+    ['session', 'model:w1'], ['session', 'effort:w1'],
   ] as const) {
     it(`closes ${key} in ${tab} on either press or both orders and reopens it`, async () => {
       const { sb, show, host } = await start();
       if (tab === 'session') sb.openSession(sb.snapshot.workers[0]!);
-      else if (tab === 'board') sb.tasks.view = 'board';
       else sb.open(tab);
       await settle();
-      if (tab === 'tasks' && key instanceof RegExp) sb.tasks.expanded.add('TASK-2');
       const outside = 'close-floating';
       const placed = (screen: Screen) => screen.nodes.filter((n) => n.props.position === 'absolute' && n.props.width !== undefined).length;
       assert.equal(show().find(outside), undefined);
@@ -569,12 +567,7 @@ describe('Claude Code sidebar: look', () => {
         else if (key === 'mode:extreme') open.get('mode-confirm');
         else if (key === 'mode-help:balanced') assert.match(open.text, /moderate Worker calls/);
         else open.get(/^pick:/);
-        if (tab === 'board') {
-          const choice = open.get(/^pick:/);
-          const board = open.nodes.find((n) => n.props.overflowX === 'scroll' && walk(n).includes(choice))!;
-          assert.ok(walk(board).some((n) => n.props.position === 'absolute'), 'Inline choices stand above the backdrop');
-        }
-        if (tab !== 'board' && key !== 'wave' && !String(key).startsWith('mode')) assert.equal(placed(open), 1);
+        if (key !== 'wave' && !String(key).startsWith('mode')) assert.equal(placed(open), 1);
         assert.ok(!open.nodes.some((n) => n.type === 'Select'));
         // Dispatch both handlers from the same drawing, even if the first requested a redraw.
         for (const target of sequence) open.press(target);
@@ -663,7 +656,88 @@ describe('Claude Code sidebar: look', () => {
     }
   });
 
-  const shadeFill = (tree: Drawn) => walk(tree).find((n) => n.props.backgroundColor === 'userMessageBackground');
+  const shadeFill = (tree: Drawn) => walk(tree).find((n) => n.props.backgroundColor === 'userMessageBackground' && n.props.flexGrow === 1);
+  const tabDock = (tree: Drawn) => walk(tree).find((n) => n.props.position === 'absolute' && n.props.backgroundColor === 'userMessageBackground');
+
+  it('pins only the desktop strip on every page and keeps its menu, tabs and close targets live', async () => {
+    const { sb } = await start();
+    const draw = (scrollOffset = 12, target = 'desktop') => new Screen(sb, target, 33, { rows: 28, scrollOffset });
+    for (const page of ['tasks', 'agents', 'inbox', 'prs', 'files', 'settings', 'session'] as const) {
+      if (page === 'session') sb.openSession(sb.snapshot.workers[0]!);
+      else sb.open(page);
+      await settle();
+      const screen = draw();
+      const strip = tabDock(screen.tree)!;
+      assert.deepEqual([strip.props.top, strip.props.left, strip.props.right], [11, 0, 0]);
+      assert.equal(strip.props.top + strip.props.paddingTop / 2, 12.5);
+      assert.equal(Math.round(screen.parent(strip).props.height * 20), 37);
+      assert.equal(screen.nodes.filter(n => n.props.key === 'tab-menu').length, 1);
+      assert.ok(walk(strip).includes(screen.get('tab-menu')));
+      assert.ok(walk(strip).some(n => n.props.height === ph(1)));
+      assert.ok(walk(strip).every(n => !n.props.key || /^(tab:|close:|tab-menu$)/.test(n.props.key)));
+      for (const plain of [draw(0), draw(12, 'terminal'), draw(12, 'vscode')]) {
+        assert.equal(tabDock(plain.tree), undefined);
+        plain.get('tab-menu');
+      }
+    }
+    draw().press('tab-menu');
+    const menu = draw();
+    assert.ok(menu.nodes.some(n => n.props.top === ph(32) && walk(n).includes(menu.get('open:files'))));
+    assert.equal(menu.parent(menu.get('close-floating')).props.bottom, -28);
+    menu.press('close-floating');
+    assert.equal(draw().find('open:files'), undefined);
+    draw().press('tab-menu');
+    draw().press('open:files');
+    assert.equal(sb.activeId, 'files');
+    draw().press('close:files');
+    assert.ok(!sb.tabs.some(t => t.id === 'files'));
+    draw().press('tab:tasks');
+    assert.equal(sb.activeId, 'tasks');
+  });
+
+  it('shares the scroll pause with the wave page without redrawing its body or folding on sync', async () => {
+    const { sb, host } = await start();
+    surface = 'desktop';
+    const pane = paneRenderer();
+    const draw = (scrollOffset: number) => pane.render({ sb, el, surface, rows: 28, columns: 36, scrollOffset }) as Drawn;
+    const pending = new Set<() => void>();
+    const move = (offset: number, by: number, kind: 'person' | 'plugin' = 'person') =>
+      pane.scroll(sb, { offset, by, bodyRows: 28, contentRows: 80, origin: { kind } }, (ms, fn) => {
+        assert.equal(ms, 120);
+        pending.add(fn);
+        return { cancel: () => pending.delete(fn) };
+      });
+    const body = (tree: Drawn) => walk(tree).find(n => n.props.overflowY === 'scroll')!.children[0];
+    walk(draw(0)).find(n => n.props.key === 'tab-menu')!.props.onPress();
+    const open = draw(0);
+    const before = host.redraws;
+    for (let offset = 1; offset <= 10; offset++) {
+      move(offset, 1);
+      const tree = draw(offset);
+      assert.equal(sb.menuOpen, false);
+      assert.equal(tabDock(tree), undefined);
+      assert.equal(body(tree), body(open));
+      assert.ok(walk(tree).some(n => n.props.top === offset + 28 - 2.2 && walk(n).some(c => c.props.key === 'wave')));
+    }
+    assert.equal(host.redraws, before);
+    assert.equal(pending.size, 1);
+    for (const finish of pending) finish();
+    pending.clear();
+    assert.equal(host.redraws, before + 1);
+    assert.equal(tabDock(draw(10))!.props.top, 9);
+    pane.invalidate();
+    assert.equal(tabDock(draw(10))!.props.top, 9);
+    move(11, 1, 'plugin');
+    assert.equal(tabDock(draw(11))!.props.top, 10);
+    move(7, -4);
+    sb.open('agents');
+    assert.ok(tabDock(draw(7)));
+    assert.equal(pending.size, 0);
+    move(0, -7);
+    const top = draw(0);
+    assert.equal(tabDock(top), undefined);
+    assert.equal(walk(top).filter(n => n.props.key === 'tab-menu').length, 1);
+  });
 
   it('covers the sides and bottom of the floating composer with one spare row for rounding', async () => {
     const { sb, show } = await start();
@@ -776,6 +850,7 @@ describe('Claude Code sidebar: look', () => {
     const draft = (tree: Drawn) => walk(tree).find((n) => n.type === 'Input' && /^draft:/.test(n.props.key))!;
     const anchor = (tree: Drawn) => (tree.children.at(-1) as Drawn).props;
     const pinned = (tree: Drawn) => {
+      assert.ok(tabDock(tree));
       assert.equal(shadeFill(tree), undefined);
       assert.equal(anchor(tree).bottom, 0);
       assert.equal(anchor(tree).top, undefined);
@@ -803,6 +878,7 @@ describe('Claude Code sidebar: look', () => {
     assert.equal(host.redraws, before + Number(order === 'render first'));
     const first = draw(18);
     assert.equal(body(first), body(updated));
+    assert.equal(tabDock(first), undefined);
     assert.equal(anchor(first).height, 0);
     assert.equal(anchor(first).overflow, 'hidden');
     assert.ok(shadeFill(first.children.at(-1) as Drawn));
@@ -816,6 +892,7 @@ describe('Claude Code sidebar: look', () => {
     rest();
     assert.equal(host.redraws, folded + 1);
     assert.ok(shadeFill(draw(15)));
+    assert.equal(tabDock(draw(15))!.props.top, 14);
     assert.equal(anchor(draw(15)).top, 42);
     session.error = 'New content';
     assert.equal(anchor(draw(15)).top, 42);
@@ -1441,8 +1518,8 @@ describe('Claude Code sidebar: project', () => {
 });
 
 describe('Claude Code sidebar: tasks', () => {
-  it('searches, filters and changes a status from the picker', async () => {
-    const { sb, host, show, press } = await start();
+  it('filters by status but offers no status editor on any surface', async () => {
+    const { sb, show, press } = await start();
     show().get(/^tasks-search/).props.onInput('task-3');
     assert.match(show().text, /Title of TASK-3/);
     assert.doesNotMatch(show().text, /Title of TASK-2/);
@@ -1453,20 +1530,20 @@ describe('Claude Code sidebar: tasks', () => {
     assert.equal(show().find('task:TASK-3'), undefined);
 
     await press('task:TASK-2');
-    const picker = () => show('terminal').get(/^status:TASK-2/);
-    assert.equal(picker().props.value, 'in_progress|');
-    picker().props.onSelect('in_progress|');
-    picker().props.onSelect('done|');
-    await settle();
-    assert.deepEqual(host.of('app_update_task_status'), [{ taskId: 'TASK-2', status: 'done', workspaceRoot: ROOT }]);
-
-    host.answers.app_update_task_status = () => ({ structuredContent: { syncError: 'offline' } });
-    const { key } = picker().props;
-    picker().props.onSelect('todo|');
-    await settle();
-    assert.match(show().text, /Status update failed/);
-    assert.notEqual(picker().props.key, key, 'A new key puts the real status back on screen');
-    assert.equal(sb.tasks.failed, true);
+    sb.closeFloating();
+    sb.tasks.statuses = [];
+    sb.tasks.expanded.add('TASK-1');
+    for (const target of ['desktop', 'terminal', 'vscode']) {
+      sb.tasks.view = 'list';
+      const list = show(target);
+      list.get('doc:TASK-1:1');
+      assert.equal(list.find(/^status:/), undefined);
+      sb.tasks.view = 'board';
+      const board = show(target);
+      board.get('card-worker:TASK-2');
+      assert.equal(board.find(/^status:/), undefined);
+      assert.equal(board.nodes.some(n => n.props.overflowX === 'scroll'), target === 'desktop');
+    }
   });
 
   it('keeps what the person typed while polls redraw the field', async () => {

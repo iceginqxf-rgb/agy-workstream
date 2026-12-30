@@ -70,7 +70,7 @@ export function positionMenu(menu: HTMLDivElement | null, onDismiss: () => void)
     style.setProperty('--anchor-width', `${rect.width}px`);
     style.right = 'auto';
     const width = menu.offsetWidth;
-    const left = menu.matches('.right, .ws-popover:not(.ws-status-menu)') ? rect.right - width : rect.left;
+    const left = menu.matches('.right, .ws-popover') ? rect.right - width : rect.left;
     style.left = `${Math.max(margin, Math.min(left, window.innerWidth - margin - width))}px`;
   };
 

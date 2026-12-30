@@ -67,7 +67,6 @@ export const es: Messages = {
   'tasks.status.staging': 'Pendiente de aceptación',
   'tasks.status.unset': 'Sin definir',
   'tasks.status.unavailable': 'Estado no disponible',
-  'tasks.status.failed': 'Error al cambiar el estado. Actualiza y vuelve a intentarlo.',
   'tasks.status.pending': 'Sincronización con GitHub pendiente',
   'tasks.status.todo': 'Pendiente',
   'tasks.status.in_progress': 'En curso',

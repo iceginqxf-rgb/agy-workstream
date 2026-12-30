@@ -67,7 +67,6 @@ export const ja: Messages = {
   'tasks.status.staging': '受け入れ待ち',
   'tasks.status.unset': '未設定',
   'tasks.status.unavailable': '利用できないステータス',
-  'tasks.status.failed': 'ステータスの更新に失敗しました。再読み込みしてお試しください。',
   'tasks.status.pending': 'GitHub への同期待ち',
   'tasks.status.todo': 'Todo',
   'tasks.status.in_progress': '進行中',
