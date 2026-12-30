@@ -149,6 +149,28 @@ const probe = `
     await click('.ws-dtab.active .ws-dtab-close');
     await click('.ws-plus-wrap > button');
     await click('.ws-popover-item', 2);
+    const fontTargets = [document.body, document.getElementById('root'), document.querySelector('.ws-pr-split > button')];
+    // Let Chrome resolve platform aliases (e.g. BlinkMacSystemFont) on both sides.
+    const reference = document.createElement('span');
+    document.body.append(reference);
+    const checkFonts = (stack, label) => {
+      reference.style.fontFamily = stack;
+      const expected = getComputedStyle(reference).fontFamily;
+      for (const el of fontTargets) {
+        const actual = getComputedStyle(el).fontFamily;
+        check(actual === expected, label + ' ' + el.tagName + ': ' + actual);
+      }
+    };
+    for (const theme of ['light', 'dark']) {
+      const root = document.documentElement;
+      root.dataset.theme = theme;
+      root.style.setProperty('--font-sans', '"Host Sans", serif');
+      checkFonts('"Host Sans", serif', theme + ' host font');
+      root.style.removeProperty('--font-sans');
+      checkFonts('-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+        theme + ' fallback font');
+    }
+    reference.remove();
     await click('.ws-pr-split button');
     check(window.mergeArgs.expectedRepo === 'org/one' && window.mergeArgs.prNumber === 7 &&
       document.body.innerText.includes('merge queued'), 'merge error or repository missing');
@@ -346,7 +368,7 @@ const probe = `
 `;
 
 const chrome = process.env.CHROME_BIN;
-if (chrome) it('checks read-only task views, light/dark focus, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
+if (chrome) it('checks read-only task views, light/dark focus and fonts, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
   const { build } = await import('vite');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-settings-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
@@ -369,7 +391,7 @@ if (chrome) it('checks read-only task views, light/dark focus, read-only setting
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=7400',
+    '--headless=new', '--window-size=380,800', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=7400',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

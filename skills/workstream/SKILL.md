@@ -10,7 +10,7 @@ description: >-
 
 # Workstream Orchestrator Playbook
 
-last-verified: 2026-12-29
+last-verified: 2026-12-30
 
 When the user activates `/workstream` or asks to manage a multi-task goal as a Workstream, **you are the Orchestrator**.
 
@@ -30,19 +30,19 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
    5. Call `spawn_worker` with `taskId` (required) and a self-contained `prompt`.
 3. **Never block on workers.**
    - `spawn_worker` starts the external CLI (`codex` / `droid` / `pi` / `claude`) in a backend-managed isolated git worktree and returns immediately.
-   - If the provider is `antigravity`, the default here, `spawn_worker` returns a prepared brief — dispatch it immediately with `invoke_subagent` (using `ws-worker` role/instructions).
+   - In Antigravity the default provider is `antigravity`. When `spawn_worker` or `spawn_validator` returns `worker.nativeSubagentBrief`, immediately pass it unchanged to `invoke_subagent` with the `ws-worker` role. Native subagents report back directly and need no watcher.
    - Never ask for directory or schema paths. Settings handles known projects, board binding, global language and project-specific mode, default CLI / model / effort and role overrides.
    - Pi starts and resumes with `pi --mode json`. The backend builds both commands.
 4. **Language mirroring (mandatory).**
    - The whole chain — `create_task` titles/descriptions, `plan.md`, `spawn_worker` titles/prompts, Inbox approval cards, `post_update`/`update_ledger`, GitHub Issue/PR titles/descriptions, Worker prompts, and every human-readable Handoff field — defaults to the language the user is currently using in the main session; code identifiers, file paths, branch names, and shell commands remain as-is.
 5. **Watch every external worker via an AGY native background task (mandatory).**
-   - For a single worker, immediately after `spawn_worker` (and after every `send_worker_message` that resumes an external CLI worker `codex` / `droid` / `pi` / `claude`), launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
+   - For one external CLI worker, immediately after `spawn_worker`, `spawn_validator` or a resume via `send_worker_message`, launch a background watcher with `run_command` using `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 300`:
 
      ```bash
      node scripts/watch-worker.mjs <workerId> --workspace <workspaceRoot>
      ```
 
-   - For **2+ parallel workers spawned for one milestone/wave**, always prefer the Wave Barrier watcher with a single background task listing every worker id:
+   - For **2+ parallel external workers spawned for one milestone/wave**, always prefer the Wave Barrier watcher with a single background task listing every worker id:
 
      ```bash
      node scripts/watch-worker.mjs <wrk1> <wrk2> ... --workspace <workspaceRoot>
@@ -50,15 +50,15 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
 
      Defaults: `--mode barrier`, `--fail-fast`, `--tail-grace-sec 180`, `--interval-ms 1500`, `--timeout-sec 900`. Optional flags: `--mode first` (exit on the first terminal worker), `--no-fail-fast`, `--tail-grace-sec <N>` (floats allowed; `0` disables). Invalid numeric values exit `1` with an error on stderr. Repeated worker ids are watched once.
    - The watcher polls `.workstream/runs/<workerId>/meta.json`. Single-worker mode prints the classic summary (`WORKER_ID`, `TASK_ID`, `STATUS`, `FAILURE_REASON`, `PROVIDER`, `MODEL`, `BRANCH`, `SALIENT_SUMMARY`, `HANDOFF_PATH`); wave mode prints `WAVE_MODE`/`WAVE_REASON`/`WAVE_TOTAL`/`WAVE_COMPLETED`/`WAVE_FAILED`/`WAVE_RUNNING` counts followed by a `---`-separated block per worker.
-   - When the background task finishes, review the handoff/logs (`list_workers` / `get_worker_logs`), update task status + ledger, and decide the next step. Watchers work with the sidebar closed. Sidebar polling does not acknowledge completions. Manual Report sends the message and then acknowledges it.
+   - When the background task finishes, review each result with `list_workers({workerId})` or `get_worker_logs`, update task status + ledger, and decide the next step. Watchers work with the sidebar closed. Sidebar polling does not acknowledge completions. Manual Report sends the message and then acknowledges it.
    - Stop is a fallback for the active source only when `continuationActive=false`. It prioritizes unreviewed failures and reminds about unreviewed completions when no workers are running. Keep watchers active regardless of the compatibility field `autoNotifyOrchestrator`.
    - **Handle the wave outcome by `WAVE_REASON`:**
      - `all_completed` → check every result for failures and interruptions, then write ONE aggregated milestone report (`post_update` + `update_ledger`) and surface a single Inbox decision card for the whole wave instead of one card per worker.
      - `fail_fast` → a worker hit `failed`/`interrupted` while others still run. Quietly `send_worker_message` to resume the failed worker with corrective instructions, then re-attach a combined watcher for the resumed worker plus the still-running tail workers.
      - `tail_grace` → at least one worker completed and the grace window expired while others still run. Review the finished workers' handoffs now, then re-watch only the remaining tail workers (`node scripts/watch-worker.mjs <remainingIds...> --workspace <workspaceRoot>`).
 6. **Structured Handoff review & Resume-first policy:**
-   - When a worker finishes (or fails), inspect its handoff via `list_workers` / `get_worker_logs`.
-   - After consuming a completed research or review report, acknowledge that exact worker with `list_workers({workerId})` or `get_worker_logs`, or pass its `reviewedWorkerId` to the next `spawn_worker` for the same task to acknowledge a successful handoff on dispatch.
+   - Review a single result with `list_workers({workerId})` or `get_worker_logs`. Both acknowledge that worker’s terminal result. Without `workerId`, `list_workers` acknowledges **all selected terminal results**, even when it omits handoffs. Use that form only when ready to review the whole list.
+   - To acknowledge a successful research or review handoff on dispatch, pass its `reviewedWorkerId` to the next `spawn_worker` for the same task.
    - Accept only evidence-backed handoffs (concrete command outputs, checks, discovered issues).
    - If a worker stopped with `worker_exited_without_handoff` or missed a requirement, prefer `send_worker_message` to **resume** that same worker session instead of spawning a new one.
    - In `balanced` / `extreme` mode the backend first retries mechanical failures itself (see "Automatic retry" below); step in only once the worker is `failed`.
@@ -78,8 +78,8 @@ When the user activates `/workstream` or asks to manage a multi-task goal as a W
 
 ## Automatic retry, independent review, merge and verify
 
-- **Automatic retry:** when a worker exits without a valid handoff, its process fails, or it reports `successState: failure`, the backend resumes the same session up to 0 (`default`), 1 (`balanced`), or 2 (`extreme`) times. The worker stays `running` meanwhile, so watchers do not wake you. `review` workers, `antigravity` subagents, user-initiated turns, `cli_not_found`, and interrupted workers are never retried.
-- **`spawn_validator`:** pass `taskId` (optionally `workerId`, `prUrl`, `branchName`) to dispatch a read-only `review` worker with `plan.md`, the implementer's summary, and the review target (a diff, or without a Git worktree the files listed in the Handoff). Watch it like any worker. Its `salientSummary` starts with `VERDICT: PASS` or `VERDICT: REJECT`; on REJECT, send the findings back to the implementer with `send_worker_message`.
+- **Automatic retry:** when a worker exits without a valid handoff, its process fails, or it reports `successState: failure`, the backend resumes the same session up to 0 (`default`), 1 (`balanced`), or 2 (`extreme`) times. The worker stays `running` meanwhile, so watchers do not wake you. `review` workers, native subagents, user-initiated turns, `cli_not_found`, and interrupted workers are never retried.
+- **`spawn_validator`:** pass `taskId` (optionally `workerId`, `prUrl`, `branchName`) to dispatch a read-only `review` worker with `plan.md`, the implementer's summary, and the review target (a diff, or without a Git worktree the files listed in the Handoff). Start a watcher only for an external CLI validator. For a native validator, dispatch the returned `worker.nativeSubagentBrief` as in step 3. Its `salientSummary` starts with `VERDICT: PASS` or `VERDICT: REJECT`; on REJECT, send the findings back to the implementer with `send_worker_message`.
 - **`app_merge_and_verify`:** sidebar-only (you cannot call it). The user's approval delivers the result, runs available `typecheck` / `build` / `test` scripts when Git verification is enabled, and records the thread and ledger update. What it does depends on the workspace (see "Adaptive delivery"). Do not repeat those steps after it reports success.
 
 ## Adaptive delivery
@@ -100,7 +100,7 @@ Git capabilities are probed live and apply in every orchestration mode. The back
 
 ## Orchestration Modes (`delegationMode`)
 
-Settings stores mode and Worker selections in `.workstream/profiles.json`. Global `profiles.json` supplies `uiLanguage` and the initial template. Ignore the legacy `worker-profiles.json` mirror. For `balanced` and `extreme`, the `PreInvocation` hook injects a short reminder when the mode first applies or changes. `default` injects nothing, so after switching back, disregard any earlier mode reminder still in the conversation.
+Antigravity stores mode and Worker selections in `.workstream/profiles.json`. Claude Code uses `.workstream/profiles.claude-code.json`. Global `profiles.json` supplies `uiLanguage` and the initial template. Ignore the legacy `worker-profiles.json` mirror. For `balanced` and `extreme`, the `PreInvocation` hook injects a short reminder when the mode first applies or changes. `default` injects nothing, so after switching back, disregard any earlier mode reminder still in the conversation.
 
 | Mode | Research | Plan | Review |
 | --- | --- | --- | --- |

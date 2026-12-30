@@ -1,12 +1,13 @@
 # 工程流程与治理基线
 
-last-verified: 2026-12-28
+last-verified: 2026-12-30
 
 本页约定仓库如何交付和复核。运行时配置见[架构说明](ARCHITECTURE.md)，开发护栏见 [AGENTS.md](../AGENTS.md)。
 
 ## 真源、角色与项目例外
 
-- 用户确定目标、验收范围和发布授权。GitHub 模式下任务编号就是 Issue 号（`TASK-188` 对应 Issue #188），私有模式下 `TASK-N` 依次递增。Orchestrator 在 `.workstream/tasks/TASK-N/plan.md` 写边界、取舍和可复现验收条件。Worker 负责变更、测试和交接，审查者核对实际 diff 与消费者，维护者核准合并、例外和治理记录。
+- 用户确定目标、验收范围和发布授权。Orchestrator 在 `.workstream/tasks/<taskId>/plan.md` 写边界、取舍和可复现验收条件。Worker 负责变更、测试和交接，审查者核对实际 diff 与消费者，维护者核准合并、例外和治理记录。
+- 私有任务按 `TASK-N` 递增。GitHub 任务在创建 Issue 前使用 `DRAFT-N`。绑定仓库的 Issue #188 对应 `TASK-188`，跨仓 Issue 使用 `GH-<owner>-<repo>-<number>`，显示为 `owner/repo#number`。目标目录已占用时可能改用 `GH-<number>`。同步后按当前任务 ID 查找计划，编号迁移规则见[双宿主说明](ARCHITECTURE.md#7-hosts)。
 - 以当前任务源的 `task.json` 及关联计划追踪执行。原生任务不创建 Issue。绑定 Projects v2 后，按 Issue 和看板选项 ID 对账，插件创建的 Issue 标题不带编号。切换源保留原记录，禁止跨源复用任务或 Worker。
 - 本仓 PR 基于 `main`。后端按 Worker 创建 `ws/<workerId>`，可由 `runs/<workerId>/meta.json` 回查任务、分支和基线。一个任务可能有多次尝试，PR 写明任务号、实际分支、提交和关联 Issue，合并前复核获准的 head。保留自动分支名与任务前缀，提交主题可直接描述交付结果，兼容既有非 Conventional Commits 历史。
 - 入口保留 `README.md`、`AGENTS.md` 和兼容路径 `docs/ARCHITECTURE.md`。`skills/workstream/`、`rules/AGENTS.md`、`agents/ws-worker.md`、`.claude-plugin/`、`claude-code/` 是宿主运行资产，按原位置和文件名维护。稳定产品需求、定稿研究、运维手册按需放入 `docs/prd/`、`docs/research/`、`docs/ops/`。架构决策使用三位序号，定稿研究、决策和日期治理报告以新增记录追溯变化。
@@ -37,7 +38,7 @@ pnpm test
 
 ## 设置和唤醒
 
-Settings 支持选择已知项目、任务源与 GitHub 绑定。项目级 `.workstream/profiles.json` 保存编排模式、默认 CLI / 模型 / 思考强度与角色覆盖。插件数据目录的 `profiles.json` 提供全局语言和初始模板。旧 `worker-profiles.json` 不参与读取。所有目录由后端管理。
+Settings 支持选择已知项目、任务源与 GitHub 绑定。Antigravity 用 `.workstream/profiles.json`，Claude Code 用 `.workstream/profiles.claude-code.json`，分别保存编排模式、默认 CLI / 模型 / 思考强度与角色覆盖。各宿主插件数据目录的 `profiles.json` 提供全局语言和初始模板。旧 `worker-profiles.json` 不参与读取。所有目录由后端管理。
 
 外部 CLI 每次派发或恢复后，Orchestrator 立即启动 `scripts/watch-worker.mjs`，同波多名 Worker 共用 barrier。收到后台任务通知后逐一核对状态、日志和交接，确认已审的 Worker，继续跟踪未结束者。遇到 `worker_exited_without_handoff` 优先恢复原会话。Stop 只在活动会话且 `continuationActive=false` 时兜底，先提醒未审失败，当前源无运行中 Worker 后提醒未审完成。侧栏轮询不自动确认结果，Report 可手动回报。`autoNotifyOrchestrator` 仅兼容读写，不能关闭上述链路。
 

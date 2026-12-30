@@ -90,10 +90,12 @@ pnpm dev:ui         # Vite dev server for UI iteration
 3. **Two hosts**:
    - Both hosts work on the same `.workstream/` in a project. Only the Worker settings are separate. Take names from `server/data-dir.ts` or `hooks/plugin-data.mjs`, never write them out. One host orchestrates at a time (`server/orchestrator.ts`): a new tool that plans or delegates calls `resolveOrchestratorRuntime`.
    - The provider that is the host itself is native, the other host's is a CLI. Ask `isNativeWorker(meta)` or `cli.native`, never compare with a provider name.
-   - Claude Code specifics live only in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. `claude-code/hook.mjs` translates payloads and runs the scripts in `hooks/`. Change a rule there, never in the adapter.
-   - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Files reachable from `claude-code/sidebar/register.ts` import by relative path only: no packages, React, Node or timers. A change to a sidebar action belongs in `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
+   - Keep Claude Code entry points and host instructions in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. The adapter `claude-code/hook.mjs` translates payloads. Change shared Hook rules in `hooks/`.
+   - Select lifecycle capabilities in `server/index.ts` (session project, MCP App resource, server-owned or hosted workers). Keep process management in `server/workers/`. Both paths use the same `WorkerRunner`, project records, tool schemas and handoff protocol.
+   - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Update sidebar actions in both `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
+   - Check the runtime imports reachable from `claude-code/sidebar/register.ts` after type erasure. Use only relative paths, no packages, React, Node or native timers. Use `$.clock` in the entry point. Audit the source graph including type imports separately. The module test in `tests/claude-sidebar.test.ts` skips type-only imports, which can reach `ui/i18n/index.ts` and `server/data-dir.ts`. Keep those edges type-only.
    - Do not add `.mcp.json` or `hooks/hooks.json`. Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
-   - Keep `name` and `version` equal in `plugin.json` and `.claude-plugin/plugin.json`. Run `claude plugin validate .` after changing Claude Code files.
+   - Keep `name` and `version` equal in `plugin.json` and `.claude-plugin/plugin.json`. Match the plugin version in `package.json` and the MCP server. The MCP App client is versioned separately (see [Hosts](docs/ARCHITECTURE.md#7-hosts)). Run `claude plugin validate .` after changing Claude Code files.
 4. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
