@@ -44,6 +44,7 @@ export interface TaskRecord {
   parentTaskId?: string | null;
   fields: Record<string, string | number | boolean | string[]>;
   links: TaskLink[];
+  linksCompacted?: boolean;
   githubIssue?: GitHubIssueRef | null;
   createdBySessionId?: string | null;
   createdAt: string;

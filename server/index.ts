@@ -1843,6 +1843,12 @@ server.registerTool(
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
       }
+    } else if (input.taskId) {
+      // The card or sidebar snapshot can predate a PR. Check disk before consuming the answer.
+      const task = runtime.store.requireActiveTask(input.taskId);
+      if (task.links.some(link => 'pr_url' in link)) {
+        throw new Error(`Task ${task.id} has a linked pull request. Review it before delivery.`);
+      }
     }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
     const merged =

@@ -292,7 +292,7 @@ it('#214 preserves answer identity, pending totals and multiple cards under extr
   assert.ok(jsonBytes(bounded) <= 480 * 1024);
 });
 
-it('#214 compacted approval cannot turn a PR reference into local delivery', () => {
+function deliveryApproval() {
   const source = largeSnapshot();
   source.capabilities = { hasGitRepo: true, hasGitWorktree: true, defaultBranch: 'main', hasGitHubRemote: false };
   const task = source.tasks[0];
@@ -305,9 +305,88 @@ it('#214 compacted approval cannot turn a PR reference into local delivery', () 
   const set = questionSet('approve', '请确认这次交付');
   const question = set.questions[0];
   question.options = ['合并到 main'];
-  question.detailedContext = '文'.repeat(35000) + ' PR #42';
   source.pendingQuestions = [set];
   const answers = [{ header: question.header, question: question.question, answer: question.options[0] }];
+  return { source, task, set, question, answers };
+}
+
+it('#214 compacted links preserve a PR added after approval was queued and disable automatic delivery', () => {
+  const { source, task, set, question, answers } = deliveryApproval();
+  set.prUrls = [];
+  task.links = Array.from({ length: 20 }, (_, i) => ({ session_id: String(i).padStart(11, '0') }));
+  const pr = { pr_url: 'https://github.com/a/b/pull/42' };
+  task.links.push(pr);
+  assert.equal(resolveBackendAction(set, answers, source), null);
+  const snap = compactSnapshot(source);
+  const [card] = snap.pendingQuestions;
+  const summary = snap.tasks.find(t => t.id === task.id)!;
+  assert.equal(card.questions[0].compacted, undefined);
+  assert.equal(task.links.length, 21);
+  assert.equal(summary.links.length, 17);
+  assert.equal(resolveBackendAction(card, answers, snap), null);
+  assert.deepEqual(summary.links[0], pr);
+  assert.equal(summary.linksCompacted, true);
+  assert.equal(task.linksCompacted, undefined);
+  assert.deepEqual(task.links.at(-1), pr);
+
+  // Even if no PR fits in the summary, missing links must block both local actions.
+  pr.pr_url += 'x'.repeat(600);
+  const partial = compactSnapshot(source);
+  assert.equal(resolveBackendAction(set, answers, partial), null);
+  const accept = [{ header: question.header, question: question.question, answer: '验收通过' }];
+  partial.capabilities = { hasGitRepo: false, hasGitWorktree: false, defaultBranch: null, hasGitHubRemote: false };
+  assert.equal(resolveBackendAction(set, accept, partial), null);
+  task.links = task.links.slice(0, 1);
+  const intact = compactSnapshot(source);
+  assert.equal(intact.tasks.find(t => t.id === task.id)?.linksCompacted, undefined);
+  assert.equal(resolveBackendAction(set, answers, intact)?.kind, 'local_merge');
+});
+
+it('#214 local delivery rechecks disk links before consuming a stale approval', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-stale-approval-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspaceRoot = path.join(home, 'project');
+  const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
+  store.initializeProject();
+  const task = store.createTask({ title: 'Delivery', status: 'in_review' });
+  const { set, answers } = deliveryApproval();
+  const card = store.queueQuestions({ taskId: task.id, questions: set.questions });
+  assert.deepEqual(card.prUrls, []);
+  const { rpc } = await session(t, home, store);
+  store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/a/b/pull/42' }] });
+  const result = await rpc('tools/call', {
+    name: 'app_merge_and_verify',
+    arguments: { workspaceRoot, taskId: task.id, action: 'local_merge', questionSetId: card.id, answers },
+  }, 'stale approval', 2, true);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /pull request/i);
+  assert.equal(store.listQuestionSets()[0].status, 'pending');
+  assert.equal(store.requireActiveTask(task.id).status, 'in_review');
+});
+
+it('#214 oversized responses retain the original request ID whenever a minimal error fits', async t => {
+  let line = '';
+  const output = new Writable({ write(chunk, _encoding, done) { line = chunk.toString(); done(); } });
+  const transport = new FrameLimitedTransport(new PassThrough(), output);
+  const overhead = jsonBytes({ jsonrpc: '2.0', id: '', error: { code: -32603, message: '' } }) + 1;
+  const lastId = 'x'.repeat(512 * 1024 - overhead - 1);
+  for (const id of ['x'.repeat(480 * 1024), '汉'.repeat(174735), lastId, lastId + 'x', 'x'.repeat(513 * 1024)]) {
+    await transport.send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: long }] } });
+    const frame = JSON.parse(line);
+    const bytes = Buffer.byteLength(line);
+    const fits = jsonBytes({ jsonrpc: '2.0', id, error: { code: -32603, message: '' } }) + 1 < 512 * 1024;
+    t.diagnostic('ID ' + jsonBytes(id) + ' B, frame ' + bytes + ' B, hasId ' + ('id' in frame));
+    assert.ok(bytes < 512 * 1024);
+    assert.equal('id' in frame, fits);
+    if (fits) assert.ok(frame.id === id);
+    assert.ok(frame.error || frame.result?.structuredContent?.truncated);
+  }
+  await transport.close();
+});
+
+it('#214 compacted approval cannot turn a PR reference into local delivery', () => {
+  const { source, set, question, answers } = deliveryApproval();
+  question.detailedContext = '文'.repeat(35000) + ' PR #42';
   assert.equal(resolveBackendAction(set, answers, source), null);
   const snap = compactSnapshot(source);
   const [card] = snap.pendingQuestions;
@@ -325,6 +404,7 @@ it('#214 compacted approval cannot turn a PR reference into local delivery', () 
   assert.equal(resolveBackendAction(card, accept, withoutGit), null);
 
   question.mergeAction = { optionIndex: 0, repo: 'owner/repo', prNumbers: [42] };
+  assert.ok(source.capabilities);
   source.capabilities.githubOrigin = 'owner/repo';
   assert.equal(resolveBackendAction(set, answers, source)?.kind, 'pr');
   assert.equal(resolveBackendAction(compactSnapshot(source).pendingQuestions[0], answers, source), null);

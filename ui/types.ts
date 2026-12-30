@@ -58,6 +58,7 @@ export interface TaskRecord {
     | { url: { url: string; label?: string } }
     | { experiment: { path: string; label?: string } }
   >;
+  linksCompacted?: boolean;
   githubIssue?: {
     owner: string;
     repo: string;

@@ -40,11 +40,30 @@ export function boundedList<T>(items: T[], budget: number, limit = Infinity, tai
   return tail ? items.slice(items.length - count) : items.slice(0, count);
 }
 
+function summaryLinks(links: TaskRecord['links']) {
+  const budget = 512;
+  if (jsonBytes(links) <= budget) return links;
+  // Preserve whole URLs. Skip an oversized entry so it cannot hide later PRs.
+  const selected: TaskRecord['links'] = [];
+  let size = 2;
+  for (const pr of [true, false]) {
+    for (const link of links) {
+      if (('pr_url' in link) !== pr) continue;
+      const bytes = jsonBytes(link) + (selected.length ? 1 : 0);
+      if (size + bytes > budget) continue;
+      selected.push(link);
+      size += bytes;
+    }
+  }
+  return selected;
+}
+
 export function taskSummary(task: TaskRecord) {
+  const links = summaryLinks(task.links ?? []);
   return {
     ...task, title: preview(task.title, 256), notes: preview(task.notes, 200),
     fields: jsonBytes(task.fields ?? {}) <= 256 ? task.fields : {},
-    links: boundedList(task.links ?? [], 512),
+    links, ...(links.length < task.links?.length && { linksCompacted: true }),
   };
 }
 
@@ -285,14 +304,20 @@ export class FrameLimitedTransport extends StdioServerTransport {
     }
 
     const hint = 'Response truncated to protect the MCP connection. Request a smaller selection.';
-    if (id !== undefined && jsonBytes(id) < 480 * KiB) {
-      if (result && 'content' in result) {
-        return this.writeFrame({ jsonrpc: '2.0', id, result: {
+    if (id !== undefined) {
+      const fallback: JSONRPCMessage = result && 'content' in result
+        ? { jsonrpc: '2.0', id, result: {
           content: [{ type: 'text', text: hint }], structuredContent: { truncated: true, hint },
           isError: result.isError,
-        } });
+        } }
+        : { jsonrpc: '2.0', id, error: { code: -32603, message: hint, data: { truncated: true } } };
+      if (jsonBytes(fallback) + 1 < TOOL_FRAME_BYTES) return this.writeFrame(fallback);
+
+      // A large request ID may leave room only for the mandatory error fields.
+      for (const message of ['Truncated', '']) {
+        const minimal: JSONRPCMessage = { jsonrpc: '2.0', id, error: { code: -32603, message } };
+        if (jsonBytes(minimal) + 1 < TOOL_FRAME_BYTES) return this.writeFrame(minimal);
       }
-      return this.writeFrame({ jsonrpc: '2.0', id, error: { code: -32603, message: hint, data: { truncated: true } } });
     }
     return this.writeFrame({ jsonrpc: '2.0', error: { code: -32600, message: hint } });
   }

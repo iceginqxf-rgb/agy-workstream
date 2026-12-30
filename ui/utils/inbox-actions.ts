@@ -161,7 +161,8 @@ export function resolveBackendAction(
   { tasks, workers, capabilities, state }: BackendActionContext
 ): BackendAction | null {
   // Omitted context can name a PR or otherwise change the meaning of approval.
-  if (set.questions.some(question => question.compacted === true)) return null;
+  const task = tasks.find((t) => t.id === set.taskId);
+  if (task?.linksCompacted === true || set.questions.some(question => question.compacted === true)) return null;
   const approval = resolvePrApproval(set, answers);
   if (approval) {
     const project = state?.githubProject;
@@ -178,7 +179,6 @@ export function resolveBackendAction(
   if (capabilities.hasGitWorktree && capabilities.hasGitHubRemote) return null;
   const kind = capabilities.hasGitWorktree ? 'local_merge' : 'accept';
 
-  const task = tasks.find((t) => t.id === set.taskId);
   if (!task || task.status !== 'in_review' || task.links.some((link) => 'pr_url' in link)) return null;
   const writers = workers.filter(
     (w) => w.taskId === task.id && w.role !== 'research' && w.role !== 'review'
