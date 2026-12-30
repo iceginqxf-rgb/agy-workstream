@@ -1847,7 +1847,8 @@ server.registerTool(
       // The card or sidebar snapshot can predate a PR. Check disk before consuming the answer.
       const task = runtime.store.requireActiveTask(input.taskId);
       if (task.links.some(link => 'pr_url' in link)) {
-        throw new Error(`Task ${task.id} has a linked pull request. Review it before delivery.`);
+        const error = `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
+        return { ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true };
       }
     }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);

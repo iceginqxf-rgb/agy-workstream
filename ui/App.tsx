@@ -587,6 +587,12 @@ export function App() {
         failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
       }
 
+      if (res?.staleApproval === true) {
+        flashNotice(res.error || failure || 'Approval is still pending. Review the linked pull request.');
+        await refreshSnapshot();
+        return;
+      }
+
       if (rest.length > 0) {
         setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
       }

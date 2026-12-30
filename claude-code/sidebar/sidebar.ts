@@ -711,6 +711,12 @@ export class Sidebar {
         failure = mergeFailureSummary(undefined, errorText(err));
       }
 
+      if (res?.staleApproval === true) {
+        this.host.toast(res.error || failure || 'Approval is still pending. Review the linked pull request.');
+        await this.refresh();
+        return;
+      }
+
       if (rest.length > 0) this.buffered.push({ setId: set.id, taskId: set.taskId, answers: rest });
 
       if (failure !== null) {

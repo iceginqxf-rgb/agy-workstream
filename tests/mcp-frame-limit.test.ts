@@ -11,6 +11,7 @@ import { compactSnapshot, FrameLimitedTransport, jsonBytes } from '../server/mcp
 import { QuestionsSchema } from '../server/schemas.js';
 import type { PendingQuestionSet, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
 import { buildWorkerBrief } from '../server/workers/adapters.js';
+import { Sidebar } from '../claude-code/sidebar/sidebar.js';
 import { resolveBackendAction } from '../ui/utils/inbox-actions.js';
 import { getWaveState } from '../ui/utils/agent-groups.js';
 
@@ -342,27 +343,65 @@ it('#214 compacted links preserve a PR added after approval was queued and disab
   assert.equal(resolveBackendAction(set, answers, intact)?.kind, 'local_merge');
 });
 
-it('#214 local delivery rechecks disk links before consuming a stale approval', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-stale-approval-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const workspaceRoot = path.join(home, 'project');
-  const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
-  store.initializeProject();
-  const task = store.createTask({ title: 'Delivery', status: 'in_review' });
-  const { set, answers } = deliveryApproval();
-  const card = store.queueQuestions({ taskId: task.id, questions: set.questions });
-  assert.deepEqual(card.prUrls, []);
-  const { rpc } = await session(t, home, store);
-  store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/a/b/pull/42' }] });
-  const result = await rpc('tools/call', {
-    name: 'app_merge_and_verify',
-    arguments: { workspaceRoot, taskId: task.id, action: 'local_merge', questionSetId: card.id, answers },
-  }, 'stale approval', 2, true);
-  assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /pull request/i);
-  assert.equal(store.listQuestionSets()[0].status, 'pending');
-  assert.equal(store.requireActiveTask(task.id).status, 'in_review');
-});
+for (const action of ['local_merge', 'accept']) {
+  it('#214 Claude sidebar keeps stale approval pending through MCP ' + action, async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-stale-approval-'));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const workspaceRoot = path.join(home, 'project');
+    if (action === 'local_merge') {
+      execFileSync('git', ['init', '-q', '-b', 'main', workspaceRoot]);
+      execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'base'], { cwd: workspaceRoot });
+    }
+    const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
+    store.initializeProject();
+    const task = store.createTask({ title: 'Delivery', status: 'in_review' });
+    const { source, set, question, answers } = deliveryApproval();
+    if (action === 'accept') {
+      question.options = ['验收通过'];
+      answers[0].answer = question.options[0];
+    }
+    store.saveWorkerMeta({ ...source.workers[0], taskId: task.id });
+    const card = store.queueQuestions({ taskId: task.id, questions: set.questions });
+    assert.deepEqual(card.prUrls, []);
+    const { rpc } = await session(t, home, store);
+    const sidebar = new Sidebar();
+    const calls: string[] = [];
+    const notices: string[] = [];
+    const messages: string[] = [];
+    let rejection: { isError?: boolean; structuredContent?: { staleApproval?: boolean } } = {};
+    let requested: unknown;
+    sidebar.host = {
+      async call(name, args) {
+        calls.push(name);
+        const result = await rpc('tools/call', { name, arguments: args }, name, undefined, name === 'app_merge_and_verify');
+        if (name === 'app_merge_and_verify') {
+          requested = args.action;
+          rejection = result;
+        }
+        return result;
+      },
+      toast: text => notices.push(text),
+      say: async text => { messages.push(text); return null; },
+      redraw() {}, scrollToEnd() {}, readFile: async () => '', copy: async () => false,
+    };
+    await sidebar.bind(workspaceRoot);
+    const [pending] = sidebar.pendingQuestions();
+    assert.equal(pending.id, card.id);
+    store.updateTask(task.id, { addLinks: [{ pr_url: 'https://github.com/a/b/pull/42' }] });
+    await sidebar.answer(pending, answers);
+    assert.equal(requested, action);
+    assert.equal(store.listQuestionSets()[0].status, 'pending');
+    assert.equal(store.requireActiveTask(task.id).status, 'in_review');
+    assert.deepEqual(calls, ['app_get_snapshot', 'app_merge_and_verify', 'app_get_snapshot']);
+    assert.equal(sidebar.pendingQuestions()[0].id, card.id);
+    assert.deepEqual(sidebar.snapshot.tasks[0].links, store.requireActiveTask(task.id).links);
+    assert.equal(sidebar.mergingSetId, null);
+    assert.equal(rejection.isError, true);
+    assert.equal(rejection.structuredContent?.staleApproval, true);
+    assert.match(notices.join(' '), /pull request/i);
+    assert.deepEqual(messages, []);
+  });
+}
 
 it('#214 oversized responses retain the original request ID whenever a minimal error fits', async t => {
   let line = '';

@@ -104,6 +104,8 @@ export interface WorkspaceCapabilities {
 
 export interface MergeAndVerifyResult {
   ok: boolean;
+  /** Rejected before recording any answers. The card needs a fresh decision. */
+  staleApproval?: boolean;
   mode?: 'pr' | 'local_merge' | 'accept';
   baseBranch?: string | null;
   mergedBranches?: string[];
