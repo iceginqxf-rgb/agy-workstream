@@ -8,7 +8,7 @@ import { DATA_DIR, HOST, NATIVE_PROVIDER } from '../data-dir.js';
 import { assertNativeDispatchFits, type NativeDispatch } from '../mcp-result.js';
 import { isNativeWorker } from '../types.js';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema, WorkerSkillsSchema } from '../schemas.js';
-import type { WorkstreamStore } from '../storage.js';
+import { isSameRealPath, type WorkstreamStore } from '../storage.js';
 import type {
   DelegationMode,
   HandoffRecord,
@@ -29,8 +29,10 @@ import {
   CLI_ADAPTERS,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { claimServer, clearServer, findOwner, isReleaseRequested, readHost, releaseWorker } from './worker-owner.js';
-import { cleanupMergedHead, pidMayBeAlive, type MergedHead } from './worktree-cleanup.js';
+import {
+  claimServer, clearServer, findOwner, hasLiveInterruptedCli, isReleaseRequested, readHost, releaseWorker,
+} from './worker-owner.js';
+import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
@@ -579,7 +581,7 @@ export class WorkerRunner {
     // A workspace can gain a first commit between dispatch and resume. Use the
     // actual checkout of this worker, not the workspace's current capabilities.
     return isWritingRole(meta.role) &&
-      (!meta.worktreePath || path.resolve(meta.worktreePath) === this.store.workspaceRoot);
+      (!meta.worktreePath || isSameRealPath(meta.worktreePath, this.store.workspaceRoot));
   }
 
   /** Called under the workspace lock, immediately before publishing running. */
@@ -587,7 +589,8 @@ export class WorkerRunner {
     const holder = this.store.listAllWorkers().find(w =>
       w.workerId !== workerId && this.sharesWriteSlot(w) && (
         w.status === 'running' || w.status === 'pending' ||
-        pidMayBeAlive(w.pid) || readHost(this.store.workerRunDir(w.workerId)) !== null
+        this.processes.has(w.workerId) || this.stoppingWorkers.has(w.workerId) ||
+        readHost(this.store.workerRunDir(w.workerId)) !== null || hasLiveInterruptedCli(w)
       )
     );
     if (!holder) return;

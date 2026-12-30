@@ -322,7 +322,39 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
     assert.deepEqual(next.links, [...task.links, { session_id: 'new' }]);
   });
 
-  it('keeps the slot for a terminal writer with either a live CLI or a live owner', async () => {
+  it('shares the write slot through a symlink workspace alias', async () => {
+    const real = tmpDir('ws-real-');
+    const alias = path.join(tmpDir('ws-alias-'), 'project');
+    fs.symlinkSync(real, alias, 'junction');
+    const { store, spawn } = setup(alias);
+    const holder = await spawn('implementation');
+    store.saveWorkerMeta({ ...holder, worktreePath: real });
+    await assert.rejects(spawn('implementation'), LOCKED);
+  });
+
+  for (const status of ['completed', 'failed', 'interrupted'] as const) {
+    it('ignores an unrelated PID reused after an old ' + status + ' writer', async () => {
+      const { store, task, spawn } = setup(tmpDir('ws-pid-reuse-'));
+      const old = '2025-01-01T00:00:00Z';
+      store.saveWorkerMeta({
+        workerId: 'wrk_old', taskId: task.id, title: 'old writer', taskSource: 'native', status,
+        role: 'implementation', provider: 'pi', model: 'm', reasoningEffort: 'low', worktreePath: store.workspaceRoot,
+        archived: status !== 'interrupted', orchestratorNotified: true, pid: process.pid,
+        createdAt: old, finishedAt: old, updatedAt: new Date().toISOString(),
+      });
+      assert.equal((await spawn('implementation')).status, 'running');
+    });
+  }
+
+  it('keeps the slot for a tracked child after handoff without relying on its saved PID', async () => {
+    const { store, spawn } = setup(tmpDir('ws-tracked-'));
+    const child = await spawn('implementation');
+    store.saveWorkerMeta({ ...child, status: 'completed', finishedAt: new Date().toISOString(), pid: null });
+    clearServer(store.workerRunDir(child.workerId));
+    await assert.rejects(spawn('implementation'), LOCKED);
+  });
+
+  it('keeps the slot for a recent interrupted CLI or a completed writer with a live owner', async () => {
     const { store, task, spawn } = setup(tmpDir('ws-drain-'));
     const now = new Date().toISOString();
     const writer: ServerWorkerRunMeta = {
@@ -330,7 +362,7 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
       role: 'implementation', provider: 'pi', model: 'm', reasoningEffort: 'low', worktreePath: store.workspaceRoot,
       orchestratorNotified: true, createdAt: now, updatedAt: now, finishedAt: now,
     };
-    store.saveWorkerMeta({ ...writer, pid: process.pid });
+    store.saveWorkerMeta({ ...writer, status: 'interrupted', pid: process.pid, finishedAt: null });
     await assert.rejects(spawn(), LOCKED);
     store.saveWorkerMeta(writer);
     const dir = store.workerRunDir(writer.workerId);
@@ -340,6 +372,8 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
     } finally {
       clearServer(dir);
     }
+    // A completed record alone cannot establish that the live PID is its CLI.
+    store.saveWorkerMeta({ ...writer, pid: process.pid });
     assert.equal((await spawn()).status, 'running');
   });
 

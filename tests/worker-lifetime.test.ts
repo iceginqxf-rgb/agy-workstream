@@ -341,17 +341,22 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
     assert.deepEqual(sessions.sort(), ids.sort());
   });
 
-  for (const scenario of ['resume + resume', 'spawn + resume', 'research + review'] as const) {
+  for (const scenario of ['resume + resume', 'spawn + resume', 'spawn + alias resume', 'research + review'] as const) {
     it('concurrent hosted ' + scenario, async t => {
       const { open, home, store, runs } = project(t, false, 'other-os');
       const { call } = await open(true);
       const readers = scenario === 'research + review';
+      let worktreePath = store.workspaceRoot;
+      if (scenario === 'spawn + alias resume') {
+        worktreePath = path.join(home, 'alias');
+        fs.symlinkSync(store.workspaceRoot, worktreePath, 'dir');
+      }
       const resume = (workerId: string) => {
         const timestamp = new Date().toISOString();
         store.saveWorkerMeta({
           workerId, taskId: 'TASK-1', title: workerId, taskSource: 'native', status: 'completed',
           role: 'implementation', provider: 'codex', model: 'gpt-5', reasoningEffort: 'high',
-          worktreePath: store.workspaceRoot, sessionId: 'probe', orchestratorNotified: true,
+          worktreePath, sessionId: 'probe', orchestratorNotified: true,
           createdAt: timestamp, updatedAt: timestamp, finishedAt: timestamp,
         });
         return call('send_worker_message', { workerId, message: 'Continue' });
@@ -361,7 +366,7 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
       });
       fs.mkdirSync(home + '/probes');
       const results = await Promise.allSettled(readers ? [launch('research'), launch('review')] : [
-        scenario === 'spawn + resume' ? launch('implementation') : resume('wrk_first'), resume('wrk_second'),
+        scenario.startsWith('spawn') ? launch('implementation') : resume('wrk_first'), resume('wrk_second'),
       ]);
       const running = store.listWorkers().filter(w => w.status === 'running');
       await until('live worker CLIs', () => runs().length >= running.length);

@@ -66,6 +66,15 @@ export function readHost(runDir: string): number | null {
   return marker && pid && !ownerGone(marker, runDir, probe([pid]).get(pid)) ? pid : null;
 }
 
+// A stop can reach disk before the CLI exits. Without a verified owner,
+// a PID started after the stop belongs to an unrelated process.
+export function hasLiveInterruptedCli(meta: WorkerRunMeta): boolean {
+  const { pid } = meta;
+  if (meta.status !== 'interrupted' || !pid || pid < 1 || !Number.isSafeInteger(pid)) return false;
+  const start = probe([pid], 'lstart').get(pid);
+  return !!start && Date.parse(start) <= Date.parse(meta.finishedAt ?? meta.updatedAt);
+}
+
 function clearOwner(runDir: string, marker: string) {
   if (ownerMarker(runDir) === marker) fs.rmSync(path.join(runDir, HOST_FILE), { force: true });
 }
