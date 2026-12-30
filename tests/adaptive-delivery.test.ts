@@ -17,6 +17,7 @@ import {
   createDefaultMergePipelineDeps,
   runMergeAndVerifyPipeline,
 } from '../server/workers/merge-pipeline';
+import { lockWorkspaceWriteSlot } from '../server/workers/workspace-write-slot';
 import { buildValidatorPrompt, WorkerRunner } from '../server/workers/runner';
 import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types';
 import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../ui/types';
@@ -299,6 +300,73 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
     assert.equal((await runner.resumeWorker(second.workerId, 'steer')).status, 'running');
     runner.interruptWorker(second.workerId);
     assert.equal((await runner.resumeWorker(first.workerId, 'more')).status, 'running');
+  });
+
+  it('holds the write slot lock only during shared writer registration, reclaiming a dead owner', async () => {
+    const root = tmpDir('ws-write-slot-');
+    const { store, runner, spawn } = setup(root);
+    const slot = path.join(store.workstreamDir, 'locks', 'workspace-write-slot.lock');
+    fs.mkdirSync(slot, { recursive: true });
+    fs.writeFileSync(path.join(slot, '2147483647-dead'), JSON.stringify({ pid: 2147483647, createdAt: Date.now() }));
+    const first = await spawn('implementation');
+    assert.ok(!fs.existsSync(slot));
+    runner.interruptWorker(first.workerId);
+    const unlock = await lockWorkspaceWriteSlot(store.workstreamDir);
+    try {
+      const research = await spawn('research');
+      const review = await spawn('review');
+      assert.equal(research.status, 'running');
+      assert.equal(review.status, 'running');
+      initRepo(root, 'main');
+      fs.writeFileSync(path.join(root, 'base.txt'), 'base');
+      git(root, 'add', 'base.txt');
+      git(root, 'commit', '-m', 'base');
+      const isolated = await spawn('implementation');
+      assert.ok(isolated.branchName);
+      assert.equal(isolated.status, 'running');
+      assert.ok(fs.existsSync(slot));
+    } finally {
+      unlock();
+    }
+    // An old checkout still shares the root even after the first Git commit.
+    const resumed = await runner.resumeWorker(first.workerId, 'continue');
+    assert.equal(resumed.status, 'running');
+    assert.equal(resumed.worktreePath, root);
+    assert.ok(!fs.existsSync(slot));
+  });
+
+  it('waits for the write slot lock and observes the metadata published by its holder', async () => {
+    const { store, task, spawn } = setup(tmpDir('ws-write-wait-'));
+    const unlock = await lockWorkspaceWriteSlot(store.workstreamDir);
+    const waiting = spawn('implementation');
+    try {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(store.listWorkers().length, 0);
+      const now = new Date().toISOString();
+      store.saveWorkerMeta({
+        workerId: 'wrk_holder', taskId: task.id, title: 'writer', taskSource: 'native', status: 'running',
+        role: 'implementation', provider: 'pi', model: 'm', reasoningEffort: 'low', worktreePath: store.workspaceRoot,
+        orchestratorNotified: false, createdAt: now, updatedAt: now,
+      });
+    } finally {
+      unlock();
+    }
+    await assert.rejects(waiting, LOCKED);
+    assert.deepEqual(store.listWorkers().map(w => w.workerId), ['wrk_holder']);
+    assert.deepEqual(fs.readdirSync(path.join(store.workstreamDir, 'locks')), []);
+  });
+
+  it('releases the write slot after a synchronous CLI launch failure', async () => {
+    const { store, spawn } = setup(tmpDir('ws-launch-error-'));
+    const start = pi.buildStartCommand;
+    pi.buildStartCommand = params => ({ ...spec(params), command: 'bad\0command' });
+    try {
+      await assert.rejects(spawn('implementation'), /null bytes/);
+    } finally {
+      pi.buildStartCommand = start;
+    }
+    assert.equal(store.listWorkers()[0].status, 'failed');
+    assert.equal((await spawn('implementation')).status, 'running');
   });
 
   it('serializes writers in an empty repository and unlocks after the first commit', async () => {

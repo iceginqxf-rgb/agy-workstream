@@ -22,17 +22,13 @@ const RELAY = fileURLToPath(new URL('./worker-relay.js', import.meta.url));
  */
 export class HostedWorkerRunner extends WorkerRunner {
   private readonly launching = new Map<string, Launch>();
-  private lastSpawn: Promise<unknown> = Promise.resolve();
 
   override isWorkerProcessRunning(workerId: string): boolean {
     return readHost(this.store.workerRunDir(workerId)) !== null;
   }
 
   override spawnWorker({ onStatusChange: _, ...options }: SpawnWorkerOptions): Promise<WorkerRunMeta> {
-    // One at a time: the check for a free write slot and the record that takes it are in the host.
-    const spawned = this.lastSpawn.then(() => this.launch(createWorkerId(), { op: 'spawn', options }));
-    this.lastSpawn = spawned.catch(() => undefined);
-    return spawned;
+    return this.launch(createWorkerId(), { op: 'spawn', options });
   }
 
   override async resumeWorker(

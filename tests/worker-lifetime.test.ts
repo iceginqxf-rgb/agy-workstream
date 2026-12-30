@@ -118,6 +118,16 @@ function project(t: TestContext, gated = false, mode = '') {
   }
   fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
 const fs = require('node:fs');
+const probes = process.env.HOME + '/probes';
+if (process.argv[2] === '--version' && fs.existsSync(probes)) {
+  const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const arrivals = () => fs.readdirSync(probes);
+  fs.writeFileSync(probes + '/' + process.pid, '');
+  const first = arrivals().length === 1;
+  for (let i = 0; i < 80 && arrivals().length < 2; i++) sleep(10);
+  if (arrivals().length < 2) fs.writeFileSync(process.env.HOME + '/serialized', '');
+  sleep(first ? 350 : 100);
+}
 if (process.argv[2] !== 'exec') process.exit(0);
 const id = process.env.WORKSTREAM_WORKER_ID;
 const home = process.env.HOME;
@@ -268,6 +278,43 @@ setTimeout(() => process.exit(1), 30000);
 }
 
 describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform === 'win32', concurrency: 3 }, () => {
+  for (const scenario of ['resume + resume', 'spawn + resume', 'research + review'] as const) {
+    it('concurrent hosted ' + scenario, async t => {
+      const { open, home, store, runs } = project(t, false, 'other-os');
+      const { call } = await open(true);
+      const readers = scenario === 'research + review';
+      const resume = (workerId: string) => {
+        const timestamp = new Date().toISOString();
+        store.saveWorkerMeta({
+          workerId, taskId: 'TASK-1', title: workerId, taskSource: 'native', status: 'completed',
+          role: 'implementation', provider: 'codex', model: 'gpt-5', reasoningEffort: 'high',
+          worktreePath: store.workspaceRoot, sessionId: 'probe', orchestratorNotified: true,
+          createdAt: timestamp, updatedAt: timestamp, finishedAt: timestamp,
+        });
+        return call('send_worker_message', { workerId, message: 'Continue' });
+      };
+      const launch = (role: string) => call('spawn_worker', {
+        taskId: 'TASK-1', role, title: role, prompt: 'Work until finished.', provider: 'codex', model: 'gpt-5',
+      });
+      fs.mkdirSync(home + '/probes');
+      const results = await Promise.allSettled(readers ? [launch('research'), launch('review')] : [
+        scenario === 'spawn + resume' ? launch('implementation') : resume('wrk_first'), resume('wrk_second'),
+      ]);
+      const running = store.listWorkers().filter(w => w.status === 'running');
+      await until('live worker CLIs', () => runs().length >= running.length);
+      const live = runs().filter(([pid]) => alive(pid));
+      const errors = results.filter(r => r.status === 'rejected');
+      t.diagnostic(JSON.stringify({ running: running.length, live: live.length, rejected: errors.length }));
+      assert.equal(running.length, readers ? 2 : 1);
+      assert.equal(live.length, running.length);
+      assert.ok(running.every(w => live.some(([pid]) => pid === w.pid)));
+      assert.equal(errors.length, readers ? 0 : 1);
+      if (!readers) assert.match(String(errors[0].reason), /writing workers run one at a time/);
+      assert.equal(fs.existsSync(home + '/serialized'), false, 'CLI probes must overlap');
+      for (const w of running) await call('interrupt_worker', { workerId: w.workerId });
+    });
+  }
+
   for (const mode of ['stdin', 'SIGTERM', 'SIGKILL', 'group', 'tree', 'group-and-tree'] as const) {
     it('survives server exit by ' + mode, async t => {
       const { open, store } = project(t, false, mode === 'group-and-tree' ? 'tree' : '');
