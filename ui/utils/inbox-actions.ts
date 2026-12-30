@@ -160,6 +160,8 @@ export function resolveBackendAction(
   answers: Answer[],
   { tasks, workers, capabilities, state }: BackendActionContext
 ): BackendAction | null {
+  // Omitted context can name a PR or otherwise change the meaning of approval.
+  if (set.questions.some(question => question.compacted === true)) return null;
   const approval = resolvePrApproval(set, answers);
   if (approval) {
     const project = state?.githubProject;

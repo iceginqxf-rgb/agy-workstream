@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DATA_DIR, HOST, NATIVE_PROVIDER } from '../data-dir.js';
+import { assertNativeDispatchFits, type NativeDispatch } from '../mcp-result.js';
 import { isNativeWorker } from '../types.js';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema, WorkerSkillsSchema } from '../schemas.js';
 import type { WorkstreamStore } from '../storage.js';
@@ -52,6 +53,8 @@ export interface SpawnWorkerOptions {
   /** Inline the task's plan.md into the worker brief (default true). */
   includePlan?: boolean;
   skills?: string[];
+  /** Reply metadata for the preflight in the worker host. */
+  nativeDispatch?: NativeDispatch;
   /** Chosen beforehand by a server that hands the worker to a host. */
   workerId?: string;
   onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
@@ -515,27 +518,31 @@ export class WorkerRunner {
       }
       return { tree, skillRoutes };
     } catch (err) {
-      // No task link or process exists yet. Never force-remove a checkout or
-      // retire a branch whose tip changed since this synchronous worktree add.
-      if (tree.branchName && tree.baseCommit) {
-        const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], {
-          encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
-        }).trim();
-        const ref = 'refs/heads/' + tree.branchName;
-        const wt = tree.worktreePath;
-        const root = this.store.workspaceRoot;
-        try {
-          if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) &&
-              git(wt, 'symbolic-ref', 'HEAD') === ref && git(wt, 'rev-parse', 'HEAD') === tree.baseCommit &&
-              !git(wt, 'status', '--porcelain', '--ignored', '--untracked-files=all')) {
-            git(root, 'worktree', 'remove', wt);
-            if (!git(root, 'worktree', 'list', '--porcelain').split('\n').includes('branch ' + ref)) {
-              git(root, 'update-ref', '--no-deref', '-d', ref, tree.baseCommit);
-            }
-          }
-        } catch { /* Preserve changed or busy resources and the original opaque error. */ }
-      }
+      this.discardUnstartedWorktree(workerId, tree);
       throw err;
+    }
+  }
+
+  private discardUnstartedWorktree(workerId: string, tree: ReturnType<WorkerRunner['prepareWorktree']>) {
+    // No task link or process exists yet. Never force-remove a checkout or
+    // retire a branch whose tip changed since this synchronous worktree add.
+    if (tree.branchName && tree.baseCommit) {
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
+      }).trim();
+      const ref = 'refs/heads/' + tree.branchName;
+      const wt = tree.worktreePath;
+      const root = this.store.workspaceRoot;
+      try {
+        if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) &&
+            git(wt, 'symbolic-ref', 'HEAD') === ref && git(wt, 'rev-parse', 'HEAD') === tree.baseCommit &&
+            !git(wt, 'status', '--porcelain', '--ignored', '--untracked-files=all')) {
+          git(root, 'worktree', 'remove', wt);
+          if (!git(root, 'worktree', 'list', '--porcelain').split('\n').includes('branch ' + ref)) {
+            git(root, 'update-ref', '--no-deref', '-d', ref, tree.baseCommit);
+          }
+        }
+      } catch { /* Preserve changed or busy resources and the original opaque error. */ }
     }
   }
 
@@ -590,12 +597,16 @@ export class WorkerRunner {
     );
   }
 
+  private handoffOutputPath(workerId: string) {
+    return path.join(this.store.handoffsDir, `${workerId}.json`);
+  }
+
   private getStartPaths(workerId: string) {
     const runDir = this.store.workerRunDir(workerId);
     fs.mkdirSync(runDir, { recursive: true });
     const handoffSchemaPath = path.join(runDir, 'handoff-schema.json');
     const lastMessagePath = path.join(runDir, 'last-message.txt');
-    const handoffOutputPath = path.join(this.store.handoffsDir, `${workerId}.json`);
+    const handoffOutputPath = this.handoffOutputPath(workerId);
     if (!fs.existsSync(handoffSchemaPath)) {
       fs.writeFileSync(handoffSchemaPath, JSON.stringify(HANDOFF_JSON_SCHEMA, null, 2) + '\n', 'utf8');
     }
@@ -636,14 +647,12 @@ export class WorkerRunner {
     if (!available && skills?.length) throw new Error(SKILLS_UNAVAILABLE);
     const { tree, skillRoutes } = available
       ? this.prepareDispatch(workerId, capabilities, provider, role, task.title, skills)
-      : { tree: { worktreePath: '', branchName: null, baseCommit: null }, skillRoutes: [] };
+      : { tree: { worktreePath: '', branchName: null, baseCommit: undefined }, skillRoutes: [] };
     if (!available) saveSkillIntent(this.intentFile(workerId), skills, []);
     const { worktreePath, branchName, baseCommit } = tree;
     const prompt = isWritingRole(role)
       ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
       : brief;
-    const paths = this.getStartPaths(workerId);
-
     const meta: WorkerRunMeta = {
       workerId,
       taskId: opts.taskId,
@@ -672,29 +681,47 @@ export class WorkerRunner {
       finishedAt: null,
     };
 
+    const publicPrompt = skillRoutes.length ? new SkillRedactor(skillRoutes).text(prompt) : prompt;
+    let nativeReply: WorkerRunMeta | undefined;
+    if (native) {
+      const dispatch = opts.nativeDispatch ?? {
+        label: this.store.taskLabel(opts.taskId), validator: false, requestIdBytes: 1,
+      };
+      const params = {
+        workerId, taskId: dispatch.label, prompt, sharedDir: this.store.sharedDir,
+        handoffOutputPath: this.handoffOutputPath(workerId),
+      };
+      // Size the full brief including private skill routes before linking the task.
+      nativeReply = {
+        ...meta, status: 'running', latestActivity: 'Prepared the brief for a native subagent.',
+        nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }),
+      };
+      try {
+        assertNativeDispatchFits(nativeReply, dispatch);
+      } catch (error) {
+        this.discardUnstartedWorktree(workerId, tree);
+        if (skills?.length !== 0) fs.rmSync(this.intentFile(workerId), { force: true });
+        throw error;
+      }
+      meta.status = nativeReply.status;
+      meta.latestActivity = nativeReply.latestActivity;
+      meta.nativeSubagentBrief = skillRoutes.length
+        ? buildWorkerBrief({ ...params, prompt: publicPrompt }) : nativeReply.nativeSubagentBrief;
+    }
+
+    const paths = this.getStartPaths(workerId);
     // Link worker to task and mark task in_progress if currently todo
     this.store.updateTask(opts.taskId, {
       status: task.status === 'todo' ? 'in_progress' : undefined,
       addLinks: [{ session_id: workerId }],
     });
 
-    const publicPrompt = skillRoutes.length ? new SkillRedactor(skillRoutes).text(prompt) : prompt;
-    if (native) {
-      meta.status = 'running';
-      meta.latestActivity = 'Prepared the brief for a native subagent.';
-      const params = {
-        workerId,
-        taskId: this.store.taskLabel(opts.taskId),
-        prompt,
-        sharedDir: this.store.sharedDir,
-        handoffOutputPath: paths.handoffOutputPath,
-      };
-      meta.nativeSubagentBrief = buildWorkerBrief({ ...params, prompt: publicPrompt });
+    if (nativeReply) {
       this.store.saveWorkerMeta(meta);
       this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
       this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
       await opts.onStatusChange?.(meta);
-      return { ...meta, nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }) };
+      return nativeReply;
     }
 
     if (!available) {

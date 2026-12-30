@@ -1,15 +1,15 @@
 import { type Readable, Writable } from 'node:stream';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { jsonBytes, KiB, TOOL_FRAME_BYTES } from './mcp-result.js';
 import { hasWorkerResult } from './types.js';
 import { isTerminalStatus } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
 import type {
-  HandoffRecord, PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment,
+  AttentionItem, HandoffRecord, PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment,
 } from './types.js';
 
-export const KiB = 1024;
-export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+export { jsonBytes, KiB } from './mcp-result.js';
 
 /** Budget the escaped string, including control characters. Never split a surrogate pair. */
 export function preview(value: string, budget: number, tail = false): string {
@@ -83,9 +83,11 @@ function compactInbox(pending: PendingQuestionSet[]) {
     if (jsonBytes(set) <= perCard) return set;
     const card = {
       ...set, truncated: true,
-      questions: set.questions.map(q => ({
-        ...q, context: preview(q.context, 1024), detailedContext: undefined,
-      })),
+      questions: set.questions.map(q => {
+        const context = preview(q.context, 1024);
+        return context === q.context && q.detailedContext === undefined
+          ? q : { ...q, context, detailedContext: undefined, compacted: true };
+      }),
     };
     // Preserve the exact question, choices and merge metadata for answer validation.
     if (jsonBytes(card) <= budget / 3) return card;
@@ -95,11 +97,36 @@ function compactInbox(pending: PendingQuestionSet[]) {
       taskId: set.taskId, truncated: true,
       questions: [{
         header: set.questions[0].header, question: '… ' + preview(set.questions[0].question, 512),
-        context: 'Question too large. Ask the orchestrator to shorten it.', options: [],
+        context: 'Question too large. Ask the orchestrator to shorten it.', options: [], compacted: true,
       }],
     };
   });
   return boundedList(cards, budget, Infinity, true);
+}
+
+function compactAttention(items: AttentionItem[]) {
+  // The store prepends new requests. Keep the newest document and its open
+  // target intact even when its note alone exceeds the list budget.
+  const budget = 8 * KiB;
+  const result: AttentionItem[] = [];
+  let remaining = budget - 2;
+  for (const item of items) {
+    let entry = item;
+    if (jsonBytes(item) + 1 > remaining) {
+      const summary = { ...item, note: preview(item.note, 1024), truncated: true };
+      if (jsonBytes(summary) + 1 > remaining) {
+        if (result.length) break;
+        // Only pathological paths can exhaust the budget without the note.
+        // Never turn a shortened path into a clickable file target.
+        summary.target = preview(item.target, 512);
+        if (jsonBytes(summary) + 1 > remaining) summary.resolvedPath = '';
+      }
+      entry = summary;
+    }
+    result.push(entry);
+    remaining -= jsonBytes(entry) + 1;
+  }
+  return result;
 }
 
 export function workerPriority(w: WorkerRunMeta) {
@@ -112,8 +139,10 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
   const { tasks, workers, handoffs, sharedFiles, threads, ledger } = snap;
   const files = boundedList(sharedFiles, 32 * KiB, 150);
   const pending = snap.pendingQuestions.filter(q => q.status === 'pending');
+  const attention = snap.attentionItems.filter(item => !item.dismissed);
   const base = {
-    ...snap, pendingQuestionsTotal: pending.length, sharedFiles: files, sharedFilesTotal: sharedFiles.length,
+    ...snap, attentionItemsTotal: attention.length, pendingQuestionsTotal: pending.length,
+    sharedFiles: files, sharedFilesTotal: sharedFiles.length,
   };
   if (jsonBytes(base) < 460 * KiB) {
     return files.length === sharedFiles.length ? base :
@@ -133,7 +162,7 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
     handoffs: {}, handoffsTotal: Object.keys(handoffs).length,
     pendingQuestions,
     knownProjects: boundedList(snap.knownProjects ?? [], 24 * KiB),
-    attentionItems: boundedList(snap.attentionItems.filter(a => !a.dismissed), 8 * KiB, Infinity, true),
+    attentionItems: compactAttention(attention),
     threads: boundedList(threads, 12 * KiB, 50, true),
     ledger: { ...ledger, current: preview(ledger.current, 2048), history: boundedList(ledger.history, 8 * KiB, 50, true) },
     truncated: true,
@@ -249,7 +278,7 @@ export class FrameLimitedTransport extends StdioServerTransport {
     const id = 'id' in message && !('method' in message) ? message.id : undefined;
     const acknowledge = id === undefined ? undefined : this.acknowledgements.get(id);
     if (id !== undefined) this.acknowledgements.delete(id);
-    if (jsonBytes(message) + 1 < (resource ? 1024 : 512) * KiB) {
+    if (jsonBytes(message) + 1 < (resource ? 1024 * KiB : TOOL_FRAME_BYTES)) {
       await this.writeFrame(message);
       if (!this.closed && result && !result.isError) acknowledge?.();
       return;

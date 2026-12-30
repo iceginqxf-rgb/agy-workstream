@@ -10,6 +10,7 @@ import {
   boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
   jsonBytes, KiB, logTail, preview, taskSummary, workerPriority, workerSummary,
 } from './mcp-frame.js';
+import { jsonResult, nativeDispatchResult } from './mcp-result.js';
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
@@ -422,6 +423,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     pendingQuestions: [],
     pendingQuestionsTotal: 0,
     attentionItems: [],
+    attentionItemsTotal: 0,
     threads: [],
     sharedFiles: [],
     profiles: {
@@ -515,13 +517,6 @@ function readUiHtml(): string {
     return fs.readFileSync(htmlPath, 'utf8');
   }
   return `<!doctype html><html><body><p>Workstream UI bundle not found at ${htmlPath}. Run <code>pnpm build</code>.</p></body></html>`;
-}
-
-function jsonResult(text: string, data: unknown) {
-  return {
-    content: [{ type: 'text' as const, text }],
-    structuredContent: data as Record<string, unknown>,
-  };
 }
 
 function acknowledgeDelivered(store: WorkstreamStore, workers: WorkerRunMeta[]) {
@@ -891,12 +886,14 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async (args) => {
+  async (args, request) => {
     const runtime = await resolveOrchestratorRuntime(args.workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(args.taskId);
     const predecessor = reviewedPredecessor(store, taskId, args.role ?? 'default', args.reviewedWorkerId);
+    const nativeDispatch = { label: store.taskLabel(taskId), validator: false, requestIdBytes: jsonBytes(request.requestId) };
     const meta = await runtime.runner.spawnWorker({
+      nativeDispatch,
       taskId,
       title: args.title,
       prompt: args.prompt,
@@ -918,10 +915,8 @@ server.registerTool(
         store.ackTerminalWorker(current.workerId, predecessor.finishedAt);
       }
     }
-    const text =
-      isNativeWorker(meta)
-        ? `Prepared native subagent brief for ${meta.workerId} (${store.taskLabel(taskId)}). Give the returned nativeSubagentBrief to ${HOST === 'claude-code' ? 'the Agent tool' : 'invoke_subagent'}.`
-        : `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${store.taskLabel(taskId)}. Status: ${meta.status}.`;
+    if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
+    const text = `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${store.taskLabel(taskId)}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
   }
 );
@@ -941,7 +936,7 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }) => {
+  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }, request) => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(ref);
@@ -964,7 +959,9 @@ server.registerTool(
     const planPath = store.taskPlanPath(taskId);
     const { hasGitWorktree, defaultBranch } = detectWorkspaceCapabilities(store.workspaceRoot);
 
+    const nativeDispatch = { label, validator: true, requestIdBytes: jsonBytes(request.requestId) };
     const meta = await runtime.runner.spawnWorker({
+      nativeDispatch,
       taskId,
       title: `审查 ${label}`,
       prompt: buildValidatorPrompt({
@@ -990,10 +987,8 @@ server.registerTool(
       skills,
       includePlan: false,
     });
-    const text =
-      isNativeWorker(meta)
-        ? `Prepared validator brief ${meta.workerId} for ${label}. Give the returned nativeSubagentBrief to ${HOST === 'claude-code' ? 'the Agent tool' : 'invoke_subagent'}.`
-        : `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${label}. Status: ${meta.status}.`;
+    if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
+    const text = `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${label}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
   }
 );

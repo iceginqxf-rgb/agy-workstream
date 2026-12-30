@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import { PassThrough, Writable } from 'node:stream';
 import { defaultGitHubProjectConfig, defaultLedger, defaultWorkerProfiles, WorkstreamStore } from '../server/storage.js';
 import { compactSnapshot, FrameLimitedTransport, jsonBytes } from '../server/mcp-frame.js';
 import { QuestionsSchema } from '../server/schemas.js';
 import type { PendingQuestionSet, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
+import { buildWorkerBrief } from '../server/workers/adapters.js';
+import { resolveBackendAction } from '../ui/utils/inbox-actions.js';
 import { getWaveState } from '../ui/utils/agent-groups.js';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -17,6 +19,36 @@ const html = path.join(root, 'dist/ui/index.html');
 const special = '汉字🚀"\\\n\t\u0001';
 const long = special.repeat(8000);
 const marker = '最后一条回复✅';
+
+async function session(t: TestContext, home: string, store: WorkstreamStore) {
+  const { workspaceRoot, pluginDataDir } = store;
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), path.join(root, 'server/index.ts')], {
+    cwd: workspaceRoot, stdio: ['pipe', 'pipe', 'inherit'],
+    env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html },
+  });
+  t.after(() => child.kill());
+  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let nextId = 0;
+  async function rpc(method: string, params: object, label = method, id: number | string = ++nextId, expectError = false) {
+    if (typeof id === 'number') nextId = Math.max(nextId, id);
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    const { value } = await replies.next();
+    assert.ok(value);
+    const bytes = Buffer.byteLength(value) + 1;
+    t.diagnostic(label + ' ' + bytes + ' B');
+    assert.ok(bytes < (method === 'resources/read' ? 1024 : 512) * 1024);
+    if (method === 'tools/call') assert.doesNotMatch(value, /\ufffd|\\ud[89ab][0-9a-f]{2}|\\ud[cdef][0-9a-f]{2}/i);
+    const response = JSON.parse(value);
+    assert.equal(response.id, id);
+    assert.ok(response.result, value.slice(0, 500));
+    if (!expectError) assert.ok(!response.result.isError, value.slice(0, 500));
+    return response.result;
+  }
+  const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: { workspaceRoot, ...args } }, name);
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '1' } });
+  child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  return { rpc, call };
+}
 
 it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowledges only returned workers', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-frame-'));
@@ -64,29 +96,7 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
   }
   store.queueQuestions({ questions: questionSet('first', '这是第一个问题').questions });
   store.queueQuestions({ questions: questionSet('second', long).questions });
-  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), path.join(root, 'server/index.ts')], {
-    cwd: workspaceRoot, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html },
-  });
-  t.after(() => child.kill());
-  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let nextId = 0;
-  async function rpc(method: string, params: object, label = method, id: number | string = ++nextId) {
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    const { value } = await replies.next();
-    assert.ok(value);
-    const bytes = Buffer.byteLength(value) + 1;
-    t.diagnostic(label + ' ' + bytes + ' B');
-    assert.ok(bytes < (method === 'resources/read' ? 1024 : 512) * 1024);
-    if (method === 'tools/call') assert.doesNotMatch(value, /\ufffd|\\ud[89ab][0-9a-f]{2}|\\ud[cdef][0-9a-f]{2}/i);
-    const response = JSON.parse(value);
-    assert.equal(response.id, id);
-    assert.ok(response.result && !response.result.isError, value.slice(0, 500));
-    return response.result;
-  }
-  const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: { workspaceRoot, ...args } }, name);
-  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '1' } });
-  child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  const { rpc, call } = await session(t, home, store);
   for (const name of ['open_workstream', 'app_get_snapshot']) {
     const snap = (await call(name)).structuredContent;
     assert.equal(snap.truncated, true);
@@ -264,12 +274,14 @@ it('#214 preserves answer identity, pending totals and multiple cards under extr
   assert.equal(snap.pendingQuestions.length, 41);
   assert.equal(snap.pendingQuestionsTotal, 41);
   const question = snap.pendingQuestions.at(-1)!.questions[0];
+  assert.equal(question.compacted, true);
   assert.equal(question.question, last.questions[0].question);
   assert.deepEqual(question.options, last.questions[0].options);
   assert.ok(jsonBytes(snap) <= 480 * 1024);
   last.questions[0].options = [long];
   const preview = compactSnapshot(source).pendingQuestions.at(-1)!;
   assert.equal(preview.id, last.id);
+  assert.equal(preview.questions[0].compacted, true);
   assert.deepEqual(preview.questions[0].options, []);
   assert.equal(preview.status, 'pending');
   const crowded = largeSnapshot();
@@ -279,3 +291,124 @@ it('#214 preserves answer identity, pending totals and multiple cards under extr
   assert.ok(bounded.pendingQuestions.length >= 2 && bounded.pendingQuestions.length < 500);
   assert.ok(jsonBytes(bounded) <= 480 * 1024);
 });
+
+it('#214 compacted approval cannot turn a PR reference into local delivery', () => {
+  const source = largeSnapshot();
+  source.capabilities = { hasGitRepo: true, hasGitWorktree: true, defaultBranch: 'main', hasGitHubRemote: false };
+  const task = source.tasks[0];
+  task.status = 'in_review';
+  source.workers = [{
+    workerId: 'wrk_done', taskSource: 'native', taskId: task.id, title: 'delivery', role: 'implementation',
+    status: 'completed', provider: 'codex', model: 'm', reasoningEffort: 'high', branchName: 'ws/wrk_done',
+    createdAt: task.createdAt, updatedAt: task.updatedAt, orchestratorNotified: false,
+  }];
+  const set = questionSet('approve', '请确认这次交付');
+  const question = set.questions[0];
+  question.options = ['合并到 main'];
+  question.detailedContext = '文'.repeat(35000) + ' PR #42';
+  source.pendingQuestions = [set];
+  const answers = [{ header: question.header, question: question.question, answer: question.options[0] }];
+  assert.equal(resolveBackendAction(set, answers, source), null);
+  const snap = compactSnapshot(source);
+  const [card] = snap.pendingQuestions;
+  assert.equal(resolveBackendAction(card, answers, snap), null);
+  assert.equal(card.questions[0].compacted, true);
+  assert.equal(question.compacted, undefined);
+  const complete = { ...set, questions: [{ ...question, detailedContext: undefined }] };
+  assert.equal(resolveBackendAction(complete, answers, snap)?.kind, 'local_merge');
+
+  const withoutGit = {
+    ...snap, capabilities: { hasGitRepo: false, hasGitWorktree: false, defaultBranch: null, hasGitHubRemote: false },
+  };
+  const accept = [{ ...answers[0], answer: '验收通过' }];
+  assert.equal(resolveBackendAction(complete, accept, withoutGit)?.kind, 'accept');
+  assert.equal(resolveBackendAction(card, accept, withoutGit), null);
+
+  question.mergeAction = { optionIndex: 0, repo: 'owner/repo', prNumbers: [42] };
+  source.capabilities.githubOrigin = 'owner/repo';
+  assert.equal(resolveBackendAction(set, answers, source)?.kind, 'pr');
+  assert.equal(resolveBackendAction(compactSnapshot(source).pendingQuestions[0], answers, source), null);
+});
+
+it('#214 newest attention survives oversized history and oversized latest notes', () => {
+  const source = largeSnapshot();
+  const item = (id: string, size: number) => ({
+    id, taskId: 'TASK-0', target: 'document://report.md', resolvedPath: '/project/report.md',
+    createdAt: new Date().toISOString(), dismissed: false, note: 'x'.repeat(size),
+  });
+  const newest = item('new', 10);
+  for (const size of [8100, 8300]) {
+    source.attentionItems = [newest, item('old', size), { ...item('seen', 1), dismissed: true }];
+    const snap = compactSnapshot(source);
+    assert.deepEqual(snap.attentionItems[0], newest);
+    assert.equal(snap.attentionItemsTotal, 2);
+  }
+  source.attentionItems = [{ ...newest, note: long }];
+  const snap = compactSnapshot(source);
+  assert.equal(snap.attentionItemsTotal, 1);
+  const [first] = snap.attentionItems;
+  assert.equal(first.id, newest.id);
+  assert.equal(first.taskId, newest.taskId);
+  assert.equal(first.target, newest.target);
+  assert.equal(first.resolvedPath, newest.resolvedPath);
+  assert.equal(first.createdAt, newest.createdAt);
+  assert.equal(first.dismissed, false);
+  assert.equal(first.truncated, true);
+  assert.ok(first.note.endsWith('…'));
+  assert.ok(jsonBytes(snap.attentionItems) <= 8192);
+});
+
+for (const name of ['spawn_worker', 'spawn_validator']) {
+  it('#214 rejects oversized native dispatch before persisting ' + name, async t => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-native-frame-'));
+    const workspaceRoot = path.join(home, 'project');
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    fs.mkdirSync(workspaceRoot);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: workspaceRoot, encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
+    const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
+    store.initializeProject();
+    const task = store.createTask({ title: 'Review the change' });
+    const { rpc, call } = await session(t, home, store);
+    const args = name === 'spawn_worker'
+      ? { taskId: task.id, title: 'test', provider: 'antigravity', role: 'research', includePlan: false, skills: [] }
+      : { taskId: task.id, skills: [] };
+    const prompt = '汉'.repeat(174350);
+    const params = { name, arguments: { workspaceRoot, ...args, ...(name === 'spawn_worker' ? { prompt } : { branchName: prompt }) } };
+    const before = git('worktree', 'list', '--porcelain');
+    const result = await rpc('tools/call', params, name, 2, true);
+    t.diagnostic('request ' + (jsonBytes({ jsonrpc: '2.0', id: 2, method: 'tools/call', params }) + 1) +
+      ' B, running ' + store.listWorkers().filter(w => w.status === 'running').length);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /512 KiB/);
+    assert.match(result.content[0].text, name === 'spawn_worker' ? /includePlan: false/ : /plan\.md/);
+    if (name === 'spawn_worker') {
+      const withId = await rpc('tools/call', {
+        name, arguments: { workspaceRoot, ...args, prompt: '汉'.repeat(140000) },
+      }, 'native brief plus large request ID', '汉'.repeat(34350), true);
+      assert.equal(withId.isError, true);
+    }
+    assert.equal(store.listWorkers().length, 0);
+    assert.deepEqual(store.readTask(task.id), task);
+    assert.equal(git('worktree', 'list', '--porcelain'), before);
+    assert.equal(git('branch', '--list', 'ws/*'), '');
+    assert.deepEqual(fs.readdirSync(store.runsDir), []);
+    const normal = special.repeat(5000) + marker;
+    const ok = await call(name, name === 'spawn_worker' ? { ...args, prompt: normal } : args);
+    const worker = ok.structuredContent.worker;
+    assert.equal(worker.status, 'running');
+    assert.equal(worker.nativeSubagentBrief, store.requireActiveWorker(worker.workerId).nativeSubagentBrief);
+    if (name === 'spawn_worker') {
+      const projected = structuredClone(ok);
+      projected.structuredContent.worker.nativeSubagentBrief = worker.nativeSubagentBrief.replace(normal, prompt);
+      const bytes = jsonBytes({ jsonrpc: '2.0', id: 2, result: projected }) + 1;
+      t.diagnostic('unbounded native response ' + bytes + ' B');
+      assert.ok(bytes >= 512 * 1024);
+      assert.equal(worker.nativeSubagentBrief, buildWorkerBrief({
+        workerId: worker.workerId, taskId: task.id, prompt: normal, sharedDir: store.sharedDir,
+        handoffOutputPath: path.join(store.handoffsDir, worker.workerId + '.json'),
+      }));
+    } else assert.match(worker.nativeSubagentBrief, /Independently review/);
+  });
+}

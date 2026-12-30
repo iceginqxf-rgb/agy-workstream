@@ -232,6 +232,8 @@ export interface AskQuestionItem {
   question: string;
   context: string;
   detailedContext?: string;
+  /** Missing original text prevents automatic delivery. */
+  compacted?: boolean;
   options: string[];
   multiSelect?: boolean;
   mergeAction?: { optionIndex: number; repo: string; prNumbers: number[] };
@@ -255,6 +257,7 @@ export interface PendingQuestionSet {
 
 export interface AttentionItem {
   id: string;
+  truncated?: boolean;
   note: string;
   target: string; // document://<path>[#<slug>]
   resolvedPath: string;
@@ -499,6 +502,7 @@ export interface WorkstreamSnapshot {
   /** Number of pending sets before snapshot compaction, excluding resolved sets. */
   pendingQuestionsTotal?: number;
   attentionItems: AttentionItem[];
+  attentionItemsTotal?: number;
   threads: ThreadPost[];
   sharedFiles: SharedFileEntry[];
   profiles: WorkerProfilesConfig;
