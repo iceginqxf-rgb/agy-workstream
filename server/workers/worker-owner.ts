@@ -69,6 +69,8 @@ export function readHost(runDir: string): number | null {
 // A stop can reach disk before the CLI exits. Without a verified owner,
 // a PID started after the stop belongs to an unrelated process.
 export function hasLiveInterruptedCli(meta: WorkerRunMeta): boolean {
+  // Older reconciled records retained the PID even after proving the CLI was gone.
+  if (meta.failureReason === 'process_exited_unexpectedly') return false;
   const { pid } = meta;
   if (meta.status !== 'interrupted' || !pid || pid < 1 || !Number.isSafeInteger(pid)) return false;
   const start = probe([pid], 'lstart').get(pid);
@@ -131,7 +133,7 @@ export function reconcileWorkers(store: WorkstreamStore, workers: WorkerRunMeta[
     }
     const finishedAt = new Date().toISOString();
     const interrupted: WorkerRunMeta = {
-      ...current, status: 'interrupted', failureReason: 'process_exited_unexpectedly',
+      ...current, status: 'interrupted', failureReason: 'process_exited_unexpectedly', pid: null,
       latestActivity: 'Worker interrupted unexpectedly. Resume with send_worker_message.',
       finishedAt, updatedAt: finishedAt, orchestratorNotified: false,
     };

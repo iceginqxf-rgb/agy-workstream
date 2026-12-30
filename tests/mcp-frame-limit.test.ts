@@ -21,11 +21,11 @@ const special = '汉字🚀"\\\n\t\u0001';
 const long = special.repeat(8000);
 const marker = '最后一条回复✅';
 
-async function session(t: TestContext, home: string, store: WorkstreamStore) {
+async function session(t: TestContext, home: string, store: WorkstreamStore, env: NodeJS.ProcessEnv = {}) {
   const { workspaceRoot, pluginDataDir } = store;
   const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), path.join(root, 'server/index.ts')], {
     cwd: workspaceRoot, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html },
+    env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html, ...env },
   });
   t.after(() => child.kill());
   const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -164,6 +164,34 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
   if (fs.existsSync(html)) {
     const resource = await rpc('resources/read', { uri: 'ui://workstream/app.html' });
     assert.equal(resource.contents[0].text, fs.readFileSync(html, 'utf8'));
+  }
+});
+
+it('#214 open_workstream reports totals even when both lists are truncated', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-totals-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const workspaceRoot = path.join(home, 'project');
+  const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
+  store.initializeProject();
+  const { rpc, call } = await session(t, home, store, { WORKSTREAM_PROJECT_DIR: workspaceRoot });
+  assert.match((await call('open_workstream')).content[0].text, /0 tasks, 0 workers\)\.$/);
+  const title = '文'.repeat(85);
+  for (let i = 1; i <= 320; i++) {
+    store.createTask({ id: 'TASK-' + i, title, notes: title, status: 'done' });
+  }
+  const now = new Date().toISOString();
+  for (let i = 1; i <= 300; i++) {
+    store.saveWorkerMeta({
+      workerId: 'wrk_' + i, taskId: 'TASK-' + i, taskSource: 'native', role: 'research', title,
+      status: 'completed', archived: true, orchestratorNotified: true, latestActivity: title,
+      provider: 'codex', model: 'm', reasoningEffort: 'high', createdAt: now, updatedAt: now,
+    });
+  }
+  for (const args of [{ workspaceRoot }, {}]) {
+    const result = await rpc('tools/call', { name: 'open_workstream', arguments: args });
+    const snap = result.structuredContent;
+    assert.ok(snap.tasks.length < 320 && snap.workers.length < 300);
+    assert.match(result.content[0].text, /320 tasks, 300 workers.*truncated/i);
   }
 });
 

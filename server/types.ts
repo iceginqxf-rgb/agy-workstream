@@ -495,9 +495,11 @@ export interface WorkstreamSnapshot {
   host?: OrchestratorHost;
   state: WorkstreamState;
   tasks: TaskRecord[];
+  tasksTotal?: number;
   waitingTaskIds: string[];
   ledger: LedgerRecord;
   workers: WorkerRunMeta[];
+  workersTotal?: number;
   handoffs: Record<string, HandoffRecord>;
   pendingQuestions: PendingQuestionSet[];
   /** Number of pending sets before snapshot compaction, excluding resolved sets. */

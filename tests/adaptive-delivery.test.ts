@@ -17,7 +17,7 @@ import {
   createDefaultMergePipelineDeps,
   runMergeAndVerifyPipeline,
 } from '../server/workers/merge-pipeline';
-import { claimServer, clearServer } from '../server/workers/worker-owner';
+import { claimServer, clearServer, hasLiveInterruptedCli } from '../server/workers/worker-owner';
 import { lockWorkspaceWriteSlot } from '../server/workers/workspace-write-slot';
 import { buildValidatorPrompt, WorkerRunner } from '../server/workers/runner';
 import type { WorkerCliAdapter, WorkerStartParams } from '../server/workers/types';
@@ -345,6 +345,28 @@ if (process.env.STEP === 'hold') setInterval(() => {}, 1000);
       assert.equal((await spawn('implementation')).status, 'running');
     });
   }
+
+  it('lets a new writer start when a reconciled writer lost its owner and its PID was reused', async () => {
+    const { store, task, spawn } = setup(tmpDir('ws-reconcile-pid-'));
+    const old = '2025-01-01T00:00:00Z';
+    const workerId = 'wrk_old';
+    store.saveWorkerMeta({
+      workerId, taskId: task.id, title: 'old writer', taskSource: 'native', status: 'running',
+      role: 'implementation', provider: 'pi', model: 'm', reasoningEffort: 'low', worktreePath: store.workspaceRoot,
+      orchestratorNotified: false, pid: process.pid, createdAt: old, updatedAt: old,
+    }, { preserveUpdatedAt: true });
+    const marker = path.join(store.workerRunDir(workerId), 'host.pid');
+    fs.writeFileSync(marker, '2147483647');
+    // The slot check itself lists and reconciles workers before checking for a draining CLI.
+    assert.equal((await spawn('implementation')).status, 'running');
+    const recovered = store.requireActiveWorker(workerId);
+    assert.equal(recovered.status, 'interrupted');
+    assert.equal(recovered.failureReason, 'process_exited_unexpectedly');
+    assert.equal(recovered.pid, null);
+    assert.equal(fs.existsSync(marker), false);
+    // Previously reconciled records can still contain the unrelated PID.
+    assert.equal(hasLiveInterruptedCli({ ...recovered, pid: process.pid }), false);
+  });
 
   it('keeps the slot for a tracked child after handoff without relying on its saved PID', async () => {
     const { store, spawn } = setup(tmpDir('ws-tracked-'));

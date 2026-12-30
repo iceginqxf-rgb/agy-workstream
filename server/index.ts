@@ -603,6 +603,17 @@ function elsewhereNote(store: WorkstreamStore): string {
   return other ? ` ${HOST_NAMES[other]} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
 }
 
+function openWorkstreamResult(runtime: WorkstreamRuntime) {
+  const snap = buildSnapshot(runtime);
+  const tasks = snap.tasksTotal ?? snap.tasks.length;
+  const workers = snap.workersTotal ?? snap.workers.length;
+  const note = snap.tasks.length < tasks || snap.workers.length < workers ? ' Snapshot truncated.' : '';
+  return jsonResult(
+    `Workstream "${snap.state.title}" is ready (${tasks} tasks, ${workers} workers).${note}${elsewhereNote(runtime.store)}`,
+    snap
+  );
+}
+
 // === Primary Entry Tool (opens sidebar) ===
 server.registerTool(
   'open_workstream',
@@ -637,11 +648,7 @@ server.registerTool(
       if (ghProject.enabled) {
         runtime.github.maybeAutoSync();
       }
-      const snap = buildSnapshot(runtime);
-      return jsonResult(
-        `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).${elsewhereNote(runtime.store)}`,
-        snap
-      );
+      return openWorkstreamResult(runtime);
     }
 
     const resolved = await resolveSidebarWorkspace();
@@ -664,11 +671,7 @@ server.registerTool(
     if (ghProject.enabled) {
       runtime.github.maybeAutoSync();
     }
-    const snap = buildSnapshot(runtime);
-    return jsonResult(
-      `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).${elsewhereNote(runtime.store)}`,
-      snap
-    );
+    return openWorkstreamResult(runtime);
   }
 );
 
