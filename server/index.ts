@@ -475,7 +475,13 @@ function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamS
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
   return compactSnapshot({
     ...(picker && { pickerState: picker.snapshot(store, allWorkers) }),
-    state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
+    state: {
+      ...state,
+      // 仓库移动后，磁盘记录可能仍保留上次打开时的路径。
+      ...(picker && { workspaceRoot: store.workspaceRoot, workstreamDir: store.workstreamDir }),
+      githubProject: ghProject,
+      initialized: store.isInitialized(),
+    },
     tasks: tasks.map(task => ({ ...task, planPath: store.taskPlanPath(task.id) })),
     waitingTaskIds,
     ledger: store.getLedger(),
@@ -663,9 +669,9 @@ server.registerTool(
   },
   async ({ workspaceRoot, title, orchestratorConversationId: conversationId }) => withBinding(async () => {
     if (workspaceRoot !== undefined && picker) {
-      const result = picker.change(workspaceRoot);
-      if ('isError' in result) return result;
-      workspaceRoot = result.structuredContent.workspaceRoot as string;
+      const resolved = picker.resolveOpen(workspaceRoot);
+      if (typeof resolved !== 'string') return resolved;
+      workspaceRoot = resolved;
     }
     if (workspaceRoot) {
       const resolved = explicitRoot(workspaceRoot);

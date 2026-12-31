@@ -176,6 +176,19 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
     assert.equal((await snapshot()).pickerState?.locked, false);
   });
 
+  await t.test('未锁定时打开异仓也不能改写绑定或初始化目标仓', async () => {
+    await select(a);
+    const before = readPickerBinding(data);
+    assert.equal((await snapshot()).pickerState?.locked, false);
+    await call('open_workstream', { workspaceRoot: b, orchestratorConversationId: 'wrong-project' }, true);
+    assert.deepEqual(readPickerBinding(data), before);
+    assert.equal(before.workspaceRoot, a);
+    const opened = await call('open_workstream', { workspaceRoot: path.join(home, 'alias') }) as unknown as WorkstreamSnapshot;
+    assert.equal(opened.state.workspaceRoot, a);
+    assert.deepEqual(readPickerBinding(data), before);
+    untouched();
+  });
+
   await t.test('异仓参数和过时版本均无法写入目标仓', async () => {
     for (const [name, args] of [
       ['create_task', { title: '不可写入' }], ['spawn_worker', dispatch], ['list_tasks', {}],
@@ -240,8 +253,22 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
     untouched();
   });
 
+  const moved = path.join(home, 'moved');
+  await t.test('移动仓库后重选新路径，快照和后续请求都指向当前仓库', async () => {
+    fs.renameSync(a, moved);
+    await select(moved);
+    const snap = await snapshot();
+    assert.equal(snap.pickerState?.selectedWorkspaceRoot, moved);
+    assert.equal(snap.pickerState?.locked, true);
+    assert.equal(snap.state.workspaceRoot, moved);
+    assert.equal(snap.state.workstreamDir, path.join(moved, '.workstream'));
+    assert.equal(snap.tasks[0].id, task.id);
+    assert.deepEqual(await call('app_list_prs', { workspaceRoot: snap.state.workspaceRoot }), { repo: null, prs: [] });
+    await call('app_list_prs', { workspaceRoot: a }, true);
+  });
+
   await t.test('失效目录允许断开或重新选择，重连后仍使用持久版本', async () => {
-    fs.renameSync(a, path.join(home, 'moved'));
+    fs.renameSync(moved, a);
     const invalid = await call('open_workstream') as unknown as WorkstreamSnapshot;
     assert.equal(invalid.state.workspaceRoot, '');
     assert.equal(invalid.pickerState?.locked, false);

@@ -139,12 +139,13 @@ function mockPage(snapshot: Record<string, unknown>) {
       if (name === 'select_project' || name === 'disconnect_project') {
         writes.push({ name, ...args });
         const picker = snapshot.pickerState as { bindingVersion: number; selectedWorkspaceRoot: string | null };
-        if (args.expectedVersion !== picker.bindingVersion) return { isError: true };
-        picker.bindingVersion++;
-        picker.selectedWorkspaceRoot = args.workspaceRoot as string ?? null;
+        if (args.expectedVersion !== picker.bindingVersion || args.workspaceRoot === '/denied') return { isError: true };
+        const target = args.workspaceRoot === '/alias' ? '/canonical' : args.workspaceRoot as string ?? null;
+        if (target !== picker.selectedWorkspaceRoot) picker.bindingVersion++;
+        picker.selectedWorkspaceRoot = target;
         Object.assign(snapshot.state as object, { workspaceRoot: picker.selectedWorkspaceRoot ?? '', orchestratorHost: null });
         snapshot.workers = [];
-        return { structuredContent: { bindingVersion: picker.bindingVersion } };
+        return { structuredContent: { bindingVersion: picker.bindingVersion, workspaceRoot: target } };
       }
       if (name === 'app_get_snapshot') {
         polls.push(args);
@@ -310,21 +311,50 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       for (const result of results) result({ structuredContent: old });
       await tick();
       const select = picker().querySelector('select');
+      const sentBeforeSwitch = messages.length;
       select.value = '/next';
       select.dispatchEvent(new Event('change', { bubbles: true }));
       await tick();
       check(writes.at(-1).expectedVersion === 1 && writes.at(-1).workspaceRoot === '/next', '已知项目切换');
+      check(messages.length === sentBeforeSwitch + 1 && messages.at(-1).includes('/demo') &&
+        messages.at(-1).includes('/next') && !document.querySelector('.ws-picker-relay'), '成功切仓只通知一次');
       for (const result of results) result({ structuredContent: old });
       await tick();
       check(picker().querySelector('option').textContent === '/next' && !document.querySelector('.ws-file-card'), '迟到快照覆盖了新项目');
       await click('.ws-picker button');
       check(writes.at(-1).name === 'disconnect_project' && writes.at(-1).expectedVersion === 2, '断开连接');
-      const input = picker().querySelector('input');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '/manual');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      await tick();
-      await click('.ws-picker button', -1);
-      check(writes.at(-1).workspaceRoot === '/manual' && !input.value, '绝对路径选择或输入清理失败');
+      async function choose(path) {
+        const input = picker().querySelector('input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, path);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await tick();
+        await click('.ws-picker button', -1);
+        check(writes.at(-1).workspaceRoot === path, '绝对路径选择失败');
+      }
+      await choose('/manual');
+      check(!picker().querySelector('input').value, '未清空输入');
+      await choose('/manual');
+      await choose('/denied');
+      check(messages.length === sentBeforeSwitch + 1 && !document.querySelector('.ws-picker-relay'),
+        '断开、首次选择、重复选择或拒绝切换误发了通知');
+      for (const [from, requested, to, delivery] of [
+        ['/manual', '/alias', '/canonical', false],
+        ['/canonical', '/offline', '/offline', Error('offline')],
+        ['/offline', '/unsupported', '/unsupported', null],
+      ]) {
+        const count = messages.length;
+        if (delivery === null) bridge.canSendToOrchestrator = false;
+        else deliveries.push(delivery);
+        await choose(requested);
+        const text = document.querySelector('.ws-picker-relay textarea');
+        check(text?.readOnly && text.value.includes(from) && text.value.includes(to), '缺少新旧仓库的转达文本');
+        check(delivery === null ? messages.length === count : messages.length === count + 1 &&
+          messages.at(-1) === text.value, '通知次数或转达内容不符');
+        await click('.ws-picker-relay button');
+        check(copies.at(-1) === text.value, '未复制转达文本');
+      }
+      await click('.ws-picker button');
+      check(!document.querySelector('.ws-picker-relay'), '断开后残留旧项目提示');
       root.unmount();
       check(!results.size && !themes.size, 'unsubscribe');
       return 'PASS';

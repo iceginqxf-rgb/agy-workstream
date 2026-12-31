@@ -105,6 +105,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   const pickerVersion = useRef(0);
   const [pickerPath, setPickerPath] = useState('');
   const [switching, setSwitching] = useState(false);
+  const [pickerRelay, setPickerRelay] = useState('');
+  const relayText = useRef<HTMLTextAreaElement>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
@@ -204,6 +206,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       const version = snap.pickerState?.bindingVersion;
       if (isPicker && (version === undefined || version < pickerVersion.current)) return;
       const changed = isPicker && version !== pickerVersion.current;
+      if (changed) setPickerRelay('');
       if (isPicker && (changed || nextRoot !== prevRoot)) {
         pickerVersion.current = version!;
         setPickerPath('');
@@ -902,6 +905,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   const hiddenSource = picker?.blockingSources.find(source => source !== snapshot.state.taskSource);
   const changeProject = async (workspaceRoot?: string) => {
     if (!picker || picker.locked || switching) return;
+    const from = picker.selectedWorkspaceRoot;
+    let switchNotice: { version: number; text: string } | undefined;
     setSwitching(true);
     const generation = bindingRef.current;
     selectingRef.current = generation;
@@ -917,12 +922,15 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       } else if (version === picker.bindingVersion) {
         setPickerPath('');
       } else {
+        const selected = result.structuredContent?.workspaceRoot;
+        const to = typeof selected === 'string' ? selected : workspaceRoot ?? null;
+        if (from && to && from !== to) switchNotice = { version, text: t('picker.switched', { from, to }) };
         // 即使拉取新项目失败，也不再展示旧项目及其草稿。
         const empty = createFallbackSnapshot();
         empty.profiles.uiLanguage = snapshot.profiles.uiLanguage;
         empty.pickerState = {
           bindingVersion: version,
-          selectedWorkspaceRoot: workspaceRoot ?? null,
+          selectedWorkspaceRoot: to,
           busyCount: 0, unreviewedCount: 0, locked: false, lockReason: null, blockingSources: [],
         };
         applySnapshot(empty);
@@ -934,6 +942,13 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       await refreshSnapshot();
       setSwitching(false);
     }
+    if (!switchNotice || switchNotice.version !== pickerVersion.current) return;
+    try {
+      if (bridge.canSendToOrchestrator && await bridge.sendToOrchestrator(switchNotice.text)) return;
+    } catch {
+      // 项目已切换，发送失败时保留原文供用户转达。
+    }
+    if (switchNotice.version === pickerVersion.current) setPickerRelay(switchNotice.text);
   };
 
   const handleBindKnownProject = useCallback(
@@ -1053,6 +1068,23 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
             </div>
           )}
         </form>
+      )}
+      {isPicker && pickerRelay && (
+        <div className="ws-inline-callout ws-picker-relay">
+          <label>
+            {t('picker.relay')}
+            <textarea ref={relayText} readOnly value={pickerRelay} onFocus={e => e.target.select()} />
+          </label>
+          <button type="button" className="ws-btn ws-btn-sm" onClick={async () => {
+            try {
+              await bridge.copyText(pickerRelay);
+              flashNotice(t('picker.copied'));
+            } catch {
+              relayText.current?.select();
+            }
+          }}>{t('picker.copy')}</button>
+          <button type="button" className="ws-btn ws-btn-sm" onClick={() => setPickerRelay('')}>{t('files.close')}</button>
+        </div>
       )}
       <TabBar
         tabs={tabs}

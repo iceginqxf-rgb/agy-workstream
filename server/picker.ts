@@ -39,6 +39,8 @@ export class ProjectPicker {
     }
   }
 
+  resolve(explicit: string): string;
+  resolve(explicit?: string): string | null;
   resolve(explicit?: string): string | null {
     const { workspaceRoot } = readPickerBinding(this.dataDir);
     // 已保存的规范路径被替换为符号链接时，不跟随它跳到另一个项目。
@@ -50,6 +52,22 @@ export class ProjectPicker {
       }
     }
     return current;
+  }
+
+  /** 仅首次打开可建立绑定，已有选择时换仓必须显式调用 select_project。 */
+  resolveOpen(input: string) {
+    if (!readPickerBinding(this.dataDir).workspaceRoot) {
+      const result = this.change(input);
+      if ('isError' in result) return result;
+    }
+    try {
+      return this.resolve(input);
+    } catch (error) {
+      // 异仓请求始终拒绝。阶段锁生效时保留原有的阻塞来源和复核提示。
+      const blocked = this.lockError();
+      if (blocked) return blocked;
+      throw error;
+    }
   }
 
   snapshot(store?: WorkstreamStore, workers: WorkerRunMeta[] = []): PickerState {
@@ -72,15 +90,19 @@ export class ProjectPicker {
     }
     if (target === binding.workspaceRoot) return jsonResult('项目选择未变。', binding);
 
-    const previous = this.resolve();
-    if (previous) {
-      const store = new WorkstreamStore({ workspaceRoot: previous, pluginDataDir: this.dataDir, createIfMissing: false });
-      const pickerState = this.snapshot(store, store.listAllWorkers());
-      if (pickerState.locked) {
-        return { ...jsonResult(pickerState.lockReason!, { code: 'project_locked', pickerState }), isError: true };
-      }
-    }
+    const blocked = this.lockError();
+    if (blocked) return blocked;
     const next = writePickerBinding(this.dataDir, target, binding.bindingVersion + 1);
     return jsonResult(target ? '已选择项目。' : '已断开项目。', next);
+  }
+
+  private lockError() {
+    const previous = this.resolve();
+    if (!previous) return;
+    const store = new WorkstreamStore({ workspaceRoot: previous, pluginDataDir: this.dataDir, createIfMissing: false });
+    const pickerState = this.snapshot(store, store.listAllWorkers());
+    if (pickerState.locked) {
+      return { ...jsonResult(pickerState.lockReason!, { code: 'project_locked', pickerState }), isError: true };
+    }
   }
 }
