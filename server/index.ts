@@ -22,6 +22,7 @@ import { ProjectPicker, SELECT_PROJECT_HINT } from './picker.js';
 import { projectRoot } from './project-root.js';
 import {
   AskQuestionItemSchema,
+  CodexServiceTierSchema,
   DelegationModeSchema,
   FieldValueSchema,
   HandoffSubmissionSchema,
@@ -1003,6 +1004,7 @@ server.registerTool(
       provider: WorkerProviderSchema.optional(),
       model: z.string().optional().describe('Omit to use the model saved in Settings for the chosen CLI, or else the first model that CLI offers.'),
       reasoningEffort: ReasoningEffortSchema.optional(),
+      serviceTier: CodexServiceTierSchema.optional(),
       includePlan: z.boolean().optional(),
       skills: WorkerSkillsSchema,
       workspaceRoot: z.string().optional(),
@@ -1023,6 +1025,7 @@ server.registerTool(
       provider: args.provider,
       model: args.model,
       reasoningEffort: args.reasoningEffort,
+      serviceTier: args.serviceTier,
       includePlan: args.includePlan,
       skills: args.skills,
     });

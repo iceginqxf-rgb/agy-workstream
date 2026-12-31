@@ -25,12 +25,12 @@ import type {
   ReasoningEffort,
   WorkerProfileSelection,
   WorkerProvider,
-  WorkerRole,
   WorkerRunMeta,
   WorkerTranscript,
   WorkstreamSnapshot,
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
+import { workerProfilePatch } from './utils/cli-models';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
 import type { WorkstreamBrief } from '../server/types';
 import { taskLabels } from '../server/task-label';
@@ -48,11 +48,7 @@ import {
 // Merging and then running typecheck/build/test outlasts the SDK's 60s default.
 const MERGE_AND_VERIFY_TIMEOUT_MS = 15 * 60_000;
 
-type WorkerSettingsPatch = {
-  defaultProfile?: WorkerProfileSelection;
-  roleOverrides?: Partial<Record<Exclude<WorkerRole, 'default'>, WorkerProfileSelection | null>>;
-  autoNotifyOrchestrator?: boolean;
-};
+type WorkerSettingsPatch = ReturnType<typeof workerProfilePatch>;
 
 type SettingsChange =
   | { kind: 'language'; patch: { uiLanguage: UiLanguagePreference } }
@@ -805,8 +801,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     if (mode !== effectiveDelegationMode) await saveSettings({ kind: 'mode', patch: { delegationMode: mode } });
   };
 
-  const handleSaveProfile = async (patch: WorkerSettingsPatch) => {
-    await saveSettings({ kind: 'worker', patch });
+  const handleSaveProfile = async (profile: WorkerProfileSelection, roles: WorkstreamSnapshot['profiles']['roleOverrides']) => {
+    await saveSettings({ kind: 'worker', patch: workerProfilePatch(profile, roles) });
   };
 
   const handleTriggerGitHubSync = async (opts?: { silent?: boolean; ifStaleMs?: number }) => {

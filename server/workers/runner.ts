@@ -6,10 +6,12 @@ import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DATA_DIR, HOST, NATIVE_PROVIDER } from '../data-dir.js';
 import { assertNativeDispatchFits, type NativeDispatch } from '../mcp-result.js';
+import { serviceTierFields } from '../service-tier.js';
 import { isNativeWorker } from '../types.js';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema, WorkerSkillsSchema } from '../schemas.js';
 import { isSameRealPath, type WorkstreamStore } from '../storage.js';
 import type {
+  CodexServiceTier,
   DelegationMode,
   HandoffRecord,
   ReasoningEffort,
@@ -53,6 +55,7 @@ export interface SpawnWorkerOptions {
   provider?: WorkerProvider;
   model?: string;
   reasoningEffort?: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
   /** Inline the task's plan.md into the worker brief (default true). */
   includePlan?: boolean;
   skills?: string[];
@@ -637,6 +640,7 @@ export class WorkerRunner {
     const provider = opts.provider || profile.provider;
     const model = opts.model || profile.model;
     const reasoningEffort = opts.reasoningEffort || profile.reasoningEffort;
+    const tier = serviceTierFields(provider, opts.serviceTier ?? profile.serviceTier);
     const adapter = WORKER_ADAPTERS[provider];
 
     const brief =
@@ -669,6 +673,7 @@ export class WorkerRunner {
       ...(native !== isNativeWorker({ provider }) && { native }),
       model,
       reasoningEffort,
+      ...tier,
       sessionId: null,
       status: 'pending',
       failureReason: null,
@@ -722,6 +727,7 @@ export class WorkerRunner {
       prompt,
       model,
       reasoningEffort,
+      ...tier,
       worktreePath,
       sharedDir: this.store.sharedDir,
       handoffSchemaPath: paths.handoffSchemaPath,
@@ -958,6 +964,7 @@ export class WorkerRunner {
       prompt: message,
       model: meta.model,
       reasoningEffort: meta.reasoningEffort,
+      ...serviceTierFields(meta.provider, meta.serviceTier),
       worktreePath: meta.worktreePath || this.store.workspaceRoot,
       sharedDir: this.store.sharedDir,
       handoffSchemaPath: paths.handoffSchemaPath,

@@ -1,6 +1,9 @@
 import { LOCALE_NATIVE_LABELS, SUPPORTED_LOCALES, formatTimeShort, resolveLocale, type UiLanguagePreference } from '../../ui/i18n/translate';
 import type { DelegationMode, DetectedCliInfo, ReasoningEffort, WorkerProfileSelection, WorkerProvider } from '../../ui/types';
-import { bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices } from '../../ui/utils/cli-models';
+import {
+  bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices,
+  selectedServiceTier, serviceTierOptions, supportsServiceTier,
+} from '../../ui/utils/cli-models';
 import { MODES, resolvePendingMode } from '../../ui/utils/delegation-mode';
 import { WORKER_ROLES, workerRoleLabelKey } from '../../ui/utils/worker-roles';
 import { brandSvg } from './icons';
@@ -201,6 +204,7 @@ function defaultWorker(v: View): Node {
     view.roles = { ...roles, [role]: next };
   };
   const changeProvider = (provider: string) => {
+    if (provider === profile.provider) return;
     const next = cliOf(provider);
     const model = firstModel(next) ?? profile.model;
     edit({
@@ -209,6 +213,11 @@ function defaultWorker(v: View): Node {
       reasoningEffort: resolveEffortChoices(next, model).defaultEffort as ReasoningEffort,
     });
   };
+
+  const tierPicker = (key: string, draft: WorkerProfileSelection, change: typeof edit) =>
+    supportsServiceTier(draft.provider) && pickSetting(v, t('settings.serviceTier'), key,
+      draft.serviceTier ?? 'inherit', serviceTierOptions(t),
+      (value) => change({ ...draft, serviceTier: selectedServiceTier(value) }));
 
   const roleCard = (role: OverridableRole) => {
     const draft = roles[role] && usable(roles[role]);
@@ -219,6 +228,7 @@ function defaultWorker(v: View): Node {
         [{ value: 'inherit', label: t('settings.roles.inherit') }, ...cliOptions(v)],
         (provider) => {
           if (provider === 'inherit') return editRole(role, undefined);
+          if (draft?.provider === provider) return;
           const next = cliOf(provider);
           const base = { provider: provider as WorkerProvider, model: '', reasoningEffort: draft?.reasoningEffort ?? profile.reasoningEffort };
           editRole(role, withModel(next, base, firstModel(next) ?? 'inherit'));
@@ -229,6 +239,7 @@ function defaultWorker(v: View): Node {
         select(v, `role-effort:${role}`, draft.reasoningEffort, resolveEffortChoices(roleCli, draft.model).options,
           (effort) => editRole(role, { ...draft, reasoningEffort: effort as ReasoningEffort }), undefined, place),
       ], isDesktop(v) ? { justifyContent: 'flex-end', columnGap: SPACE.tight, paddingX: px(6), paddingBottom: py(6) } : { flexWrap: 'wrap', paddingLeft: 2 }),
+      draft && tierPicker(`role-tier:${role}`, draft, (next) => editRole(role, next)),
     ]);
   };
 
@@ -241,6 +252,7 @@ function defaultWorker(v: View): Node {
     pickSetting(v, t('settings.model'), 'default-model', profile.model, buildModelOptions(cli, profile.model), (model) => edit(withModel(cli, profile, model))),
     pickSetting(v, t('settings.effort'), 'default-effort', profile.reasoningEffort, resolveEffortChoices(cli, profile.model).options,
       (effort) => edit({ ...profile, reasoningEffort: effort as ReasoningEffort })),
+    tierPicker('default-tier', profile, edit),
   ];
 
   const warning = missing && callout(v, t('settings.cliMissing', { cli: missing.label }), 'warning', [

@@ -533,10 +533,10 @@ function patchProjectFields(current: WorkerProfilesConfig, patch: ProfilePatch) 
   for (const [role, selection] of Object.entries(patch.roleOverrides ?? {})) {
     const key = role as Exclude<WorkerRole, 'default'>;
     if (selection === null) delete roleOverrides[key];
-    else if (selection) roleOverrides[key] = selection;
+    else if (selection) roleOverrides[key] = WorkerProfileSelectionSchema.parse(selection);
   }
   return {
-    defaultProfile: patch.defaultProfile ?? current.defaultProfile,
+    defaultProfile: patch.defaultProfile ? WorkerProfileSelectionSchema.parse(patch.defaultProfile) : current.defaultProfile,
     roleOverrides,
     autoNotifyOrchestrator: patch.autoNotifyOrchestrator ?? current.autoNotifyOrchestrator,
     delegationMode: patch.delegationMode ?? current.delegationMode ?? 'default',

@@ -22,6 +22,7 @@ import type {
   WorkstreamSnapshot,
 } from '../../ui/types';
 import { getWaveState, type TimeWindow } from '../../ui/utils/agent-groups';
+import { workerProfilePatch } from '../../ui/utils/cli-models';
 import { createFallbackSnapshot } from '../../ui/utils/fallback-snapshot';
 import { taskLabel } from '../../server/task-label';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from '../../ui/utils/inbox-actions';
@@ -877,20 +878,7 @@ export class Sidebar {
     if (!this.editable || this.saving) return;
     this.saving = true;
     this.host.redraw();
-    const clean = (p: WorkerProfileSelection) => ({ ...p, model: p.model.trim() || 'inherit' });
-    const override = (role: OverridableRole) => (roles[role] ? clean(roles[role]) : null);
-    const saved = await this.save(
-      {
-        defaultProfile: clean(defaultProfile),
-        roleOverrides: {
-          research: override('research'),
-          implementation: override('implementation'),
-          review: override('review'),
-          verification: override('verification'),
-        },
-      },
-      () => this.t('app.settingsSaved')
-    );
+    const saved = await this.save(workerProfilePatch(defaultProfile, roles), () => this.t('app.settingsSaved'));
     this.saving = false;
     await this.refresh();
     if (saved) {

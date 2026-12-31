@@ -379,8 +379,17 @@ const probe = `
     await show('/a', true);
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
+    const tier = 'fieldset .ws-select-trigger[title="Use Codex settings"]';
+    await click(tier);
+    await click('.ws-select-item', 1);
     await click('.ws-roles-toggle');
+    await click('.ws-role-head .ws-select-trigger');
+    await click('.ws-select-item', 2);
+    await click(tier);
+    await click('.ws-select-item', 3);
     await click('fieldset .primary');
+    check(saves[1].args.defaultProfile.serviceTier === 'fast' &&
+      saves[1].args.roleOverrides.research.serviceTier === 'flex', '默认档位与调研角色档位应独立保存');
     await click('.ws-mode-select', 2);
     await click('dialog .primary');
     check(saves[1].args.defaultProfile.provider === 'codex' && saves[2].args.delegationMode === 'extreme' &&

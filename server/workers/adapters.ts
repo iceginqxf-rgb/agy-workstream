@@ -614,6 +614,12 @@ export function buildWorkerBrief(params: {
   ].join('\n');
 }
 
+function codexConfigArgs({ reasoningEffort, serviceTier }: WorkerStartParams): string[] {
+  const args = ['-c', `model_reasoning_effort=${reasoningEffort}`];
+  if (serviceTier) args.push('-c', `service_tier="${serviceTier}"`);
+  return args;
+}
+
 const codexAdapter: WorkerCliAdapter = {
   provider: 'codex',
   label: 'Codex CLI',
@@ -637,8 +643,7 @@ const codexAdapter: WorkerCliAdapter = {
         '--dangerously-bypass-approvals-and-sandbox',
         '-m',
         params.model,
-        '-c',
-        `model_reasoning_effort=${params.reasoningEffort}`,
+        ...codexConfigArgs(params),
         '--output-schema',
         params.handoffSchemaPath,
         '-o',
@@ -664,8 +669,7 @@ const codexAdapter: WorkerCliAdapter = {
         '--dangerously-bypass-approvals-and-sandbox',
         '-m',
         params.model,
-        '-c',
-        `model_reasoning_effort=${params.reasoningEffort}`,
+        ...codexConfigArgs(params),
         '-o',
         params.lastMessagePath,
         message,
