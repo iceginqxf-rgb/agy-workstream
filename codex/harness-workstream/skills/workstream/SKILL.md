@@ -9,6 +9,7 @@ description: 用户要求在 Codex Desktop 中通过 Workstream 规划仓库任�
 
 1. 从当前线程的项目目录执行 `git rev-parse --show-toplevel`，核实真实仓库的绝对路径。无法确认目标时先请用户指定仓库。
 2. 调用 `open_workstream` 时必须显式传入该绝对路径作为 `workspaceRoot`，绝不传 `.`、插件缓存目录或插件进程的工作目录。已知当前会话 ID 时一并传入 `orchestratorConversationId`。后续工具调用也明确指定同一仓库。
+   根据 `open_workstream` 简报汇报项目进展、看板统计、活跃和待复核 Worker。先说 `in_progress`、`in_review`，再说 `staging`、`todo`、`backlog`。确认用户要跟进未完成的 Task/Issue 还是新建任务。按需用 `read_task` 查详情、`list_tasks` 分页（默认排除已完成和已取消，查历史传 `includeDone: true`）、`list_workers` 复核交付、`get_worker_logs` 查日志。
 3. 如其他宿主正在编排，先说明当前归属，请用户确认后才调用 `take_over_workstream`。核对进行中的任务、未审查结果和待答问题，为运行中的外部 Worker 恢复监听。未经确认不得接手或派工。
 4. 在当前对话中负责规划、委派和审查。只更新计划和工作记录，将源码改动交给 Worker。任务、计划、提示、Handoff、PR 和进度消息均跟随用户当前语言，保留代码标识符、路径、分支和命令原文。
 

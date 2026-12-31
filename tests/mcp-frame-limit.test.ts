@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
+import { html, session } from './fixtures/mcp-session.js';
 import { it, type TestContext } from 'node:test';
 import { PassThrough, Writable } from 'node:stream';
 import { defaultGitHubProjectConfig, defaultLedger, defaultWorkerProfiles, WorkstreamStore } from '../server/storage.js';
@@ -15,41 +15,9 @@ import { Sidebar } from '../claude-code/sidebar/sidebar.js';
 import { resolveBackendAction } from '../ui/utils/inbox-actions.js';
 import { getWaveState } from '../ui/utils/agent-groups.js';
 
-const root = path.resolve(import.meta.dirname, '..');
-const html = path.join(root, 'dist/ui/index.html');
 const special = '汉字🚀"\\\n\t\u0001';
 const long = special.repeat(8000);
 const marker = '最后一条回复✅';
-
-async function session(t: TestContext, home: string, store: WorkstreamStore, env: NodeJS.ProcessEnv = {}) {
-  const { workspaceRoot, pluginDataDir } = store;
-  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), path.join(root, 'server/index.ts')], {
-    cwd: workspaceRoot, stdio: ['pipe', 'pipe', 'inherit'],
-    env: { HOME: home, PATH: process.env.PATH, WORKSTREAM_DATA_DIR: pluginDataDir, WORKSTREAM_UI_HTML: html, ...env },
-  });
-  t.after(() => child.kill());
-  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let nextId = 0;
-  async function rpc(method: string, params: object, label = method, id: number | string = ++nextId, expectError = false) {
-    if (typeof id === 'number') nextId = Math.max(nextId, id);
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    const { value } = await replies.next();
-    assert.ok(value);
-    const bytes = Buffer.byteLength(value) + 1;
-    t.diagnostic(label + ' ' + bytes + ' B');
-    assert.ok(bytes < (method === 'resources/read' ? 1024 : 512) * 1024);
-    if (method === 'tools/call') assert.doesNotMatch(value, /\ufffd|\\ud[89ab][0-9a-f]{2}|\\ud[cdef][0-9a-f]{2}/i);
-    const response = JSON.parse(value);
-    assert.equal(response.id, id);
-    assert.ok(response.result, value.slice(0, 500));
-    if (!expectError) assert.ok(!response.result.isError, value.slice(0, 500));
-    return response.result;
-  }
-  const call = (name: string, args = {}) => rpc('tools/call', { name, arguments: { workspaceRoot, ...args } }, name);
-  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '1' } });
-  child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-  return { rpc, call };
-}
 
 it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowledges only returned workers', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-frame-'));
@@ -98,8 +66,13 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
   store.queueQuestions({ questions: questionSet('first', '这是第一个问题').questions });
   store.queueQuestions({ questions: questionSet('second', long).questions });
   const { rpc, call } = await session(t, home, store);
-  for (const name of ['open_workstream', 'app_get_snapshot']) {
-    const snap = (await call(name)).structuredContent;
+  const brief = (await call('open_workstream')).structuredContent;
+  assert.equal(brief.workers.unreviewed, 310);
+  assert.ok(brief.workers.truncated && brief.workers.active.length);
+  assert.equal(brief.pendingQuestionsTotal, 2);
+  assert.ok(jsonBytes(brief) < 8192);
+  {
+    const snap = (await call('app_get_snapshot')).structuredContent;
     assert.equal(snap.truncated, true);
     assert.equal(snap.pendingQuestionsTotal, 2);
     assert.equal(snap.pendingQuestions.length, 2);
@@ -113,8 +86,9 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
     assert.ok(snap.handoffs[workerId].handoff.whatWasImplemented.length < 400);
   }
   const tasks = (await call('list_tasks')).structuredContent;
-  assert.equal(tasks.tasks.length, 220);
-  assert.equal(tasks.truncated, true);
+  assert.equal(tasks.tasks.length, 30);
+  assert.equal(tasks.tasksTotal, 220);
+  assert.equal(tasks.hasMore, true);
   const oversized = await rpc('tools/call', {
     name: 'list_workers', arguments: { workspaceRoot, includeHandoffs: true },
   }, 'oversized envelope', '汉'.repeat(30000));
@@ -175,7 +149,7 @@ it('#214 open_workstream reports totals even when both lists are truncated', asy
   const store = new WorkstreamStore({ workspaceRoot, pluginDataDir: path.join(home, 'data') });
   store.initializeProject();
   const { rpc, call } = await session(t, home, store, { WORKSTREAM_PROJECT_DIR: workspaceRoot });
-  assert.match((await call('open_workstream')).content[0].text, /0 tasks, 0 workers\)\.$/);
+  assert.equal((await call('open_workstream')).structuredContent.board.totalTasks, 0);
   const title = '文'.repeat(85);
   for (let i = 1; i <= 320; i++) {
     store.createTask({ id: 'TASK-' + i, title, notes: title, status: 'done' });
@@ -191,8 +165,11 @@ it('#214 open_workstream reports totals even when both lists are truncated', asy
   for (const args of [{ workspaceRoot }, {}]) {
     const result = await rpc('tools/call', { name: 'open_workstream', arguments: args });
     const snap = result.structuredContent;
-    assert.ok(snap.tasks.length < 320 && snap.workers.length < 300);
-    assert.match(result.content[0].text, /320 tasks, 300 workers.*truncated/i);
+    assert.deepEqual(snap.activeTasks, []);
+    assert.deepEqual(snap.workers.active, []);
+    assert.equal(snap.board.doneTasksTotal, 320);
+    assert.equal(snap.workers.total, 300);
+    assert.match(result.content[0].text, /320 项[\s\S]*300 个/);
   }
 });
 
@@ -640,7 +617,8 @@ it('keeps snapshots usable and external dispatch identifiable with 525 KB titles
     assert.equal(snap.state.workspaceRoot, store.workspaceRoot);
     assert.ok(jsonBytes(snap.state.title) <= 512);
     assert.match(snap.state.title, /^大+…$/);
-    assert.equal(snap.tasks[0].planPath, store.taskPlanPath(task.id));
+    if (name === 'open_workstream') assert.equal(snap.activeTasks[0].id, task.id);
+    else assert.equal(snap.tasks[0].planPath, store.taskPlanPath(task.id));
   }
   assert.equal(store.getState().title, title);
   const result = await call('spawn_worker', {

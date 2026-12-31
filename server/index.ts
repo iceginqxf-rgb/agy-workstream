@@ -8,11 +8,14 @@ import { getHostDescriptor } from './host-types.js';
 import { claimOnOpen, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  BRIEF_BYTES, briefLedger, briefState, fitTaskPage, taskBrief, workerBrief,
   boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
   jsonBytes, KiB, logTail, preview, taskSummary, workerPriority, workerSummary,
 } from './mcp-frame.js';
 import { jsonResult, nativeDispatchResult } from './mcp-result.js';
 import { z } from 'zod';
+import { taskLabels } from './task-label.js';
+import { isTerminalStatus, statusColumns } from './task-status.js';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
 import { ProjectPicker, SELECT_PROJECT_HINT } from './picker.js';
@@ -44,6 +47,7 @@ import {
   WorkerSkillsSchema,
 } from './schemas.js';
 import {
+  compareTasks,
   defaultGitHubProjectConfig,
   defaultLedger,
   hasProjectFields,
@@ -58,7 +62,7 @@ import {
   WorkstreamStore,
 } from './storage.js';
 import { hasWorkerResult, isNativeWorker } from './types.js';
-import type { HandoffRecord, TaskRecord, WorkerRole, WorkerRunMeta, WorkstreamSnapshot } from './types.js';
+import type { HandoffRecord, TaskRecord, WorkerRole, WorkerRunMeta, WorkstreamBrief, WorkstreamSnapshot } from './types.js';
 import {
   detectAllClis,
   invalidateCliCache,
@@ -411,23 +415,20 @@ function openRuntime(resolved: string, explicitWorkspaceRoot?: string): Workstre
   return runtime;
 }
 
-function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
+function unboundState(): WorkstreamSnapshot['state'] {
   const now = new Date().toISOString();
+  return {
+    active: false, initialized: false, title: 'Workstream', workspaceRoot: '', workstreamDir: '',
+    taskSource: 'native', githubProject: defaultGitHubProjectConfig(), createdAt: now, updatedAt: now,
+  };
+}
+
+function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
   const dataDir = pluginDataDir();
   const detectedClis = detectAllClis();
   const profiles = readGlobalProfiles(dataDir);
   return {
-    state: {
-      active: false,
-      initialized: false,
-      title: 'Workstream',
-      workspaceRoot: '',
-      workstreamDir: '',
-      taskSource: 'native',
-      githubProject: defaultGitHubProjectConfig(),
-      createdAt: now,
-      updatedAt: now,
-    },
+    state: unboundState(),
     tasks: [],
     waitingTaskIds: [],
     ledger: { ...defaultLedger(), current: 'No workstream project is bound to this conversation.' },
@@ -459,7 +460,7 @@ function nonProjectResult(dir: string) {
   return jsonResult(nonProjectMessage(dir), snap);
 }
 
-function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamSnapshot {
+function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const { store } = runtime;
   const state = store.getState();
   const ghProject = {
@@ -489,9 +490,7 @@ function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamS
     handoffs: Object.fromEntries(Object.entries(handoffs)
       .filter(([, record]) => record.workerId)
       .map(([id, record]) => [id, runtime.runner.publicHandoff(id, record)])),
-    pendingQuestions: sidebar
-      ? [...pendingQuestions, ...skillApprovals(store).cards(profiles.uiLanguage)]
-      : pendingQuestions,
+    pendingQuestions: [...pendingQuestions, ...skillApprovals(store).cards(profiles.uiLanguage)],
     attentionItems,
     threads,
     sharedFiles,
@@ -512,7 +511,7 @@ function skillApprovals(store: WorkstreamStore): SkillApprovals {
 
 // Only for app-only tools. The cards show skills that no model may see yet.
 function buildSidebarSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
-  return { ...buildSnapshot(runtime, true), ...systemLocale() };
+  return { ...buildSnapshot(runtime), ...systemLocale() };
 }
 
 let machineLocale: string | null | undefined;
@@ -627,15 +626,72 @@ function elsewhereNote(store: WorkstreamStore): string {
   return other ? ` ${getHostDescriptor(other).displayName} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
 }
 
-function openWorkstreamResult(runtime: WorkstreamRuntime) {
-  const snap = buildSnapshot(runtime);
-  const tasks = snap.tasksTotal ?? snap.tasks.length;
-  const workers = snap.workersTotal ?? snap.workers.length;
-  const note = snap.tasks.length < tasks || snap.workers.length < workers ? ' Snapshot truncated.' : '';
-  return jsonResult(
-    `Workstream "${snap.state.title}" is ready (${tasks} tasks, ${workers} workers).${note}${elsewhereNote(runtime.store)}`,
-    snap
-  );
+function taskBoard(store: WorkstreamStore | undefined, tasks: TaskRecord[]) {
+  const columns = store?.getStatusColumns(tasks) ?? statusColumns(null, []);
+  const countsByStatus: Record<string, number> = Object.fromEntries(columns.map(c => [c.key, 0]));
+  for (const { status } of tasks) countsByStatus[status] = (countsByStatus[status] ?? 0) + 1;
+  const doneTasksTotal = countsByStatus.done ?? 0;
+  const activeTasksTotal = tasks.length - doneTasksTotal - (countsByStatus.canceled ?? 0);
+  return { columns, countsByStatus, totalTasks: tasks.length, activeTasksTotal, doneTasksTotal };
+}
+
+function openWorkstreamResult(runtime?: WorkstreamRuntime, blockedDir?: string) {
+  const store = runtime?.store;
+  const source = store?.getState() ?? unboundState();
+  const state = briefState(source, store?.isInitialized() ?? false, runtime?.github.isSyncing() ?? false);
+  if (picker && store) state.workspaceRoot = store.workspaceRoot;
+  const allWorkers = store?.listAllWorkers() ?? [];
+  const { tasks, workers, pendingQuestions, attentionItems } = store?.readActiveSourceView(allWorkers, { brief: true })
+    ?? { tasks: [], workers: [], pendingQuestions: [], attentionItems: [] };
+  const board = taskBoard(store, tasks);
+  const label = taskLabels(tasks, source.githubProject);
+  const activeTasks = tasks.filter(t => !isTerminalStatus(t.status)).sort(compareTasks).slice(0, 15).map(t => taskBrief(t, label));
+  const { history, ...ledger } = briefLedger(store?.getLedger() ?? { ...defaultLedger(), current: '尚未绑定项目。' }, 3);
+  const brief: WorkstreamBrief = {
+    state, host: HOST, pickerState: picker?.snapshot(store, allWorkers),
+    ...(blockedDir && { workspaceBlockedReason: 'non_project_dir' }),
+    ledger: { ...ledger, recentHistory: history }, board,
+    activeTasks, activeTasksTruncated: board.activeTasksTotal > activeTasks.length,
+    workers: workerBrief(workers, label),
+    pendingQuestionsTotal: pendingQuestions.filter(q => q.status === 'pending').length,
+    attentionItemsTotal: attentionItems.filter(a => !a.dismissed).length,
+  };
+  if (!state.active) {
+    brief.knownProjects = boundedList(listKnownProjects(pluginDataDir())
+      .map(({ workspaceRoot, title }) => ({ workspaceRoot, title: preview(title, 128) })), 4 * KiB);
+  }
+
+  if (blockedDir) return jsonResult(nonProjectMessage(blockedDir), brief);
+  if (!store) return jsonResult(picker ? SELECT_PROJECT_HINT : '尚未绑定项目，请选择或打开项目。', brief);
+  if (!state.initialized) return jsonResult(`项目「${state.title}」尚未初始化，请先初始化 Workstream。`, brief);
+
+  const counts = preview(board.columns.filter(c => board.countsByStatus[c.key])
+    .map(c => `${c.label} ${board.countsByStatus[c.key]}`).join('，'), 320);
+  const overview = `「${state.title}」${state.taskSource} · ${ledger.progressEstimate}% ${preview(ledger.current, 160)}\n` +
+    `共 ${board.totalTasks} 项，未完成 ${board.activeTasksTotal} 项。${counts}\n` +
+    `Worker 共 ${workers.length} 个，运行 ${brief.workers.running}，排队 ${brief.workers.pending}，等待 ${brief.workers.waiting}，待复核 ${brief.workers.unreviewed}。` +
+    (elsewhereNote(store) || (state.orchestratorHost ? ' 当前宿主负责编排。' : ' 尚未指定编排宿主。'));
+  const next = '请确认跟进未完成任务还是新建任务。用 list_tasks 分页，read_task 查看详情，list_workers 复核交付。';
+  const render = (lines: string[]) => jsonResult([overview, ...lines, next].join('\n'), brief);
+
+  // 从完整响应扣除固定部分，保留所有计数，再为 Worker 和任务分配空间。
+  const active = brief.workers.active;
+  brief.workers.active = [];
+  brief.activeTasks = [];
+  brief.board = { ...board, columns: [] };
+  const budget = BRIEF_BYTES - jsonBytes(render([])) - 64;
+  const workerReserve = Math.min(jsonBytes(active), KiB);
+  const taskBudget = budget - workerReserve - (activeTasks.length ? 384 : 0);
+  const { tasks: visible, ...metadata } = fitTaskPage(board.columns, activeTasks, taskBudget);
+  brief.board = { ...board, ...metadata };
+  brief.activeTasks = visible;
+  brief.activeTasksTruncated = board.activeTasksTotal > brief.activeTasks.length;
+  const lines = brief.activeTasks.map(t => `${t.id} [${t.status}/${t.priority}] ${preview(t.title, 72)}`);
+  const remaining = BRIEF_BYTES - jsonBytes(render([])) - 32;
+  const shown = boundedList(lines, remaining - workerReserve);
+  brief.workers.active = boundedList(active, remaining - jsonBytes(shown));
+  if (brief.workers.active.length < active.length) brief.workers.truncated = true;
+  return render(shown);
 }
 
 if (picker) {
@@ -659,7 +715,7 @@ server.registerTool(
   {
     title: 'Workstream',
     description:
-      'Initialize or open the Workstream control plane sidebar for the given workspace and optionally bind the Orchestrator conversation ID.',
+      '打开项目并返回项目简报、看板统计、优先待办和 Worker 摘要。确认跟进旧任务或新建任务后按需查询详情。',
     inputSchema: toolObject({
       workspaceRoot: z.string().optional(),
       title: z.string().optional(),
@@ -675,7 +731,7 @@ server.registerTool(
     }
     if (workspaceRoot) {
       const resolved = explicitRoot(workspaceRoot);
-      if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
+      if (isDisallowedWorkspaceRoot(resolved)) return openWorkstreamResult(undefined, resolved);
       if (!picker) openedProject = resolved;
       const runtime = getOrCreateRuntime(resolved);
       if (!runtime.store.isInitialized()) runtime.store.initializeProject(title);
@@ -698,19 +754,12 @@ server.registerTool(
     }
 
     const resolved = await resolveSidebarWorkspace();
-    if (!resolved) {
-      const snap = buildEmptyUnboundSnapshot();
-      return jsonResult(picker ? SELECT_PROJECT_HINT : 'No workstream project is bound yet. Pick or open a project.', snap);
-    }
-    if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
+    if (!resolved) return openWorkstreamResult();
+    if (isDisallowedWorkspaceRoot(resolved)) return openWorkstreamResult(undefined, resolved);
     const stateFile = path.join(resolved, DATA_DIR, 'state.json');
     if (!fs.existsSync(stateFile)) {
       const runtime = getOrCreateRuntime(resolved, { createIfMissing: false });
-      const snap = buildSnapshot(runtime);
-      return jsonResult(
-        `Workspace "${snap.state.title}" is not initialized yet. Initialize Workstream to start.`,
-        snap
-      );
+      return openWorkstreamResult(runtime);
     }
     const runtime = getOrCreateRuntime(resolved);
     const { githubProject: ghProject } = claimOnOpen(runtime.store, conversationId, title);
@@ -733,9 +782,17 @@ server.registerTool(
     }),
   },
   async ({ workspaceRoot, orchestratorConversationId }) => {
-    const { store } = await resolveRuntime(workspaceRoot);
-    const summary = takeOver(store, orchestratorConversationId);
-    return jsonResult(summary, { state: store.getState(), ledger: store.getLedger() });
+    const { store, github } = await resolveRuntime(workspaceRoot);
+    const { summary, workers } = takeOver(store, orchestratorConversationId);
+    const { active, ...counts } = workers;
+    const data = {
+      state: briefState(store.getState(), store.isInitialized(), github.isSyncing()),
+      ledger: briefLedger(store.getLedger(), 5), workers: { ...counts, active: [] },
+    };
+    const visible = boundedList(active, BRIEF_BYTES - jsonBytes(jsonResult(summary, data)) - 32);
+    return jsonResult(summary, {
+      ...data, workers: { ...counts, active: visible, truncated: visible.length < active.length },
+    });
   }
 );
 
@@ -823,29 +880,45 @@ server.registerTool(
   'list_tasks',
   {
     title: 'List Workstream Tasks',
-    description: 'List the tasks of the active task source (native or GitHub Project), optionally filtered by status.',
+    description: '按状态、优先级和更新时间列出任务摘要。默认排除 done 和 canceled，显式 statuses 优先。默认 30 条，最多 200 条。按实际返回条数递增 offset，详情用 read_task。',
     inputSchema: toolObject({
       statuses: z.array(TaskStatusSchema).optional(),
+      includeDone: z.boolean().optional(),
+      limit: IntegerSchema.positive().max(200).optional(),
+      offset: IntegerSchema.nonnegative().optional(),
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ statuses, workspaceRoot }) => {
+  async ({ statuses, includeDone = false, limit = 30, offset = 0, workspaceRoot }) => {
     const { store } = await resolveRuntime(workspaceRoot);
-    const columns = store.getStatusColumns();
+    const { tasks: records, unreadable } = store.listTasks();
+    const { columns, countsByStatus } = taskBoard(store, records);
     for (const key of statuses ?? []) {
       if (!columns.some(column => column.key === key)) throw new Error(`Unknown task status: ${key}`);
     }
-    const { tasks: records, unreadable } = store.listTasks(statuses);
-    const { githubProject } = store.getState();
-    const tasks = records.map(task => publicTask(store, task, githubProject));
-    const summary = tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
-    const result = { tasks, unreadable, columns };
-    if (jsonBytes(result) + jsonBytes(summary) <= 460 * KiB) return jsonResult(summary, result);
-    const visible = boundedList(tasks.map(taskSummary), 320 * KiB, Infinity, true);
-    const hint = 'Task list summarized. Filter by status or use read_task with a taskId for details.';
-    return jsonResult(preview(summary, 64 * KiB, true) + '\n' + hint, {
-      ...result, tasks: visible, tasksTotal: tasks.length, truncated: true, hint,
-    });
+    const filtered = records.filter(t => statuses?.length ? statuses.includes(t.status) : includeDone || !isTerminalStatus(t.status));
+    const label = taskLabels(records, store.getState().githubProject);
+    const tasks = filtered.sort(compareTasks).slice(offset, offset + limit).map(t => ({
+      ...taskBrief(t, label), hasPlan: fs.existsSync(store.taskPlanPath(t.id)),
+    }));
+    const data = {
+      tasks, countsByStatus, tasksTotal: filtered.length, allTasksTotal: records.length,
+      limit, offset, hasMore: offset + tasks.length < filtered.length, unreadable, columns,
+    };
+    const summary = tasks.map(t => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
+    const result = jsonResult(summary, data);
+    if (limit > 30 || jsonBytes(result) <= BRIEF_BYTES) return result;
+
+    // 计数和分页字段始终完整。优先省去重复文本，限制异常诊断与列信息的总开销。
+    const text = `共 ${filtered.length} 项，偏移 ${offset}。用 read_task 查看详情。`;
+    const details = boundedList(unreadable, KiB);
+    const base = {
+      ...data, tasks: [], columns: [], unreadable: details,
+      ...(details.length < unreadable.length && { unreadableTotal: unreadable.length }),
+    };
+    const budget = BRIEF_BYTES - jsonBytes(jsonResult(text, base)) - 32;
+    const page = fitTaskPage(columns, tasks, budget);
+    return jsonResult(text, { ...base, ...page, hasMore: offset + page.tasks.length < filtered.length });
   }
 );
 

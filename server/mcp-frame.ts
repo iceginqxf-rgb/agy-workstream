@@ -3,10 +3,11 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { jsonBytes, jsonResult, KiB, TOOL_FRAME_BYTES } from './mcp-result.js';
 import { hasWorkerResult } from './types.js';
-import { isTerminalStatus } from './task-status.js';
+import { isTerminalStatus, type StatusColumn } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
 import type {
-  AttentionItem, HandoffRecord, PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment,
+  AttentionItem, HandoffRecord, LedgerRecord, PendingQuestionSet, TaskBrief, TaskRecord, TranscriptSegment,
+  WorkerRunMeta, WorkerTranscript, WorkstreamBrief, WorkstreamSnapshot, WorkstreamState,
 } from './types.js';
 
 export { jsonBytes, KiB } from './mcp-result.js';
@@ -38,6 +39,73 @@ export function boundedList<T>(items: T[], budget: number, limit = Infinity, tai
     count++;
   }
   return tail ? items.slice(items.length - count) : items.slice(0, count);
+}
+
+// 为 JSON-RPC 信封、请求编号和换行预留空间。
+export const BRIEF_BYTES = 8 * KiB - 192;
+
+export function briefState(state: WorkstreamState, initialized: boolean, syncing: boolean): WorkstreamBrief['state'] {
+  const { active, title, workspaceRoot, taskSource, orchestratorHost, orchestratorConversationId } = state;
+  const { enabled, owner, repo, projectNumber, projectTitle } = state.githubProject;
+  return {
+    active, initialized, title: preview(title, 256), workspaceRoot, taskSource,
+    orchestratorHost: orchestratorHost ?? null, orchestratorConversationId: orchestratorConversationId ?? null,
+    githubProject: { enabled, owner, repo, projectNumber, projectTitle: projectTitle && preview(projectTitle, 160), syncing },
+  };
+}
+
+export function briefLedger(ledger: LedgerRecord, limit: number): LedgerRecord {
+  return {
+    progressEstimate: ledger.progressEstimate, updatedAt: ledger.updatedAt, current: preview(ledger.current, 384),
+    history: ledger.history.slice(-limit).map(({ ts, text }) => ({ ts, text: preview(text, 192) })),
+  };
+}
+
+export function taskBrief(task: TaskRecord, label: (id: string) => string): TaskBrief {
+  return {
+    id: label(task.id), title: preview(task.title, 160), status: task.status, priority: task.priority ?? 'Medium',
+    parentTaskId: task.parentTaskId ? label(task.parentTaskId) : null, stage: task.stage ?? null, updatedAt: task.updatedAt,
+  };
+}
+
+// 简报与列表共用同一份预算。完整计数已经包含状态键，列说明不能挤掉当前页的首条任务。
+export function fitTaskPage<T extends TaskBrief>(columns: StatusColumn[], rows: T[], budget: number) {
+  const columnBytes = jsonBytes(columns);
+  if (columnBytes + jsonBytes(rows) <= budget) return { columns, tasks: rows };
+  const columnBudget = Math.min(KiB, budget - jsonBytes(rows.slice(0, 1)));
+  if (columnBytes <= columnBudget) return { columns, tasks: fitTaskRows(rows, budget - columnBytes) };
+
+  const keys = new Set(rows.map(row => row.status));
+  const compact = columns.map(({ key, label, writable, unset }) =>
+    ({ key, label: preview(label, 64), writable, unset }))
+    .sort((a, b) => Number(keys.has(b.key)) - Number(keys.has(a.key)));
+  const visible = boundedList(compact, columnBudget);
+  return { columns: visible, columnsTruncated: true, tasks: fitTaskRows(rows, budget - jsonBytes(visible)) };
+}
+
+// 优先保留整页和可回查的标识符。只有缩短标题仍超出预算时才减少行数。
+function fitTaskRows<T extends TaskBrief>(rows: T[], budget: number): T[] {
+  const excess = jsonBytes(rows) - budget;
+  if (!rows.length || excess <= 0) return rows;
+  const titleBytes = rows.reduce((sum, t) => sum + jsonBytes(t.title), 0);
+  const perTitle = Math.max(32, Math.floor((titleBytes - excess) / rows.length));
+  const shortened = rows.map(t => ({ ...t, title: preview(t.title, perTitle) }));
+  const visible = boundedList(shortened, budget);
+  // 即使单条不可裁剪的标识符超过预算，也必须让调用方能推进 offset。
+  return visible.length ? visible : shortened.slice(0, 1);
+}
+
+export function workerBrief(workers: WorkerRunMeta[], label: (id: string) => string): WorkstreamBrief['workers'] {
+  const active = workers.filter(w => workerPriority(w) <= 1).sort((a, b) => workerPriority(a) - workerPriority(b));
+  return {
+    total: workers.length,
+    running: active.filter(w => w.status === 'running').length,
+    pending: active.filter(w => w.status === 'pending').length,
+    waiting: active.filter(w => w.status === 'waiting').length,
+    unreviewed: active.filter(hasWorkerResult).length,
+    active: active.map(({ workerId, taskId, status, role, provider }) =>
+      ({ workerId, taskId: label(taskId), status, role, provider })),
+  };
 }
 
 function summaryLinks(links: TaskRecord['links']) {

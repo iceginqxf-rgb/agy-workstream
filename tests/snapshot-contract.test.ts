@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { listRegisteredHosts } from '../server/host-types.js';
 import { WorkstreamStore } from '../server/storage.js';
-import type { TaskSource, WorkerTranscript, WorkstreamSnapshot as ServerSnapshot } from '../server/types.js';
+import type { TaskSource, WorkstreamBrief, WorkerTranscript, WorkstreamSnapshot as ServerSnapshot } from '../server/types.js';
 import { SkillApprovals } from '../server/workers/skill-approvals.js';
 import type { WorkstreamSnapshot as UiSnapshot } from '../ui/types.js';
 import { hostName, hostProvider } from '../ui/utils/orchestrator-messages.js';
@@ -115,14 +115,20 @@ for (const descriptor of listRegisteredHosts()) {
     }
 
     await t.test('returns an empty snapshot without a project', async () => {
-      const empty = picker ? (await call('open_workstream', {})).structuredContent as Snapshot : await snapshot({});
+      const empty = (await call('open_workstream', {})).structuredContent as unknown as WorkstreamBrief;
       assert.equal(empty.pickerState?.bindingVersion, picker ? 0 : undefined);
       assert.equal(empty.state.workspaceRoot, '');
       assert.equal(empty.state.initialized, false);
       assert.equal(empty.state.taskSource, 'native');
-      assert.deepEqual(empty.tasks, []);
-      assert.deepEqual(empty.workers, []);
-      assert.deepEqual(empty.pendingQuestions, []);
+      assert.deepEqual(empty.activeTasks, []);
+      assert.deepEqual(empty.workers.active, []);
+      assert.equal(empty.pendingQuestionsTotal, 0);
+      assert.ok(!('detectedClis' in empty));
+      const full = (await client.callTool({ name: 'app_get_snapshot', arguments: {} })).structuredContent as Snapshot;
+      assert.deepEqual(full.tasks, []);
+      assert.deepEqual(full.workers, []);
+      assert.deepEqual(full.pendingQuestions, []);
+      assert.ok(Array.isArray(full.detectedClis));
     });
 
     await t.test('拒绝插件缓存和指向缓存的符号链接，不创建项目或改写绑定', async () => {
@@ -139,6 +145,9 @@ for (const descriptor of listRegisteredHosts()) {
           continue;
         }
         const result = await call('open_workstream', { workspaceRoot: root });
+        const brief = result.structuredContent as WorkstreamBrief;
+        assert.ok(brief.board);
+        assert.ok(!('detectedClis' in brief));
         assert.match(JSON.stringify(result.content), /插件缓存目录.*真实仓库路径.*workspaceRoot/);
         assert.equal((result.structuredContent as Snapshot).workspaceBlockedReason, 'non_project_dir');
         assert.equal(fs.existsSync(path.join(root, '.workstream')), false);
@@ -155,7 +164,7 @@ for (const descriptor of listRegisteredHosts()) {
       assert.equal(error.isError, true);
       assert.match(JSON.stringify(error.content), picker ? /select_project/ : /插件缓存目录/);
       assert.equal(fs.existsSync(path.join(cache, '.workstream')), false);
-      const empty = picker ? (await call('open_workstream', {})).structuredContent as Snapshot : await snapshot({});
+      const empty = (await call('open_workstream', {})).structuredContent as unknown as WorkstreamBrief;
       assert.equal(empty.state.workspaceRoot, '');
     });
 
@@ -209,6 +218,7 @@ for (const descriptor of listRegisteredHosts()) {
       }
       for (const name of ['open_workstream', 'list_tasks', 'list_workers']) {
         const response = JSON.stringify(await call(name));
+        assert.doesNotMatch(response, /detectedClis|sharedFiles|waitingTaskIds/);
         for (const value of [card.id, ...details]) {
           assert.ok(!response.includes(value), `${name} exposed ${value}`);
         }
