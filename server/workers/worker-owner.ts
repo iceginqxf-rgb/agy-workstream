@@ -74,7 +74,9 @@ export function hasLiveInterruptedCli(meta: WorkerRunMeta): boolean {
   const { pid } = meta;
   if (meta.status !== 'interrupted' || !pid || pid < 1 || !Number.isSafeInteger(pid)) return false;
   const start = probe([pid], 'lstart').get(pid);
-  return !!start && Date.parse(start) <= Date.parse(meta.finishedAt ?? meta.updatedAt);
+  if (start === null) return false; // ESRCH
+  // An unknown or unparseable start time cannot prove PID reuse.
+  return start === undefined || !(Date.parse(start) > Date.parse(meta.finishedAt ?? meta.updatedAt));
 }
 
 function clearOwner(runDir: string, marker: string) {

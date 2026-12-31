@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { describe, it, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WorkstreamStore } from '../server/storage.js';
+import { hasLiveInterruptedCli } from '../server/workers/worker-owner.js';
 import type { TranscriptRound, WorkerRunMeta } from '../server/types.js';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -296,6 +297,29 @@ setTimeout(() => process.exit(1), 30000);
 }
 
 describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform === 'win32', concurrency: 3 }, () => {
+  for (const action of ['resume', 'spawn']) {
+    it('blocks ' + action + ' while ps cannot identify an orphaned interrupted CLI', async t => {
+      const { open, home, runs, terminate } = project(t, false, 'other-os');
+      const { launch, call } = await open(true);
+      const { id, host, cli, meta } = await launch('implementation');
+      terminate(host);
+      await until('host exited', () => !alive(host));
+      await call('interrupt_worker', { workerId: id });
+      const ps = path.join(home, '.local/bin/ps');
+      for (const script of ['exit 1', 'echo "$5 invalid-start-time"']) {
+        fs.writeFileSync(ps, '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
+        if (action === 'resume') {
+          await assert.rejects(call('send_worker_message', { workerId: id, message: 'Continue' }), /still stopping/);
+        } else {
+          await assert.rejects(launch('implementation'), /writing workers run one at a time.*still stopping/);
+        }
+        assert.equal(meta().status, 'interrupted');
+        assert.ok(alive(cli));
+        assert.equal(runs().length, 1);
+      }
+    });
+  }
+
   it('refuses to resume the same interrupted worker while its orphaned CLI is alive', async t => {
     const { open, runs, terminate, owned } = project(t, false, 'other-os');
     const { launch, call } = await open(true);
@@ -784,6 +808,26 @@ it('keeps the new turn or result if the PID, owner or status changes before writ
     assert.equal(listed.status, change === 'status' ? 'completed' : 'running');
     if (change === 'pid') assert.equal(listed.pid, process.pid);
     else check();
+  }
+});
+
+it('distinguishes an absent interrupted CLI from an unavailable or timed out ps and EPERM', t => {
+  const { store } = record(t);
+  const meta: WorkerRunMeta = { ...store.readWorkerMeta('wrk_previous')!, status: 'interrupted', pid: process.pid };
+  const old = process.env.PATH;
+  try {
+    process.env.PATH = store.workspaceRoot;
+    assert.equal(hasLiveInterruptedCli({ ...meta, pid: absent }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, failureReason: 'process_exited_unexpectedly' }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, status: 'completed', archived: true }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, status: 'failed' }), false);
+    assert.equal(hasLiveInterruptedCli(meta), true, 'ps unavailable');
+    t.mock.method(process, 'kill', () => { throw Object.assign(new Error(), { code: 'EPERM' }); }, { times: 1 });
+    assert.equal(hasLiveInterruptedCli(meta), true, 'permission denied');
+    fs.writeFileSync(path.join(store.workspaceRoot, 'ps'), '#!/bin/sh\nexec /bin/sleep 3\n', { mode: 0o755 });
+    assert.equal(hasLiveInterruptedCli(meta), true, 'ps timeout');
+  } finally {
+    process.env.PATH = old;
   }
 });
 
