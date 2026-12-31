@@ -217,6 +217,9 @@ export const ru: Messages = {
   'files.noPlans': 'Нет планов',
   'files.empty': 'Пусто',
   'files.open': 'Открыть',
+  'files.pathCopied': 'Путь к файлу скопирован',
+  'files.copyablePath': 'Путь к файлу для копирования',
+  'files.close': 'Закрыть',
 
   'settings.project': 'Проект',
   'settings.disconnect': 'Отключить',

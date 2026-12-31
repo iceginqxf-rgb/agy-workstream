@@ -226,6 +226,9 @@ export const zhTW: Messages = {
   'files.noPlans': '暫無計畫',
   'files.empty': '空',
   'files.open': '開啟',
+  'files.pathCopied': '已複製檔案路徑',
+  'files.copyablePath': '可複製的檔案路徑',
+  'files.close': '關閉',
 
   // SettingsTab
   'settings.project': '專案',

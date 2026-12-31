@@ -422,7 +422,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     try {
       const result = await bridge.openFile(absPath);
       setFilePath(result === 'manual' ? absPath : null);
-      if (result === 'copied') flashNotice('已复制文件路径');
+      if (result === 'copied') flashNotice(t('files.pathCopied'));
     } catch {
       setFilePath(absPath);
     }
@@ -986,8 +986,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
 
       {filePath && (
         <div className="ws-inline-callout">
-          <input aria-label="可复制的文件路径" readOnly value={filePath} onFocus={e => e.target.select()} />
-          <button type="button" className="ws-btn ws-btn-sm" onClick={() => setFilePath(null)}>关闭</button>
+          <input aria-label={t('files.copyablePath')} readOnly value={filePath} onFocus={e => e.target.select()} />
+          <button type="button" className="ws-btn ws-btn-sm" onClick={() => setFilePath(null)}>{t('files.close')}</button>
         </div>
       )}
 

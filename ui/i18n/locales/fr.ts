@@ -226,6 +226,9 @@ export const fr: Messages = {
   'files.noPlans': 'Aucun plan',
   'files.empty': 'Vide',
   'files.open': 'Ouvrir',
+  'files.pathCopied': 'Chemin du fichier copié',
+  'files.copyablePath': 'Chemin du fichier à copier',
+  'files.close': 'Fermer',
 
   // SettingsTab
   'settings.project': 'Projet',

@@ -226,6 +226,9 @@ export const zhCN: Messages = {
   'files.noPlans': '暂无计划',
   'files.empty': '空',
   'files.open': '打开',
+  'files.pathCopied': '已复制文件路径',
+  'files.copyablePath': '可复制的文件路径',
+  'files.close': '关闭',
 
   // SettingsTab
   'settings.project': '项目',

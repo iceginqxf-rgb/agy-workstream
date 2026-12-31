@@ -268,13 +268,26 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       check(copies.join() === 'install droid,codex login', 'copy commands');
       await click('.ws-plus-wrap > button');
       await click('.ws-popover-item', 3);
-      await click('.ws-file-card button');
-      const path = document.querySelector('input[aria-label="可复制的文件路径"]');
-      check(path?.readOnly && path.value === '/demo/a.md', '文件路径不可复制');
-      path.focus();
-      check(path.selectionEnd === path.value.length && !path.selectionStart, '未选中完整路径');
-      await click('input[aria-label="可复制的文件路径"] + button');
-      check(!path.isConnected, '关闭失败');
+      for (const [locale, copied, label, close] of [
+        ['en', 'File path copied', 'File path to copy', 'Close'],
+        ['zh-CN', '已复制文件路径', '可复制的文件路径', '关闭'],
+      ]) {
+        for (const change of themes) change({ locale });
+        await tick();
+        bridge.openFile = async () => 'copied';
+        await click('.ws-file-card button');
+        check(document.querySelector('.ws-toast')?.innerText === copied, '复制提示语言错误');
+        bridge.openFile = async () => 'manual';
+        await click('.ws-file-card button');
+        const selector = 'input[aria-label="' + label + '"]';
+        const path = document.querySelector(selector);
+        check(path?.readOnly && path.value === '/demo/a.md', '文件路径不可复制');
+        path.focus();
+        check(path.selectionEnd === path.value.length && !path.selectionStart, '未选中完整路径');
+        check(path.nextElementSibling?.innerText === close, '关闭按钮语言错误');
+        await click(selector + ' + button');
+        check(!path.isConnected, '关闭失败');
+      }
       root.unmount();
       check(!results.size && !themes.size, 'unsubscribe');
       return 'PASS';

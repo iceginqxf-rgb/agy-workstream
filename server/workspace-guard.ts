@@ -35,17 +35,21 @@ function canonicalPath(dir: string): string {
   }
 }
 
-const pluginCache = /(?:^|[\\/])plugins?(?:[\\/]|-)cache(?:[\\/]|$)/i;
+function isHostPluginPath(dir: string): boolean {
+  const normalized = dir.split(path.sep).join('/');
+  return /(?:^|\/)\.(?:codex|claude|gemini|antigravity)\/(?:plugins\/cache|plugin-cache)(?:\/|$)/i.test(normalized)
+    || /(?:^|\/)\.gemini\/(?:config|antigravity(?:-acp|-cli)?\/builtin)\/plugins(?:\/|$)/i.test(normalized);
+}
 
 export function isPluginCacheDir(dir: string): boolean {
   const resolved = path.resolve(dir);
-  return pluginCache.test(resolved) || pluginCache.test(canonicalPath(resolved));
+  return isHostPluginPath(resolved) || isHostPluginPath(canonicalPath(resolved));
 }
 
 export function isDisallowedWorkspaceRoot(dir: string): boolean {
   const resolved = path.resolve(dir);
   const real = canonicalPath(resolved);
-  if (pluginCache.test(resolved) || pluginCache.test(real) || real === path.parse(real).root) return true;
+  if (isHostPluginPath(resolved) || isHostPluginPath(real) || real === path.parse(real).root) return true;
   return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
     const candidate = path.resolve(blocked);
     return resolved === candidate || real === canonicalPath(candidate);

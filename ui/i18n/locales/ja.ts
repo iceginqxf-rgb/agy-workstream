@@ -226,6 +226,9 @@ export const ja: Messages = {
   'files.noPlans': 'プランはありません',
   'files.empty': '空',
   'files.open': '開く',
+  'files.pathCopied': 'ファイルパスをコピーしました',
+  'files.copyablePath': 'コピー用のファイルパス',
+  'files.close': '閉じる',
 
   // SettingsTab
   'settings.project': 'プロジェクト',

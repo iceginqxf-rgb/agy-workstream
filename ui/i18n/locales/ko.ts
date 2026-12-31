@@ -226,6 +226,9 @@ export const ko: Messages = {
   'files.noPlans': '계획 없음',
   'files.empty': '비어 있음',
   'files.open': '열기',
+  'files.pathCopied': '파일 경로를 복사했습니다',
+  'files.copyablePath': '복사할 파일 경로',
+  'files.close': '닫기',
 
   // SettingsTab
   'settings.project': '프로젝트',
