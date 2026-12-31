@@ -86,6 +86,7 @@ function mockPage(snapshot: Record<string, unknown>) {
   const messages: string[] = [], copies: string[] = [], writes: Record<string, unknown>[] = [];
   const polls: Record<string, unknown>[] = [];
   const acks: Record<string, unknown>[] = [];
+  const ackResults: (UiToolResult | Error)[] = [];
   const deliveries: (boolean | Error)[] = [];
   const themes = new Set<(theme: UiTheme) => void>();
   const results = new Set<(result: UiToolResult) => void>();
@@ -113,7 +114,12 @@ function mockPage(snapshot: Record<string, unknown>) {
         writes.push(args);
         snapshot.pendingQuestions = [];
       }
-      if (name === 'app_ack_worker_event') acks.push(args);
+      if (name === 'app_ack_worker_event') {
+        acks.push(args);
+        const result = ackResults.shift();
+        if (result instanceof Error) throw result;
+        return result ?? {};
+      }
       return {};
     },
     canSendToOrchestrator: true,
@@ -127,7 +133,7 @@ function mockPage(snapshot: Record<string, unknown>) {
     async openExternal() {},
     async openFile() {},
   };
-  return { bridge, messages, writes, polls, copies, themes, results, acks, deliveries };
+  return { bridge, messages, writes, polls, copies, themes, results, acks, ackResults, deliveries };
 }
 
 const chrome = process.env.CHROME_BIN;
@@ -191,9 +197,9 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       check(messages.length === 3 && messages[2] === messages[1] && writes.length === 1, 'retry only message');
       check(!document.querySelector('.ws-inbox-batch-bar-send'), 'retry cleared');
       await click('.ws-dtab', 1);
-      const report = async () => {
+      const report = async (label = 'Report to Orchestrator') => {
         await click('.ws-agent-row .ws-icon-btn');
-        check(document.querySelector('.ws-agent-menu')?.innerText.includes('Report to Orchestrator'), 'missing report');
+        check(document.querySelector('.ws-agent-menu')?.innerText.includes(label), 'missing report');
         await click('.ws-agent-menu .ws-popover-item', 1);
       };
       for (const failure of [false, Error('offline')]) {
@@ -207,6 +213,20 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       check(acks.length === 1 && acks[0].workerId === 'wrk_report' && acks[0].workspaceRoot === '/demo' &&
         acks[0].finishedAt === snapshot.workers[0].finishedAt, 'acknowledge only delivered report');
       check(document.body.innerText.includes('Update sent to Orchestrator'), 'missing report success');
+      for (const [failure, locale, label, expected] of [
+        [Error('offline'), 'zh-CN', '汇报给协调者', '消息已送达，但状态确认失败，请勿重复发送。'],
+        [{ isError: true }, 'en', 'Report to Orchestrator', 'Message delivered, but status confirmation failed. Do not resend.'],
+      ]) {
+        for (const change of themes) change({ locale });
+        await tick();
+        const sent = messages.length, attempted = acks.length, refreshed = polls.length;
+        page.ackResults.push(failure);
+        await report(label);
+        const notice = document.querySelector('.ws-toast')?.innerText;
+        check(notice === expected, 'ack failure: ' + notice);
+        check(messages.length === sent + 1 && acks.length === attempted + 1, 'duplicate report or acknowledgment');
+        check(polls.length > refreshed, 'missing status refresh');
+      }
       deliveries.push(false);
       await click('.ws-take-over button');
       check(document.body.innerText.includes('Send /workstream in chat'), 'missing takeover refusal hint');

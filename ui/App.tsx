@@ -250,27 +250,6 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     }, 2400);
   }, []);
 
-  const notifyOrchestratorForWorker = useCallback(
-    async (worker: WorkerRunMeta) => {
-      if (reportingRef.current.has(worker.workerId)) return;
-      reportingRef.current.add(worker.workerId);
-      try {
-        const text = workerReportMessage(worker, taskLabelRef.current);
-        await sendOrThrow(bridge, text);
-        await bridge.callTool({
-          name: 'app_ack_worker_event',
-          arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
-        });
-        flashNotice(t('app.updateSent'));
-      } catch {
-        flashNotice(t('session.sendError.generic'));
-      } finally {
-        reportingRef.current.delete(worker.workerId);
-      }
-    },
-    [bridge, flashNotice, t, wsArg]
-  );
-
   // The conversation takes the project over, because only it knows its own ID.
   const otherHost = otherHostInfo(snapshot);
   const takeOver = async () => {
@@ -311,6 +290,37 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       markHydrated();
     }
   }, [bridge, applySnapshot, wsArg, markHydrated]);
+
+  const notifyOrchestratorForWorker = useCallback(
+    async (worker: WorkerRunMeta) => {
+      if (reportingRef.current.has(worker.workerId)) return;
+      reportingRef.current.add(worker.workerId);
+      try {
+        await sendOrThrow(bridge, workerReportMessage(worker, taskLabelRef.current));
+      } catch {
+        reportingRef.current.delete(worker.workerId);
+        flashNotice(t('session.sendError.generic'));
+        return;
+      }
+
+      try {
+        const ack = await bridge.callTool({
+          name: 'app_ack_worker_event',
+          arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
+        });
+        if (ack.isError) throw new Error(ack.text);
+        flashNotice(t('app.updateSent'));
+      } catch {
+        flashNotice(locale.startsWith('zh')
+          ? '消息已送达，但状态确认失败，请勿重复发送。'
+          : 'Message delivered, but status confirmation failed. Do not resend.');
+        await refreshSnapshot();
+      } finally {
+        reportingRef.current.delete(worker.workerId);
+      }
+    },
+    [bridge, flashNotice, locale, refreshSnapshot, t, wsArg]
+  );
 
   useEffect(() => {
     const applyTheme = ({ theme, variables, locale }: UiTheme) => {
