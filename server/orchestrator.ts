@@ -1,8 +1,7 @@
 import { HOST, type OrchestratorHost } from './data-dir.js';
+import { getHostDescriptor } from './host-types.js';
 import type { WorkstreamStore } from './storage.js';
 import { hasWorkerResult, isNativeWorker, type WorkstreamState } from './types.js';
-
-export const HOST_NAMES: Record<OrchestratorHost, string> = { antigravity: 'Antigravity', 'claude-code': 'Claude Code' };
 
 /** The other host, while it orchestrates this project. A project nobody claimed yet is free. */
 export function otherOrchestrator(store: WorkstreamStore): OrchestratorHost | null {
@@ -21,7 +20,7 @@ export function requireOrchestrator(store: WorkstreamStore): void {
   store.updateState((current) => {
     const other = otherHost(current);
     if (other) {
-      throw new Error(`${HOST_NAMES[other]} orchestrates this project now. Nothing was changed. Ask the user whether to continue here, and call take_over_workstream only after they agree.`);
+      throw new Error(`${getHostDescriptor(other).displayName} orchestrates this project now. Nothing was changed. Ask the user whether to continue here, and call take_over_workstream only after they agree.`);
     }
     return current.orchestratorHost ? null : { orchestratorHost: HOST };
   });
@@ -59,11 +58,11 @@ export function takeOver(store: WorkstreamStore, conversationId?: string): strin
   const questions = pendingQuestions.filter((q) => q.status === 'pending');
   const section = (title: string, lines: string[]) => (lines.length ? `${title}:\n${lines.slice(0, 20).join('\n')}` : '');
   return [
-    from ? `Took over from ${HOST_NAMES[from]}.` : `${HOST_NAMES[HOST]} orchestrates this project.`,
+    from ? `Took over from ${getHostDescriptor(from).displayName}.` : `${getHostDescriptor(HOST).displayName} orchestrates this project.`,
     `Now: ${store.getLedger().current}`,
     section('Tasks under way (read each plan.md before you continue)', open.map((t) => `- ${label(t.id)} [${t.status}] ${t.title}`)),
     section('Running CLI workers (attach a watcher to each)', running.filter((w) => !isNativeWorker(w)).map(line)),
-    section(`Native subagents of ${from ? HOST_NAMES[from] : 'an earlier session'} (they cannot be continued here: wait for their handoff, or interrupt and dispatch again)`, lost.map(line)),
+    section(`Native subagents of ${from ? getHostDescriptor(from).displayName : 'an earlier session'} (they cannot be continued here: wait for their handoff, or interrupt and dispatch again)`, lost.map(line)),
     section('Results to review', unreviewed.map(line)),
     section('Unanswered questions in the Inbox', questions.map((q) => `- ${q.taskId ? `${label(q.taskId)} ` : ''}${q.questions[0]?.question ?? q.id}`)),
     'What was only said in the other conversation is not recorded. Ask the user where the plans leave something open.',

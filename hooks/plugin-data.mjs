@@ -1,9 +1,10 @@
 import path from 'node:path';
 
-// Keep aligned with server/data-dir.ts.
-export const DATA_DIR = '.workstream';
-export const HOST = process.env.WORKSTREAM_HOST === 'claude-code' ? 'claude-code' : 'antigravity';
-export const PROFILES_FILE = HOST === 'claude-code' ? 'profiles.claude-code.json' : 'profiles.json';
+// Hooks run directly under Node. Fail open if the plugin has not been built yet.
+export const { DATA_DIR, HOST, PROFILES_FILE } = await import('../dist/server/data-dir.js').catch(() => {
+  process.stdout.write('{}');
+  process.exit(0);
+});
 
 /** Whether this conversation plans and delegates in the project of `state`. */
 export const isOrchestrator = (state, conversationId) =>

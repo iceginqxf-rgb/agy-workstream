@@ -5,11 +5,12 @@ import path from 'node:path';
 import { it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { listRegisteredHosts } from '../server/host-types.js';
 import { WorkstreamStore } from '../server/storage.js';
 import type { TaskSource, WorkerTranscript, WorkstreamSnapshot as ServerSnapshot } from '../server/types.js';
 import { SkillApprovals } from '../server/workers/skill-approvals.js';
 import type { WorkstreamSnapshot as UiSnapshot } from '../ui/types.js';
-import { hostName } from '../ui/utils/orchestrator-messages.js';
+import { hostName, hostProvider } from '../ui/utils/orchestrator-messages.js';
 
 // The producer must satisfy both sidebars. UI projections need not reconstruct server records.
 type SidebarInput<T extends UiSnapshot> = T;
@@ -39,7 +40,8 @@ function assertSource(snap: Snapshot, source: TaskSource, { taskId, workerId }: 
   assert.deepEqual(snap.workers.map(w => [w.workerId, w.taskId, w.taskSource]), [[workerId, taskId, source]]);
 }
 
-for (const host of ['antigravity', 'claude-code'] as const) {
+for (const descriptor of listRegisteredHosts()) {
+  const { id: host, uiTier, nativeProvider, profilesFile } = descriptor;
   it(`${host} serves compatible snapshots across binding and source changes`, async t => {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-snapshot-')));
     const workspaceRoot = path.join(home, 'project');
@@ -49,15 +51,32 @@ for (const host of ['antigravity', 'claude-code'] as const) {
       await client.close();
       fs.rmSync(home, { recursive: true, force: true });
     });
-    await client.connect(new StdioClientTransport({
+    const transport = (project?: string) => new StdioClientTransport({
       command: process.execPath,
       args: ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../server/index.ts')],
       cwd: home,
       env: {
         HOME: home, WORKSTREAM_DATA_DIR: pluginDataDir, PLUGIN_DATA: pluginDataDir, WORKSTREAM_HOST: host,
-        ...(host === 'claude-code' && { WORKSTREAM_PROJECT_DIR: workspaceRoot }),
+        ...(project && { WORKSTREAM_PROJECT_DIR: project }),
       },
-    }));
+    });
+    await client.connect(transport(workspaceRoot));
+    await t.test('chooses the UI tier independently of the session directory', async () => {
+      const unbound = new Client({ name: 'no-directory', version: '0.0.0' });
+      try {
+        await unbound.connect(transport());
+        for (const session of [client, unbound]) {
+          const open = (await session.listTools()).tools.find(tool => tool.name === 'open_workstream');
+          assert.ok(open);
+          const ui = open._meta?.ui as { resourceUri?: string } | undefined;
+          assert.equal(ui?.resourceUri, uiTier === 'shared-web' ? 'ui://workstream/app.html' : undefined);
+          assert.equal(Boolean(session.getServerCapabilities()?.resources), uiTier === 'shared-web');
+        }
+      } finally {
+        await unbound.close();
+      }
+    });
+
     async function call(name: string, args: Record<string, unknown> = { workspaceRoot }) {
       const result = await client.callTool({ name, arguments: args });
       assert.notEqual(result.isError, true, `${name} ${JSON.stringify(result.content)}`);
@@ -83,6 +102,20 @@ for (const host of ['antigravity', 'claude-code'] as const) {
     const store = new WorkstreamStore({ workspaceRoot, pluginDataDir });
     store.initializeProject();
     const native = seedRun(store, 'local');
+
+    await t.test('uses the registered identity, native provider and project settings', async () => {
+      assert.equal(hostName(host), descriptor.displayName);
+      assert.equal(hostProvider(host), descriptor.brand);
+      const snap = await snapshot({});
+      assert.equal(snap.state.workspaceRoot, workspaceRoot);
+      assert.deepEqual(snap.detectedClis.filter(cli => cli.native).map(cli => cli.provider),
+        nativeProvider ? [nativeProvider] : []);
+      await call('app_update_worker_profile', { workspaceRoot, delegationMode: 'balanced' });
+      const saved = JSON.parse(fs.readFileSync(path.join(store.workstreamDir, profilesFile), 'utf8'));
+      assert.equal(saved.delegationMode, 'balanced');
+      if (nativeProvider) assert.equal(saved.defaultProfile.provider, nativeProvider);
+      assert.equal((await snapshot()).profiles.delegationMode, 'balanced');
+    });
 
     await t.test('displays Antigravity for an orchestrator event without a host', async () => {
       store.appendWorkerEvent(native.workerId, { type: 'orchestrator_brief', text: 'legacy brief' });

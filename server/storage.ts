@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR, NATIVE_PROVIDER, PROFILES_FILE } from './data-dir.js';
+import { DATA_DIR, HOST_DESCRIPTOR } from './data-dir.js';
 import type {
   AttentionItem,
   GitHubIssueRef,
@@ -97,7 +97,7 @@ export function linkKey(link: TaskLink): string {
 export function defaultWorkerProfiles(): WorkerProfilesConfig {
   return {
     defaultProfile: {
-      provider: NATIVE_PROVIDER,
+      provider: HOST_DESCRIPTOR.nativeProvider,
       model: 'inherit',
       reasoningEffort: 'high',
     },
@@ -728,7 +728,7 @@ export class WorkstreamStore {
   get threadsPath(): string { return path.join(this.workstreamDir, 'threads.jsonl'); }
   get questionsPath(): string { return path.join(this.workstreamDir, 'pending-questions.json'); }
   get attentionPath(): string { return path.join(this.workstreamDir, 'attention-requests.json'); }
-  get profilesPath(): string { return path.join(this.workstreamDir, PROFILES_FILE); }
+  get profilesPath(): string { return path.join(this.workstreamDir, HOST_DESCRIPTOR.profilesFile); }
 
   getState(): WorkstreamState {
     const existing = readJsonSafe<WorkstreamState | null>(this.statePath, null);

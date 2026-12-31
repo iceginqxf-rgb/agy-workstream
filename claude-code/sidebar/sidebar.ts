@@ -29,6 +29,7 @@ import {
   answersMessage,
   mergeAndVerifyTarget,
   mergeFailureSummary,
+  otherHostDescriptor,
   workerReportMessage,
   type BufferedInboxAnswer,
   takeOverMessage,
@@ -236,6 +237,10 @@ export class Sidebar {
 
   get activeTab(): Tab {
     return this.tabs.find((tab) => tab.id === this.activeId) ?? this.tabs[0]!;
+  }
+
+  get otherOrchestrator() {
+    return otherHostDescriptor(this.snapshot);
   }
 
   get editable(): boolean {
