@@ -6,7 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST } from './data-dir.js';
 import { claimOnOpen, HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
+  jsonBytes, KiB, logTail, preview, taskSummary, workerPriority, workerSummary,
+} from './mcp-frame.js';
+import { jsonResult, nativeDispatchResult } from './mcp-result.js';
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
@@ -66,7 +70,7 @@ import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from './wor
 import {
   buildValidatorPrompt,
   selectWorkersForListing,
-  WorkerRunner,
+  type WorkerRunner,
 } from './workers/runner.js';
 import { HostedWorkerRunner } from './workers/hosted-runner.js';
 import { parseWorkerTranscript } from './workers/transcript.js';
@@ -127,8 +131,8 @@ const runtimes = new Map<string, WorkstreamRuntime>();
 function createRuntime(store: WorkstreamStore): WorkstreamRuntime {
   return {
     store,
-    // In Claude Code this server ends with its session, and the workers must not.
-    runner: sessionDir === undefined ? new WorkerRunner(store) : new HostedWorkerRunner(store),
+    // Both stdio servers can disappear while the CLI still needs a reader for its pipes.
+    runner: new HostedWorkerRunner(store),
     github: new GitHubProjectSync(store),
   };
 }
@@ -417,7 +421,9 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     workers: [],
     handoffs: {},
     pendingQuestions: [],
+    pendingQuestionsTotal: 0,
     attentionItems: [],
+    attentionItemsTotal: 0,
     threads: [],
     sharedFiles: [],
     profiles: {
@@ -439,7 +445,7 @@ function nonProjectResult(dir: string) {
   return jsonResult(nonProjectMessage(dir), snap);
 }
 
-function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
+function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamSnapshot {
   const { store } = runtime;
   const state = store.getState();
   const ghProject = {
@@ -452,7 +458,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
   const profiles = store.getProfiles();
   const detectedClis = detectAllClis();
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
-  return {
+  return compactSnapshot({
     state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
     tasks,
     waitingTaskIds,
@@ -461,7 +467,9 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     handoffs: Object.fromEntries(Object.entries(handoffs)
       .filter(([, record]) => record.workerId)
       .map(([id, record]) => [id, runtime.runner.publicHandoff(id, record)])),
-    pendingQuestions,
+    pendingQuestions: sidebar
+      ? [...pendingQuestions, ...skillApprovals(store).cards(profiles.uiLanguage)]
+      : pendingQuestions,
     attentionItems,
     threads,
     sharedFiles,
@@ -473,7 +481,7 @@ function buildSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
     knownProjects: listKnownProjects(pluginDataDir()),
     capabilities: detectWorkspaceCapabilities(store.workspaceRoot),
     host: HOST,
-  };
+  });
 }
 
 function skillApprovals(store: WorkstreamStore): SkillApprovals {
@@ -482,9 +490,7 @@ function skillApprovals(store: WorkstreamStore): SkillApprovals {
 
 // Only for app-only tools. The cards show skills that no model may see yet.
 function buildSidebarSnapshot(runtime: WorkstreamRuntime): WorkstreamSnapshot {
-  const snap = buildSnapshot(runtime);
-  const cards = skillApprovals(runtime.store).cards(snap.profiles.uiLanguage);
-  return { ...snap, ...systemLocale(), pendingQuestions: [...snap.pendingQuestions, ...cards] };
+  return { ...buildSnapshot(runtime, true), ...systemLocale() };
 }
 
 let machineLocale: string | null | undefined;
@@ -513,11 +519,14 @@ function readUiHtml(): string {
   return `<!doctype html><html><body><p>Workstream UI bundle not found at ${htmlPath}. Run <code>pnpm build</code>.</p></body></html>`;
 }
 
-function jsonResult(text: string, data: unknown) {
-  return {
-    content: [{ type: 'text' as const, text }],
-    structuredContent: data as Record<string, unknown>,
-  };
+function acknowledgeDelivered(store: WorkstreamStore, workers: WorkerRunMeta[]) {
+  for (const worker of workers) {
+    try {
+      store.ackTerminalWorker(worker.workerId, worker.finishedAt ?? null);
+    } catch {
+      // The task source may have changed during the write. Leave the result pending.
+    }
+  }
 }
 
 function ackTerminalWorkersForTask(store: WorkstreamStore, taskId: string): void {
@@ -558,6 +567,7 @@ function reviewedPredecessor(store: WorkstreamStore, taskId: string, role: Worke
   return worker && successfulPredecessor(store, worker, taskId) ? worker : null;
 }
 
+const transport = new FrameLimitedTransport();
 const server = new McpServer({
   name: 'harness-workstream',
   version: '0.1.0',
@@ -591,6 +601,17 @@ if (sessionDir === undefined) {
 function elsewhereNote(store: WorkstreamStore): string {
   const other = otherOrchestrator(store);
   return other ? ` ${HOST_NAMES[other]} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
+}
+
+function openWorkstreamResult(runtime: WorkstreamRuntime) {
+  const snap = buildSnapshot(runtime);
+  const tasks = snap.tasksTotal ?? snap.tasks.length;
+  const workers = snap.workersTotal ?? snap.workers.length;
+  const note = snap.tasks.length < tasks || snap.workers.length < workers ? ' Snapshot truncated.' : '';
+  return jsonResult(
+    `Workstream "${snap.state.title}" is ready (${tasks} tasks, ${workers} workers).${note}${elsewhereNote(runtime.store)}`,
+    snap
+  );
 }
 
 // === Primary Entry Tool (opens sidebar) ===
@@ -627,11 +648,7 @@ server.registerTool(
       if (ghProject.enabled) {
         runtime.github.maybeAutoSync();
       }
-      const snap = buildSnapshot(runtime);
-      return jsonResult(
-        `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).${elsewhereNote(runtime.store)}`,
-        snap
-      );
+      return openWorkstreamResult(runtime);
     }
 
     const resolved = await resolveSidebarWorkspace();
@@ -654,11 +671,7 @@ server.registerTool(
     if (ghProject.enabled) {
       runtime.github.maybeAutoSync();
     }
-    const snap = buildSnapshot(runtime);
-    return jsonResult(
-      `Workstream "${snap.state.title}" is ready (${snap.tasks.length} tasks, ${snap.workers.length} workers).${elsewhereNote(runtime.store)}`,
-      snap
-    );
+    return openWorkstreamResult(runtime);
   }
 );
 
@@ -749,7 +762,14 @@ server.registerTool(
     const task = publicTask(store, store.requireActiveTask(taskId));
     const planPath = store.taskPlanPath(taskId);
     const plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-    return jsonResult(`${task.id} (${task.status}): ${task.title}`, { task, planPath, plan });
+    const title = `${task.id} (${task.status}): ${task.title}`;
+    if (jsonBytes({ task, plan, title }) > 460 * KiB) {
+      const hint = 'Task summarized. Read the full plan at planPath.';
+      return jsonResult(preview(title, 1024) + '\n' + hint, {
+        task: taskSummary(task), planPath, plan: preview(plan, 320 * KiB), truncated: true, hint,
+      });
+    }
+    return jsonResult(title, { task, planPath, plan });
   }
 );
 
@@ -773,7 +793,13 @@ server.registerTool(
     const { githubProject } = store.getState();
     const tasks = records.map(task => publicTask(store, task, githubProject));
     const summary = tasks.map((t) => `- \`${t.id}\` [${t.status}] ${t.title}`).join('\n') || '(no tasks)';
-    return jsonResult(summary, { tasks, unreadable, columns });
+    const result = { tasks, unreadable, columns };
+    if (jsonBytes(result) + jsonBytes(summary) <= 460 * KiB) return jsonResult(summary, result);
+    const visible = boundedList(tasks.map(taskSummary), 320 * KiB, Infinity, true);
+    const hint = 'Task list summarized. Filter by status or use read_task with a taskId for details.';
+    return jsonResult(preview(summary, 64 * KiB, true) + '\n' + hint, {
+      ...result, tasks: visible, tasksTotal: tasks.length, truncated: true, hint,
+    });
   }
 );
 
@@ -863,12 +889,14 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async (args) => {
+  async (args, request) => {
     const runtime = await resolveOrchestratorRuntime(args.workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(args.taskId);
     const predecessor = reviewedPredecessor(store, taskId, args.role ?? 'default', args.reviewedWorkerId);
+    const nativeDispatch = { label: store.taskLabel(taskId), validator: false, requestIdBytes: jsonBytes(request.requestId) };
     const meta = await runtime.runner.spawnWorker({
+      nativeDispatch,
       taskId,
       title: args.title,
       prompt: args.prompt,
@@ -890,10 +918,8 @@ server.registerTool(
         store.ackTerminalWorker(current.workerId, predecessor.finishedAt);
       }
     }
-    const text =
-      isNativeWorker(meta)
-        ? `Prepared native subagent brief for ${meta.workerId} (${store.taskLabel(taskId)}). Give the returned nativeSubagentBrief to ${HOST === 'claude-code' ? 'the Agent tool' : 'invoke_subagent'}.`
-        : `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${store.taskLabel(taskId)}. Status: ${meta.status}.`;
+    if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
+    const text = `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${store.taskLabel(taskId)}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
   }
 );
@@ -913,7 +939,7 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }) => {
+  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }, request) => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(ref);
@@ -936,7 +962,9 @@ server.registerTool(
     const planPath = store.taskPlanPath(taskId);
     const { hasGitWorktree, defaultBranch } = detectWorkspaceCapabilities(store.workspaceRoot);
 
+    const nativeDispatch = { label, validator: true, requestIdBytes: jsonBytes(request.requestId) };
     const meta = await runtime.runner.spawnWorker({
+      nativeDispatch,
       taskId,
       title: `审查 ${label}`,
       prompt: buildValidatorPrompt({
@@ -962,10 +990,8 @@ server.registerTool(
       skills,
       includePlan: false,
     });
-    const text =
-      isNativeWorker(meta)
-        ? `Prepared validator brief ${meta.workerId} for ${label}. Give the returned nativeSubagentBrief to ${HOST === 'claude-code' ? 'the Agent tool' : 'invoke_subagent'}.`
-        : `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${label}. Status: ${meta.status}.`;
+    if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
+    const text = `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${label}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
   }
 );
@@ -983,27 +1009,53 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }) => {
+  async ({ workerId, includeArchived, includeHandoffs, workspaceRoot }, request) => {
     const { store, runner } = await resolveRuntime(workspaceRoot);
     if (workerId && store.readWorkerMeta(workerId)) store.requireActiveWorker(workerId);
     // Select before acknowledging, so archived but unacknowledged workers are returned once.
-    const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived });
-    const workers = selected.map((w) => store.ackTerminalWorker(w.workerId, w.finishedAt ?? null));
+    const selected = selectWorkersForListing(store.listWorkers(), { workerId, includeArchived })
+      .sort((a, b) => workerPriority(a) - workerPriority(b));
+    const workers: WorkerRunMeta[] = [];
     const handoffs: Record<string, HandoffRecord> = {};
-    if (workerId || includeHandoffs) {
-      for (const w of workers) {
-        const handoff = store.readHandoff(w.workerId);
-        if (handoff) handoffs[w.workerId] = runner.publicHandoff(w.workerId, handoff);
+    const pending: WorkerRunMeta[] = [];
+    const summary: string[] = [];
+    let remaining = 460 * KiB;
+    let truncated = false;
+    for (const meta of selected) {
+      const record = workerId || includeHandoffs ? runner.publicHandoff(meta.workerId, store.readHandoff(meta.workerId)) : null;
+      let worker = meta;
+      let handoff = record;
+      if (jsonBytes(meta) > (workerId ? 96 : 2) * KiB) {
+        worker = workerSummary(meta);
+        truncated = true;
       }
+      if (record && jsonBytes(record) > (workerId ? 350 : 2) * KiB) {
+        handoff = handoffSummary(record);
+        truncated = true;
+      }
+      const activity = (worker.latestActivity || '').replace(/\s+/g, ' ').trim();
+      const line = preview(`${worker.workerId} [${worker.status}] ${store.taskLabel(worker.taskId)} (${worker.provider}/${worker.model}) ${activity}`.trimEnd(), 512);
+      remaining -= jsonBytes(worker) + jsonBytes(line) + jsonBytes(meta.workerId) + jsonBytes(handoff) + 8;
+      if (remaining < 0) {
+        truncated = true;
+        break;
+      }
+      // An omitted result must remain pending for the Stop hook.
+      if (hasWorkerResult(meta) && !meta.orchestratorNotified) {
+        pending.push(meta);
+        worker = { ...worker, orchestratorNotified: true };
+      }
+      workers.push(worker);
+      if (handoff) handoffs[meta.workerId] = handoff;
+      summary.push(line);
     }
-    const summary =
-      workers
-        .map((w) => {
-          const activity = (w.latestActivity || '').replace(/\s+/g, ' ').trim();
-          return `${w.workerId} [${w.status}] ${store.taskLabel(w.taskId)} (${w.provider}/${w.model}) ${activity}`.trimEnd();
-        })
-        .join('\n') || '(no workers)';
-    return jsonResult(summary, { workers, handoffs });
+    if (pending.length) transport.afterSend(request, () => acknowledgeDelivered(store, pending));
+    const hint = workerId ? 'Large worker details summarized. See the worker files for the original.'
+      : 'Worker list summarized. Request a single workerId for details.';
+    if (truncated) summary.push(hint);
+    return jsonResult(summary.join('\n') || '(no workers)', {
+      workers, handoffs, ...(truncated && { truncated, hint, workersTotal: selected.length }),
+    });
   }
 );
 
@@ -1047,19 +1099,31 @@ server.registerTool(
   'get_worker_logs',
   {
     title: 'Get Worker Logs',
-    description: 'Fetch the tail of normalized JSONL logs for a worker run.',
+    description: 'Fetch JSONL in content text (48 KiB default, 8 KiB per line). Large lines become JSON preview records. structuredContent.lines is a short preview only.',
     inputSchema: toolObject({
       workerId: NonEmptyStringSchema,
       tail: IntegerSchema.min(1).max(500).optional(),
+      maxBytes: IntegerSchema.min(64).max(65536).optional(),
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ workerId, tail, workspaceRoot }) => {
+  async ({ workerId, tail, maxBytes, workspaceRoot }, request) => {
     const { store, runner } = await resolveRuntime(workspaceRoot);
-    if (store.readWorkerMeta(workerId)) store.ackTerminalWorker(workerId);
-    const lines = store.readWorkerLogs(workerId, tail ?? 80);
+    const worker = store.readWorkerMeta(workerId) && store.requireActiveWorker(workerId);
+    const logs = logTail(store.workerEventsPath(workerId), tail ?? 80, maxBytes ?? 48 * KiB);
     const handoff = runner.publicHandoff(workerId, store.readHandoff(workerId));
-    return jsonResult(lines.join('\n') || '(no logs yet)', { workerId, lines, handoff });
+    const summarize = handoff && jsonBytes(handoff) > 32 * KiB;
+    const text = logs.lines.join('\n');
+    const lines = logs.truncated ? [] : boundedList(logs.lines, 1024, 4, true);
+    const result = jsonResult(text || '(no logs yet)', {
+      workerId, lines, lineCount: logs.lines.length, bytes: Buffer.byteLength(text),
+      linesPreview: lines.length < logs.lines.length, handoff: summarize ? handoffSummary(handoff) : handoff,
+      ...(logs.truncated || summarize ? { truncated: true, hint: 'Recent logs only. Use list_workers with workerId for handoff details.' } : {}),
+    });
+    if (worker && hasWorkerResult(worker) && !worker.orchestratorNotified) {
+      transport.afterSend(request, () => acknowledgeDelivered(store, [worker]));
+    }
+    return result;
   }
 );
 
@@ -1330,7 +1394,7 @@ server.registerTool(
   'app_get_snapshot',
   {
     title: 'Get Workstream Snapshot',
-    description: 'Return the complete current Workstream state for the sidebar UI.',
+    description: 'Return the current Workstream state for the sidebar UI. Large snapshots include totals and a truncation hint.',
     inputSchema: toolObject({
       workspaceRoot: z.string().optional(),
       acceptActiveContextAfter: z.string().optional(),
@@ -1441,6 +1505,11 @@ server.registerTool(
       );
     }
     const result = await runtime.github.syncAllTasks();
+    if (result.errors.length) {
+      const first = result.errors[0];
+      const syncError = preview(`GitHub sync failed (${result.errors.length}): ${first.taskId} — ${first.error}`, 2 * KiB);
+      return { ...jsonResult(syncError, { ...result, syncError }), isError: true };
+    }
     return jsonResult(`Synced ${result.synced} task(s).`, result);
   }
 );
@@ -1616,19 +1685,24 @@ server.registerTool(
     const runtime = await resolveRuntime(workspaceRoot);
     const { store } = runtime;
     const worker = store.requireActiveWorker(workerId);
-    const eventsPath = path.join(store.workerRunDir(workerId), 'events.jsonl');
-    const transcript = parseWorkerTranscript(
+    const eventsPath = store.workerEventsPath(workerId);
+    const transcript = compactTranscript(parseWorkerTranscript(
       workerId,
       eventsPath,
       worker.worktreePath,
       store.workspaceRoot,
-      worker.provider
-    );
+      worker.provider,
+      4 * 1024 * KiB
+    ));
     const handoff = runtime.runner.publicHandoff(workerId, store.readHandoff(workerId));
+    const trimWorker = jsonBytes(worker) > 48 * KiB;
+    const trimHandoff = handoff && jsonBytes(handoff) > 64 * KiB;
     return jsonResult(`Loaded transcript for ${workerId} (${transcript.entries.length} entries).`, {
-      worker,
-      handoff,
+      worker: trimWorker ? workerSummary(worker) : worker,
+      handoff: trimHandoff ? handoffSummary(handoff) : handoff,
       transcript,
+      ...(transcript.truncated || trimWorker || trimHandoff
+        ? { truncated: true, hint: 'Showing recent activity only. Full history remains in the worker event log.' } : {}),
     });
   }
 );
@@ -1777,6 +1851,13 @@ server.registerTool(
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
       }
+    } else if (input.taskId) {
+      // The card or sidebar snapshot can predate a PR. Check disk before consuming the answer.
+      const task = runtime.store.requireActiveTask(input.taskId);
+      if (task.links.some(link => 'pr_url' in link)) {
+        const error = `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
+        return { ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true };
+      }
     }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
     const merged =
@@ -1838,7 +1919,6 @@ server.registerTool(
 );
 
 async function main() {
-  const transport = new StdioServerTransport();
   await server.connect(transport);
 }
 

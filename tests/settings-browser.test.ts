@@ -13,6 +13,11 @@ const bridge = `
     async connect() { window.bridge = this; window.dispatchEvent(new Event("bridge-ready")); }
     getHostContext() { return { locale: 'en' }; }
     callServerTool({ name, arguments: args }) {
+      if (window.delivery) return window.delivery(name, args);
+      if (name === 'app_trigger_github_sync' && !args.ifStaleMs) {
+        return { isError: true, content: [{ type: 'text', text: 'GitHub sync failed' }],
+          structuredContent: { truncated: true, syncError: 'GitHub sync failed' } };
+      }
       if (name === 'app_list_prs') {
         return args.forceRefresh ? { isError: true, content: [{ type: 'text', text: 'list offline' }] }
           : { structuredContent: { repo: 'org/one', prs: [{ number: 7, title: 'one', state: 'OPEN', repo: 'one' }] } };
@@ -322,8 +327,56 @@ const probe = `
     await present('rebound-wave', wave);
     await bind('two', { ...card, id: 'rebound-wave', questions: [wave] });
     await expectForwarded('rebound-wave');
+
+    for (const [action, answer, stale] of [
+      ['local_merge', '合并到 main', true], ['accept', '验收通过', true], ['accept', '验收通过', false],
+    ]) {
+      const git = action === 'local_merge';
+      const task = { id: 'TASK-1', title: 'Delivery', status: 'in_review', links: [], fields: {} };
+      const pending = { ...card, id: action + stale, taskId: task.id, prUrls: [],
+        questions: [{ header: 'Delivery', question: 'Ready?', context: '', options: [answer] }] };
+      const before = { ...window.snapshot, tasks: [task], pendingQuestions: [pending],
+        workers: [{ workerId: 'wrk_done', taskId: task.id, role: 'implementation', status: 'completed', branchName: 'ws/wrk_done' }],
+        capabilities: { hasGitRepo: git, hasGitWorktree: git, defaultBranch: git ? 'main' : null, hasGitHubRemote: false } };
+      const disk = structuredClone(before);
+      const calls = [];
+      window.delivery = (name, args) => {
+        // Ignore background polling outside the submission.
+        if (name !== 'app_get_snapshot' || (calls.length && calls.at(-1) !== name)) calls.push(name);
+        if (name === 'app_merge_and_verify') {
+          check(args.action === action && args.questionSetId === pending.id, 'wrong delivery target');
+          if (!stale) return { isError: true, content: [{ type: 'text', text: 'execution failed' }] };
+          disk.tasks[0].links.push({ pr_url: 'https://github.com/org/one/pull/7' });
+          return { isError: true, structuredContent: { ok: false, staleApproval: true, error: 'Review the linked pull request.' } };
+        }
+        if (name === 'app_answer_question') disk.pendingQuestions[0].status = 'answered';
+        return { structuredContent: disk };
+      };
+      window.bridge.ontoolresult({ structuredContent: before });
+      await tick();
+      await click('.ws-decision-confirm');
+      window.delivery = null;
+      const status = disk.pendingQuestions[0].status;
+      if (stale) {
+        check(status === 'pending' && disk.tasks[0].status === 'in_review' &&
+          calls.join() === 'app_merge_and_verify,app_get_snapshot', action + ' stale approval ' + status + ' ' + calls);
+        check(document.querySelector('.ws-toast')?.textContent.includes('pull request') &&
+          document.querySelector('.ws-decision-confirm:enabled'), action + ' missing notice or pending card');
+      } else {
+        check(status === 'answered' && calls.join() === 'app_merge_and_verify,app_answer_question,app_get_snapshot',
+          'ordinary failure lost answer');
+      }
+    }
+
     await show('/a', true);
     await settings();
+    window.snapshot.state = { ...window.snapshot.state, taskSource: 'github_project',
+      githubProject: { enabled: true, owner: 'org', repo: 'one', projectNumber: 1, lastError: 'offline' } };
+    window.bridge.ontoolresult({ structuredContent: { ...window.snapshot } });
+    await tick();
+    await click('.ws-inline-callout-actions button');
+    check(document.querySelector('.ws-toast')?.textContent.includes('GitHub sync failed'), 'sync failure shown as success');
+    await show('/a', true);
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
     await click('.ws-roles-toggle');
@@ -368,7 +421,7 @@ const probe = `
 `;
 
 const chrome = process.env.CHROME_BIN;
-if (chrome) it('checks read-only task views, light/dark focus and fonts, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
+if (chrome) it('checks read-only task views, light/dark focus and fonts, read-only settings, stale approvals, save errors and A-B-A rebinding in Chrome', async (t) => {
   const { build } = await import('vite');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-settings-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
@@ -391,7 +444,7 @@ if (chrome) it('checks read-only task views, light/dark focus and fonts, read-on
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="styles.css">' +
     '<div id="root"></div><script>window.onerror=m=>document.body.textContent=m;</script><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--window-size=380,800', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=7400',
+    '--headless=new', '--window-size=380,800', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=8200',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 400), /<body>PASS<\/body>/);

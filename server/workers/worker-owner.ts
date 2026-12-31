@@ -57,13 +57,26 @@ function probe(pids: number[], field: 'command' | 'lstart' = 'command') {
 function ownerGone(marker: string, runDir: string, command: string | null | undefined) {
   if (!command) return command === null;
   if (marker.startsWith('server:')) return marker !== SERVER && !command.includes('server/index.js');
-  return !command.includes('worker-host.js') || !command.includes(path.basename(runDir));
+  return !/worker-host\.[jt]s\b/.test(command) || !command.includes(path.basename(runDir));
 }
 
 export function readHost(runDir: string): number | null {
   const marker = ownerMarker(runDir);
   const pid = ownerPid(marker);
   return marker && pid && !ownerGone(marker, runDir, probe([pid]).get(pid)) ? pid : null;
+}
+
+// A stop can reach disk before the CLI exits. Without a verified owner,
+// a PID started after the stop belongs to an unrelated process.
+export function hasLiveInterruptedCli(meta: WorkerRunMeta): boolean {
+  // Older reconciled records retained the PID even after proving the CLI was gone.
+  if (meta.failureReason === 'process_exited_unexpectedly') return false;
+  const { pid } = meta;
+  if (meta.status !== 'interrupted' || !pid || pid < 1 || !Number.isSafeInteger(pid)) return false;
+  const start = probe([pid], 'lstart').get(pid);
+  if (start === null) return false; // ESRCH
+  // An unknown or unparseable start time cannot prove PID reuse.
+  return start === undefined || !(Date.parse(start) > Date.parse(meta.finishedAt ?? meta.updatedAt));
 }
 
 function clearOwner(runDir: string, marker: string) {
@@ -122,7 +135,7 @@ export function reconcileWorkers(store: WorkstreamStore, workers: WorkerRunMeta[
     }
     const finishedAt = new Date().toISOString();
     const interrupted: WorkerRunMeta = {
-      ...current, status: 'interrupted', failureReason: 'process_exited_unexpectedly',
+      ...current, status: 'interrupted', failureReason: 'process_exited_unexpectedly', pid: null,
       latestActivity: 'Worker interrupted unexpectedly. Resume with send_worker_message.',
       finishedAt, updatedAt: finishedAt, orchestratorNotified: false,
     };

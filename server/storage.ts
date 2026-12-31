@@ -1,3 +1,4 @@
+import { lockFileSync } from './file-lock.js';
 import { reconcileWorkers } from './workers/worker-owner.js';
 import { hasWorkerResult } from './types.js';
 import { z } from 'zod';
@@ -590,6 +591,8 @@ export interface CreateTaskInput {
 }
 
 export interface UpdateTaskInput {
+  /** Dispatch advances only a task that is still todo when the lock is acquired. */
+  startIfTodo?: boolean;
   title?: string;
   notes?: string;
   status?: TaskStatus;
@@ -1082,6 +1085,16 @@ export class WorkstreamStore {
   }
 
   updateTask(taskId: string, input: UpdateTaskInput): TaskRecord {
+    const safeId = /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : crypto.createHash('sha256').update(taskId).digest('hex');
+    const unlock = lockFileSync(this.workstreamDir, 'task-' + safeId);
+    try {
+      return this.updateTaskLocked(taskId, input);
+    } finally {
+      unlock();
+    }
+  }
+
+  private updateTaskLocked(taskId: string, input: UpdateTaskInput): TaskRecord {
     const existing = this.readTask(taskId);
     if (!existing) throw new Error(`Task ${taskId} not found`);
 
@@ -1110,6 +1123,9 @@ export class WorkstreamStore {
 
     if (input.parentTaskId) this.assertParentSource(input.parentTaskId, existing.taskSource);
 
+    if (input.startIfTodo && existing.status === 'todo' && input.status === undefined) {
+      input = { ...input, status: 'in_progress' };
+    }
     const status = input.status ?? existing.status;
     // Only an explicit selection can replace a pinned ID for the same key.
     const reselect = existing.taskSource === 'github_project' && input.status === existing.status &&
@@ -1332,14 +1348,18 @@ export class WorkstreamStore {
     return archived;
   }
 
+  workerEventsPath(workerId: string): string {
+    return path.join(this.workerRunDir(workerId), 'events.jsonl');
+  }
+
   appendWorkerEvent(workerId: string, event: Record<string, unknown>): void {
-    const file = path.join(this.workerRunDir(workerId), 'events.jsonl');
+    const file = this.workerEventsPath(workerId);
     ensureDir(path.dirname(file));
     fs.appendFileSync(file, JSON.stringify({ ts: nowIso(), ...event }) + '\n', 'utf8');
   }
 
   readWorkerLogs(workerId: string, tail = 80): string[] {
-    const file = path.join(this.workerRunDir(workerId), 'events.jsonl');
+    const file = this.workerEventsPath(workerId);
     if (!fs.existsSync(file)) return [];
     const lines = fs
       .readFileSync(file, 'utf8')

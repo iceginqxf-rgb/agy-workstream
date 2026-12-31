@@ -22,17 +22,13 @@ const RELAY = fileURLToPath(new URL('./worker-relay.js', import.meta.url));
  */
 export class HostedWorkerRunner extends WorkerRunner {
   private readonly launching = new Map<string, Launch>();
-  private lastSpawn: Promise<unknown> = Promise.resolve();
 
   override isWorkerProcessRunning(workerId: string): boolean {
     return readHost(this.store.workerRunDir(workerId)) !== null;
   }
 
   override spawnWorker({ onStatusChange: _, ...options }: SpawnWorkerOptions): Promise<WorkerRunMeta> {
-    // One at a time: the check for a free write slot and the record that takes it are in the host.
-    const spawned = this.lastSpawn.then(() => this.launch(createWorkerId(), { op: 'spawn', options }));
-    this.lastSpawn = spawned.catch(() => undefined);
-    return spawned;
+    return this.launch(createWorkerId(), { op: 'spawn', options });
   }
 
   override async resumeWorker(
@@ -61,15 +57,21 @@ export class HostedWorkerRunner extends WorkerRunner {
     const launch: Launch = {};
     this.launching.set(workerId, launch);
     try {
-      const socket = await launchdChannel(workerId, root);
+      // Source runs (tsx) have no compiled relay. Keep their loader and preloads on the host.
+      const source = import.meta.url.endsWith('.ts');
+      const socket = source ? null : await launchdChannel(workerId, root);
       return await new Promise<WorkerRunMeta>((resolve, reject) => {
         if (socket) launch.channel = socket;
         else {
-          const relay = spawn(process.execPath, [RELAY, workerId], {
-            cwd: root, env: {}, stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+          const args = source
+            ? [...process.execArgv, fileURLToPath(new URL('./worker-host.ts', import.meta.url)), workerId]
+            : [RELAY, workerId];
+          const child = spawn(process.execPath, args, {
+            cwd: root, env: source ? env : {}, detached: source, stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
           });
-          relay.once('error', reject);
-          launch.channel = relay.stdio[3] as Duplex;
+          if (source) child.unref();
+          child.once('error', reject);
+          launch.channel = child.stdio[3] as Duplex;
         }
         const channel = launch.channel;
         channel.once('error', reject);

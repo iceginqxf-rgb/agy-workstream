@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import { eventWindow } from './event-window.js';
 import os from 'node:os';
 import path from 'node:path';
 import { DATA_DIR, type OrchestratorHost } from '../data-dir.js';
@@ -241,8 +241,9 @@ export function parseWorkerTranscript(
   eventsPath: string,
   worktreePath?: string | null,
   fallbackWorkspaceRoot?: string | null,
-  provider?: WorkerProvider
-): WorkerTranscript {
+  provider?: WorkerProvider,
+  inputBytes = Infinity
+): WorkerTranscript & { truncated?: boolean } {
   const entries: TranscriptEntry[] = [];
   const builders: RoundBuilder[] = [];
   const fileMap = new Map<string, ProducedFileRef>();
@@ -426,14 +427,8 @@ export function parseWorkerTranscript(
     }
   };
 
-  if (!fs.existsSync(eventsPath)) {
-    return { workerId, entries, rounds: [], producedFiles: [], metrics, eventCount: 0 };
-  }
-
-  const lines = fs
-    .readFileSync(eventsPath, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim().length > 0);
+  const window = eventWindow(eventsPath, inputBytes);
+  const lines = window.lines.filter(line => line.trim().length > 0);
 
   const addPrompt = (
     kind: 'orchestrator' | 'user',
@@ -795,5 +790,6 @@ export function parseWorkerTranscript(
     producedFiles: [...fileMap.values()],
     metrics,
     eventCount,
+    ...(window.truncated && { truncated: true }),
   };
 }

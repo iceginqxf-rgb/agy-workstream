@@ -587,6 +587,12 @@ export function App() {
         failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
       }
 
+      if (res?.staleApproval === true) {
+        flashNotice(res.error || failure || 'Approval is still pending. Review the linked pull request.');
+        await refreshSnapshot();
+        return;
+      }
+
       if (rest.length > 0) {
         setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
       }
@@ -740,8 +746,13 @@ export function App() {
     if (!app) return;
     const args: { workspaceRoot?: string; ifStaleMs?: number } = { ...wsArg() };
     if (opts?.ifStaleMs !== undefined) args.ifStaleMs = opts.ifStaleMs;
-    await app.callServerTool({ name: 'app_trigger_github_sync', arguments: args });
-    if (!opts?.silent) flashNotice(t('app.githubSyncDone'));
+    const result = await app.callServerTool({ name: 'app_trigger_github_sync', arguments: args });
+    if (!opts?.silent) {
+      const syncError = result.structuredContent?.syncError;
+      if (typeof syncError === 'string' && syncError) flashNotice(syncError);
+      else if (result.isError) flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'GitHub sync failed');
+      else flashNotice(t('app.githubSyncDone'));
+    }
     await refreshSnapshot();
   };
 

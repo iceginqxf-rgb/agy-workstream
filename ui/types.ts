@@ -58,6 +58,7 @@ export interface TaskRecord {
     | { url: { url: string; label?: string } }
     | { experiment: { path: string; label?: string } }
   >;
+  linksCompacted?: boolean;
   githubIssue?: {
     owner: string;
     repo: string;
@@ -103,6 +104,8 @@ export interface WorkspaceCapabilities {
 
 export interface MergeAndVerifyResult {
   ok: boolean;
+  /** Rejected before recording any answers. The card needs a fresh decision. */
+  staleApproval?: boolean;
   mode?: 'pr' | 'local_merge' | 'accept';
   baseBranch?: string | null;
   mergedBranches?: string[];
@@ -148,6 +151,8 @@ export interface PendingQuestionSet {
     question: string;
     context: string;
     detailedContext?: string;
+    /** Missing original text prevents automatic delivery. */
+    compacted?: boolean;
     options: string[];
     multiSelect?: boolean;
     mergeAction?: { optionIndex: number; repo: string; prNumbers: number[] };
@@ -157,6 +162,7 @@ export interface PendingQuestionSet {
 
 export interface AttentionItem {
   id: string;
+  truncated?: boolean;
   note: string;
   target: string;
   resolvedPath: string;
@@ -370,6 +376,7 @@ export interface WorkstreamSnapshot {
   handoffs: Record<string, HandoffRecord>;
   pendingQuestions: PendingQuestionSet[];
   attentionItems: AttentionItem[];
+  attentionItemsTotal?: number;
   threads: ThreadPost[];
   sharedFiles: SharedFileEntry[];
   profiles: {

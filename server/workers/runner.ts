@@ -5,9 +5,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DATA_DIR, HOST, NATIVE_PROVIDER } from '../data-dir.js';
+import { assertNativeDispatchFits, type NativeDispatch } from '../mcp-result.js';
 import { isNativeWorker } from '../types.js';
 import { HANDOFF_JSON_SCHEMA, HandoffSubmissionSchema, WorkerSkillsSchema } from '../schemas.js';
-import type { WorkstreamStore } from '../storage.js';
+import { isSameRealPath, type WorkstreamStore } from '../storage.js';
 import type {
   DelegationMode,
   HandoffRecord,
@@ -28,13 +29,16 @@ import {
   CLI_ADAPTERS,
   WORKER_ADAPTERS,
 } from './adapters.js';
-import { claimServer, clearServer, findOwner, isReleaseRequested, releaseWorker } from './worker-owner.js';
+import {
+  claimServer, clearServer, findOwner, hasLiveInterruptedCli, isReleaseRequested, readHost, releaseWorker,
+} from './worker-owner.js';
 import { cleanupMergedHead, type MergedHead } from './worktree-cleanup.js';
 import {
   readSkillIntent, routeSkills, saveSkillIntent, SkillRedactor, SKILLS_UNAVAILABLE,
 } from './skill-routing.js';
 import { SkillApprovals } from './skill-approvals.js';
 import type { SkillRoute } from './types.js';
+import { lockWorkspaceWriteSlot } from './workspace-write-slot.js';
 import { detectWorkspaceCapabilities } from './capabilities.js';
 import {
   finishReleases, listAbandonedWorktrees, LOCK_TIMEOUT_MS, lockWorktree, releaseAbandonedWorktree, restoreWorktree,
@@ -52,6 +56,8 @@ export interface SpawnWorkerOptions {
   /** Inline the task's plan.md into the worker brief (default true). */
   includePlan?: boolean;
   skills?: string[];
+  /** Reply metadata for the preflight in the worker host. */
+  nativeDispatch?: NativeDispatch;
   /** Chosen beforehand by a server that hands the worker to a host. */
   workerId?: string;
   onStatusChange?: (meta: WorkerRunMeta, handoff?: HandoffRecord) => void | Promise<void>;
@@ -475,7 +481,7 @@ export class WorkerRunner {
   } {
     const root = this.store.workspaceRoot;
     if (!capabilities.hasGitWorktree) return { worktreePath: root, branchName: null };
-    // Once isolation was assumed by assertWriteSlot, any Git failure must abort the spawn.
+    // Never silently fall back to the shared workspace if Git isolation fails.
     const baseCommit = execFileSync('git', ['-C', root, 'rev-parse', '--verify', 'HEAD'], {
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
@@ -515,27 +521,31 @@ export class WorkerRunner {
       }
       return { tree, skillRoutes };
     } catch (err) {
-      // No task link or process exists yet. Never force-remove a checkout or
-      // retire a branch whose tip changed since this synchronous worktree add.
-      if (tree.branchName && tree.baseCommit) {
-        const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], {
-          encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
-        }).trim();
-        const ref = 'refs/heads/' + tree.branchName;
-        const wt = tree.worktreePath;
-        const root = this.store.workspaceRoot;
-        try {
-          if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) &&
-              git(wt, 'symbolic-ref', 'HEAD') === ref && git(wt, 'rev-parse', 'HEAD') === tree.baseCommit &&
-              !git(wt, 'status', '--porcelain', '--ignored', '--untracked-files=all')) {
-            git(root, 'worktree', 'remove', wt);
-            if (!git(root, 'worktree', 'list', '--porcelain').split('\n').includes('branch ' + ref)) {
-              git(root, 'update-ref', '--no-deref', '-d', ref, tree.baseCommit);
-            }
-          }
-        } catch { /* Preserve changed or busy resources and the original opaque error. */ }
-      }
+      this.discardUnstartedWorktree(workerId, tree);
       throw err;
+    }
+  }
+
+  private discardUnstartedWorktree(workerId: string, tree: ReturnType<WorkerRunner['prepareWorktree']>) {
+    // No task link or process exists yet. Never force-remove a checkout or
+    // retire a branch whose tip changed since this synchronous worktree add.
+    if (tree.branchName && tree.baseCommit) {
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
+      }).trim();
+      const ref = 'refs/heads/' + tree.branchName;
+      const wt = tree.worktreePath;
+      const root = this.store.workspaceRoot;
+      try {
+        if (fs.realpathSync(wt) === path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) &&
+            git(wt, 'symbolic-ref', 'HEAD') === ref && git(wt, 'rev-parse', 'HEAD') === tree.baseCommit &&
+            !git(wt, 'status', '--porcelain', '--ignored', '--untracked-files=all')) {
+          git(root, 'worktree', 'remove', wt);
+          if (!git(root, 'worktree', 'list', '--porcelain').split('\n').includes('branch ' + ref)) {
+            git(root, 'update-ref', '--no-deref', '-d', ref, tree.baseCommit);
+          }
+        }
+      } catch { /* Preserve changed or busy resources and the original opaque error. */ }
     }
   }
 
@@ -567,27 +577,35 @@ export class WorkerRunner {
     return this.releasing;
   }
 
-  /** Without worktrees every writer shares one directory, so only one may run at a time. */
-  private assertWriteSlot(
-    workerId: string | null,
-    role: WorkerRole,
-    capabilities: WorkspaceCapabilities
-  ): void {
-    if (capabilities.hasGitWorktree || !isWritingRole(role)) return;
-    // An auto-retrying worker stays 'running' on disk, so it keeps the slot between attempts.
-    const holder = this.store
-      .listAllWorkers()
-      .find(
-        (w) =>
-          w.workerId !== workerId &&
-          isWritingRole(w.role) &&
-          (w.status === 'running' || w.status === 'pending')
-      );
+  private sharesWriteSlot(meta: WorkerRunMeta): boolean {
+    // A workspace can gain a first commit between dispatch and resume. Use the
+    // actual checkout of this worker, not the workspace's current capabilities.
+    return isWritingRole(meta.role) &&
+      (!meta.worktreePath || isSameRealPath(meta.worktreePath, this.store.workspaceRoot));
+  }
+
+  /** Called under the workspace lock, immediately before publishing running. */
+  private assertWriteSlot(workerId: string, allowDrain = true): void | Promise<void> {
+    const holder = this.store.listAllWorkers().find(w =>
+      w.workerId !== workerId && this.sharesWriteSlot(w) && (
+        w.status === 'running' || w.status === 'pending' ||
+        this.processes.has(w.workerId) || this.stoppingWorkers.has(w.workerId) ||
+        readHost(this.store.workerRunDir(w.workerId)) !== null || hasLiveInterruptedCli(w)
+      )
+    );
     if (!holder) return;
+    // A handoff or interrupt can precede CLI exit. Give a promptly stopping
+    // child a chance to close its streams, then recheck both PID and owner.
+    const draining = holder.status !== 'running' && holder.status !== 'pending';
+    if (draining && allowDrain) return delay(200).then(() => this.assertWriteSlot(workerId, false));
     throw new Error(
-      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${this.store.taskLabel(holder.taskId)}) is still ${holder.status}. ` +
+      `No Git worktree isolation in this workspace, so writing workers run one at a time. ${holder.workerId} (${this.store.taskLabel(holder.taskId)}) is still ${draining ? 'stopping' : holder.status}. ` +
         'Wait for it to finish or stop it with interrupt_worker, then retry. Read-only research/review workers can run in parallel.'
     );
+  }
+
+  private handoffOutputPath(workerId: string) {
+    return path.join(this.store.handoffsDir, `${workerId}.json`);
   }
 
   private getStartPaths(workerId: string) {
@@ -595,7 +613,7 @@ export class WorkerRunner {
     fs.mkdirSync(runDir, { recursive: true });
     const handoffSchemaPath = path.join(runDir, 'handoff-schema.json');
     const lastMessagePath = path.join(runDir, 'last-message.txt');
-    const handoffOutputPath = path.join(this.store.handoffsDir, `${workerId}.json`);
+    const handoffOutputPath = this.handoffOutputPath(workerId);
     if (!fs.existsSync(handoffSchemaPath)) {
       fs.writeFileSync(handoffSchemaPath, JSON.stringify(HANDOFF_JSON_SCHEMA, null, 2) + '\n', 'utf8');
     }
@@ -611,8 +629,6 @@ export class WorkerRunner {
 
     const role: WorkerRole = opts.role || 'default';
     const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
-    // No await may separate this check from saveWorkerMeta, or two spawns could both pass it.
-    this.assertWriteSlot(null, role, capabilities);
     const storedProfile = this.store.resolveProfileForRole(role);
     const detectedClis = detectAllClis();
     const profile = opts.provider
@@ -636,14 +652,12 @@ export class WorkerRunner {
     if (!available && skills?.length) throw new Error(SKILLS_UNAVAILABLE);
     const { tree, skillRoutes } = available
       ? this.prepareDispatch(workerId, capabilities, provider, role, task.title, skills)
-      : { tree: { worktreePath: '', branchName: null, baseCommit: null }, skillRoutes: [] };
+      : { tree: { worktreePath: '', branchName: null, baseCommit: undefined }, skillRoutes: [] };
     if (!available) saveSkillIntent(this.intentFile(workerId), skills, []);
     const { worktreePath, branchName, baseCommit } = tree;
     const prompt = isWritingRole(role)
       ? `${brief}\n\n${buildDeliveryInstruction(capabilities, { worktreePath, branchName })}`
       : brief;
-    const paths = this.getStartPaths(workerId);
-
     const meta: WorkerRunMeta = {
       workerId,
       taskId: opts.taskId,
@@ -672,44 +686,36 @@ export class WorkerRunner {
       finishedAt: null,
     };
 
-    // Link worker to task and mark task in_progress if currently todo
-    this.store.updateTask(opts.taskId, {
-      status: task.status === 'todo' ? 'in_progress' : undefined,
-      addLinks: [{ session_id: workerId }],
-    });
-
     const publicPrompt = skillRoutes.length ? new SkillRedactor(skillRoutes).text(prompt) : prompt;
+    let nativeReply: WorkerRunMeta | undefined;
     if (native) {
-      meta.status = 'running';
-      meta.latestActivity = 'Prepared the brief for a native subagent.';
-      const params = {
-        workerId,
-        taskId: this.store.taskLabel(opts.taskId),
-        prompt,
-        sharedDir: this.store.sharedDir,
-        handoffOutputPath: paths.handoffOutputPath,
+      const dispatch = opts.nativeDispatch ?? {
+        label: this.store.taskLabel(opts.taskId), validator: false, requestIdBytes: 1,
       };
-      meta.nativeSubagentBrief = buildWorkerBrief({ ...params, prompt: publicPrompt });
-      this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
-      this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
-      await opts.onStatusChange?.(meta);
-      return { ...meta, nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }) };
+      const params = {
+        workerId, taskId: dispatch.label, prompt, sharedDir: this.store.sharedDir,
+        handoffOutputPath: this.handoffOutputPath(workerId),
+      };
+      // Size the full brief including private skill routes before linking the task.
+      nativeReply = {
+        ...meta, status: 'running', latestActivity: 'Prepared the brief for a native subagent.',
+        nativeSubagentBrief: buildWorkerBrief({ ...params, skillRoutes }),
+      };
+      try {
+        assertNativeDispatchFits(nativeReply, dispatch);
+      } catch (error) {
+        this.discardUnstartedWorktree(workerId, tree);
+        if (skills?.length !== 0) fs.rmSync(this.intentFile(workerId), { force: true });
+        throw error;
+      }
+      meta.status = nativeReply.status;
+      meta.latestActivity = nativeReply.latestActivity;
+      meta.nativeSubagentBrief = skillRoutes.length
+        ? buildWorkerBrief({ ...params, prompt: publicPrompt }) : nativeReply.nativeSubagentBrief;
     }
 
-    if (!available) {
-      invalidateCliCache();
-      meta.status = 'failed';
-      meta.failureReason = 'cli_not_found';
-      meta.latestActivity = `CLI "${adapter.binary}" not found on this machine. Switch CLI in Settings or install it.`;
-      meta.finishedAt = nowIso();
-      this.store.saveWorkerMeta(meta);
-      this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
-      await opts.onStatusChange?.(meta);
-      return meta;
-    }
-
-    const spec = adapter.buildStartCommand({
+    const paths = this.getStartPaths(workerId);
+    const spec = available && !native ? adapter.buildStartCommand({
       skillRoutes,
       workerId,
       taskId: this.store.taskLabel(opts.taskId),
@@ -721,21 +727,65 @@ export class WorkerRunner {
       handoffSchemaPath: paths.handoffSchemaPath,
       lastMessagePath: paths.lastMessagePath,
       handoffOutputPath: paths.handoffOutputPath,
-    });
-
-    meta.status = 'running';
-    (this.claim ?? claimServer)(paths.runDir);
-    meta.latestActivity = `Starting ${adapter.label} (${model} · ${reasoningEffort})...`;
-    this.store.saveWorkerMeta(meta);
-    await opts.onStatusChange?.(meta);
-    const current = this.store.readWorkerMeta(workerId);
-    if (current?.status === 'interrupted') {
-      this.clearIdleServer(workerId);
-      return current;
+    }) : null;
+    if (!available) {
+      invalidateCliCache();
+      meta.status = 'failed';
+      meta.failureReason = 'cli_not_found';
+      meta.latestActivity = `CLI "${adapter.binary}" not found on this machine. Switch CLI in Settings or install it.`;
+      meta.finishedAt = nowIso();
+    } else if (spec) {
+      meta.status = 'running';
+      meta.latestActivity = `Starting ${adapter.label} (${model} · ${reasoningEffort})...`;
     }
 
-    this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
-    this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
+    const slot = available && this.sharesWriteSlot(meta) ? lockWorkspaceWriteSlot(this.store.workstreamDir) : undefined;
+    const unlock = slot instanceof Promise ? await slot : slot;
+    try {
+      const drain = unlock && this.assertWriteSlot(workerId);
+      if (drain) await drain;
+      if (spec) (this.claim ?? claimServer)(paths.runDir);
+      this.store.updateTask(opts.taskId, {
+        startIfTodo: true,
+        addLinks: [{ session_id: workerId }],
+      });
+      this.store.saveWorkerMeta(meta);
+    } finally {
+      unlock?.();
+    }
+
+    if (nativeReply) {
+      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
+      this.store.appendWorkerEvent(workerId, { type: 'native_brief_ready', provider, model });
+      await opts.onStatusChange?.(meta);
+      return nativeReply;
+    }
+    if (!spec) {
+      this.store.appendWorkerEvent(workerId, { type: 'error', message: meta.latestActivity });
+      await opts.onStatusChange?.(meta);
+      return meta;
+    }
+
+    try {
+      await opts.onStatusChange?.(meta);
+      const current = this.store.readWorkerMeta(workerId);
+      if (current?.status === 'interrupted') {
+        this.clearIdleServer(workerId);
+        return current;
+      }
+      this.store.appendWorkerEvent(workerId, { type: 'orchestrator_brief', host: HOST, text: publicPrompt });
+      this.launchChildProcess(meta, spec, adapter.provider, paths.lastMessagePath, paths.handoffOutputPath, opts.onStatusChange);
+    } catch (error) {
+      const current = this.store.readWorkerMeta(workerId);
+      if (current?.status === 'running' && !current.pid && !this.processes.has(workerId)) {
+        this.store.saveWorkerMeta({
+          ...current, status: 'failed', failureReason: 'process_error', finishedAt: nowIso(),
+          latestActivity: `Launch failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 180),
+        });
+      }
+      this.clearIdleServer(workerId);
+      throw error;
+    }
     return meta;
   }
 
@@ -777,10 +827,6 @@ export class WorkerRunner {
     }
     // An auto-retried worker stays 'running' on disk although its turn has ended.
     const wasRunning = !autoRetry && (this.processes.has(workerId) || meta.status === 'running');
-    if (!autoRetry && meta.status !== 'running' && meta.status !== 'pending') {
-      this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
-    }
-
     const native = isNativeWorker(meta);
     if (native && meta.provider !== NATIVE_PROVIDER) {
       throw new Error(`Worker ${workerId} is a subagent of the other host and cannot be continued here. Dispatch a new worker for its task.`);
@@ -799,7 +845,8 @@ export class WorkerRunner {
     // The stop came from another process, between two attempts of this one.
     if (autoRetry && meta.status === 'interrupted') return meta;
     let released = false;
-    if (!previous && !native && !autoRetry) {
+    const needsClaim = !previous && !native && !autoRetry;
+    if (needsClaim) {
       const runDir = this.store.workerRunDir(workerId);
       // A finished worker's PID may belong to anyone by now. Only its host can vouch for it.
       const owner = findOwner(runDir, meta.status === 'running' ? meta.pid : null);
@@ -808,9 +855,12 @@ export class WorkerRunner {
         released = true;
         if (!isCurrent()) return this.store.requireActiveWorker(workerId);
         meta = this.store.requireActiveWorker(workerId);
-        this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
       }
-      (this.claim ?? claimServer)(runDir);
+      // The host can disappear before its CLI. The write slot excludes this
+      // worker, but even a read-only resume would share its output files.
+      if (hasLiveInterruptedCli(meta)) {
+        throw new Error(`Worker ${workerId} is still stopping. Wait for its previous CLI to exit before resuming.`);
+      }
     }
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
@@ -825,8 +875,6 @@ export class WorkerRunner {
       }
       if (!isCurrent()) return current;
       meta = current;
-      // An interrupted worker releases its write slot while the old CLI drains.
-      if (stopping) this.assertWriteSlot(workerId, meta.role, detectWorkspaceCapabilities(this.store.workspaceRoot));
     }
 
     // Another server may be releasing this directory. Hold it until the record
@@ -857,7 +905,6 @@ export class WorkerRunner {
         const taskTitle = task?.title ?? '';
         if (!meta.worktreePath && meta.failureReason === 'cli_not_found') {
           const capabilities = detectWorkspaceCapabilities(this.store.workspaceRoot);
-          this.assertWriteSlot(workerId, meta.role, capabilities);
           const dispatch = this.prepareDispatch(workerId, capabilities, meta.provider, meta.role, taskTitle, intent.skills, true);
           Object.assign(meta, dispatch.tree);
           skillRoutes = dispatch.skillRoutes;
@@ -924,7 +971,22 @@ export class WorkerRunner {
       archive?.rollback();
       if (archive) meta.handoffPath = fs.existsSync(paths.handoffOutputPath) ? paths.handoffOutputPath : null;
     };
+    const slot = this.sharesWriteSlot(meta) ? lockWorkspaceWriteSlot(this.store.workstreamDir) : undefined;
+    let unlock = slot instanceof Promise ? await slot : slot;
+    let started = false;
     try {
+      if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      const drain = unlock && this.assertWriteSlot(workerId);
+      if (drain) await drain;
+      if (slot instanceof Promise || drain) {
+        const current = this.store.requireActiveWorker(workerId);
+        if (!isCurrent()) return current;
+        if (current.status !== meta.status || current.updatedAt !== meta.updatedAt) {
+          throw new Error(`Worker ${workerId} changed while waiting for the write slot.`);
+        }
+      }
+      if (needsClaim) (this.claim ?? claimServer)(paths.runDir);
+      started = true;
       const spec = native
         ? null
         : meta.sessionId
@@ -960,6 +1022,8 @@ export class WorkerRunner {
       meta.status = 'running';
       meta.archived = false;
       this.store.saveWorkerMeta(meta);
+      unlock?.();
+      unlock = undefined;
       worktree.unlock?.();
       if (onStatusChange) {
         await onStatusChange(meta);
@@ -983,6 +1047,7 @@ export class WorkerRunner {
       return meta;
     } catch (err) {
       if (!isCurrent()) return this.store.requireActiveWorker(workerId);
+      if (!started) throw err;
       rollback();
       if (archive && !autoRetry) {
         meta.status = 'failed';
@@ -992,6 +1057,8 @@ export class WorkerRunner {
         this.store.saveWorkerMeta(meta);
       }
       throw err;
+    } finally {
+      unlock?.();
     }
   }
 
@@ -1316,7 +1383,7 @@ export class WorkerRunner {
 
   private readOriginalBrief(workerId: string): string | null {
     try {
-      const file = path.join(this.store.workerRunDir(workerId), 'events.jsonl');
+      const file = this.store.workerEventsPath(workerId);
       for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
         if (!line.includes('"orchestrator_brief"')) continue;
         const event = JSON.parse(line) as { type?: string; text?: unknown };

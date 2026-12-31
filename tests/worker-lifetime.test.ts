@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { describe, it, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WorkstreamStore } from '../server/storage.js';
+import { hasLiveInterruptedCli } from '../server/workers/worker-owner.js';
 import type { TranscriptRound, WorkerRunMeta } from '../server/types.js';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -72,6 +73,14 @@ function project(t: TestContext, gated = false, mode = '') {
     }
     if (process.argv[1]?.endsWith('/worker-host.js')) {
       if (mode === 'preflight') pause();
+      if (mode === 'other-os') {
+        // Widen the read/modify/write window without serializing CLI probes.
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          if (String(to).endsWith('/task.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+          return rename(from, to);
+        };
+      }
       registerHooks({ resolve(specifier, context, next) {
         if (specifier === '../storage.js' && context.parentURL.endsWith('/worker-host.js')) {
           fs.appendFileSync(home + '/dispatched', String(process.pid) + ' ');
@@ -118,9 +127,29 @@ function project(t: TestContext, gated = false, mode = '') {
   }
   fs.writeFileSync(path.join(bin, 'codex'), `#!${process.execPath}
 const fs = require('node:fs');
+const probes = process.env.HOME + '/probes';
+if (process.argv[2] === '--version' && fs.existsSync(probes)) {
+  const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const arrivals = () => fs.readdirSync(probes);
+  fs.writeFileSync(probes + '/' + process.pid, '');
+  const first = arrivals().length === 1;
+  for (let i = 0; i < 80 && arrivals().length < 2; i++) sleep(10);
+  if (arrivals().length < 2) fs.writeFileSync(process.env.HOME + '/serialized', '');
+  sleep(first ? 350 : 100);
+}
 if (process.argv[2] !== 'exec') process.exit(0);
 const id = process.env.WORKSTREAM_WORKER_ID;
 const home = process.env.HOME;
+if (fs.existsSync(home + '/watch-writes')) {
+  const write = () => fs.appendFileSync('writes', id + '\\n');
+  write();
+  setInterval(write, 25);
+  process.once('SIGTERM', () => setTimeout(() => process.exit(0), 1100));
+  process.once('exit', () => {
+    const marker = '.workstream/runs/' + id + '/host.pid';
+    fs.writeFileSync(home + '/owner-at-exit-' + id, fs.existsSync(marker) ? fs.readFileSync(marker) : 'missing');
+  });
+}
 if (!process.env.PATH.includes(home + '/.local/bin') || process.env.HTTPS_PROXY !== 'http://example.invalid:1234' ||
     process.env.CODEX_HOME !== home + '/codex' || process.env.TEST_SECRET !== 'test-' + require('node:path').basename(home)) process.exit(2);
 fs.appendFileSync(home + '/runs', JSON.stringify([process.pid, ...process.argv.slice(3, 5)]) + '\\n');
@@ -128,6 +157,7 @@ if ('WORKSTREAM_HOST' in process.env) fs.writeFileSync(home + '/leaked-host', pr
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'probe' }));
 setInterval(() => {
   if (!fs.existsSync(home + '/' + id)) return;
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'after-disconnect' } }));
   fs.writeFileSync(home + '/project/.workstream/handoffs/' + id + '.json', JSON.stringify({
     workerId: id, taskId: 'TASK-1', successState: 'success', returnToOrchestrator: true,
     handoff: {
@@ -225,21 +255,19 @@ setTimeout(() => process.exit(1), 30000);
       const marker = path.join(store.workerRunDir(id), 'host.pid');
       const meta = () => store.readWorkerMeta(id)!;
       const owner = fs.readFileSync(marker, 'utf8');
-      const host = ag ? child.pid! : Number(owner);
-      if (ag) assert.equal(owner, 'server:' + child.pid);
-      else {
-        owned.add(host);
-        if (mac && ['', 'tree', 'dock', 'after-spawn'].includes(mode)) {
-          const job = jobs().at(-1)!;
-          assert.ok(job?.label.includes(id), 'expected a launchd job for ' + id);
-          assert.equal(job.mode, 0o700);
-          assert.ok(job.once && !job.exposed && !fs.existsSync(job.dir));
-          const info = JSON.parse(fs.readFileSync(home + '/job-' + job.label, 'utf8'));
-          assert.ok(info.interactive && info.abandon && info.relay && !info.exposed);
-          assert.ok(info.pid > 1 && info.pid !== host && !alive(info.pid));
-          assert.match(printJob(job).stderr, /Could not find service/);
-          assert.ok(!fs.existsSync(home + '/relays'));
-        }
+      const host = Number(owner);
+      assert.ok(host > 1 && host !== child.pid);
+      owned.add(host);
+      if (mac && ['', 'tree', 'dock', 'after-spawn'].includes(mode)) {
+        const job = jobs().at(-1)!;
+        assert.ok(job?.label.includes(id), 'expected a launchd job for ' + id);
+        assert.equal(job.mode, 0o700);
+        assert.ok(job.once && !job.exposed && !fs.existsSync(job.dir));
+        const info = JSON.parse(fs.readFileSync(home + '/job-' + job.label, 'utf8'));
+        assert.ok(info.interactive && info.abandon && info.relay && !info.exposed);
+        assert.ok(info.pid > 1 && info.pid !== host && !alive(info.pid));
+        assert.match(printJob(job).stderr, /Could not find service/);
+        assert.ok(!fs.existsSync(home + '/relays'));
       }
       await until('session ID', () => meta().sessionId === 'probe');
       const cli = meta().pid!;
@@ -269,6 +297,141 @@ setTimeout(() => process.exit(1), 30000);
 }
 
 describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform === 'win32', concurrency: 3 }, () => {
+  for (const action of ['resume', 'spawn']) {
+    it('blocks ' + action + ' while ps cannot identify an orphaned interrupted CLI', async t => {
+      const { open, home, runs, terminate } = project(t, false, 'other-os');
+      const { launch, call } = await open(true);
+      const { id, host, cli, meta } = await launch('implementation');
+      terminate(host);
+      await until('host exited', () => !alive(host));
+      await call('interrupt_worker', { workerId: id });
+      const ps = path.join(home, '.local/bin/ps');
+      for (const script of ['exit 1', 'echo "$5 invalid-start-time"']) {
+        fs.writeFileSync(ps, '#!/bin/sh\n' + script + '\n', { mode: 0o755 });
+        if (action === 'resume') {
+          await assert.rejects(call('send_worker_message', { workerId: id, message: 'Continue' }), /still stopping/);
+        } else {
+          await assert.rejects(launch('implementation'), /writing workers run one at a time.*still stopping/);
+        }
+        assert.equal(meta().status, 'interrupted');
+        assert.ok(alive(cli));
+        assert.equal(runs().length, 1);
+      }
+    });
+  }
+
+  it('refuses to resume the same interrupted worker while its orphaned CLI is alive', async t => {
+    const { open, runs, terminate, owned } = project(t, false, 'other-os');
+    const { launch, call } = await open(true);
+    const { id, host, cli, marker, meta, finish } = await launch('implementation');
+    terminate(host);
+    await until('host exited', () => !alive(host));
+    await call('interrupt_worker', { workerId: id });
+    assert.equal(meta().status, 'interrupted');
+    assert.ok(alive(cli));
+
+    const resume = () => call('send_worker_message', { workerId: id, message: 'Continue' });
+    await assert.rejects(resume(), /still stopping/);
+    assert.equal(meta().status, 'interrupted');
+    assert.equal(meta().pid, cli);
+    assert.equal(runs().length, 1);
+
+    terminate(cli);
+    await until('orphaned CLI exited', () => !alive(cli));
+    await resume();
+    owned.add(Number(fs.readFileSync(marker, 'utf8')));
+    await until('resumed once', () => runs().length === 2);
+    assert.deepEqual(runs()[1], [meta().pid, 'resume', 'probe']);
+    await finish();
+  });
+
+  it('does not overlap a draining writer with its replacement after interrupt', async t => {
+    const { open, home, store } = project(t, false, 'other-os');
+    const { launch, call } = await open(true);
+    fs.writeFileSync(path.join(home, 'watch-writes'), '');
+    const writes = () => fs.readFileSync(path.join(store.workspaceRoot, 'writes'), 'utf8').trim().split('\n');
+    const first = await launch('implementation');
+    await call('interrupt_worker', { workerId: first.id });
+    assert.equal(first.meta().status, 'interrupted');
+    const replace = () => call('spawn_worker', {
+      taskId: 'TASK-1', role: 'implementation', provider: 'codex', model: 'gpt-5',
+      title: 'Second', prompt: 'Work until finished.',
+    });
+    const immediate = await replace().catch(error => {
+      assert.match(String(error), /writing workers run one at a time/);
+      return null;
+    });
+    await until('first CLI stopped and ownership released', () => !alive(first.cli) && !fs.existsSync(first.marker));
+    assert.equal(Number(fs.readFileSync(path.join(home, 'owner-at-exit-' + first.id), 'utf8')), first.host);
+    const { worker } = immediate ?? await replace();
+    await until('second CLI wrote to workspace', () => writes().includes(worker.workerId));
+    const log = writes();
+    const late = log.slice(log.indexOf(worker.workerId)).filter(id => id === first.id);
+    t.diagnostic('old CLI writes after replacement: ' + late.length);
+    assert.equal(late.length, 0);
+    await call('interrupt_worker', { workerId: worker.workerId });
+  });
+
+  it('retains all session links from eight concurrent research workers on one task', async t => {
+    const { open, store } = project(t, true, 'other-os');
+    const { call } = await open(true);
+    const replies = await Promise.all(Array.from({ length: 8 }, (_, index) => call('spawn_worker', {
+      taskId: 'TASK-1', role: 'research', provider: 'codex', model: 'gpt-5',
+      title: 'Research ' + index, prompt: 'Research the same task.',
+    })));
+    assert.ok(replies.every(({ worker }) => worker.status === 'running' && worker.pid));
+    const ids = replies.map(({ worker }) => worker.workerId);
+    assert.equal(new Set(ids).size, 8);
+    const sessions = store.requireActiveTask('TASK-1').links.flatMap(l => 'session_id' in l ? [l.session_id] : []);
+    t.diagnostic('successful dispatches: ' + ids.length + ', session links: ' + sessions.length);
+    await Promise.all(ids.map(workerId => call('interrupt_worker', { workerId })));
+    await until('all readers stopped', () => ids.every(id => !fs.existsSync(path.join(store.workerRunDir(id), 'host.pid'))));
+    assert.equal(sessions.length, 8);
+    assert.deepEqual(sessions.sort(), ids.sort());
+  });
+
+  for (const scenario of ['resume + resume', 'spawn + resume', 'spawn + alias resume', 'research + review'] as const) {
+    it('concurrent hosted ' + scenario, async t => {
+      const { open, home, store, runs } = project(t, false, 'other-os');
+      const { call } = await open(true);
+      const readers = scenario === 'research + review';
+      let worktreePath = store.workspaceRoot;
+      if (scenario === 'spawn + alias resume') {
+        worktreePath = path.join(home, 'alias');
+        fs.symlinkSync(store.workspaceRoot, worktreePath, 'dir');
+      }
+      const resume = (workerId: string) => {
+        const timestamp = new Date().toISOString();
+        store.saveWorkerMeta({
+          workerId, taskId: 'TASK-1', title: workerId, taskSource: 'native', status: 'completed',
+          role: 'implementation', provider: 'codex', model: 'gpt-5', reasoningEffort: 'high',
+          worktreePath, sessionId: 'probe', orchestratorNotified: true,
+          createdAt: timestamp, updatedAt: timestamp, finishedAt: timestamp,
+        });
+        return call('send_worker_message', { workerId, message: 'Continue' });
+      };
+      const launch = (role: string) => call('spawn_worker', {
+        taskId: 'TASK-1', role, title: role, prompt: 'Work until finished.', provider: 'codex', model: 'gpt-5',
+      });
+      fs.mkdirSync(home + '/probes');
+      const results = await Promise.allSettled(readers ? [launch('research'), launch('review')] : [
+        scenario.startsWith('spawn') ? launch('implementation') : resume('wrk_first'), resume('wrk_second'),
+      ]);
+      const running = store.listWorkers().filter(w => w.status === 'running');
+      await until('live worker CLIs', () => runs().length >= running.length);
+      const live = runs().filter(([pid]) => alive(pid));
+      const errors = results.filter(r => r.status === 'rejected');
+      t.diagnostic(JSON.stringify({ running: running.length, live: live.length, rejected: errors.length }));
+      assert.equal(running.length, readers ? 2 : 1);
+      assert.equal(live.length, running.length);
+      assert.ok(running.every(w => live.some(([pid]) => pid === w.pid)));
+      assert.equal(errors.length, readers ? 0 : 1);
+      if (!readers) assert.match(String(errors[0].reason), /writing workers run one at a time/);
+      assert.equal(fs.existsSync(home + '/serialized'), false, 'CLI probes must overlap');
+      for (const w of running) await call('interrupt_worker', { workerId: w.workerId });
+    });
+  }
+
   for (const mode of ['stdin', 'SIGTERM', 'SIGKILL', 'group', 'tree', 'group-and-tree'] as const) {
     it('survives server exit by ' + mode, async t => {
       const { open, store } = project(t, false, mode === 'group-and-tree' ? 'tree' : '');
@@ -493,7 +656,26 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
     }
   });
 
-  it('tracks each server-owned CLI separately across hosts and reconciles on list_workers', async t => {
+  for (const mode of ['', 'other-os']) {
+    it('keeps Antigravity CLI output and handoff after MCP disconnect ' + (mode || 'default'), async t => {
+      const { open, start, store, jobs } = project(t, false, mode);
+      const { child, launch } = await open(true);
+      const { id, host, cli, finish } = await launch();
+      if (mode) assert.equal(jobs().length, 0);
+      if (mode) process.kill(-child.pid!, 'SIGTERM');
+      else child.stdin.end();
+      await until('MCP closed', () => !alive(child.pid!));
+      assert.ok(alive(host) && alive(cli));
+      const { call } = await start(true);
+      const list = async () => (await call('list_workers', { workerId: id })).workers[0];
+      assert.equal((await list()).status, 'running');
+      await finish();
+      assert.equal((await list()).status, 'completed');
+      assert.match(store.readWorkerLogs(id).join(''), /after-disconnect/);
+    });
+  }
+
+  it('tracks each detached CLI separately across hosts and reconciles on list_workers', async t => {
     const { start, open, terminate, store } = project(t);
     const { child, launch } = await open(true);
     const first = await launch();
@@ -509,6 +691,8 @@ describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform =
     child.kill('SIGKILL');
     await until('dead server', () => !alive(child.pid!));
     assert.equal((await list()).status, 'running');
+    terminate(second.host);
+    await until('dead host', () => !alive(second.host));
     terminate(second.cli);
     await until('dead CLI', () => !alive(second.cli));
     assert.equal((await list()).status, 'interrupted');
@@ -624,6 +808,26 @@ it('keeps the new turn or result if the PID, owner or status changes before writ
     assert.equal(listed.status, change === 'status' ? 'completed' : 'running');
     if (change === 'pid') assert.equal(listed.pid, process.pid);
     else check();
+  }
+});
+
+it('distinguishes an absent interrupted CLI from an unavailable or timed out ps and EPERM', t => {
+  const { store } = record(t);
+  const meta: WorkerRunMeta = { ...store.readWorkerMeta('wrk_previous')!, status: 'interrupted', pid: process.pid };
+  const old = process.env.PATH;
+  try {
+    process.env.PATH = store.workspaceRoot;
+    assert.equal(hasLiveInterruptedCli({ ...meta, pid: absent }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, failureReason: 'process_exited_unexpectedly' }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, status: 'completed', archived: true }), false);
+    assert.equal(hasLiveInterruptedCli({ ...meta, status: 'failed' }), false);
+    assert.equal(hasLiveInterruptedCli(meta), true, 'ps unavailable');
+    t.mock.method(process, 'kill', () => { throw Object.assign(new Error(), { code: 'EPERM' }); }, { times: 1 });
+    assert.equal(hasLiveInterruptedCli(meta), true, 'permission denied');
+    fs.writeFileSync(path.join(store.workspaceRoot, 'ps'), '#!/bin/sh\nexec /bin/sleep 3\n', { mode: 0o755 });
+    assert.equal(hasLiveInterruptedCli(meta), true, 'ps timeout');
+  } finally {
+    process.env.PATH = old;
   }
 });
 
