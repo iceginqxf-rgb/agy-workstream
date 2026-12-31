@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  App as McpApp,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
+import { createMcpAppBridge } from './bridge/mcp-app-bridge';
+import type { UiHostBridge, UiTheme } from './bridge/types';
 import { I18nProvider, resolveEffectiveLocale, translate, type UiLanguagePreference } from './i18n';
 import { AgentSessionTab } from './components/AgentSessionTab';
 import { AgentsTab } from './components/AgentsTab';
@@ -76,12 +72,12 @@ function inboxKey({ workspaceRoot, taskSource, githubProject }: WorkstreamSnapsh
   return JSON.stringify([workspaceRoot, taskSource, githubProject.owner, githubProject.repo, githubProject.projectId]);
 }
 
-async function sendInboxMessage(app: McpApp, text: string) {
-  const result = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-  if (result?.isError) throw new Error('Message refused');
+async function sendInboxMessage(bridge: UiHostBridge, text: string) {
+  if (!await bridge.sendToOrchestrator(text)) throw new Error('Message refused');
 }
 
-export function App() {
+export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
+  const bridge = useMemo(() => providedBridge ?? createMcpAppBridge(), [providedBridge]);
   useEffect(() => {
     const timers = new Map<HTMLElement, number>();
     const onScroll = ({ target }: Event) => {
@@ -105,7 +101,6 @@ export function App() {
     };
   }, []);
 
-  const appRef = useRef<McpApp | null>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
@@ -257,45 +252,36 @@ export function App() {
 
   const notifyOrchestratorForWorker = useCallback(
     async (worker: WorkerRunMeta) => {
-      const app = appRef.current;
-      if (!app || reportingRef.current.has(worker.workerId)) return;
+      if (reportingRef.current.has(worker.workerId)) return;
       reportingRef.current.add(worker.workerId);
       try {
         const text = workerReportMessage(worker, taskLabelRef.current);
-        await app.sendMessage({
-          role: 'user',
-          content: [{ type: 'text', text }],
-        });
-        await app.callServerTool({
+        await bridge.sendToOrchestrator(text);
+        await bridge.callTool({
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
         flashNotice(t('app.updateSent'));
       } catch {
-        // Surface may not support sendMessage
+        // This host may not support messages.
       } finally {
         reportingRef.current.delete(worker.workerId);
       }
     },
-    [flashNotice, t, wsArg]
+    [bridge, flashNotice, t, wsArg]
   );
 
   // The conversation takes the project over, because only it knows its own ID.
   const otherHost = otherHostInfo(snapshot);
   const takeOver = async () => {
     try {
-      await appRef.current?.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: takeOverMessage(snapshot.state.workspaceRoot) }],
-      });
+      await bridge.sendToOrchestrator(takeOverMessage(snapshot.state.workspaceRoot));
     } catch {
       flashNotice(t('app.connectHint'));
     }
   };
 
   const refreshSnapshot = useCallback(async () => {
-    const app = appRef.current;
-    if (!app) return;
     try {
       if (selectingRef.current !== null) return;
       const generation = bindingRef.current;
@@ -304,7 +290,7 @@ export function App() {
       if (!args.workspaceRoot) {
         args.acceptActiveContextAfter = acceptAfterRef.current;
       }
-      const res = await app.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_get_snapshot',
         arguments: args,
       });
@@ -324,37 +310,36 @@ export function App() {
     } finally {
       markHydrated();
     }
-  }, [applySnapshot, wsArg, markHydrated]);
+  }, [bridge, applySnapshot, wsArg, markHydrated]);
 
   useEffect(() => {
-    const mcpApp = new McpApp({ name: 'Workstream', version: '0.2.0' }, {});
-    appRef.current = mcpApp;
-
-    mcpApp.ontoolinput = () => {};
-    mcpApp.ontoolresult = (result) => {
-      if (result.structuredContent && typeof result.structuredContent === 'object') {
-        const candidate = result.structuredContent as Record<string, unknown>;
-        if ('tasks' in candidate && 'workers' in candidate && 'state' in candidate) {
-          applySnapshot(candidate as unknown as WorkstreamSnapshot);
-        }
+    const applyTheme = ({ theme, variables, locale }: UiTheme) => {
+      const root = document.documentElement;
+      if (theme) {
+        root.dataset.theme = theme;
+        root.style.colorScheme = theme;
       }
+      for (const [key, value] of Object.entries(variables ?? {})) {
+        if (value !== undefined) root.style.setProperty(key, value);
+      }
+      if (locale) setHostRawLocale(locale);
     };
-    mcpApp.onhostcontextchanged = (ctx) => {
-      if (ctx.theme) applyDocumentTheme(ctx.theme);
-      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-      if (ctx.locale) setHostRawLocale(ctx.locale);
-    };
+    const unsubscribeTheme = bridge.theme.subscribe(applyTheme);
+    const unsubscribeResult = bridge.onToolResult(({ structuredContent: candidate }) => {
+      if (candidate && typeof candidate === 'object' &&
+          'tasks' in candidate && 'workers' in candidate && 'state' in candidate) {
+        applySnapshot(candidate as unknown as WorkstreamSnapshot);
+      }
+    });
 
+    let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
-    mcpApp
-      .connect()
+    bridge.connect()
       .then(() => {
-        const ctx = mcpApp.getHostContext();
-        if (ctx?.theme) applyDocumentTheme(ctx.theme);
-        if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-        if (ctx?.locale) setHostRawLocale(ctx.locale);
+        if (disposed) return;
+        applyTheme(bridge.theme.read());
         // Delay the first refresh so the open_workstream tool result
-        // (delivered via ontoolresult) can bind the workspace first; a
+        // (delivered via onToolResult) can bind the workspace first; a
         // premature app_get_snapshot could otherwise clobber it.
         connectInitTimerRef.current = setTimeout(() => {
           connectInitTimerRef.current = null;
@@ -364,16 +349,19 @@ export function App() {
       })
       .catch(() => {
         // Standalone preview mode — never stall on the loading state.
-        markHydrated();
+        if (!disposed) markHydrated();
       });
 
     return () => {
+      disposed = true;
+      unsubscribeTheme();
+      unsubscribeResult();
       if (timer) clearInterval(timer);
       if (connectClearTimerRef.current) clearTimeout(connectClearTimerRef.current);
       if (connectInitTimerRef.current) clearTimeout(connectInitTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     };
-  }, [refreshSnapshot, applySnapshot, markHydrated]);
+  }, [bridge, refreshSnapshot, applySnapshot, markHydrated]);
 
   // Once the owning project's workspaceRoot arrives (via /workstream ->
   // open_workstream -> snapshot), clear the connecting spinner.
@@ -419,43 +407,34 @@ export function App() {
   };
 
   const handleOpenFile = async (absPath: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    const uri = absPath.startsWith('file://') ? absPath : `file://${absPath}`;
     try {
-      await app.request(
-        {
-          method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri },
-        } as unknown as Parameters<McpApp['request']>[0],
-        z.looseObject({ isError: z.boolean().optional() })
-      );
+      await bridge.openFile(absPath);
     } catch {
       flashNotice(`File: ${absPath}`);
     }
   };
 
-  const handleOpenExternal = async (url: string) => {
-    const app = appRef.current;
-    if (!app) {
-      window.open(url, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    try {
-      await app.openLink({ url });
-    } catch {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
+  const handleOpenExternal = (url: string) => bridge.openExternal(url);
+
+  // SettingsTab renders one row per detected CLI. Capture both command buttons
+  // before their built-in browser clipboard handlers run.
+  const handleSettingsCopy = (event: React.MouseEvent<HTMLDivElement>) => {
+    const button = (event.target as Element).closest('.ws-cli-copy');
+    const row = button?.closest('.ws-cli-row');
+    if (!button || !row) return;
+    event.stopPropagation();
+    const rows = Array.from(event.currentTarget.querySelectorAll('.ws-cli-row'));
+    const cli = snapshot.detectedClis[rows.indexOf(row)];
+    const command = button.closest('.warn') ? cli?.loginCommand : cli?.installCommand;
+    if (command) void bridge.copyText(command).catch(() => flashNotice(`⚠ ${t('settings.copyCmd')}: ${command}`));
   };
 
   const loadWorkerTranscript = useCallback(
     async (
       workerId: string
     ): Promise<{ worker: WorkerRunMeta; handoff: HandoffRecord | null; transcript: WorkerTranscript } | null> => {
-      const app = appRef.current;
-      if (!app) return null;
       try {
-        const res = await app.callServerTool({
+        const res = await bridge.callTool({
           name: 'app_get_worker_transcript',
           arguments: { workerId, ...wsArg() },
         });
@@ -471,7 +450,7 @@ export function App() {
       }
       return null;
     },
-    [wsArg]
+    [bridge, wsArg]
   );
 
   const handleSendWorkerMessage = async (
@@ -480,64 +459,57 @@ export function App() {
     model?: string,
     reasoningEffort?: ReasoningEffort
   ) => {
-    const app = appRef.current;
-    if (!app) return;
-    const res = await app.callServerTool({
+    const res = await bridge.callTool({
       name: 'app_send_worker_message',
       arguments: { workerId, message, model, reasoningEffort, ...wsArg() },
     });
     // Tool errors resolve normally; throwing keeps the draft and shows the reason.
     if (res.isError) {
-      throw new Error(res.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' '));
+      throw new Error(res.text);
     }
     await refreshSnapshot();
   };
 
   const loadPrs = useCallback(
     async (forceRefresh = false): Promise<{ repo: string | null; prs: PullRequestSummary[] }> => {
-      const app = appRef.current;
-      if (!app) return { repo: null, prs: [] };
-      const res = await app.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_list_prs',
         arguments: { forceRefresh, ...wsArg() },
       });
       if (res.isError || !Array.isArray(res.structuredContent?.prs)) {
-        throw new Error(res.content?.map((c) => c.type === 'text' ? c.text : '').join(' ') || 'PR list unavailable');
+        throw new Error(res.text || 'PR list unavailable');
       }
       return res.structuredContent as unknown as { repo: string | null; prs: PullRequestSummary[] };
     },
-    [wsArg]
+    [bridge, wsArg]
   );
 
   const handleMergePr = useCallback(
     async (prNumber: number, method: MergeMethodUi, deleteBranch: boolean, expectedRepo: string) => {
-      const app = appRef.current;
-      if (!app) return;
-      const res = await app.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_merge_pr',
         arguments: { prNumber, method, deleteBranch, expectedRepo, ...wsArg() },
       });
       if (res.isError || res.structuredContent?.merged !== true) {
-        throw new Error(res.content?.map((c) => c.type === 'text' ? c.text : '').join(' ') || 'Merge not confirmed');
+        throw new Error(res.text || 'Merge not confirmed');
       }
       await refreshSnapshot();
       return res.structuredContent;
     },
-    [refreshSnapshot, wsArg]
+    [bridge, refreshSnapshot, wsArg]
   );
 
   const flushBufferedAnswers = useCallback(async () => {
-    const app = appRef.current;
     const scope = inboxRef.current;
     const items = bufferedAnswers;
-    if (!app || scope.sending || !items.length || scope.key !== inboxKey(snapshot.state)) return;
+    if (scope.sending || !items.length || scope.key !== inboxKey(snapshot.state)) return;
     scope.sending = true;
     scope.refused = false;
     const answers = items.filter(item => typeof item !== 'string');
     const messages = items.filter(item => typeof item === 'string');
     if (answers.length) messages.push(answersMessage(answers));
     try {
-      await sendInboxMessage(app, messages.join('\n\n'));
+      await sendInboxMessage(bridge, messages.join('\n\n'));
       if (scope !== inboxRef.current) return;
       // New answers may have arrived during the send.
       setBufferedAnswers(prev => prev.slice(items.length));
@@ -549,7 +521,7 @@ export function App() {
     } finally {
       scope.sending = false;
     }
-  }, [bufferedAnswers, flashNotice, t, snapshot.state]);
+  }, [bridge, bufferedAnswers, flashNotice, t, snapshot.state]);
 
   // A failed send waits for "Send now", even if polling returns an empty Inbox.
   useEffect(() => {
@@ -564,8 +536,7 @@ export function App() {
     reply: BufferedInboxAnswer,
     action: BackendAction
   ) => {
-    const app = appRef.current;
-    if (!app || mergeInFlightRef.current) return;
+    if (mergeInFlightRef.current) return;
     const scope = inboxRef.current;
     mergeInFlightRef.current = true;
     setMergingSetId(set.id);
@@ -579,7 +550,7 @@ export function App() {
     const tellOrchestrator = async (text: string, notice: string) => {
       if (scope !== inboxRef.current) return;
       try {
-        await sendInboxMessage(app, text);
+        await sendInboxMessage(bridge, text);
         if (scope === inboxRef.current) flashNotice(notice);
       } catch {
         if (scope !== inboxRef.current) return;
@@ -592,7 +563,7 @@ export function App() {
       let res: MergeAndVerifyResult | undefined;
       let failure: string | null = null;
       try {
-        const out = await app.callServerTool(
+        const out = await bridge.callTool(
           {
             name: 'app_merge_and_verify',
             arguments: {
@@ -609,7 +580,7 @@ export function App() {
         );
         res = out.structuredContent as unknown as MergeAndVerifyResult | undefined;
         if (out.isError || res?.ok !== true) {
-          const text = out.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' ');
+          const text = out.text;
           failure = mergeFailureSummary(res, text || 'unknown error');
         }
       } catch (err) {
@@ -628,7 +599,7 @@ export function App() {
         // The pipeline may fail before persisting the answer, which would leave the card
         // approvable a second time. Re-writing the same answer is harmless.
         try {
-          const saved = await app.callServerTool({
+          const saved = await bridge.callTool({
             name: 'app_answer_question',
             arguments: { questionSetId: set.id, answers, ...ws },
           });
@@ -664,8 +635,6 @@ export function App() {
     set: PendingQuestionSet,
     answers: Array<{ header: string; question: string; answer: string | string[] }>
   ) => {
-    const app = appRef.current;
-    if (!app) return;
     const scope = inboxRef.current;
     if (scope.key !== inboxKey(snapshot.state) || scope.submitting.has(set.id) ||
         bufferedAnswers.some(item => typeof item !== 'string' && item.setId === set.id)) return;
@@ -679,13 +648,13 @@ export function App() {
         await runBackendMerge(set, reply, action);
         return;
       }
-      const result = await app.callServerTool({
+      const result = await bridge.callTool({
         name: 'app_answer_question',
         arguments: { questionSetId: set.id, answers, ...wsArg() },
       });
       if (scope !== inboxRef.current) return;
       if (result.isError) {
-        flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
+        flashNotice(result.text || 'Answer rejected');
       } else {
         setBufferedAnswers(prev => [...prev, reply]);
         flashNotice(t('app.queuedReady', { count: bufferedAnswers.length + 1 }));
@@ -699,24 +668,18 @@ export function App() {
   };
 
   const handleDismissAttention = async (id: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({ name: 'app_dismiss_attention', arguments: { id, ...wsArg() } });
+    await bridge.callTool({ name: 'app_dismiss_attention', arguments: { id, ...wsArg() } });
     await refreshSnapshot();
   };
 
   const handleInterrupt = async (workerId: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({ name: 'app_interrupt_worker', arguments: { workerId, ...wsArg() } });
+    await bridge.callTool({ name: 'app_interrupt_worker', arguments: { workerId, ...wsArg() } });
     flashNotice(t('app.workerStopped'));
     await refreshSnapshot();
   };
 
   const handleArchiveWorker = async (workerId: string, archived: boolean) => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({ name: 'app_archive_worker', arguments: { workerId, archived, ...wsArg() } });
+    await bridge.callTool({ name: 'app_archive_worker', arguments: { workerId, archived, ...wsArg() } });
     await refreshSnapshot();
   };
 
@@ -736,7 +699,7 @@ export function App() {
     if (kind === 'mode') setDelegationModeOverride(patch.delegationMode);
     if (kind === 'worker') setSaving(true);
     try {
-      const res = await appRef.current?.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_update_worker_profile',
         arguments: { ...patch, workspaceRoot },
       });
@@ -779,15 +742,13 @@ export function App() {
   };
 
   const handleTriggerGitHubSync = async (opts?: { silent?: boolean; ifStaleMs?: number }) => {
-    const app = appRef.current;
-    if (!app) return;
     const args: { workspaceRoot?: string; ifStaleMs?: number } = { ...wsArg() };
     if (opts?.ifStaleMs !== undefined) args.ifStaleMs = opts.ifStaleMs;
-    const result = await app.callServerTool({ name: 'app_trigger_github_sync', arguments: args });
+    const result = await bridge.callTool({ name: 'app_trigger_github_sync', arguments: args });
     if (!opts?.silent) {
       const syncError = result.structuredContent?.syncError;
       if (typeof syncError === 'string' && syncError) flashNotice(syncError);
-      else if (result.isError) flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'GitHub sync failed');
+      else if (result.isError) flashNotice(result.text || 'GitHub sync failed');
       else flashNotice(t('app.githubSyncDone'));
     }
     await refreshSnapshot();
@@ -798,20 +759,18 @@ export function App() {
     if (activeTabId !== 'tasks' || taskSource !== 'github_project' || !githubProject.enabled) return;
     const timer = setInterval(() => {
       if (!document.hidden) {
-        void appRef.current?.callServerTool({
+        void bridge.callTool({
           name: 'app_trigger_github_sync',
           arguments: { ...wsArg(), ifStaleMs: 60_000 },
         }).catch(() => undefined);
       }
     }, 60_000);
     return () => clearInterval(timer);
-  }, [activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
+  }, [bridge, activeTabId, snapshot.state.taskSource, snapshot.state.githubProject.enabled, wsArg]);
 
   const handleListGitHubProjects = useCallback(async () => {
-    const app = appRef.current;
-    if (!app) return { owner: null, repo: null, projects: [] };
     try {
-      const res = await app.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_list_github_projects',
         arguments: wsArg(),
       });
@@ -826,20 +785,18 @@ export function App() {
       // Ignore
     }
     return { owner: null, repo: null, projects: [] };
-  }, []);
+  }, [bridge, wsArg]);
 
   const switchTaskSource = useCallback(
     async (name: string, args: Record<string, unknown>, done: string) => {
-      const app = appRef.current;
-      if (!app) return;
-      const res = await app.callServerTool({ name, arguments: { ...args, ...wsArg() } });
+      const res = await bridge.callTool({ name, arguments: { ...args, ...wsArg() } });
       // Tool errors resolve normally, e.g. a worker started after the dialog opened.
       flashNotice(
-        res.isError ? (res.content?.map((c) => (c.type === 'text' ? c.text : '')).join(' ') ?? '') : done
+        res.isError ? (res.text ?? '') : done
       );
       await refreshSnapshot();
     },
-    [flashNotice, refreshSnapshot, wsArg]
+    [bridge, flashNotice, refreshSnapshot, wsArg]
   );
 
   const handleBindGitHubProject = useCallback(
@@ -858,11 +815,9 @@ export function App() {
   );
 
   const handleInitWorkstream = async (workspaceRoot: string) => {
-    const app = appRef.current;
-    if (!app) return;
     const generation = advanceBinding();
     try {
-      const res = await app.callServerTool({
+      const res = await bridge.callTool({
         name: 'app_init_workstream',
         arguments: { workspaceRoot },
       });
@@ -880,9 +835,7 @@ export function App() {
   };
 
   const handleConnectCurrentProject = useCallback(async () => {
-    const app = appRef.current;
-    if (!app) return;
-    if (!app.getHostCapabilities()?.message) {
+    if (!bridge.canSendToOrchestrator) {
       flashNotice(t('app.connectHint'));
       return;
     }
@@ -892,10 +845,7 @@ export function App() {
     const generation = advanceBinding();
     setConnecting(true);
     try {
-      await app.sendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: '/workstream' }],
-      });
+      await bridge.sendToOrchestrator('/workstream');
     } catch {
       if (generation !== bindingRef.current) return;
       setConnecting(false);
@@ -907,16 +857,14 @@ export function App() {
     // after a fallback timeout so the button does not stay disabled forever.
     const clearTimer = setTimeout(() => setConnecting(false), 6000);
     connectClearTimerRef.current = clearTimer;
-  }, [advanceBinding, flashNotice, t]);
+  }, [bridge, advanceBinding, flashNotice, t]);
 
   const handleBindKnownProject = useCallback(
     async (workspaceRoot: string) => {
-      const app = appRef.current;
-      if (!app) return;
       const generation = advanceBinding();
       selectingRef.current = generation;
       try {
-        const res = await app.callServerTool({
+        const res = await bridge.callTool({
           name: 'app_get_snapshot',
           arguments: { workspaceRoot },
         });
@@ -930,7 +878,7 @@ export function App() {
         if (selectingRef.current === generation) selectingRef.current = null;
       }
     },
-    [advanceBinding, applySnapshot, flashNotice, t]
+    [bridge, advanceBinding, applySnapshot, flashNotice, t]
   );
 
   const handleDisconnectProject = useCallback(() => {
@@ -955,26 +903,20 @@ export function App() {
   }, [advanceBinding, resetProjectScopedUi, resetInbox, refreshSnapshot]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({ name: 'app_detect_clis', arguments: {} });
+    await bridge.callTool({ name: 'app_detect_clis', arguments: {} });
     await refreshSnapshot();
     if (!opts?.silent) flashNotice(t('app.clisRescanned'));
   };
 
   const handleRefreshCliStatus = async () => {
-    const app = appRef.current;
-    if (!app) return;
-    await app.callServerTool({ name: 'app_refresh_cli_status', arguments: {} });
+    await bridge.callTool({ name: 'app_refresh_cli_status', arguments: {} });
     await refreshSnapshot();
     flashNotice(t('app.cliStatusRefreshed'));
   };
 
   const handleInstallCli = async (provider: WorkerProvider) => {
-    const app = appRef.current;
-    if (!app) return;
     try {
-      await app.callServerTool({
+      await bridge.callTool({
         name: 'app_install_cli',
         arguments: { provider, ...wsArg() },
       });
@@ -1157,7 +1099,7 @@ export function App() {
             mergingSetId={mergingSetId}
           />
         ) : (
-          <div className="ws-pane-pad">
+          <div className="ws-pane-pad" onClickCapture={handleSettingsCopy}>
             <SettingsTab
               key={binding}
               snapshot={snapshot}
