@@ -75,6 +75,24 @@ describe('dictionaries', () => {
     }
   });
 
+  it('单仓选择器在所有语言中都显示阻塞数量和隐藏任务源', () => {
+    for (const locale of ALL_LOCALES) {
+      const text = translate(locale, 'picker.locked', { busy: 17, review: 29 });
+      assert.ok(text.includes('17') && text.includes('29'));
+      assert.ok(translate(locale, 'picker.hidden', { source: 'github_project' }).includes('github_project'));
+    }
+  });
+
+  it('切仓通知在每种语言中均包含新旧项目路径和人工转达提示', () => {
+    for (const locale of ALL_LOCALES) {
+      const message = translate(locale, 'picker.switched', { from: '/旧 项目', to: '/新 项目' });
+      assert.ok(message.includes('/旧 项目') && message.includes('/新 项目'));
+      for (const key of ['picker.relay', 'picker.copy', 'picker.copied'] as const) {
+        assert.ok(DICTIONARIES[locale][key].trim());
+      }
+    }
+  });
+
   it('includes all status and sync messages', () => {
     for (const locale of ALL_LOCALES) {
       for (const key of ['backlog', 'staging', 'pending', 'unset', 'unavailable'] as const) {

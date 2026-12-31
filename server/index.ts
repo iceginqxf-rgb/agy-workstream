@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HOST, HOST_DESCRIPTOR, isPluginCacheDir } from './data-dir.js';
+import { DATA_DIR, HOST, HOST_DESCRIPTOR, isPluginCacheDir, pluginDataDir } from './data-dir.js';
 import { getHostDescriptor } from './host-types.js';
 import { claimOnOpen, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -15,6 +15,7 @@ import { jsonResult, nativeDispatchResult } from './mcp-result.js';
 import { z } from 'zod';
 import { approvalRepository, hasMergeAction } from './github/pr-approval.js';
 import { GitHubProjectSync } from './github/github-sync.js';
+import { ProjectPicker, SELECT_PROJECT_HINT } from './picker.js';
 import { projectRoot } from './project-root.js';
 import {
   AskQuestionItemSchema,
@@ -93,6 +94,7 @@ const webApp = HOST_DESCRIPTOR.uiTier === 'shared-web' ? {
     } },
     resource: undefined,
   },
+  'grok-bot': undefined,
   codex: {
     tool: { 'openai/ui': { entrypoints: [{ type: 'thread' }] } },
     resource: { 'openai/widgetShowCodexWidgetInline': true },
@@ -107,12 +109,12 @@ const APP_ONLY_META = {
 
 // === Per-Project Runtime Cache ===
 
-function pluginDataDir(): string {
-  return (
-    process.env.WORKSTREAM_DATA_DIR ||
-    process.env.PLUGIN_DATA ||
-    path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'harness-workstream')
-  );
+const picker = HOST_DESCRIPTOR.workspaceMode === 'picker' ? new ProjectPicker(pluginDataDir()) : null;
+const exposeAppTools = process.env.WORKSTREAM_EXPOSE_APP_TOOLS === undefined
+  ? !picker : process.env.WORKSTREAM_EXPOSE_APP_TOOLS === '1';
+
+function withBinding<T>(run: () => Promise<T>) {
+  return picker ? picker.serialize(run) : run();
 }
 
 interface WorkstreamRuntime {
@@ -311,6 +313,7 @@ async function resolveSidebarWorkspace(
   explicitWorkspaceRoot?: string,
   opts?: { acceptActiveContextAfter?: string }
 ): Promise<string | null> {
+  if (picker) return picker.resolve(explicitWorkspaceRoot);
   if (explicitWorkspaceRoot) {
     const resolved = explicitRoot(explicitWorkspaceRoot);
     return fs.existsSync(resolved) ? resolved : null;
@@ -329,6 +332,7 @@ async function resolveSidebarWorkspace(
 
 /** Workspace for model-side tools, which may fall back when no root is given. */
 async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<string | null> {
+  if (picker) return picker.resolve(explicitWorkspaceRoot);
   // 1. Explicit workspaceRoot always wins, then the session's project in Claude Code.
   if (explicitWorkspaceRoot || sessionDir !== undefined) return resolveSidebarWorkspace(explicitWorkspaceRoot);
 
@@ -360,6 +364,7 @@ function nonProjectMessage(dir: string): string {
 async function requireWorkspaceRoot(explicitWorkspaceRoot?: string): Promise<string> {
   const resolved = await resolveTargetWorkspace(explicitWorkspaceRoot);
   if (!resolved) {
+    if (picker) throw new Error(SELECT_PROJECT_HINT);
     throw new Error(
       'No workstream project resolved. Pass workspaceRoot or open the sidebar from a workspace folder.'
     );
@@ -388,7 +393,7 @@ async function resolveInitializedRuntime(explicitWorkspaceRoot?: string): Promis
 
 function openRuntime(resolved: string, explicitWorkspaceRoot?: string): WorkstreamRuntime {
   const runtime = getOrCreateRuntime(resolved);
-  if (explicitWorkspaceRoot) {
+  if (!picker && explicitWorkspaceRoot) {
     try {
       const dataDir = pluginDataDir();
       const existing = readActiveWorkspaceContext(dataDir);
@@ -440,6 +445,7 @@ function buildEmptyUnboundSnapshot(): WorkstreamSnapshot {
     },
     detectedClis,
     knownProjects: listKnownProjects(dataDir),
+    ...(picker && { pickerState: picker.snapshot() }),
     host: HOST,
     ...systemLocale(),
   };
@@ -460,14 +466,22 @@ function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamS
     ...state.githubProject,
     syncing: runtime.github.isSyncing(),
   };
+  const allWorkers = store.listAllWorkers();
   const { tasks, workers, handoffs, pendingQuestions, attentionItems, threads } =
-    store.readActiveSourceView();
+    store.readActiveSourceView(allWorkers);
   const sharedFiles = store.listSharedFiles();
   const profiles = store.getProfiles();
   const detectedClis = detectAllClis();
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
   return compactSnapshot({
-    state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
+    ...(picker && { pickerState: picker.snapshot(store, allWorkers) }),
+    state: {
+      ...state,
+      // 仓库移动后，磁盘记录可能仍保留上次打开时的路径。
+      ...(picker && { workspaceRoot: store.workspaceRoot, workstreamDir: store.workstreamDir }),
+      githubProject: ghProject,
+      initialized: store.isInitialized(),
+    },
     tasks: tasks.map(task => ({ ...task, planPath: store.taskPlanPath(task.id) })),
     waitingTaskIds,
     ledger: store.getLedger(),
@@ -624,6 +638,21 @@ function openWorkstreamResult(runtime: WorkstreamRuntime) {
   );
 }
 
+if (picker) {
+  const expectedVersion = IntegerSchema.nonnegative().optional();
+  server.registerTool('select_project', {
+    title: '选择项目',
+    description: '选择一个 Git 仓库根目录，不初始化项目或接手编排。切换前需完成派工并复核结果。',
+    inputSchema: toolObject({ workspaceRoot: NonEmptyStringSchema, expectedVersion }),
+  }, async args => picker.serialize(async () => picker.change(args.workspaceRoot, args.expectedVersion)));
+
+  server.registerTool('disconnect_project', {
+    title: '断开项目',
+    description: '解除当前仓库绑定，保留项目记录和编排归属。',
+    inputSchema: toolObject({ expectedVersion }),
+  }, async args => picker.serialize(async () => picker.change(null, args.expectedVersion)));
+}
+
 // === Primary Entry Tool (opens sidebar) ===
 server.registerTool(
   'open_workstream',
@@ -638,21 +667,28 @@ server.registerTool(
     }),
     _meta: PANE_META,
   },
-  async ({ workspaceRoot, title, orchestratorConversationId: conversationId }) => {
+  async ({ workspaceRoot, title, orchestratorConversationId: conversationId }) => withBinding(async () => {
+    if (workspaceRoot !== undefined && picker) {
+      const resolved = picker.resolveOpen(workspaceRoot);
+      if (typeof resolved !== 'string') return resolved;
+      workspaceRoot = resolved;
+    }
     if (workspaceRoot) {
       const resolved = explicitRoot(workspaceRoot);
       if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
-      openedProject = resolved;
+      if (!picker) openedProject = resolved;
       const runtime = getOrCreateRuntime(resolved);
       if (!runtime.store.isInitialized()) runtime.store.initializeProject(title);
       const state = claimOnOpen(runtime.store, conversationId, title);
-      try {
-        writeActiveWorkspaceContext(pluginDataDir(), {
-          workspaceRoot: resolved,
-          conversationId: state.orchestratorConversationId ?? null,
-        });
-      } catch {
-        // Non-fatal
+      if (!picker) {
+        try {
+          writeActiveWorkspaceContext(pluginDataDir(), {
+            workspaceRoot: resolved,
+            conversationId: state.orchestratorConversationId ?? null,
+          });
+        } catch {
+          // 写入上下文失败不影响打开项目。
+        }
       }
       const ghProject = state.githubProject;
       if (ghProject.enabled) {
@@ -664,7 +700,7 @@ server.registerTool(
     const resolved = await resolveSidebarWorkspace();
     if (!resolved) {
       const snap = buildEmptyUnboundSnapshot();
-      return jsonResult('No workstream project is bound yet. Pick or open a project.', snap);
+      return jsonResult(picker ? SELECT_PROJECT_HINT : 'No workstream project is bound yet. Pick or open a project.', snap);
     }
     if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
     const stateFile = path.join(resolved, DATA_DIR, 'state.json');
@@ -682,7 +718,7 @@ server.registerTool(
       runtime.github.maybeAutoSync();
     }
     return openWorkstreamResult(runtime);
-  }
+  })
 );
 
 server.registerTool(
@@ -899,7 +935,7 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async (args, request) => {
+  async (args, request) => withBinding(async () => {
     const runtime = await resolveOrchestratorRuntime(args.workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(args.taskId);
@@ -931,7 +967,7 @@ server.registerTool(
     if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
     const text = `Spawned worker ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) on ${store.taskLabel(taskId)}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
-  }
+  })
 );
 
 server.registerTool(
@@ -949,7 +985,7 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }, request) => {
+  async ({ taskId: ref, workerId, prUrl, branchName, skills, workspaceRoot }, request) => withBinding(async () => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const { store } = runtime;
     const taskId = store.resolveTaskId(ref);
@@ -1003,7 +1039,7 @@ server.registerTool(
     if (isNativeWorker(meta)) return nativeDispatchResult(meta, nativeDispatch);
     const text = `Spawned validator ${meta.workerId} (${meta.provider} · ${meta.model} · ${meta.reasoningEffort}) for ${label}. Status: ${meta.status}.`;
     return jsonResult(text, { worker: meta });
-  }
+  })
 );
 
 server.registerTool(
@@ -1081,11 +1117,11 @@ server.registerTool(
       workspaceRoot: z.string().optional(),
     }),
   },
-  async ({ workerId, message, workspaceRoot }) => {
+  async ({ workerId, message, workspaceRoot }) => withBinding(async () => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const meta = await runtime.runner.resumeWorker(workerId, message);
     return jsonResult(`Resumed ${workerId} (${meta.status}).`, { worker: meta });
-  }
+  })
 );
 
 server.registerTool(
@@ -1384,6 +1420,7 @@ const sidebarSnapshot = async ({
   const resolved = await resolveSidebarWorkspace(workspaceRoot, { acceptActiveContextAfter });
   if (!resolved) {
     const snap = buildEmptyUnboundSnapshot();
+    if (picker) return { ...jsonResult(SELECT_PROJECT_HINT, snap), isError: true };
     return jsonResult('No workstream project is bound yet.', snap);
   }
   if (isDisallowedWorkspaceRoot(resolved)) return nonProjectResult(resolved);
@@ -1391,13 +1428,15 @@ const sidebarSnapshot = async ({
   const snap = buildSidebarSnapshot(runtime);
   // A fresh shared context can still belong to another panel, even if
   // another window initializes this project before the next poll.
-  if (!workspaceRoot && sessionDir === undefined && !server.server.getClientCapabilities()?.roots) {
+  if (!picker && !workspaceRoot && sessionDir === undefined && !server.server.getClientCapabilities()?.roots) {
     snap.requiresProjectConfirmation = true;
   }
   return jsonResult(snap.state.initialized ? 'Snapshot loaded.' : 'Workspace is not initialized yet.', snap);
 };
 
-server.registerTool(
+// 不依赖客户端保留 visibility。模型通道从注册阶段就排除整个界面工具集。
+const appServer = exposeAppTools ? server : null;
+appServer?.registerTool(
   'app_get_snapshot',
   {
     title: 'Get Workstream Snapshot',
@@ -1411,7 +1450,7 @@ server.registerTool(
   sidebarSnapshot
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_answer_question',
   {
     title: 'Answer Queued Question',
@@ -1439,7 +1478,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_dismiss_attention',
   {
     title: 'Dismiss Attention Item',
@@ -1454,7 +1493,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_update_worker_profile',
   {
     title: 'Update Worker Profile Settings',
@@ -1471,9 +1510,11 @@ server.registerTool(
   },
   async (patch) => {
     const { workspaceRoot, ...profilePatch } = patch;
+    const selected = picker?.resolve(workspaceRoot);
+    if (picker && !selected) throw new Error(SELECT_PROJECT_HINT);
     let profiles;
     if (hasProjectFields(profilePatch)) {
-      const root = workspaceRoot && path.isAbsolute(workspaceRoot) ? explicitRoot(workspaceRoot) : null;
+      const root = selected ?? (workspaceRoot && path.isAbsolute(workspaceRoot) ? explicitRoot(workspaceRoot) : null);
       if (!root || isDisallowedWorkspaceRoot(root) ||
           !fs.statSync(path.join(root, DATA_DIR, 'state.json'), { throwIfNoEntry: false })?.isFile()) {
         throw new Error('Select an initialized project before saving worker settings.');
@@ -1490,7 +1531,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_trigger_github_sync',
   {
     title: 'Trigger GitHub Project Sync',
@@ -1521,7 +1562,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_list_github_projects',
   {
     title: 'List GitHub Projects v2',
@@ -1544,7 +1585,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_bind_github_project',
   {
     title: 'Bind GitHub Project v2',
@@ -1568,7 +1609,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_unbind_github_project',
   {
     title: 'Unbind GitHub Project v2',
@@ -1584,7 +1625,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_interrupt_worker',
   {
     title: 'Interrupt Worker (UI)',
@@ -1599,7 +1640,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_ack_worker_event',
   {
     title: 'Acknowledge Worker Completion Notification',
@@ -1619,7 +1660,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_detect_clis',
   {
     title: 'Detect Local Coding Agent CLIs',
@@ -1629,14 +1670,15 @@ server.registerTool(
     }),
     _meta: APP_ONLY_META,
   },
-  async () => {
+  async ({ workspaceRoot }) => {
+    if (picker) await requireWorkspaceRoot(workspaceRoot);
     await loadAntigravityModels();
     const clis = detectAllClis({ refreshCache: true });
     return jsonResult(`Detected ${clis.filter((c) => c.available).length} available CLI(s).`, { clis });
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_refresh_cli_status',
   {
     title: 'Refresh CLI Login & Model Status',
@@ -1647,7 +1689,8 @@ server.registerTool(
     }),
     _meta: APP_ONLY_META,
   },
-  async () => {
+  async ({ workspaceRoot }) => {
+    if (picker) await requireWorkspaceRoot(workspaceRoot);
     await loadAntigravityModels();
     invalidateCliCache();
     const clis = detectAllClis({ refreshCache: true });
@@ -1658,7 +1701,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_install_cli',
   {
     title: 'Install Local Coding Agent CLI',
@@ -1670,7 +1713,8 @@ server.registerTool(
     }),
     _meta: APP_ONLY_META,
   },
-  async ({ provider }) => {
+  async ({ provider, workspaceRoot }) => {
+    if (picker) await requireWorkspaceRoot(workspaceRoot);
     const result = startCliInstall(provider);
     const clis = detectAllClis();
     const text = result.started
@@ -1680,7 +1724,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_get_worker_transcript',
   {
     title: 'Get Worker Transcript',
@@ -1714,7 +1758,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_send_worker_message',
   {
     title: 'Send Follow-up or Steer Worker',
@@ -1729,18 +1773,18 @@ server.registerTool(
     }),
     _meta: APP_ONLY_META,
   },
-  async ({ workerId, message, model, reasoningEffort, workspaceRoot }) => {
-    const runtime = await resolveRuntime(workspaceRoot);
+  async ({ workerId, message, model, reasoningEffort, workspaceRoot }) => withBinding(async () => {
+    const runtime = picker ? await resolveOrchestratorRuntime(workspaceRoot) : await resolveRuntime(workspaceRoot);
     const worker = await runtime.runner.resumeWorker(workerId, message, {
       model,
       reasoningEffort,
       directUserTurn: true,
     });
     return jsonResult(`Resumed ${workerId}.`, { worker });
-  }
+  })
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_archive_worker',
   {
     title: 'Archive or Unarchive Worker',
@@ -1761,7 +1805,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_list_prs',
   {
     title: 'List Repository Pull Requests',
@@ -1777,7 +1821,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_merge_pr',
   {
     title: 'Merge Pull Request (UI)',
@@ -1808,7 +1852,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_merge_and_verify',
   {
     title: 'Merge and Verify (UI)',
@@ -1874,20 +1918,20 @@ server.registerTool(
 );
 
 // === Project Management Tools (sidebar project picker / switcher) ===
-server.registerTool(
+appServer?.registerTool(
   'app_init_workstream',
   {
     title: 'Initialize Workstream Project',
     description:
       'Create the workstream data folder inside the given workspace root, register the project, and return a fresh snapshot.',
     inputSchema: toolObject({
-      workspaceRoot: NonEmptyStringSchema,
+      workspaceRoot: picker ? NonEmptyStringSchema.optional() : NonEmptyStringSchema,
       title: z.string().optional(),
     }),
     _meta: APP_ONLY_META,
   },
   async ({ workspaceRoot, title }) => {
-    const resolved = explicitRoot(workspaceRoot);
+    const resolved = picker ? await requireWorkspaceRoot(workspaceRoot) : explicitRoot(workspaceRoot!);
     if (!fs.existsSync(resolved)) {
       throw new Error(`Workspace path does not exist: ${resolved}`);
     }
@@ -1904,7 +1948,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+appServer?.registerTool(
   'app_list_projects',
   {
     title: 'List Known Workstream Projects',

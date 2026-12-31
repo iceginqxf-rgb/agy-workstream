@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { it } from 'node:test';
 import ts from 'typescript';
@@ -21,7 +21,7 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     'id', 'displayName', 'brand', 'profilesFile', 'nativeProvider', 'workspaceMode', 'uiTier', 'wakeupMode', 'installEntry',
   ].sort();
   const hosts = listRegisteredHosts();
-  assert.deepEqual(hosts.map(h => h.id).sort(), ['antigravity', 'claude-code', 'codex']);
+  assert.deepEqual(hosts.map(h => h.id).sort(), ['antigravity', 'claude-code', 'codex', 'grok-bot']);
   assert.equal(new Set(hosts.map(h => h.id)).size, hosts.length);
   assert.equal(new Set(hosts.map(h => h.profilesFile)).size, hosts.length);
   for (const host of hosts) {
@@ -32,6 +32,11 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     }
     assert.ok(isRegisteredHost(host.id));
     assert.equal(getHostDescriptor(host.id), host);
+    // Phase 4B 才提供安装包；清单落地后自动纳入版本检查。
+    if (host.id === 'grok-bot' && !existsSync(new URL('../' + host.installEntry, import.meta.url))) {
+      assert.equal(host.installEntry, 'grok-bot/plugin.json');
+      continue;
+    }
     const { name, version } = JSON.parse(read(host.installEntry));
     assert.equal(name, 'harness-workstream');
     assert.equal(version, JSON.parse(read('package.json')).version);
@@ -50,9 +55,9 @@ it('keeps host selection in the registry and prevents new host branches in share
   const existing: Record<string, string[]> = {
     'server/types.ts': ["=== 'antigravity'"],
   };
-  for (const dir of ['server', 'hooks', 'ui/utils']) {
+  for (const dir of ['server', 'hooks', 'ui']) {
     for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
-      if (!/\.(ts|mjs)$/.test(name)) continue;
+      if (!/\.(tsx?|mjs)$/.test(name)) continue;
       const file = dir + '/' + name;
       const allowed = existing[file] ?? [];
       for (const check of read(file).match(branch) ?? []) {
@@ -64,7 +69,7 @@ it('keeps host selection in the registry and prevents new host branches in share
   }
 });
 
-it('三个宿主及共享模块不得导入其他宿主的实现或类型', () => {
+it('四个宿主及共享模块不得导入其他宿主的实现或类型', () => {
   const root = path.resolve(import.meta.dirname, '..');
   const hosts = new Set<string>(Object.keys(HOST_REGISTRY));
   function check(dir: string, owner: string) {

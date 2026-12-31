@@ -15,7 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, isDisallowedWorkspaceRoot, isOrchestrator, pluginDataDir, PROFILES_FILE } from './plugin-data.mjs';
+import { DATA_DIR, HOST_DESCRIPTOR, isDisallowedWorkspaceRoot, isOrchestrator, pluginDataDir, PROFILES_FILE } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -110,6 +110,7 @@ function delegationModeResult(dataDir, conversationId, workstreamDir) {
 }
 
 function trackWorkspace(payload) {
+  if (HOST_DESCRIPTOR.workspaceMode === 'picker') return {};
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
   const { conversationId = null, workspacePaths = [], invocationNum = 0 } = payload;
   if (conversationId !== null && (typeof conversationId !== 'string' || !conversationId.trim())) return {};

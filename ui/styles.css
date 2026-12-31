@@ -3462,3 +3462,25 @@ pre, code { font-family: var(--ws-mono); }
     transition: none !important;
   }
 }
+
+.ws-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-primary);
+  font-size: var(--text-ui-size);
+}
+.ws-picker-relay label { width: 100%; }
+.ws-picker-relay textarea { display: block; width: 100%; resize: vertical; margin-top: 4px; }
+.ws-picker :is(select, input), .ws-picker-relay textarea {
+  min-width: 0;
+  padding: 5px 7px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+}
+.ws-picker select:has(+ input), .ws-picker [role="status"] { grid-column: 1 / -1; }
+.ws-picker [role="status"] { color: var(--warning); }

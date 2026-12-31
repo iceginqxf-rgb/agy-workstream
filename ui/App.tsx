@@ -101,6 +101,12 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     };
   }, []);
 
+  const isPicker = bridge.workspaceMode === 'picker';
+  const pickerVersion = useRef(0);
+  const [pickerPath, setPickerPath] = useState('');
+  const [switching, setSwitching] = useState(false);
+  const [pickerRelay, setPickerRelay] = useState('');
+  const relayText = useRef<HTMLTextAreaElement>(null);
   const boundWorkspaceRef = useRef<string | null>(null);
   const bindingRef = useRef(0);
   const [binding, setBinding] = useState(0);
@@ -197,7 +203,21 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     (snap: WorkstreamSnapshot, poll = false) => {
       const nextRoot = snap.state?.workspaceRoot || null;
       const prevRoot = boundWorkspaceRef.current;
-      if (nextRoot && prevRoot && nextRoot !== prevRoot) {
+      const version = snap.pickerState?.bindingVersion;
+      if (isPicker && (version === undefined || version < pickerVersion.current)) return;
+      const changed = isPicker && version !== pickerVersion.current;
+      if (changed) setPickerRelay('');
+      if (isPicker && (changed || nextRoot !== prevRoot)) {
+        pickerVersion.current = version!;
+        setPickerPath('');
+        boundWorkspaceRef.current = null;
+        taskSourceRef.current = null;
+        resetInbox();
+        resetProjectScopedUi();
+        reportingRef.current = new Set();
+        mergeInFlightRef.current = false;
+        setMergingSetId(null);
+      } else if (nextRoot && prevRoot && nextRoot !== prevRoot) {
         resetProjectScopedUi();
       }
       if (nextRoot) {
@@ -215,7 +235,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       // belongs to a different/unbound project (e.g. an empty
       // app_get_snapshot racing the real open_workstream result). Keep the
       // bound project view instead of flashing the connect gate.
-      if (!nextRoot && prevRoot) {
+      if (!isPicker && !nextRoot && prevRoot) {
         hydratedRef.current = true;
         setHydrated(true);
         return;
@@ -223,7 +243,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       const initialized = snap.state.initialized === true;
       const requiresConfirmation = Boolean(snap.requiresProjectConfirmation ||
         (poll && nextRoot === prevRoot && confirmationRef.current));
-      if (nextRoot !== prevRoot || initialized !== initializedRef.current ||
+      if (changed || nextRoot !== prevRoot || initialized !== initializedRef.current ||
           requiresConfirmation !== confirmationRef.current) {
         advanceBinding();
       }
@@ -237,7 +257,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       markHydrated();
       setSnapshot({ ...snap, requiresProjectConfirmation: requiresConfirmation, workspaceBlockedReason: blockedReasonRef.current });
     },
-    [resetProjectScopedUi, resetInbox, markHydrated, advanceBinding]
+    [isPicker, resetProjectScopedUi, resetInbox, markHydrated, advanceBinding]
   );
 
   const flashNotice = useCallback((msg: string) => {
@@ -267,8 +287,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       if (selectingRef.current !== null) return;
       const generation = bindingRef.current;
       const poll = ++pollRef.current;
-      const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = wsArg();
-      if (!args.workspaceRoot) {
+      const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = isPicker ? {} : wsArg();
+      if (!isPicker && !args.workspaceRoot) {
         args.acceptActiveContextAfter = acceptAfterRef.current;
       }
       const res = await bridge.callTool({
@@ -276,7 +296,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
         arguments: args,
       });
       // A poll sent before the panel (re)bound may name another project.
-      if (res.isError || generation !== bindingRef.current || poll <= appliedPollRef.current) return;
+      if (generation !== bindingRef.current || poll <= appliedPollRef.current) return;
+      if (res.isError && !(isPicker && res.structuredContent?.pickerState && res.structuredContent.state)) return;
       if (res.structuredContent && typeof res.structuredContent === 'object') {
         // Worker completion is surfaced to the Orchestrator via the AGY native
         // background task (`node scripts/watch-worker.mjs`), not via chat bubbles.
@@ -291,20 +312,22 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     } finally {
       markHydrated();
     }
-  }, [bridge, applySnapshot, wsArg, markHydrated]);
+  }, [bridge, applySnapshot, wsArg, markHydrated, isPicker]);
 
   const notifyOrchestratorForWorker = useCallback(
     async (worker: WorkerRunMeta) => {
-      if (reportingRef.current.has(worker.workerId)) return;
-      reportingRef.current.add(worker.workerId);
+      const reports = reportingRef.current;
+      if (reports.has(worker.workerId)) return;
+      reports.add(worker.workerId);
       try {
         await sendOrThrow(bridge, workerReportMessage(worker, taskLabelRef.current));
       } catch {
-        reportingRef.current.delete(worker.workerId);
+        reports.delete(worker.workerId);
         flashNotice(t('session.sendError.generic'));
         return;
       }
 
+      if (reports !== reportingRef.current) return;
       try {
         const ack = await bridge.callTool({
           name: 'app_ack_worker_event',
@@ -318,7 +341,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
           : 'Message delivered, but status confirmation failed. Do not resend.');
         await refreshSnapshot();
       } finally {
-        reportingRef.current.delete(worker.workerId);
+        reports.delete(worker.workerId);
       }
     },
     [bridge, flashNotice, locale, refreshSnapshot, t, wsArg]
@@ -419,12 +442,14 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   };
 
   const handleOpenFile = async (absPath: string) => {
+    const generation = bindingRef.current;
     try {
       const result = await bridge.openFile(absPath);
+      if (isPicker && generation !== bindingRef.current) return;
       setFilePath(result === 'manual' ? absPath : null);
       if (result === 'copied') flashNotice(t('files.pathCopied'));
     } catch {
-      setFilePath(absPath);
+      if (!isPicker || generation === bindingRef.current) setFilePath(absPath);
     }
   };
 
@@ -551,6 +576,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     action: BackendAction
   ) => {
     if (mergeInFlightRef.current) return;
+    const version = pickerVersion.current;
     const scope = inboxRef.current;
     mergeInFlightRef.current = true;
     setMergingSetId(set.id);
@@ -640,8 +666,10 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       }
       await refreshSnapshot();
     } finally {
-      mergeInFlightRef.current = false;
-      setMergingSetId(null);
+      if (version === pickerVersion.current) {
+        mergeInFlightRef.current = false;
+        setMergingSetId(null);
+      }
     }
   };
 
@@ -873,6 +901,56 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     connectClearTimerRef.current = clearTimer;
   }, [bridge, advanceBinding, flashNotice, t]);
 
+  const picker = snapshot.pickerState;
+  const hiddenSource = picker?.blockingSources.find(source => source !== snapshot.state.taskSource);
+  const changeProject = async (workspaceRoot?: string) => {
+    if (!picker || picker.locked || switching) return;
+    const from = picker.selectedWorkspaceRoot;
+    let switchNotice: { version: number; text: string } | undefined;
+    setSwitching(true);
+    const generation = bindingRef.current;
+    selectingRef.current = generation;
+    try {
+      const result = await bridge.callTool({
+        name: workspaceRoot ? 'select_project' : 'disconnect_project',
+        arguments: { expectedVersion: picker.bindingVersion, ...(workspaceRoot && { workspaceRoot }) },
+      });
+      if (generation !== bindingRef.current) return;
+      const version = result.structuredContent?.bindingVersion;
+      if (result.isError || typeof version !== 'number') {
+        flashNotice(t(result.structuredContent?.code === 'version_conflict' ? 'picker.conflict' : 'app.bindProjectFailed'));
+      } else if (version === picker.bindingVersion) {
+        setPickerPath('');
+      } else {
+        const selected = result.structuredContent?.workspaceRoot;
+        const to = typeof selected === 'string' ? selected : workspaceRoot ?? null;
+        if (from && to && from !== to) switchNotice = { version, text: t('picker.switched', { from, to }) };
+        // 即使拉取新项目失败，也不再展示旧项目及其草稿。
+        const empty = createFallbackSnapshot();
+        empty.profiles.uiLanguage = snapshot.profiles.uiLanguage;
+        empty.pickerState = {
+          bindingVersion: version,
+          selectedWorkspaceRoot: to,
+          busyCount: 0, unreviewedCount: 0, locked: false, lockReason: null, blockingSources: [],
+        };
+        applySnapshot(empty);
+      }
+    } catch {
+      flashNotice(t('app.bindProjectFailed'));
+    } finally {
+      selectingRef.current = null;
+      await refreshSnapshot();
+      setSwitching(false);
+    }
+    if (!switchNotice || switchNotice.version !== pickerVersion.current) return;
+    try {
+      if (bridge.canSendToOrchestrator && await bridge.sendToOrchestrator(switchNotice.text)) return;
+    } catch {
+      // 项目已切换，发送失败时保留原文供用户转达。
+    }
+    if (switchNotice.version === pickerVersion.current) setPickerRelay(switchNotice.text);
+  };
+
   const handleBindKnownProject = useCallback(
     async (workspaceRoot: string) => {
       const generation = advanceBinding();
@@ -961,6 +1039,53 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   return (
     <I18nProvider rawLocale={effectiveRawLocale}>
     <div className="ws-shell" data-wave={showWave ? 'on' : undefined}>
+      {isPicker && picker && (
+        <form className="ws-picker" onSubmit={event => {
+          event.preventDefault();
+          if (pickerPath.trim()) void changeProject(pickerPath.trim());
+        }}>
+          <select aria-label={t('settings.project')} disabled={switching || picker.locked}
+            value="" onChange={event => void changeProject(event.target.value)}>
+            <option value="" disabled>{picker.selectedWorkspaceRoot || t('picker.select')}</option>
+            {snapshot.knownProjects?.filter(p => p.workspaceRoot !== picker.selectedWorkspaceRoot).map(p =>
+              <option key={p.workspaceRoot} value={p.workspaceRoot}>{p.title} · {p.workspaceRoot}</option>)}
+          </select>
+          {picker.selectedWorkspaceRoot && (
+            <button type="button" className="ws-btn ws-btn-sm" disabled={switching || picker.locked}
+              onClick={() => void changeProject()}>{t('settings.disconnect')}</button>
+          )}
+          <input aria-label={t('picker.path')} placeholder={t('picker.path')} value={pickerPath}
+            disabled={switching || picker.locked} onChange={event => setPickerPath(event.target.value)} />
+          <button className="ws-btn ws-btn-sm" disabled={switching || picker.locked || !pickerPath.trim()}>
+            {t('picker.select')}
+          </button>
+          {picker.locked && (
+            <div role="status">
+              {t('picker.locked', { busy: picker.busyCount, review: picker.unreviewedCount })}
+              {hiddenSource && ' ' + t('picker.hidden', {
+                source: t(hiddenSource === 'native' ? 'settings.taskSource.native' : 'settings.githubProject'),
+              })}
+            </div>
+          )}
+        </form>
+      )}
+      {isPicker && pickerRelay && (
+        <div className="ws-inline-callout ws-picker-relay">
+          <label>
+            {t('picker.relay')}
+            <textarea ref={relayText} readOnly value={pickerRelay} onFocus={e => e.target.select()} />
+          </label>
+          <button type="button" className="ws-btn ws-btn-sm" onClick={async () => {
+            try {
+              await bridge.copyText(pickerRelay);
+              flashNotice(t('picker.copied'));
+            } catch {
+              relayText.current?.select();
+            }
+          }}>{t('picker.copy')}</button>
+          <button type="button" className="ws-btn ws-btn-sm" onClick={() => setPickerRelay('')}>{t('files.close')}</button>
+        </div>
+      )}
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -1001,7 +1126,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
         </div>
       )}
 
-      <main key={activeTab.id} className="ws-content">
+      <main key={isPicker ? binding + activeTab.id : activeTab.id} className="ws-content">
         {!hydrated && activeTab.kind !== 'agent_session' ? (
           <div className="ws-empty">{t('app.loading')}</div>
         ) : showProjectGate ? (
@@ -1022,6 +1147,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
                   {t('session.openSettings')}
                 </button>
               </div>
+            ) : isPicker && !snapshot.state.workspaceRoot ? (
+              <div className="ws-empty">{t(switching ? 'app.loading' : picker?.selectedWorkspaceRoot ? 'picker.invalid' : 'picker.start')}</div>
             ) : !snapshot.state.workspaceRoot ? (
               <>
                 <div className="ws-card">
@@ -1137,8 +1264,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
               onListGitHubProjects={handleListGitHubProjects}
               onBindGitHubProject={handleBindGitHubProject}
               onUnbindGitHubProject={handleUnbindGitHubProject}
-              onDisconnectProject={handleDisconnectProject}
-              onSelectKnownProject={(root) => void handleBindKnownProject(root)}
+              onDisconnectProject={isPicker ? undefined : handleDisconnectProject}
+              onSelectKnownProject={isPicker ? undefined : (root) => void handleBindKnownProject(root)}
               saving={saving}
             />
           </div>

@@ -239,7 +239,7 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
 // A local write can succeed while the GitHub update fails. Keep both outcomes
 // even if the task notes or the GitHub diagnostic alone exceed the frame limit.
 function truncatedResult(data: unknown, hint: string) {
-  const source = data as { worker?: WorkerRunMeta; task?: TaskRecord; syncError?: string | null; planPath?: string } | undefined;
+  const source = data as { pickerState?: WorkstreamSnapshot['pickerState']; worker?: WorkerRunMeta; task?: TaskRecord; syncError?: string | null; planPath?: string } | undefined;
   const task = source?.task;
   const worker = source?.worker;
   const syncError = source?.syncError && preview(source.syncError, 2 * KiB);
@@ -247,6 +247,8 @@ function truncatedResult(data: unknown, hint: string) {
   const summary = task && taskSummary(task);
   return jsonResult(text, {
     truncated: true, hint, syncError,
+    // 即使最终信封因超长请求 ID 等原因再次截断，仍保留项目锁。
+    pickerState: source?.pickerState,
     worker: worker && {
       workerId: worker.workerId, taskId: worker.taskId, provider: worker.provider, status: worker.status,
     },

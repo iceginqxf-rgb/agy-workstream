@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pidMayBeAlive } from './workers/worktree-cleanup.js';
@@ -64,5 +65,23 @@ function removeOwner(slot: string, marker: string) {
   } catch (err) {
     // Another rename may already have replaced the empty directory.
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+  }
+}
+
+export function lockFile(workstreamDir: string, name: string, busyMessage: string): Unlock | Promise<Unlock> {
+  const { attempt, discard, deadline } = prepareFileLock(workstreamDir, name);
+  async function retry() {
+    for (let wait = 10; Date.now() < deadline; wait = Math.min(wait * 2, 100)) {
+      await delay(wait);
+      const unlock = attempt();
+      if (unlock) return unlock;
+    }
+    // 超时只放弃等待，不抢占仍在操作的进程。
+    throw new Error(busyMessage);
+  }
+  try {
+    return attempt() ?? retry().catch(discard);
+  } catch (error) {
+    return discard(error);
   }
 }
