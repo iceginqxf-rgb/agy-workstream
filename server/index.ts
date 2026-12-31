@@ -1848,40 +1848,13 @@ server.registerTool(
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
       }
     }
-    // Resolve sidebar IDs and check for new PRs under the same lock as the claim and renumbering.
-    const checkDelivery = (card?: typeof set) => {
-      if (!input.taskId || input.prNumbers?.length) return;
-      const taskId = runtime.store.resolveTaskId(input.taskId, { preferInternalId: true });
-      if (card && card.taskId !== taskId) return 'Task ID changed. Approval is still pending. Refresh before delivery.';
-      const task = runtime.store.requireActiveTask(taskId);
-      if (task.links.some(link => 'pr_url' in link)) {
-        return `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
-      }
-      input.taskId = task.id;
-    };
-    const staleApproval = (error: string) => ({ ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true });
-    if (!input.questionSetId || !input.answers) {
-      const error = checkDelivery();
-      if (error) return staleApproval(error);
-    }
-    // Recording an answer can be retried. Claiming permission to merge must succeed only once.
-    let approvalError: string | undefined;
-    const result = await runMergeAndVerifyPipeline({
-      ...createDefaultMergePipelineDeps(runtime),
-      answerQuestionSet: (id, answers) => runtime.store.answerQuestionSet(id, answers, {
-        requirePending: true,
-        validatePending: card => {
-          approvalError = checkDelivery(card);
-          if (approvalError) throw new Error(approvalError);
-        },
-      }),
-    }, input);
-    if (approvalError) return staleApproval(approvalError);
+    const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
+    if (result.staleApproval) return { ...jsonResult(result.error!, result), isError: true };
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';
     const done =
       result.mode === 'accept'
-        ? `Accepted ${runtime.store.taskLabel(input.taskId ?? '')} and marked it done.`
+        ? `Accepted ${runtime.store.taskLabel(result.deliveredTaskId ?? input.taskId ?? '')} and marked it done.`
         : `Merged ${merged}; ${result.baseBranch ?? 'default branch'} at ${result.headCommit ?? 'unknown'}.`;
     return jsonResult(
       result.ok ? done : `Merge and verify failed (merged: ${merged}): ${result.error}`,

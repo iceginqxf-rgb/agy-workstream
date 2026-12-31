@@ -574,6 +574,23 @@ export function updateGlobalProfiles(pluginDataDir: string, patch: ProfilePatch)
   return readGlobalProfiles(pluginDataDir);
 }
 
+export class TaskLookupError extends Error {}
+export class StaleApprovalError extends Error {}
+
+/** The local ID can move. Never follow a different task into its old directory. */
+export interface DeliveryIdentity {
+  readonly id: string;
+  readonly taskSource: TaskSource;
+  readonly createdAt: string;
+  readonly issue: string | null;
+}
+
+function deliveryIdentity(task: TaskRecord): DeliveryIdentity {
+  const { id, taskSource, createdAt, githubIssue } = task;
+  const issue = githubIssue ? `${githubIssue.owner}/${githubIssue.repo}#${githubIssue.number}`.toLowerCase() : null;
+  return { id, taskSource, createdAt, issue };
+}
+
 interface QueueQuestionsInput {
   owner?: string;
   threadId?: string | null;
@@ -872,8 +889,8 @@ export class WorkstreamStore {
 
   /** Public tools round-trip list_tasks labels. Sidebars send the IDs in their snapshots. */
   resolveTaskId(ref: string, { preferInternalId = false } = {}): string {
-    const { githubProject } = this.getState();
     if (!ref.includes('#')) {
+      const { githubProject } = this.getState();
       // While renumbering waits, one task's label can be another task's ID.
       const { tasks } = this.listTasks();
       if (preferInternalId && tasks.some((task) => task.id === ref)) return ref;
@@ -881,11 +898,17 @@ export class WorkstreamStore {
       if (labeled) return labeled.id;
       return fs.existsSync(this.taskJsonPath(ref)) ? ref : this.formerDrafts().get(ref) ?? ref;
     }
-    const name = (ref.startsWith('#') ? `${githubProject.owner}/${githubProject.repo}${ref}` : ref).toLowerCase();
+    const name = this.issueReference(ref);
     const task = this.listTasks().tasks.find(({ githubIssue: issue }) =>
       issue && `${issue.owner}/${issue.repo}#${issue.number}`.toLowerCase() === name);
-    if (!task) throw new Error(`No task for Issue ${ref} in the active task source. Sync the board with github_sync_tasks, then retry.`);
+    if (!task) throw new TaskLookupError(`No task for Issue ${ref} in the active task source. Sync the board with github_sync_tasks, then retry.`);
     return task.id;
+  }
+
+  private issueReference(ref: string): string {
+    if (!ref.startsWith('#')) return ref.toLowerCase();
+    const { owner, repo } = this.getState().githubProject;
+    return `${owner}/${repo}${ref}`.toLowerCase();
   }
 
   /** What became of the drafts that got an Issue. */
@@ -1039,10 +1062,10 @@ export class WorkstreamStore {
 
   requireActiveTask(taskId: string): TaskRecord {
     const task = this.readTask(taskId);
-    if (!task) throw new Error(`Task ${taskId} not found`);
+    if (!task) throw new TaskLookupError(`Task ${taskId} not found`);
     const active = this.getTaskSource();
     if (task.taskSource !== active) {
-      throw new Error(
+      throw new TaskLookupError(
         `Task ${taskId} belongs to ${taskSourceLabel(task.taskSource)}, but the active task source is ${taskSourceLabel(active)}.`
       );
     }
@@ -1092,10 +1115,14 @@ export class WorkstreamStore {
   }
 
   updateTask(taskId: string, input: UpdateTaskInput): TaskRecord {
+    return this.withTaskLock(taskId, () => this.updateTaskLocked(taskId, input));
+  }
+
+  private withTaskLock<T>(taskId: string, run: () => T): T {
     const safeId = /^[A-Za-z0-9_-]{1,64}$/.test(taskId) ? taskId : crypto.createHash('sha256').update(taskId).digest('hex');
     const unlock = lockFileSync(this.workstreamDir, 'task-' + safeId);
     try {
-      return this.updateTaskLocked(taskId, input);
+      return run();
     } finally {
       unlock();
     }
@@ -1321,8 +1348,7 @@ export class WorkstreamStore {
     return this.listAllWorkers().filter((w) => w.taskSource === active);
   }
 
-  listAllWorkers(): WorkerRunMeta[] {
-    const active = this.getTaskSource();
+  private readWorkerRecords(active: TaskSource): WorkerRunMeta[] {
     const workers: WorkerRunMeta[] = [];
     if (!fs.existsSync(this.runsDir)) return workers;
     for (const entry of fs.readdirSync(this.runsDir)) {
@@ -1332,6 +1358,12 @@ export class WorkstreamStore {
       );
       if (meta && meta.workerId === entry) workers.push(this.withTaskSource(meta, active));
     }
+    return workers;
+  }
+
+  listAllWorkers(): WorkerRunMeta[] {
+    const active = this.getTaskSource();
+    const workers = this.readWorkerRecords(active);
     reconcileWorkers(this, workers.filter(w => w.taskSource === active && w.status === 'running'));
     workers.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return workers;
@@ -1339,8 +1371,12 @@ export class WorkstreamStore {
 
   // A terminal task may still have active workers. Respect explicit unarchives too.
   archiveTerminalWorkersForTask(taskId: string): number {
+    return this.archiveTerminalWorkers(taskId, this.listWorkers());
+  }
+
+  private archiveTerminalWorkers(taskId: string, workers: WorkerRunMeta[]): number {
     let archived = 0;
-    for (const meta of this.listWorkers()) {
+    for (const meta of workers) {
       if (meta.taskId !== taskId) continue;
       if (!TERMINAL_WORKER_STATUSES.has(meta.status)) continue;
       if (meta.archived === true || meta.archived === false) continue;
@@ -1449,31 +1485,79 @@ export class WorkstreamStore {
   answerQuestionSet(
     questionSetId: string,
     answers: NonNullable<PendingQuestionSet['answers']>,
-    { requirePending = false, validatePending }: {
-      requirePending?: boolean;
-      validatePending?: (set: Readonly<PendingQuestionSet>) => void;
-    } = {}
+    { requirePending = false } = {}
   ): PendingQuestionSet {
+    return withInboxLock(this.workstreamDir, () => this.answerQuestionSetLocked(questionSetId, answers, requirePending));
+  }
+
+  private answerQuestionSetLocked(
+    questionSetId: string, answers: NonNullable<PendingQuestionSet['answers']>, requirePending: boolean, expectedTaskId?: string
+  ): PendingQuestionSet {
+    const sets = this.questionsForWrite();
+    const target = sets.find(s => s.id === questionSetId);
+    if (!target) throw new Error(`Question set ${questionSetId} not found`);
+    if (target.status !== 'pending' && target.status !== 'answered') {
+      throw new Error(`Question set ${questionSetId} is ${target.status}`);
+    }
+    const normalized = normalizeQuestionAnswers(target, answers);
+    if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
+    if (target.status === 'answered') {
+      if (requirePending) throw new Error(`Question set ${questionSetId} already consumed`);
+      if (isDeepStrictEqual(target.answers, normalized)) return target;
+      throw new Error(`Question set ${questionSetId} already answered differently`);
+    }
+    if (expectedTaskId && target.taskId !== expectedTaskId) {
+      throw new StaleApprovalError('Task ID changed. Approval is still pending. Refresh before delivery.');
+    }
+    target.status = 'answered';
+    target.answers = normalized;
+    target.resolvedAt = nowIso();
+    writeJsonAtomic(this.questionsPath, sets);
+    return target;
+  }
+
+  // Always acquire Inbox before a task. Only synchronous disk work runs under these locks.
+  private withDeliveryTask<T>(ref: string | DeliveryIdentity, run: (task: TaskRecord, identity: DeliveryIdentity) => T): T {
     return withInboxLock(this.workstreamDir, () => {
-      const sets = this.questionsForWrite();
-      const target = sets.find(s => s.id === questionSetId);
-      if (!target) throw new Error(`Question set ${questionSetId} not found`);
-      if (target.status !== 'pending' && target.status !== 'answered') {
-        throw new Error(`Question set ${questionSetId} is ${target.status}`);
-      }
-      const normalized = normalizeQuestionAnswers(target, answers);
-      if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
-      if (target.status === 'answered') {
-        if (requirePending) throw new Error(`Question set ${questionSetId} already consumed`);
-        if (isDeepStrictEqual(target.answers, normalized)) return target;
-        throw new Error(`Question set ${questionSetId} already answered differently`);
-      }
-      validatePending?.(target);
-      target.status = 'answered';
-      target.answers = normalized;
-      target.resolvedAt = nowIso();
-      writeJsonAtomic(this.questionsPath, sets);
-      return target;
+      const target = typeof ref === 'string' ? ref : ref.issue ?? ref.id;
+      const lookup = target.includes('#') ? this.issueReference(target) : target;
+      const id = this.resolveTaskId(lookup, { preferInternalId: true });
+      return this.withTaskLock(id, () => {
+        const task = this.requireActiveTask(id);
+        const current = deliveryIdentity(task);
+        const changed = typeof ref === 'string'
+          ? lookup.includes('#') && current.issue !== lookup
+          : current.createdAt !== ref.createdAt || current.taskSource !== ref.taskSource ||
+            current.issue !== ref.issue || (!ref.issue && current.id !== ref.id);
+        if (!current.createdAt || current.id !== id || changed) {
+          throw new StaleApprovalError('Task identity changed. Refresh before delivery.');
+        }
+        if (task.links.some(link => 'pr_url' in link)) {
+          throw new StaleApprovalError(`Task ${id} has a linked pull request. Review the PR before delivery.`);
+        }
+        return run(task, current);
+      });
+    });
+  }
+
+  claimTaskDelivery(ref: string, approval?: { id: string; answers: NonNullable<PendingQuestionSet['answers']> }): DeliveryIdentity {
+    return this.withDeliveryTask(ref, (task, identity) => {
+      if (approval) this.answerQuestionSetLocked(approval.id, approval.answers, true, task.id);
+      return identity;
+    });
+  }
+
+  readDeliveryTask(identity: DeliveryIdentity): TaskRecord {
+    return this.withDeliveryTask(identity, task => task);
+  }
+
+  completeDeliveryTask(identity: DeliveryIdentity): TaskRecord {
+    return this.withDeliveryTask(identity, task => {
+      const done = task.status === 'done' ? task : this.updateTaskLocked(task.id, { status: 'done' });
+      // Keep archive IDs stable without probing running processes under the locks.
+      const workers = this.readWorkerRecords(task.taskSource).filter(w => w.taskSource === task.taskSource);
+      this.archiveTerminalWorkers(task.id, workers);
+      return done;
     });
   }
 

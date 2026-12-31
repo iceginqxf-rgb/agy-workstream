@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { GitHubProjectSync, MergeMethod, RemoteBranchResult } from '../github/github-sync.js';
-import type { WorkstreamStore } from '../storage.js';
+import { StaleApprovalError, TaskLookupError, type DeliveryIdentity, type WorkstreamStore } from '../storage.js';
 import type { TaskRecord, WorkerRunMeta, WorkspaceCapabilities } from '../types.js';
 import type { CleanupResult, MergedHead } from './worktree-cleanup.js';
 import { resolveBinary } from './adapters.js';
@@ -20,6 +20,8 @@ export type TaskDeliveryAction = 'local_merge' | 'accept';
 export interface MergeAndVerifyResult {
   ok: boolean;
   mode?: 'pr' | TaskDeliveryAction;
+  staleApproval?: boolean;
+  deliveredTaskId?: string;
   baseBranch?: string | null;
   mergedBranches?: string[];
   mergedPrs: number[];
@@ -56,9 +58,10 @@ export interface MergePipelineDeps {
   } & MergedHead>;
   cleanupWorktreesForTask(taskId: string, head: MergedHead): CleanupResult;
   capabilities(): WorkspaceCapabilities;
-  readTask(taskId: string): TaskRecord | null;
+  claimTaskDelivery?: WorkstreamStore['claimTaskDelivery'];
+  readTask(identity: DeliveryIdentity): TaskRecord | null;
   listWorkers(): WorkerRunMeta[];
-  completeTask(taskId: string): Promise<void>;
+  completeTask(identity: DeliveryIdentity): Promise<TaskRecord | void>;
   runCommand(command: string, args: string[], options: { cwd: string; timeoutMs: number }): Promise<CommandResult>;
   readFile(filePath: string): string | null;
   fileExists(filePath: string): boolean;
@@ -226,18 +229,29 @@ export async function runMergeAndVerifyPipeline(
     inRoot: (name) => path.join(cwd, name),
   };
 
-  if (input.questionSetId && input.answers) {
+  const prNumbers = [...new Set(input.prNumbers ?? [])];
+  const approval = input.questionSetId && input.answers ? { id: input.questionSetId, answers: input.answers } : undefined;
+  if (!prNumbers.length) {
+    if (!input.taskId || !deps.claimTaskDelivery) return ctx.fail('Nothing to deliver: pass prNumbers or taskId.');
+    let identity: DeliveryIdentity;
     try {
-      deps.answerQuestionSet(input.questionSetId, input.answers);
+      identity = deps.claimTaskDelivery(input.taskId, approval);
+    } catch (err) {
+      // A vanished target must not trigger the sidebar's ordinary answer fallback.
+      if (err instanceof StaleApprovalError || (approval && err instanceof TaskLookupError)) result.staleApproval = true;
+      return ctx.fail(errorMessage(err));
+    }
+    return deliverTask(ctx, identity, input);
+  }
+
+  if (approval) {
+    try {
+      deps.answerQuestionSet(approval.id, approval.answers);
     } catch (err) {
       return ctx.fail(`Failed to record answers: ${errorMessage(err)}`);
     }
   }
-
-  const prNumbers = [...new Set(input.prNumbers ?? [])];
-  if (prNumbers.length > 0) return mergePullRequests(ctx, prNumbers, input);
-  if (!input.taskId) return ctx.fail('Nothing to deliver: pass prNumbers or taskId.');
-  return deliverTask(ctx, input.taskId, input);
+  return mergePullRequests(ctx, prNumbers, input);
 }
 
 function recordCleanup({ deps, result }: PipelineContext, taskId: string, head: MergedHead) {
@@ -408,17 +422,18 @@ async function squashLocalBranch(
 
 async function deliverTask(
   ctx: PipelineContext,
-  taskId: string,
+  identity: DeliveryIdentity,
   input: { action?: TaskDeliveryAction; workerId?: string; verify?: boolean }
 ): Promise<MergeAndVerifyResult> {
   const { deps, result, fail, run } = ctx;
   let task: TaskRecord | null;
   try {
-    task = deps.readTask(taskId);
+    task = deps.readTask(identity);
   } catch (err) {
     return fail(errorMessage(err));
   }
-  if (!task) return fail(`Task ${taskId} not found.`);
+  if (!task) return fail(`Task ${identity.id} not found.`);
+  let taskId = task.id;
   const label = deps.taskLabel?.(taskId) ?? taskId;
 
   const capabilities = deps.capabilities();
@@ -431,6 +446,7 @@ async function deliverTask(
   const busy = writers.find((w) => w.status === 'running' || w.status === 'pending');
   if (busy) return fail(`${busy.workerId} is still ${busy.status} on ${label}.`);
 
+  let mergedHead: MergedHead | undefined;
   if (action === 'local_merge') {
     if (capabilities.hasGitHubRemote) return fail('This repository has a GitHub remote; merge its pull request instead.');
     const base = capabilities.defaultBranch;
@@ -439,6 +455,16 @@ async function deliverTask(
     result.mergedBranches = [];
     const picked = await selectWorkerBranch(ctx, task, writers, base, input.workerId);
     if ('error' in picked) return fail(picked.error);
+    // Branch selection runs git without locks. Recheck the task and the selected worker before merging.
+    try {
+      const current = deps.readTask(identity);
+      if (!current || !deps.listWorkers().some(w => w.workerId === picked.worker.workerId && w.taskId === current.id)) {
+        return fail('The selected worker no longer belongs to this task.');
+      }
+      task = current;
+    } catch (err) {
+      return fail(errorMessage(err));
+    }
     const merged = await squashLocalBranch(ctx, task, picked, base);
     if ('error' in merged) return fail(merged.error);
     result.headCommit = await readShortHead(run);
@@ -446,15 +472,18 @@ async function deliverTask(
       const error = await verifyWorkspace(ctx, merged.preHead);
       if (error) return fail(`Merged into ${base}, but verification failed: ${error}`);
     }
-    recordCleanup(ctx, taskId, { headRefName: picked.branch, headSha: picked.headSha });
+    mergedHead = { headRefName: picked.branch, headSha: picked.headSha };
   }
 
   try {
-    await deps.completeTask(taskId);
+    const done = await deps.completeTask(identity);
+    taskId = done?.id ?? task.id;
+    result.deliveredTaskId = taskId;
   } catch (err) {
     return fail(`Could not mark ${label} done: ${errorMessage(err)}`);
   }
 
+  if (mergedHead) recordCleanup(ctx, taskId, mergedHead);
   const zh = deps.prefersChinese?.([taskId]) ?? false;
   const branches = (result.mergedBranches ?? []).join(zh ? '、' : ', ');
   const commit = result.headCommit ?? 'unknown';
@@ -531,26 +560,26 @@ export function createDefaultMergePipelineDeps(runtime: {
   return {
     workspaceRoot: store.workspaceRoot,
     answerQuestionSet: (questionSetId, answers) => {
-      store.answerQuestionSet(questionSetId, answers);
+      store.answerQuestionSet(questionSetId, answers, { requirePending: true });
     },
     mergePullRequest: (input) => github.mergePullRequest(input),
     cleanupWorktreesForTask: (taskId, head) => runner.cleanupWorktreesForTask(taskId, head),
     capabilities: () => detectWorkspaceCapabilities(store.workspaceRoot),
-    // Delivery only acts on the active task source; a hidden task is refused.
-    readTask: (taskId) => (store.readTask(taskId) ? store.requireActiveTask(taskId) : null),
+    claimTaskDelivery: (ref, approval) => store.claimTaskDelivery(ref, approval),
+    readTask: identity => store.readDeliveryTask(identity),
     listWorkers: () => store.listWorkers(),
-    completeTask: async (taskId) => {
-      const current = store.requireActiveTask(taskId);
-      const task = current.status === 'done' ? current : store.updateTask(taskId, { status: 'done' });
-      store.archiveTerminalWorkersForTask(taskId);
+    completeTask: async identity => {
+      const task = store.completeDeliveryTask(identity);
       const project = store.getState().githubProject;
       if (project.enabled && project.autoSyncOnTaskUpdate) {
         try {
-          await github.syncTask(task);
+          // Sync can itself adopt the Issue number. Report and clean up against the resulting ID.
+          return await github.syncTask(task);
         } catch {
           // Non-fatal; recorded in state.githubProject.lastError.
         }
       }
+      return task;
     },
     runCommand,
     readFile: (filePath) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null),
