@@ -1256,13 +1256,14 @@ describe('Claude Code sidebar: session budget', () => {
 
   it('chooses each orchestrator logo by its own host and defaults to Antigravity', async () => {
     const { transcript, show } = await conversation(true);
-    transcript.rounds = ['claude-code', 'antigravity', undefined, 'future'].map((host, i) => ({
-      index: i + 1, prompt: { kind: 'orchestrator', text: 'Brief', host: host as 'claude-code' | 'antigravity' | undefined },
+    transcript.rounds = ['claude-code', 'codex', 'antigravity', undefined, 'future'].map((host, i) => ({
+      index: i + 1, prompt: { kind: 'orchestrator', text: 'Brief', host: host as 'claude-code' | 'codex' | 'antigravity' | undefined },
       segments: [], producedFiles: [],
     }));
-    const logos = show().nodes.filter((n) => n.type === 'Svg' && ['Claude Code', 'Antigravity'].includes(n.props.alt));
-    assert.deepEqual(logos.map((n) => n.props.alt), ['Claude Code', 'Antigravity', 'Antigravity', 'Antigravity']);
-    assert.deepEqual(logos.map((n) => n.props.source), logos.map((_, i) => brandSvg(i ? 'antigravity' : 'claude')));
+    const logos = show().nodes.filter((n) => n.type === 'Svg' && ['Claude Code', 'Codex Desktop', 'Antigravity'].includes(n.props.alt));
+    assert.deepEqual(logos.map((n) => n.props.alt), ['Claude Code', 'Codex Desktop', 'Antigravity', 'Antigravity', 'Antigravity']);
+    const brands = ['claude', 'codex', 'antigravity', 'antigravity', 'antigravity'] as const;
+    assert.deepEqual(logos.map((n) => n.props.source), brands.map(brand => brandSvg(brand)));
     assert.ok(!show('terminal').nodes.some((n) => n.type === 'Svg'));
   });
 

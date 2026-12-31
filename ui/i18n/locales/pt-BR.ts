@@ -226,6 +226,9 @@ export const ptBR: Messages = {
   'files.noPlans': 'Nenhum plano',
   'files.empty': 'Vazio',
   'files.open': 'Abrir',
+  'files.pathCopied': 'Caminho do arquivo copiado',
+  'files.copyablePath': 'Caminho do arquivo para copiar',
+  'files.close': 'Fechar',
 
   // SettingsTab
   'settings.project': 'Projeto',

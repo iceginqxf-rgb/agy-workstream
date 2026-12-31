@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HOST, HOST_DESCRIPTOR } from './data-dir.js';
+import { DATA_DIR, HOST, HOST_DESCRIPTOR, isPluginCacheDir } from './data-dir.js';
 import { getHostDescriptor } from './host-types.js';
 import { claimOnOpen, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -86,15 +86,20 @@ const __dirname = path.dirname(__filename);
 const APP_URI = 'ui://workstream/app.html';
 const DEFAULT_UI_HTML = path.resolve(__dirname, '..', 'ui', 'index.html');
 
-const sharedWeb = HOST_DESCRIPTOR.uiTier === 'shared-web';
-const PANE_META = sharedWeb ? {
-  ui: { resourceUri: APP_URI },
-  'com.google.antigravity/ui': {
-    entrypoints: [
-      { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true },
-    ],
+const webApp = HOST_DESCRIPTOR.uiTier === 'shared-web' ? {
+  antigravity: {
+    tool: { 'com.google.antigravity/ui': {
+      entrypoints: [{ type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true }],
+    } },
+    resource: undefined,
   },
-} : undefined;
+  codex: {
+    tool: { 'openai/ui': { entrypoints: [{ type: 'thread' }] } },
+    resource: { 'openai/widgetShowCodexWidgetInline': true },
+  },
+}[HOST_DESCRIPTOR.id] : undefined;
+const PANE_META = webApp && { ui: { resourceUri: APP_URI }, ...webApp.tool };
+const RESOURCE_META = { ui: { prefersBorder: false }, ...webApp?.resource };
 
 const APP_ONLY_META = {
   ui: { visibility: ['app'] },
@@ -188,11 +193,12 @@ function scheduleWorktreeRelease({ runner }: WorkstreamRuntime): void {
 // project for good: the roots can point at a session worktree, whose .workstream
 // would be lost, and active-context.json may belong to a session in another project.
 const sessionDir = HOST_DESCRIPTOR.workspaceMode === 'host-bound' ? process.env.WORKSTREAM_PROJECT_DIR : undefined;
-const sessionProject = sessionDir && path.isAbsolute(sessionDir) ? projectRoot(sessionDir) : null;
+const sessionProject = sessionDir && path.isAbsolute(sessionDir) ? explicitRoot(sessionDir) : null;
 
 /** An explicit workspaceRoot. Claude may name the worktree it works in. */
 function explicitRoot(workspaceRoot: string): string {
-  return sessionDir === undefined ? path.resolve(workspaceRoot) : projectRoot(workspaceRoot);
+  return sessionDir === undefined || isPluginCacheDir(workspaceRoot)
+    ? path.resolve(workspaceRoot) : projectRoot(workspaceRoot);
 }
 
 /** The project that this session opened by name, for a session whose own folder is gone. */
@@ -347,6 +353,7 @@ async function resolveTargetWorkspace(explicitWorkspaceRoot?: string): Promise<s
 }
 
 function nonProjectMessage(dir: string): string {
+  if (isPluginCacheDir(dir)) return `“${dir}”是插件缓存目录，请将真实仓库路径作为 workspaceRoot 传入。`;
   return `"${dir}" is a home, root, temp or system directory, not a project folder. Nothing was created. Pass the workspaceRoot of a specific project folder.`;
 }
 
@@ -498,7 +505,7 @@ let machineLocale: string | null | undefined;
 
 /** For Claude Code's sidebar. A mod and a server started by an app both see English on any Mac. */
 function systemLocale(): { systemLocale?: string } {
-  if (sharedWeb) return {};
+  if (webApp) return {};
   if (machineLocale === undefined) {
     machineLocale = null;
     if (process.platform === 'darwin') {
@@ -515,7 +522,9 @@ function systemLocale(): { systemLocale?: string } {
 function readUiHtml(): string {
   const htmlPath = process.env.WORKSTREAM_UI_HTML || DEFAULT_UI_HTML;
   if (fs.existsSync(htmlPath)) {
-    return fs.readFileSync(htmlPath, 'utf8');
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    if (HOST_DESCRIPTOR === getHostDescriptor()) return html;
+    return html.replace('<html', `<html data-workstream-host="${HOST}"`);
   }
   return `<!doctype html><html><body><p>Workstream UI bundle not found at ${htmlPath}. Run <code>pnpm build</code>.</p></body></html>`;
 }
@@ -576,8 +585,7 @@ const server = new McpServer({
 
 registerRootsListener();
 
-// UI Resource (single-file HTML rendered in Antigravity aux_pane / global view)
-if (sharedWeb) {
+if (webApp) {
   server.registerResource(
     'workstream-ui',
     APP_URI,
@@ -585,7 +593,7 @@ if (sharedWeb) {
       title: 'Workstream Control Plane',
       description: 'Right-sidebar control plane for Workstream tasks, workers, inbox, threads, and GitHub Project sync.',
       mimeType: 'text/html;profile=mcp-app',
-      _meta: { ui: { prefersBorder: false } },
+      _meta: RESOURCE_META,
     },
     async () => ({
       contents: [
@@ -593,6 +601,7 @@ if (sharedWeb) {
           uri: APP_URI,
           mimeType: 'text/html;profile=mcp-app',
           text: readUiHtml(),
+          ...(webApp.resource && { _meta: RESOURCE_META }),
         },
       ],
     })

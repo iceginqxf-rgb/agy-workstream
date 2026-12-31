@@ -1,6 +1,7 @@
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
-import type { UiHostBridge, UiTheme, UiToolResult } from './types';
+import { getHostDescriptor, HOST_REGISTRY } from '../../server/host-types';
+import type { McpAppBridgeOptions, UiHostBridge, UiTheme, UiToolResult } from './types';
 
 function channel<T>() {
   const listeners = new Set<(value: T) => void>();
@@ -27,7 +28,9 @@ function theme(ctx: ReturnType<App['getHostContext']>): UiTheme {
   return { theme: ctx?.theme, variables: ctx?.styles?.variables, locale: ctx?.locale };
 }
 
-export function createMcpAppBridge(): UiHostBridge {
+export function createMcpAppBridge({ hostId }: McpAppBridgeOptions = {}): UiHostBridge {
+  const host = getHostDescriptor(hostId);
+  const copyText = async (text: string) => navigator.clipboard.writeText(text);
   const inputs = channel<Record<string, unknown>>();
   const results = channel<UiToolResult>();
   const changes = channel<UiTheme>();
@@ -45,8 +48,8 @@ export function createMcpAppBridge(): UiHostBridge {
   }
 
   return {
-    hostId: 'antigravity',
-    workspaceMode: 'host-bound',
+    hostId: host.id,
+    workspaceMode: host.workspaceMode,
     // React StrictMode may subscribe and connect twice to the same instance.
     connect: () => connection ??= connect(),
     onToolInput: inputs.subscribe,
@@ -66,15 +69,30 @@ export function createMcpAppBridge(): UiHostBridge {
       return !result?.isError;
     },
     async openFile(path) {
-      const uri = path.startsWith('file://') ? path : `file://${path}`;
-      const result = await app.request(
-        {
+      try {
+        const request = host === HOST_REGISTRY.antigravity ? {
           method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri },
-        } as unknown as Parameters<App['request']>[0],
-        z.looseObject({ isError: z.boolean().optional() })
-      );
-      if (result?.isError) throw new Error('File open refused');
+          params: { tabType: 'fileView', uri: path.startsWith('file://') ? path : `file://${path}` },
+        } : app.getHostCapabilities()?.experimental?.['openai/files'] ? {
+          method: 'openai/files/open',
+          params: { path: path.startsWith('file://') ? decodeURIComponent(new URL(path).pathname) : path },
+        } : null;
+        if (request) {
+          const result = await app.request(
+            request as unknown as Parameters<App['request']>[0],
+            z.looseObject({ isError: z.boolean().optional() })
+          );
+          if (!result.isError) return;
+        }
+      } catch {
+        // 宿主可能拒绝访问此路径，继续尝试复制。
+      }
+      try {
+        await copyText(path);
+        return 'copied';
+      } catch {
+        return 'manual';
+      }
     },
     async openExternal(url) {
       try {
@@ -83,8 +101,6 @@ export function createMcpAppBridge(): UiHostBridge {
         window.open(url, '_blank', 'noopener,noreferrer');
       }
     },
-    async copyText(text) {
-      await navigator.clipboard.writeText(text);
-    },
+    copyText,
   };
 }

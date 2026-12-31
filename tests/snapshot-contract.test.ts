@@ -56,6 +56,7 @@ for (const descriptor of listRegisteredHosts()) {
       args: ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../server/index.ts')],
       cwd: home,
       env: {
+        WORKSTREAM_UI_HTML: path.resolve(import.meta.dirname, '../ui/index.html'),
         HOME: home, WORKSTREAM_DATA_DIR: pluginDataDir, PLUGIN_DATA: pluginDataDir, WORKSTREAM_HOST: host,
         ...(project && { WORKSTREAM_PROJECT_DIR: project }),
       },
@@ -71,6 +72,26 @@ for (const descriptor of listRegisteredHosts()) {
           const ui = open._meta?.ui as { resourceUri?: string } | undefined;
           assert.equal(ui?.resourceUri, uiTier === 'shared-web' ? 'ui://workstream/app.html' : undefined);
           assert.equal(Boolean(session.getServerCapabilities()?.resources), uiTier === 'shared-web');
+          if (!ui?.resourceUri) continue;
+          const [resource] = (await session.listResources()).resources;
+          const [content] = (await session.readResource({ uri: ui.resourceUri })).contents;
+          assert.ok('text' in content);
+          if (host === 'codex') assert.match(content.text, /<html data-workstream-host="codex"/);
+          else assert.equal(content.text, fs.readFileSync(path.resolve(import.meta.dirname, '../ui/index.html'), 'utf8'));
+          if (host === 'codex') {
+            assert.deepEqual(open._meta?.['openai/ui'], { entrypoints: [{ type: 'thread' }] });
+            for (const meta of [resource._meta, content._meta]) {
+              assert.deepEqual(meta?.ui, { prefersBorder: false });
+              assert.equal(meta?.['openai/widgetShowCodexWidgetInline'], true);
+            }
+            assert.doesNotMatch(JSON.stringify([open._meta, resource._meta, content._meta]), /com\.google\.antigravity/);
+          } else {
+            assert.deepEqual(open._meta?.['com.google.antigravity/ui'], {
+              entrypoints: [{ type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true }],
+            });
+            assert.deepEqual(resource._meta, { ui: { prefersBorder: false } });
+            assert.equal(content._meta, undefined);
+          }
         }
       } finally {
         await unbound.close();
@@ -99,6 +120,28 @@ for (const descriptor of listRegisteredHosts()) {
       assert.deepEqual(empty.pendingQuestions, []);
     });
 
+    await t.test('拒绝插件缓存和指向缓存的符号链接，不创建项目或改写绑定', async () => {
+      const cache = path.join(home, '.codex/plugins/cache/local/plugin/1.0');
+      const alias = path.join(home, 'alias');
+      fs.mkdirSync(cache, { recursive: true });
+      fs.symlinkSync(cache, alias, 'dir');
+      for (const root of [cache, alias, path.join(alias, 'new'), path.join(home, '.claude/plugins/cache/other')]) {
+        const result = await call('open_workstream', { workspaceRoot: root });
+        assert.match(JSON.stringify(result.content), /插件缓存目录.*真实仓库路径.*workspaceRoot/);
+        assert.equal((result.structuredContent as Snapshot).workspaceBlockedReason, 'non_project_dir');
+        assert.equal(fs.existsSync(path.join(root, '.workstream')), false);
+      }
+      for (const name of ['app_get_snapshot', 'app_init_workstream']) {
+        const result = await call(name, { workspaceRoot: alias });
+        assert.equal((result.structuredContent as Snapshot).workspaceBlockedReason, 'non_project_dir');
+      }
+      const error = await client.callTool({ name: 'create_task', arguments: { workspaceRoot: cache, title: '测试' } });
+      assert.equal(error.isError, true);
+      assert.match(JSON.stringify(error.content), /插件缓存目录/);
+      assert.equal(fs.existsSync(path.join(cache, '.workstream')), false);
+      assert.equal((await snapshot({})).state.workspaceRoot, '');
+    });
+
     const store = new WorkstreamStore({ workspaceRoot, pluginDataDir });
     store.initializeProject();
     const native = seedRun(store, 'local');
@@ -114,6 +157,10 @@ for (const descriptor of listRegisteredHosts()) {
       const saved = JSON.parse(fs.readFileSync(path.join(store.workstreamDir, profilesFile), 'utf8'));
       assert.equal(saved.delegationMode, 'balanced');
       if (nativeProvider) assert.equal(saved.defaultProfile.provider, nativeProvider);
+      else {
+        assert.ok(snap.detectedClis.some(cli => cli.provider === saved.defaultProfile.provider));
+        assert.equal(snap.detectedClis.length, 5);
+      }
       assert.equal((await snapshot()).profiles.delegationMode, 'balanced');
     });
 

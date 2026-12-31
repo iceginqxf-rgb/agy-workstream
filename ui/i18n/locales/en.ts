@@ -224,6 +224,9 @@ export const en = {
   'files.noPlans': 'No plans',
   'files.empty': 'Empty',
   'files.open': 'Open',
+  'files.pathCopied': 'File path copied',
+  'files.copyablePath': 'File path to copy',
+  'files.close': 'Close',
 
   // SettingsTab
   'settings.project': 'Project',
