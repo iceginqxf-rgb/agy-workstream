@@ -85,6 +85,8 @@ it('preserves tool arguments, timeouts, business errors, transport failures and 
 function mockPage(snapshot: Record<string, unknown>) {
   const messages: string[] = [], copies: string[] = [], writes: Record<string, unknown>[] = [];
   const polls: Record<string, unknown>[] = [];
+  const acks: Record<string, unknown>[] = [];
+  const deliveries: (boolean | Error)[] = [];
   const themes = new Set<(theme: UiTheme) => void>();
   const results = new Set<(result: UiToolResult) => void>();
   const bridge: UiHostBridge = {
@@ -111,18 +113,21 @@ function mockPage(snapshot: Record<string, unknown>) {
         writes.push(args);
         snapshot.pendingQuestions = [];
       }
+      if (name === 'app_ack_worker_event') acks.push(args);
       return {};
     },
     canSendToOrchestrator: true,
     async sendToOrchestrator(text) {
       messages.push(text);
-      return messages.length !== 2;
+      const delivery = deliveries.shift();
+      if (delivery instanceof Error) throw delivery;
+      return delivery ?? true;
     },
     async copyText(text) { copies.push(text); },
     async openExternal() {},
     async openFile() {},
   };
-  return { bridge, messages, writes, polls, copies, themes, results };
+  return { bridge, messages, writes, polls, copies, themes, results, acks, deliveries };
 }
 
 const chrome = process.env.CHROME_BIN;
@@ -132,6 +137,11 @@ if (chrome) it('drives the real sidebar through an injected page without loading
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
   const snap = createFallbackSnapshot();
   Object.assign(snap.state, { workspaceRoot: '/demo', initialized: true, orchestratorHost: 'claude-code' });
+  snap.workers = [{
+    workerId: 'wrk_report', taskId: 'TASK-233', title: 'Bridge', status: 'completed',
+    role: 'implementation', provider: 'codex', model: 'model', reasoningEffort: 'high',
+    createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), orchestratorNotified: false,
+  }];
   snap.pendingQuestions = [{
     id: 'q1', owner: 'orchestrator', status: 'pending', createdAt: new Date().toISOString(),
     questions: [{ header: 'Size', question: 'Which size?', options: ['Small'], context: '' }],
@@ -148,7 +158,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
     import { App } from '../ui/App';
     const snapshot = { ...${JSON.stringify(snap)}, host: 'grok' };
     const page = (${mockPage.toString()})(snapshot);
-    const { bridge, messages, polls, writes, copies, themes, results } = page;
+    const { bridge, messages, polls, writes, copies, themes, results, acks, deliveries } = page;
     const root = createRoot(document.querySelector('#root'));
     const tick = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
     const check = (ok, label) => { if (!ok) throw Error(label); };
@@ -170,6 +180,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       await click('.ws-take-over button');
       check(messages[0].includes('take_over_workstream') && messages[0].includes('"/demo"'), 'takeover');
       await click('.ws-dtab', 2);
+      deliveries.push(false);
       await click('.ws-decision-confirm');
       check(writes[0].questionSetId === 'q1' && writes[0].workspaceRoot === '/demo', 'record answer');
       check(messages[1].includes('Size: Small') && document.body.innerText.includes('Failed to send'), 'refusal');
@@ -179,6 +190,26 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       await click('.ws-inbox-batch-bar-send');
       check(messages.length === 3 && messages[2] === messages[1] && writes.length === 1, 'retry only message');
       check(!document.querySelector('.ws-inbox-batch-bar-send'), 'retry cleared');
+      await click('.ws-dtab', 1);
+      const report = async () => {
+        await click('.ws-agent-row .ws-icon-btn');
+        check(document.querySelector('.ws-agent-menu')?.innerText.includes('Report to Orchestrator'), 'missing report');
+        await click('.ws-agent-menu .ws-popover-item', 1);
+      };
+      for (const failure of [false, Error('offline')]) {
+        deliveries.push(failure);
+        await report();
+        check(!acks.length, 'acknowledged undelivered worker report');
+        check(document.querySelector('.ws-toast')?.innerText.includes('Failed to send message'), 'missing report failure');
+      }
+      await report();
+      check(messages.slice(-3).every(text => text.includes('wrk_report')), 'worker report retries');
+      check(acks.length === 1 && acks[0].workerId === 'wrk_report' && acks[0].workspaceRoot === '/demo' &&
+        acks[0].finishedAt === snapshot.workers[0].finishedAt, 'acknowledge only delivered report');
+      check(document.body.innerText.includes('Update sent to Orchestrator'), 'missing report success');
+      deliveries.push(false);
+      await click('.ws-take-over button');
+      check(document.body.innerText.includes('Send /workstream in chat'), 'missing takeover refusal hint');
       await click('.ws-plus-wrap > button');
       await click('.ws-popover-item', -1);
       await click('.ws-cli-copy');

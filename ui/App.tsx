@@ -72,7 +72,7 @@ function inboxKey({ workspaceRoot, taskSource, githubProject }: WorkstreamSnapsh
   return JSON.stringify([workspaceRoot, taskSource, githubProject.owner, githubProject.repo, githubProject.projectId]);
 }
 
-async function sendInboxMessage(bridge: UiHostBridge, text: string) {
+async function sendOrThrow(bridge: UiHostBridge, text: string) {
   if (!await bridge.sendToOrchestrator(text)) throw new Error('Message refused');
 }
 
@@ -256,14 +256,14 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       reportingRef.current.add(worker.workerId);
       try {
         const text = workerReportMessage(worker, taskLabelRef.current);
-        await bridge.sendToOrchestrator(text);
+        await sendOrThrow(bridge, text);
         await bridge.callTool({
           name: 'app_ack_worker_event',
           arguments: { workerId: worker.workerId, finishedAt: worker.finishedAt ?? null, ...wsArg() },
         });
         flashNotice(t('app.updateSent'));
       } catch {
-        // This host may not support messages.
+        flashNotice(t('session.sendError.generic'));
       } finally {
         reportingRef.current.delete(worker.workerId);
       }
@@ -275,7 +275,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   const otherHost = otherHostInfo(snapshot);
   const takeOver = async () => {
     try {
-      await bridge.sendToOrchestrator(takeOverMessage(snapshot.state.workspaceRoot));
+      await sendOrThrow(bridge, takeOverMessage(snapshot.state.workspaceRoot));
     } catch {
       flashNotice(t('app.connectHint'));
     }
@@ -509,7 +509,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     const messages = items.filter(item => typeof item === 'string');
     if (answers.length) messages.push(answersMessage(answers));
     try {
-      await sendInboxMessage(bridge, messages.join('\n\n'));
+      await sendOrThrow(bridge, messages.join('\n\n'));
       if (scope !== inboxRef.current) return;
       // New answers may have arrived during the send.
       setBufferedAnswers(prev => prev.slice(items.length));
@@ -550,7 +550,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     const tellOrchestrator = async (text: string, notice: string) => {
       if (scope !== inboxRef.current) return;
       try {
-        await sendInboxMessage(bridge, text);
+        await sendOrThrow(bridge, text);
         if (scope === inboxRef.current) flashNotice(notice);
       } catch {
         if (scope !== inboxRef.current) return;
@@ -845,7 +845,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     const generation = advanceBinding();
     setConnecting(true);
     try {
-      await bridge.sendToOrchestrator('/workstream');
+      await sendOrThrow(bridge, '/workstream');
     } catch {
       if (generation !== bindingRef.current) return;
       setConnecting(false);
