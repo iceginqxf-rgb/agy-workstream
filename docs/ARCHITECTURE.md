@@ -6,6 +6,8 @@ This document defines the architecture of `harness-workstream`, adapting Factory
 
 ## 1. High-Level Topology
 
+The diagram and workspace discovery rules below describe Antigravity. See [§7 Hosts](#7-hosts) for Claude Code’s session project, separate Worker settings, native sidebar and worker lifetime.
+
 ```text
 Antigravity Desktop
 ├── Main conversation (/workstream Orchestrator)
@@ -33,7 +35,8 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 ```text
 .workstream/
 ├── state.json                  # Active orchestrator conversationId, workspaceRoot, taskSource, GitHub Project config
-├── profiles.json               # Project orchestration mode, Worker selections and compatibility flag
+├── profiles.json               # Antigravity mode, Worker selections and compatibility flag
+├── profiles.claude-code.json   # Claude Code settings for the same fields
 ├── pending-questions.json      # Non-blocking AskUser queue (Queued / Answered / Withdrawn / Dismissed)
 ├── attention-requests.json     # RequestAttention review items pointing to shared/ or task plan files
 ├── threads.jsonl               # Multi-thread updates emitted by post_update
@@ -63,13 +66,13 @@ When bound to a workspace, state is stored under `<workspace>/.workstream/` (git
 
 `app_update_worker_profile` accepts a language change even without a binding. Project changes require an explicit, allowed absolute workspace root with `.workstream/state.json`. The first project save snapshots `delegationMode`, `defaultProfile`, `roleOverrides`, `autoNotifyOrchestrator` and a project `updatedAt`. Missing or invalid fields fall back to the template and then built-in defaults. The role table is selected as a whole so deleting an override with `null` persists. Mixed changes validate the root first and replace each file atomically, without a cross-file transaction.
 
-The project file `.workstream/profiles.json` stores mode, default CLI / model / effort and role overrides. A saved model applies only to the CLI it was saved for. When `spawn_worker` names another CLI without a model, the worker gets the first model that CLI offers. Settings also supports known project selection and task source / board binding. `autoNotifyOrchestrator` round-trips for compatibility and does not control the watcher or Stop.
+Each host’s project file (see [§7 Hosts](#7-hosts)) stores mode, default CLI / model / effort and role overrides. A saved model applies only to the CLI it was saved for. When `spawn_worker` names another CLI without a model, the worker gets the first model that CLI offers. Settings also supports known project selection and task source / board binding. `autoNotifyOrchestrator` round-trips for compatibility and does not control the watcher or Stop.
 
 On the first PreInvocation, the hook selects a unique active project matching the conversation and reads its mode before the template. Explicit `default` suppresses injection. Deduplication tracks the directory and mode per conversation.
 
 ### Workspace Resolution
 
-The MCP server process outlives conversations, so the two kinds of caller resolve a missing `workspaceRoot` differently:
+In Antigravity the MCP server process outlives conversations, so the two kinds of caller resolve a missing `workspaceRoot` differently:
 
 - **Sidebar entry points** (`open_workstream({})`, `app_get_snapshot({})`) use the host's MCP `listRoots()`. A host that declares the `roots` capability but reports no root gets an unbound snapshot. Entry points never use `cwd`. An unbound panel also lists the known projects, and picking one binds that panel.
 - **Timestamp-gated active-context fallback**: `open_workstream({})` never reads `active-context.json` on a host without the `roots` capability — a file left over by a previous conversation must not re-open its project in a new panel, which is the cross-project hijack. Only `app_get_snapshot` may fall back, and only when the caller passes `acceptActiveContextAfter` (an ISO timestamp): the context binds only if its `updatedAt` parses and is not earlier than the gate (`null`/missing contexts and unparsable timestamps never bind). The panel sets its gate on mount, refreshes it when the user clicks "Connect Current Project" or "Disconnect", and passes it on every unbound poll, so a `/workstream` turn or any new message rewriting the context binds the panel within one poll interval. A project discovered through this shared file stays read-only in Settings until the panel explicitly confirms or initializes it. The **Disconnect / switch** button in the Settings project card clears the panel-side lock and gate only; nothing on the server or in the project changes.
@@ -158,7 +161,7 @@ Users never configure worktree roots, shared folders, or handoff file paths. The
 2. The backend prepares an isolated worktree on `ws/<workerId>` when Git has a commit. Otherwise it serializes writing workers in the workspace. It prepares the handoff schema and brief, advances only `todo` to `in_progress` and launches an external CLI or returns a native subagent brief.
 3. Immediately after each external launch or resume, the Orchestrator starts `node scripts/watch-worker.mjs <workerId> [moreIds...] --workspace <workspaceRoot>` as a host background task. It polls run metadata and exits to notify the host. A wave barrier can finish early on failure or tail grace expiry. Inspect each result and reattach a watcher for unfinished or resumed workers.
 4. The runner validates structured output against `HandoffSubmissionSchema`. After applicable retries, success and partial handoffs yield `completed`, a failure handoff yields `failed`. Returning control or reporting a non-success requests review for tasks in `todo` or `in_progress`. A normal assignment exiting zero without a valid handoff fails with `worker_exited_without_handoff`. A nonzero exit without one yields `process_error`. A successful direct user turn may finish without a handoff.
-5. Review the specific worker via `list_workers({workerId})` or `get_worker_logs` to acknowledge it. Prefer `send_worker_message` to recover the same session. Sidebar polling refreshes state. Manual Report calls `app.sendMessage()` then `app_ack_worker_event`. Stop provides a fallback even when the sidebar is closed.
+5. Review the specific worker via `list_workers({workerId})` or `get_worker_logs` to acknowledge it. Omitting `workerId` from `list_workers` acknowledges all selected terminal results, even when handoffs are omitted. Prefer `send_worker_message` to recover the same session. Sidebar polling refreshes state. Manual Report calls `app.sendMessage()` then `app_ack_worker_event`. Stop provides a fallback even when the sidebar is closed.
 6. Record merge outcome, verification and user acceptance separately. The merge pipeline can skip verification or run only available scripts. Check actual results even if a task is `done`. Record release evidence separately in the [workflow profile format](workflow-profile.md).
 
 ### Unexpected interruptions
@@ -197,11 +200,15 @@ After a confirmed merge, `cleanupMergedHead` removes the worktree and branch of 
 
 Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code reads `.claude-plugin/plugin.json`, which declares the MCP server inline and points to `claude-code/hooks.json`. Both load `skills/` and `agents/`. Both work on the same `.workstream/` in a project, so either can continue what the other began. `claude-code/mcp-server.mjs` and `claude-code/hook.mjs` set `WORKSTREAM_HOST`. `server/data-dir.ts` and `hooks/plugin-data.mjs` read it to select the Worker settings file and the native provider.
 
-Each `orchestrator_brief`, `orchestrator_steer` and `orchestrator_rework` in `events.jsonl` records the sending `host`, including rework on automatic retry. The transcript keeps that host on the corresponding round across takeovers. The web sidebar displays the Claude icon for `claude-code` and the Antigravity icon for `antigravity`, missing or unknown values. Direct user messages have no host.
+The plugin manifests, `package.json` and the MCP server in `server/index.ts` share version `0.1.0`. The MCP App client in `ui/App.tsx` reports its own version, `0.2.0`. These versions alone cannot identify a running build.
 
-One conversation orchestrates a project at a time. `state.json` names it (`orchestratorHost`, `orchestratorConversationId`). Within a host the last `open_workstream` with a conversation ID wins. Between hosts nothing moves by itself: the tools that plan or delegate refuse (`server/orchestrator.ts`), the hooks stand down, and both sidebars name the host in charge and offer to continue here. That asks the conversation to call `take_over_workstream`, which returns what is under way. External workers can be resumed from either host. A native subagent belongs to the conversation that started it.
+Each `orchestrator_brief`, `orchestrator_steer` and `orchestrator_rework` in `events.jsonl` records the sending `host`, including rework on automatic retry. The transcript keeps that host on the corresponding round across takeovers. The web sidebar displays the Claude icon for `claude-code` and the Antigravity icon for `antigravity`, missing or unknown values. Direct user messages have no host. Older records and events from a process still running pre-upgrade code may lack `host`. The fallback icon does not identify the sender. Check the process start time against the installed build, let active workers finish before reloading the service, then verify a new event.
 
-In GitHub mode the ID of a task follows its Issue (`server/task-label.ts`): `TASK-188` is Issue #188. An Issue of another repository has the ID `GH-<owner>-<repo>-<number>` and is shown as `owner/repo#12`. Until its Issue is open a task is a `DRAFT-N`. After each sync `server/renumber.ts` moves drafts, and the older IDs from before this rule, to the number of the Issue, with every record that names them. It waits while a worker runs, and keeps the former files in `.workstream/renumbered/`. Issue titles carry no ID. The body holds the draft ID, by which an Issue is found again when its creation got no answer.
+The project records the active host and conversation in `state.json` (`orchestratorHost`, `orchestratorConversationId`). Within the owning host, the last `open_workstream` with a conversation ID determines which session’s hooks run. Hooks check the active flag, conversation ID and host (a missing host on legacy state defaults to the current host). Planning and delegation tools check only the host via `requireOrchestrator` in `server/orchestrator.ts`. An older session on that host can still call them. Project claims, opening a conversation and takeovers use `WorkstreamStore.updateState` to read and update ownership under the same cross-process lock (`server/state-lock.ts`). The lock ends before the tool runs the delegated work.
+
+When another host owns the project, those tools refuse the call and the local hooks stand down. Both sidebars name the host in charge and offer to continue here. That asks the conversation to call `take_over_workstream`, which returns what is under way. External workers can be resumed from either host. A native subagent belongs to the conversation that started it.
+
+In GitHub mode the ID of a task follows its Issue (`server/task-label.ts`): `TASK-188` is Issue #188. An Issue of another repository has the ID `GH-<owner>-<repo>-<number>` and is shown as `owner/repo#12`. Until its Issue is open a task is a `DRAFT-N`. After sync, `server/renumber.ts` moves draft and legacy task directories and updates structured references. Plans move with their directories. Their text, transcripts and shared documents stay intact. Migration waits while a worker is running or pending and backs up changed records in `.workstream/renumbered/`. Issue titles carry no ID. The body holds the draft ID, by which an Issue is found again when its creation got no answer.
 
 | Concern | Antigravity | Claude Code |
 | --- | --- | --- |
@@ -214,7 +221,7 @@ In GitHub mode the ID of a task follows its Issue (`server/task-label.ts`): `TAS
 | Edit guard | `write_file`, `edit_file` | `Write`, `Edit`, `NotebookEdit`, not in subagents |
 | Turn-end check | `continuationActive` → `continue` | `stop_hook_active` → `block` |
 | Orchestrator ID | Conversation ID | Session ID, filled into `SKILL.md` by the host |
-| Worker process | Child of the server | Detached host, which outlives the session |
+| External CLI process | Child of the server | Detached host can outlive the session (see [macOS fallback](#worker-hosts)) |
 | Watcher | `run_command` task | Bash with `run_in_background`, which wakes the session on exit |
 | Default provider | `antigravity`: its own subagents | `claude`: its own subagents |
 | The other host | `claude` runs the Claude Code CLI | `antigravity` runs the Antigravity CLI, `agy` |
@@ -241,7 +248,7 @@ In Claude Code the sidebar is a [mod](https://code.claude.com/docs/en/plugins/mo
 - The native session view reserves 40,000 characters for the transcript so the composer, tabs and toolbar fit within Claude Code's 100,000-character draw limit. `pageRange` in `session.ts` starts at the latest segment and works backward across rounds. It counts visible text after clipping, button labels, SVG sources, expanded steps, checks and files. Each folded desktop brief includes the SVG gradient source in its budget. Its preview allows an extra 21px line under the fade, with estimated space for headings and block gaps. A negative margin overlaps the last two lines without absolute positioning. The first line fades to the background and the last stays fully covered to hide clipped glyphs. Each reply header counts once per page. Previous and Next save the first and last visible keys in `Session.page` so incoming messages leave history in place. Returning to the latest page clears those keys.
 - The other files draw one view each from plain element functions.
 
-Rules, wording and translations that both sidebars need live in `ui/utils/` and `ui/i18n/translate.ts`. A mod loads only its own files by relative path, so nothing reachable from `register.ts` may import a package, React or Node. A message to the Orchestrator waits until the conversation is idle, and may be refused after the user stops a turn. The sidebar therefore acknowledges a worker only once the turn has started, and keeps refused answers for "Send now". A mod always sees the locale `en-US`, so the server sends the language of the machine as `systemLocale`.
+Rules, wording and translations that both sidebars need live in `ui/utils/` and `ui/i18n/translate.ts`. A mod loads only its own files by relative path, so no runtime dependency of `register.ts` may import a package, React or Node. A message to the Orchestrator waits until the conversation is idle, and may be refused after the user stops a turn. The sidebar therefore acknowledges a worker only once the turn has started, and keeps refused answers for "Send now". A mod always sees the locale `en-US`, so the server sends the language of the machine as `systemLocale`.
 
 State belongs to the project on both hosts: tasks, settings, workers, Inbox and task source live in `.workstream/` there, and a session only looks at them. Claude Code has one server per session, so several servers work on one project at a time. Two consequences:
 

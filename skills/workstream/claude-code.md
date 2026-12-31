@@ -17,7 +17,7 @@ The host check in `SKILL.md` shows three values. Call `open_workstream` with:
 - `workspaceRoot`: the project directory. The result names the project in `state.workspaceRoot`. Use that value on every other Workstream call and for the watcher. From a session worktree it is the main checkout, so `.workstream/` survives the worktree.
 - `orchestratorConversationId`: the session. The hooks compare it with the running session, so never invent one.
 
-Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. Opening a project takes it over from another Claude Code session, but not from Antigravity.
+Run `/harness-workstream:workstream` again after `/clear` or in a forked session, because the session ID changes. Opening the project with your session ID moves the Claude Code hooks to this session when Claude Code owns the project. Older Claude Code sessions can still call planning tools, so coordinate before dispatching.
 
 ## Watch workers
 
@@ -29,8 +29,8 @@ node "<plugin root>/scripts/watch-worker.mjs" <workerId> [moreIds...] --workspac
 
 - Do not add `&`, `nohup` or a sleep loop, and do not wait for it. Finish your turn. Claude Code wakes this conversation when the command exits, with the path of its output.
 - Exit code 2 means that the time limit passed while a worker still runs. Start the watcher again.
-- Workers belong to the project. They keep running when this session or the app closes, and every session of the project sees, stops and resumes the same workers. Only the watcher ends with the session.
-- After you reopen or resume a session, call `list_workers`. Review what has finished, and start the watcher again for the workers that still run.
+- Worker records belong to the project. Only external CLIs run in detached hosts and can continue after the session or app closes. On macOS, if launchd startup fails, the direct fallback shares Claude’s application coalition and can be terminated when Claude reopens. Native subagents belong to the original conversation. Watchers end with the session.
+- After reopening, review known IDs with `list_workers({workerId})`. To rediscover the whole list, use `list_workers({includeHandoffs: true})` and review every returned result. Omitting `workerId` acknowledges all selected terminal results even without handoffs. Restart watchers for running external CLIs only.
 
 ## Worker CLIs
 
@@ -38,7 +38,7 @@ Leave `provider` out to use the user's settings. The default is `claude`, a suba
 
 ## Native subagent instead of `invoke_subagent`
 
-When `spawn_worker` returns a `nativeSubagentBrief` (provider `claude`), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`, and with the worker's `model` unless that is `inherit`. It reports back by itself, so it needs no watcher. After `send_worker_message` for such a worker, continue the same agent with `SendMessage`. A native worker of Antigravity cannot be continued here.
+When `spawn_worker` or `spawn_validator` returns `worker.nativeSubagentBrief` (provider `claude`), pass that brief unchanged to the Agent tool with `subagent_type: "harness-workstream:ws-worker"`, and with the worker's `model` unless that is `inherit`. It reports back by itself, so it needs no watcher. After `send_worker_message` for such a worker, continue the same agent with `SendMessage`. A native worker of Antigravity cannot be continued here.
 
 ## Decisions
 
