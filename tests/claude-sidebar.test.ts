@@ -2284,6 +2284,7 @@ describe('Claude Code sidebar: wave dock', () => {
 
   it('opens above the capsule and closes on backdrop, toggle and worker presses', async () => {
     const { sb, show } = await start();
+    assert.ok(show().get('wave').props.label.includes('1/2'));
     assert.equal(show().find(/^wave:/), undefined);
     show().press('wave');
     const open = show();
@@ -2316,7 +2317,7 @@ describe('Claude Code sidebar: wave dock', () => {
   it('shows a single task on a short page and removes its backdrop when the wave ends', async () => {
     const { sb, host, show } = await start(project({ workers: [worker('one', 'TASK-7')] }));
     const screen = new Screen(sb, 'desktop', 32, { rows: 40, scrollOffset: 0 });
-    assert.match(screen.get('wave').props.label, /TASK-7/);
+    assert.ok(screen.get('wave').props.label.includes('0/1'));
     assert.equal(screen.tree.props.minHeight, 40);
     screen.press('wave');
     assert.ok(show().get('wave:one'));

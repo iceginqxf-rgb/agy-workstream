@@ -120,7 +120,8 @@ export interface RemoteProjectItem {
   title: string;
   body?: string;
   url?: string;
-  state?: string; // 'OPEN' | 'CLOSED' | 'MERGED'?
+  state?: string;
+  stateReason?: string;
   /** owner/repo of the backing issue repository. */
   repo?: string;
   /** Raw Status field option name, e.g. 'In Progress'. */
@@ -143,6 +144,7 @@ export interface RemoteProjectItemPatch {
 export interface ReconcileResult {
   updates: Array<{ taskId: string; patch: RemoteProjectItemPatch }>;
   creates: Array<{
+    githubStatusPending?: boolean;
     id?: string;
     title: string;
     notes: string;
@@ -236,7 +238,7 @@ export function buildPullProjectItemsQuery(rootType: 'user' | 'organization'): s
               content {
                 __typename
                 ... on Issue {
-                  id number title body url state
+                  id number title body url state stateReason
                   repository { nameWithOwner }
                 }
                 ... on PullRequest {
@@ -291,6 +293,7 @@ export function parseRemoteProjectNodes(nodes: Array<Record<string, unknown>>): 
       title: String(content.title || ''),
       body: typeof content.body === 'string' ? content.body : undefined,
       url: typeof content.url === 'string' ? content.url : undefined,
+      ...(isIssue && typeof content.stateReason === 'string' ? { stateReason: content.stateReason } : {}),
       state: typeof content.state === 'string' ? content.state : undefined,
       repo: (content.repository as { nameWithOwner?: string } | undefined)?.nameWithOwner,
       ...('statusValue' in node ? readStatusValue(node.statusValue as StatusOptionValue | null) : { statusName }),
@@ -473,6 +476,54 @@ export function findTaskForPullRequest(
   return null;
 }
 
+interface ClosingIssues {
+  body?: string;
+  closingIssuesReferences?: Array<{ url?: string; number?: number; repository?: { name: string; owner: { login: string } } }>;
+}
+
+function linkedPrTasks(tasks: TaskRecord[], repo: string, number: number, view: ClosingIssues) {
+  const url = `https://github.com/${repo}/pull/${number}`.toLowerCase();
+  const issues = new Set<string>();
+  for (const { url, number, repository } of view.closingIssuesReferences ?? []) {
+    if (url) issues.add(url.toLowerCase());
+    else if (number && repository?.owner?.login && repository.name) {
+      issues.add(`https://github.com/${repository.owner.login}/${repository.name}/issues/${number}`.toLowerCase());
+    }
+  }
+  // GitHub 可能只返回连续编号中的第一项。只补充本仓的关闭指令，排除引用、示例和注释。
+  const body = (view.body ?? '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  let fence = '';
+  for (const line of body.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = '';
+      continue;
+    }
+    if (fence) continue;
+    const list = /^ {0,3}(?:[-*+]\s+)?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(#\d+\b(?:\s*[,，]\s*#\d+\b)*)/i.exec(line);
+    for (const id of list?.[1]?.match(/\d+/g) ?? []) {
+      issues.add(`https://github.com/${repo}/issues/${id}`.toLowerCase());
+    }
+  }
+
+  const linked = tasks.filter(task => {
+    const ref = task.githubIssue;
+    if (ref) {
+      const base = `https://github.com/${ref.owner}/${ref.repo}`.toLowerCase();
+      if (issues.has(`${base}/issues/${ref.number}`) || `${base}/pull/${ref.number}` === url) return true;
+    }
+    return task.links.some(link => {
+      const target = 'pr_url' in link ? link.pr_url : 'url' in link ? link.url.url : '';
+      return normalizeGitHubIssueOrPrUrl(target)?.toLowerCase() === url;
+    });
+  });
+  // 兼容只有备注的旧记录，弱匹配不能扩大已有明确关联的范围。
+  if (linked.length) return linked;
+  const fallback = findTaskForPullRequest(tasks, { url, number, repo });
+  return fallback ? [fallback] : [];
+}
+
 /**
  * Pure reconciliation between local task records and remote GitHub Projects v2 items.
  *
@@ -511,6 +562,10 @@ export function reconcileRemoteProjectItems(
     seen.add(issueKey);
     const [owner, repo] = repoName.split('/');
     const mappedStatus = statuses.read(item);
+    // 只纠正仍在标准进行中或待审核列的 Issue。关闭未合并的 PR 不代表交付完成。
+    const closed = item.state === 'CLOSED' && item.stateReason !== 'NOT_PLANNED' &&
+      item.url?.endsWith(`/issues/${item.number}`) && statuses.byKey.get('done')?.writable;
+    const staleColumn = closed && (mappedStatus === 'in_progress' || mappedStatus === 'in_review');
     const cleanTitle = stripTaskPrefix(item.title);
     const tid = repoName.toLowerCase() === boundRepo ? draftIdOf(item) : undefined;
     const linked = byItem.get(item.itemId) ?? byIssueNumber.get(issueKey);
@@ -522,7 +577,8 @@ export function reconcileRemoteProjectItems(
     if (!matched) {
       if (!owner || !repo || !item.url) continue;
       result.creates.push({
-        title: cleanTitle, notes: item.body || '', status: mappedStatus,
+        title: cleanTitle, notes: item.body || '', status: staleColumn ? 'done' : mappedStatus,
+        ...(staleColumn ? { githubStatusPending: true } : {}),
         priority: item.priorityName && ['Urgent', 'High', 'Medium', 'Low'].includes(item.priorityName)
           ? item.priorityName as TaskPriority : undefined,
         githubIssue: { owner, repo, number: item.number, url: item.url, nodeId: item.issueNodeId,
@@ -539,8 +595,11 @@ export function reconcileRemoteProjectItems(
     const pending = !!linked && (needsLegacyStatusCheck(matched)
       ? legacyStatusPending(matched, mappedStatus) : hasPendingWrite(matched, item));
     const target = statuses.target(matched);
-    const unpushedStatus = pending && mappedStatus !== target;
-    const nextStatus = unpushedStatus ? target : mappedStatus;
+    // 远端已是 Done 时也要消除旧的进行中写入，防止下次同步把卡片移回去。
+    const finish = (staleColumn || (closed && mappedStatus === 'done')) &&
+      (!pending || target === 'in_progress' || target === 'in_review');
+    const nextStatus = finish ? 'done' : pending ? target : mappedStatus;
+    const unpushedStatus = nextStatus !== mappedStatus;
     if (nextStatus !== undefined && nextStatus !== matched.status) patch.status = nextStatus;
     const refreshedOption = !pending && item.statusOptionId && item.statusOptionId !== matched.githubStatusOptionId;
     if (patch.status !== undefined || matched.githubStatusInferred || matched.githubStatusPending !== unpushedStatus || refreshedOption) {
@@ -1350,7 +1409,7 @@ export class GitHubProjectSync {
 
         for (const c of creates) {
           try {
-            this.store.createTask({
+            const created = this.store.createTask({
               importedIssue: c.githubIssue,
               title: c.title,
               notes: c.notes,
@@ -1361,6 +1420,9 @@ export class GitHubProjectSync {
                 ? [{ url: { url: c.githubIssue.url, label: `#${c.githubIssue.number}` } }]
                 : [],
             });
+            if (c.githubStatusPending) {
+              this.store.updateTask(created.id, { githubStatusPending: true, preserveUpdatedAt: true });
+            }
             pulledCreated += 1;
           } catch (err) {
             errors.push({ taskId: 'remote', error: err instanceof Error ? err.message : String(err) });
@@ -1517,7 +1579,7 @@ export class GitHubProjectSync {
       merged: false as const, prNumber: input.prNumber, method, taskId: null, issueClosed: false, reason,
     });
     const prUrl = `https://github.com/${fullRepo}/pull/${input.prNumber}`;
-    let view: {
+    let view: ClosingIssues & {
       url?: string;
       state?: string;
       headRefName?: string;
@@ -1527,7 +1589,7 @@ export class GitHubProjectSync {
     };
     try {
       view = JSON.parse(await this.runGh(
-        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state,headRefName,headRefOid,isCrossRepository,headRepository'],
+        ['pr', 'view', String(input.prNumber), '-R', fullRepo, '--json', 'url,state,headRefName,headRefOid,isCrossRepository,headRepository,body,closingIssuesReferences'],
         owner
       ));
       if (view?.state !== 'MERGED') return unconfirmed(`Merge not confirmed (state: ${view?.state || 'unknown'}).`);
@@ -1540,40 +1602,46 @@ export class GitHubProjectSync {
     const headSha = view.headRefOid;
     const current = await this.prRepo();
     if (!current || !sameRepo(current, target)) return unconfirmed('GitHub repository changed during merge.');
-    // Search both sources with the active one first, so a PR that belongs to a hidden task
-    // is not re-attributed to an active task by a weaker match.
     const active = this.store.getTaskSource();
-    const all = this.store.listAllTasks().tasks;
-    const owning = findTaskForPullRequest(
-      [...all.filter((t) => t.taskSource === active), ...all.filter((t) => t.taskSource !== active)],
-      { url: prUrl, number: input.prNumber, repo: fullRepo }
-    );
-    const linked = owning?.taskSource === active ? owning : null;
-
-    let taskId: string | null = null;
+    const taskIds: string[] = [];
+    const syncErrors: string[] = [];
     let issueClosed = false;
 
-    if (linked) {
-      taskId = linked.id;
-      try {
-        const updated = linked.status === 'done' ? linked : this.store.updateTask(linked.id, { status: 'done' });
-        this.store.archiveTerminalWorkersForTask(linked.id);
-        // Sync the GitHub Project v2 status to Done (and close the issue below).
-        if (this.store.getState().githubProject.autoSyncOnTaskUpdate) {
-          await this.syncTask(updated).catch(() => undefined);
-        }
-      } catch {
-        // Task update failure is non-fatal; merge already succeeded.
-      }
-
-      const gi = linked.githubIssue;
-      if (this.isProjectSource() && gi && gi.number) {
+    // 与全量对账串行，避免逐条调用 syncTask 触发编号迁移，使同批后续任务的 ID 失效。
+    const board = this.store.getState().githubProject;
+    await this.enqueue(async () => {
+      // 两个任务源一起匹配，避免把隐藏任务的明确关联误归给当前源的弱匹配。
+      const all = this.store.listAllTasks().tasks;
+      const linked = linkedPrTasks(
+        [...all.filter(t => t.taskSource === active), ...all.filter(t => t.taskSource !== active)],
+        fullRepo, input.prNumber, view
+      );
+      for (const task of linked) {
+        if (task.taskSource !== active) continue;
+        let gi = task.githubIssue;
         try {
-          const stateRaw = await this.runGh(
+          if (task.taskSource === 'github_project') this.assertBinding(board);
+          const current = this.store.requireActiveTask(task.id);
+          // 本地可能已完成，但看板仍停在审核列。让 pushTask 先核对选项 ID，已一致时不会回写。
+          const updated = current.status === 'done'
+            ? this.store.updateTask(task.id, { githubStatusPending: true, preserveUpdatedAt: true })
+            : this.store.updateTask(task.id, { status: 'done' });
+          taskIds.push(task.id);
+          this.store.archiveTerminalWorkersForTask(task.id);
+          if (this.isProjectSource()) gi = (await this.pushTask(updated, {})).githubIssue;
+        } catch {
+          syncErrors.push(`${task.id} 完成状态或归档同步失败`);
+        }
+
+        if (!this.isProjectSource() || !gi?.number || gi.url.endsWith(`/pull/${gi.number}`)) continue;
+        try {
+          this.assertBinding(board);
+          const state = await this.runGh(
             ['issue', 'view', String(gi.number), '-R', `${gi.owner}/${gi.repo}`, '--json', 'state', '--jq', '.state'],
             gi.owner
           );
-          if (stateRaw.trim().toUpperCase() === 'OPEN') {
+          if (state.trim().toUpperCase() === 'OPEN') {
+            this.assertBinding(board);
             await this.runGh(
               ['issue', 'close', String(gi.number), '-R', `${gi.owner}/${gi.repo}`, '--reason', 'completed'],
               gi.owner
@@ -1581,15 +1649,18 @@ export class GitHubProjectSync {
             issueClosed = true;
           }
         } catch {
-          // Issue close is best-effort.
+          syncErrors.push(`${task.id} 关联 Issue 关闭失败`);
         }
       }
-    }
+    });
 
     const remoteBranch: RemoteBranchResult = input.deleteBranch === false
       ? { status: 'skipped', reason: 'Branch deletion disabled' }
       : await this.deleteMergedRef(owner, fullRepo, view.headRepository, headRefName, headSha);
-    return { merged: true as const, prNumber: input.prNumber, method, taskId, issueClosed, headRefName, headSha, remoteBranch };
+    return {
+      merged: true as const, prNumber: input.prNumber, method, taskId: taskIds[0] ?? null, taskIds,
+      syncErrors, issueClosed, headRefName, headSha, remoteBranch,
+    };
   }
 
   private async mergePullRequestViaRest(

@@ -30,6 +30,7 @@ last-verified: 2026-12-31
 
 - MCP 入口与领域使用 Zod 4。工具对象通过 `toolObject` 声明已知字段，保留运行时忽略多余字段的行为。角色覆盖按需提交，只有更新时可用 `null` 清除单个角色。`entry-guard` 经 stdio 验证工具清单、参数报错与配置写入，`handoff-schema` 独立验证 Worker 严格输出契约。
 - `WorkstreamStore.listAllWorkers()` 对当前任务源中运行的 Worker 调用 `reconcileWorkers`。确认外部 Worker 异常退出后，该函数通过存储接口写回 `interrupted` 并追加事件。反向的 `worker-owner.ts` → `WorkstreamStore` 仅为类型引用，不构成运行时循环。watcher 只观察，不负责恢复写入。
+- 双侧栏通过 `ui/utils/agent-groups.ts` 的 `getWaveState` 和 `waveLabel` 按执行区间重叠链显示批次。合并入口和 `runMergeAndVerifyPipeline` 消费 `GitHubProjectSync.mergePullRequest` 返回的全部关联任务 ID。已关闭 Issue 仅在标准进行中或待审核列且有可写 Done 列时自动纠正，排除 `NOT_PLANNED`。回归见 `wave-grouping`、`ui-sidebar`、`claude-sidebar`（2026-12-31）。
 - 两个侧栏可在运行时引用的服务端纯入口限于 `server/task-status.ts`、`server/task-label.ts`、`server/question-answers.ts`、`server/types.ts`（`hasWorkerResult`、`unexpectedInterruption`）和 `server/github/pr-approval.ts`。传递依赖也须保持纯净。`ui/types.ts`、`server/types.ts` 和 `server/data-dir.ts` 从 `server/host-types.ts` 导入 `OrchestratorHost` 类型。侧栏源码依赖图应避开 `server/data-dir.ts` 与 `ui/i18n/index.ts`，包括类型引用，详见 `governance-gates` 的翻译入口检查。[ADR 001](adr/001-shared-status-boundary.md) 记录状态边界。Workers 使用的 `remote-url.ts` 会读取 SSH 配置，不能复用于浏览器。
 - 快照类型在两端分别维护。变更 `server/types.ts` 时通过 `snapshot-contract` 检查服务端快照对 `ui/types.ts` 的单向兼容及旧数据回退。Hooks 独立读写文件，watcher 独立读取运行记录，变更任务源、配置或元数据布局时，需核对隐藏任务源和损坏文件处理。UI 产物加载、文件协议和跨进程调用另行核对，不计作源码导入。
 - Workers 组另有 `skill-routing.ts`（发现、选取与脱敏）和 `skill-approvals.ts`（共享前的用户批准，2026-12-29 新增），契约测试为 `skill-routing`。批准记录只经仅限侧栏的工具读写，MCP 入口不得把待批准的卡片放进模型可见的结果。

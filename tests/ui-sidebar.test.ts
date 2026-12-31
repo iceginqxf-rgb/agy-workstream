@@ -67,7 +67,7 @@ it('renders all project tasks once including waiting, missing and unset groups',
   for (const t of snap.tasks) assert.equal(html.split(`>TASK-${t.githubIssue!.number}<`).length, 2);
   assert.match(html, />QA</);
   assert.match(html, />Unset</);
-  assert.equal(getWaveState(snap).activeWorkers.length, 1);
+  assert.equal(getWaveState(snap).activeWorkers.length, 0);
   assert.equal(getWaveState(snap).visible, false);
 });
 
@@ -87,6 +87,20 @@ it('derives Wave visibility from the latest eligible non-archived run per task',
   assert.equal(wave.visible, true);
   assert.equal(wave.hasFailed, false);
   assert.deepEqual(wave.activeWorkers.map(w => w.workerId), ['b', 'c']);
+});
+
+it('网页侧栏在单任务和并行任务下显示共享的批次进度', async () => {
+  const { MilestoneBar } = await import('../ui/components/MilestoneBar.js');
+  const running = { ...worker, status: 'running' as const };
+  for (const workers of [[running], [running, { ...worker, workerId: 'b', taskId: 'TASK-75', finishedAt: timestamp }]]) {
+    const html = renderToStaticMarkup(createElement(I18nProvider, {
+      rawLocale: 'zh-CN',
+      children: createElement(MilestoneBar, {
+        wave: getWaveState(snapshot(...workers)), taskLabel: (id: string) => id, onOpenAgentSession: noop,
+      }),
+    }));
+    assert.ok(html.includes(workers.length === 1 ? '0/1' : '1/2'));
+  }
 });
 
 it('shows unexpected interruptions in the agent list and wave until reviewed', async () => {

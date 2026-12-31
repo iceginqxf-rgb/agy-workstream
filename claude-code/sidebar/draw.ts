@@ -1,4 +1,4 @@
-import { countActiveAgents, getWaveState, workerStatusLabelKey } from '../../ui/utils/agent-groups';
+import { countActiveAgents, getWaveState, waveLabel, workerStatusLabelKey } from '../../ui/utils/agent-groups';
 import type { BuiltinTabKey } from '../../ui/types';
 import { drawAgents } from './agents';
 import { drawFile, drawFiles } from './files';
@@ -149,12 +149,10 @@ function wave(v: View): Node | null {
   const { sb } = v;
   const { t } = sb;
   if (sb.activeTab.kind === 'session' || (isDesktop(v) && sb.menuOpenForPage)) return null;
-  const { activeWorkers, hasFailed, visible } = getWaveState(sb.snapshot);
-  const [only] = activeWorkers;
-  if (!visible || !only) return null;
-  const done = activeWorkers.filter((w) => w.status === 'completed').length;
-  const label = activeWorkers.length > 1 ? t('wave.waveProgress', { done, total: activeWorkers.length })
-    : t(hasFailed ? 'wave.failedTask' : 'wave.runningTask', { taskId: sb.taskLabel(only.taskId) });
+  const state = getWaveState(sb.snapshot);
+  const { activeWorkers, hasFailed, visible, done } = state;
+  if (!visible) return null;
+  const label = waveLabel(state, t, id => sb.taskLabel(id));
 
   if (!isDesktop(v)) {
     return column(v, [
