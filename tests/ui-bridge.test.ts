@@ -221,10 +221,64 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       el.click();
       await tick();
     };
+    async function checkBrief() {
+      const full = structuredClone(snapshot);
+      delete full.pickerState;
+      full.host = 'codex';
+      full.tasks = [{ id: 'TASK-233', title: '完整任务', status: 'todo', notes: '', links: [], updatedAt: new Date().toISOString() }];
+      const app = (${mockPage.toString()})(full);
+      const read = app.bridge.callTool;
+      let release;
+      const bound = { ...app.bridge, hostId: 'codex', workspaceMode: 'host-bound',
+        async callTool(req) {
+          if (req.name === 'app_get_snapshot' && !release) return new Promise(resolve => { release = resolve; });
+          if (req.name === 'app_list_prs') return { structuredContent: { repo: 'org/demo', prs: [] } };
+          return read(req);
+        }
+      };
+      root.render(<App bridge={bound} />);
+      await tick(300);
+      check(release, '初始轮询未发出');
+      const send = (workspaceRoot, workspaceBlockedReason) => {
+        for (const listener of app.results) listener({ structuredContent: {
+          state: { workspaceRoot }, board: {}, workers: { active: [] }, activeTasks: [], workspaceBlockedReason,
+        } });
+      };
+      send('/demo');
+      check(app.polls.length === 1 && app.polls[0].workspaceRoot === '/demo', '收到简报未立即按项目请求全景');
+      await tick();
+      release({ structuredContent: { ...full, state: { ...full.state, workspaceRoot: '/old' }, tasks: [] } });
+      await tick();
+      check(document.body.innerText.includes('完整任务'), '任务全景被旧轮询覆盖');
+      await click('.ws-dtab', 1);
+      check(document.querySelector('.ws-agent-row'), '缺少 Worker');
+      await click('.ws-dtab', 2);
+      check(document.querySelector('.ws-decision-confirm'), '缺少待答问题');
+      for (const [index, selector] of [[2, '[title="Refresh PRs"]'], [3, '.ws-file-card'], [5, '.ws-cli-copy']]) {
+        await click('.ws-plus-wrap > button');
+        await click('.ws-popover-item', index);
+        check(document.querySelector(selector), '缺少面板 ' + selector);
+      }
+      send('', 'non_project_dir');
+      await tick();
+      check(document.body.innerText.includes('Not a project folder'), '受阻状态被覆盖');
+      full.state.workspaceRoot = '';
+      send('');
+      await tick();
+      check(document.body.innerText.includes('Connect to this project'), '未回到未绑定状态');
+      root.render(null);
+      await tick();
+    }
     async function run() {
+      await checkBrief();
       root.render(<App bridge={bridge} />);
       await tick(350);
       check(polls.length === 1 && !Object.keys(polls[0]).length, 'initial poll');
+      for (const result of results) result({ structuredContent: {
+        state: snapshot.state, pickerState: snapshot.pickerState, board: {}, activeTasks: [], workers: { active: [] },
+      } });
+      check(polls[1]?.workspaceRoot === '/demo', '选仓模式未按简报请求项目全景');
+      await tick();
       const html = document.documentElement;
       check(html.dataset.theme === 'dark', 'initial theme');
       for (const change of themes) change({ theme: 'light', variables: { '--font-sans': 'demo' } });
@@ -378,7 +432,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
   fs.writeFileSync(path.join(tmp, 'probe.js'), output[0].output[0].code);
   fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="probe.js"></script>');
   const html = execFileSync(chrome, [
-    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=5000',
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=9000',
     '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
   ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
   assert.match(html.slice(0, 500), /<body>PASS<\/body>/);

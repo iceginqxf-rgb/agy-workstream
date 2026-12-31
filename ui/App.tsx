@@ -32,6 +32,7 @@ import type {
 } from './types';
 import { countActiveAgents, getWaveState } from './utils/agent-groups';
 import { createFallbackSnapshot } from './utils/fallback-snapshot';
+import type { WorkstreamBrief } from '../server/types';
 import { taskLabels } from '../server/task-label';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from './utils/inbox-actions';
 import {
@@ -199,6 +200,21 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     return bindingRef.current;
   }, []);
 
+  const resetBindingUi = useCallback((version?: number) => {
+    if (isPicker && version !== undefined) {
+      if (version !== pickerVersion.current) setPickerRelay('');
+      pickerVersion.current = version;
+      setPickerPath('');
+    }
+    boundWorkspaceRef.current = null;
+    taskSourceRef.current = null;
+    resetInbox();
+    resetProjectScopedUi();
+    reportingRef.current = new Set();
+    mergeInFlightRef.current = false;
+    setMergingSetId(null);
+  }, [isPicker, resetInbox, resetProjectScopedUi]);
+
   const applySnapshot = useCallback(
     (snap: WorkstreamSnapshot, poll = false) => {
       const nextRoot = snap.state?.workspaceRoot || null;
@@ -206,17 +222,8 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       const version = snap.pickerState?.bindingVersion;
       if (isPicker && (version === undefined || version < pickerVersion.current)) return;
       const changed = isPicker && version !== pickerVersion.current;
-      if (changed) setPickerRelay('');
       if (isPicker && (changed || nextRoot !== prevRoot)) {
-        pickerVersion.current = version!;
-        setPickerPath('');
-        boundWorkspaceRef.current = null;
-        taskSourceRef.current = null;
-        resetInbox();
-        resetProjectScopedUi();
-        reportingRef.current = new Set();
-        mergeInFlightRef.current = false;
-        setMergingSetId(null);
+        resetBindingUi(version);
       } else if (nextRoot && prevRoot && nextRoot !== prevRoot) {
         resetProjectScopedUi();
       }
@@ -257,7 +264,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       markHydrated();
       setSnapshot({ ...snap, requiresProjectConfirmation: requiresConfirmation, workspaceBlockedReason: blockedReasonRef.current });
     },
-    [isPicker, resetProjectScopedUi, resetInbox, markHydrated, advanceBinding]
+    [isPicker, resetBindingUi, resetProjectScopedUi, resetInbox, markHydrated, advanceBinding]
   );
 
   const flashNotice = useCallback((msg: string) => {
@@ -282,12 +289,13 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     }
   };
 
-  const refreshSnapshot = useCallback(async () => {
+  const refreshSnapshot = useCallback(async (openedRoot?: string) => {
+    if (selectingRef.current !== null) return;
+    const generation = bindingRef.current;
+    const poll = ++pollRef.current;
     try {
-      if (selectingRef.current !== null) return;
-      const generation = bindingRef.current;
-      const poll = ++pollRef.current;
-      const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } = isPicker ? {} : wsArg();
+      const args: { workspaceRoot?: string; acceptActiveContextAfter?: string } =
+        openedRoot ? { workspaceRoot: openedRoot } : isPicker ? {} : wsArg();
       if (!isPicker && !args.workspaceRoot) {
         args.acceptActiveContextAfter = acceptAfterRef.current;
       }
@@ -304,13 +312,14 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
         // The manual "Report" button still calls notifyOrchestratorForWorker.
         const snap = res.structuredContent as unknown as WorkstreamSnapshot;
         if (args.workspaceRoot && snap.state.workspaceRoot !== args.workspaceRoot) return;
+        if (!isPicker && blockedReasonRef.current && !args.workspaceRoot && snap.state.workspaceRoot) return;
         appliedPollRef.current = poll;
         applySnapshot(snap, true);
       }
     } catch {
       // Ignore transient poll errors
     } finally {
-      markHydrated();
+      if (generation === bindingRef.current) markHydrated();
     }
   }, [bridge, applySnapshot, wsArg, markHydrated, isPicker]);
 
@@ -361,10 +370,27 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     };
     const unsubscribeTheme = bridge.theme.subscribe(applyTheme);
     const unsubscribeResult = bridge.onToolResult(({ structuredContent: candidate }) => {
-      if (candidate && typeof candidate === 'object' &&
-          'tasks' in candidate && 'workers' in candidate && 'state' in candidate) {
+      if (!candidate || !candidate.state) return;
+      if (Array.isArray(candidate.tasks) && Array.isArray(candidate.workers)) {
         applySnapshot(candidate as unknown as WorkstreamSnapshot);
+        return;
       }
+      if (!candidate.board) return;
+      const brief = candidate as unknown as WorkstreamBrief;
+      if (isPicker && (!brief.pickerState || brief.pickerState.bindingVersion < pickerVersion.current)) return;
+      // 在请求全景前绑定简报指定的项目，作废此前在途的轮询和写入回调。
+      const root = brief.state.workspaceRoot || null;
+      advanceBinding();
+      if (root !== boundWorkspaceRef.current || !root || (isPicker && brief.pickerState?.bindingVersion !== pickerVersion.current)) {
+        resetBindingUi(brief.pickerState?.bindingVersion);
+        setSnapshot({ ...createFallbackSnapshot(), pickerState: brief.pickerState, workspaceBlockedReason: brief.workspaceBlockedReason });
+        setHydrated(false);
+      }
+      boundWorkspaceRef.current = root;
+      confirmationRef.current = false;
+      blockedReasonRef.current = brief.workspaceBlockedReason;
+      setConnecting(false);
+      void refreshSnapshot(root ?? undefined);
     });
 
     let disposed = false;
@@ -378,7 +404,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
         // premature app_get_snapshot could otherwise clobber it.
         connectInitTimerRef.current = setTimeout(() => {
           connectInitTimerRef.current = null;
-          if (!hydratedRef.current) void refreshSnapshot();
+          if (!hydratedRef.current && !pollRef.current) void refreshSnapshot();
         }, 150);
         timer = setInterval(() => void refreshSnapshot(), 3000);
       })
@@ -396,7 +422,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
       if (connectInitTimerRef.current) clearTimeout(connectInitTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     };
-  }, [bridge, refreshSnapshot, applySnapshot, markHydrated]);
+  }, [bridge, refreshSnapshot, applySnapshot, markHydrated, advanceBinding, isPicker, resetBindingUi]);
 
   // Once the owning project's workspaceRoot arrives (via /workstream ->
   // open_workstream -> snapshot), clear the connecting spinner.
@@ -980,19 +1006,16 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     advanceBinding();
     initializedRef.current = false;
     confirmationRef.current = false;
-    boundWorkspaceRef.current = null;
-    taskSourceRef.current = null;
+    resetBindingUi();
     blockedReasonRef.current = undefined;
     acceptAfterRef.current = new Date().toISOString();
-    resetProjectScopedUi();
-    resetInbox();
     setSnapshot((prev) => {
       const next = createFallbackSnapshot();
       next.profiles.uiLanguage = prev.profiles.uiLanguage;
       return next;
     });
     void refreshSnapshot();
-  }, [advanceBinding, resetProjectScopedUi, resetInbox, refreshSnapshot]);
+  }, [advanceBinding, resetBindingUi, refreshSnapshot]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     await bridge.callTool({ name: 'app_detect_clis', arguments: {} });

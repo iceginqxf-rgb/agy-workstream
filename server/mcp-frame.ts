@@ -6,7 +6,8 @@ import { hasWorkerResult } from './types.js';
 import { isTerminalStatus } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
 import type {
-  AttentionItem, HandoffRecord, PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot, WorkerTranscript, TranscriptSegment,
+  AttentionItem, HandoffRecord, LedgerRecord, PendingQuestionSet, TaskBrief, TaskRecord, TranscriptSegment,
+  WorkerRunMeta, WorkerTranscript, WorkstreamBrief, WorkstreamSnapshot, WorkstreamState,
 } from './types.js';
 
 export { jsonBytes, KiB } from './mcp-result.js';
@@ -38,6 +39,55 @@ export function boundedList<T>(items: T[], budget: number, limit = Infinity, tai
     count++;
   }
   return tail ? items.slice(items.length - count) : items.slice(0, count);
+}
+
+// 为 JSON-RPC 信封、请求编号和换行预留空间。
+export const BRIEF_BYTES = 8 * KiB - 192;
+
+export function briefState(state: WorkstreamState, initialized: boolean, syncing: boolean): WorkstreamBrief['state'] {
+  const { active, title, workspaceRoot, taskSource, orchestratorHost, orchestratorConversationId } = state;
+  const { enabled, owner, repo, projectNumber, projectTitle } = state.githubProject;
+  return {
+    active, initialized, title: preview(title, 256), workspaceRoot, taskSource,
+    orchestratorHost: orchestratorHost ?? null, orchestratorConversationId: orchestratorConversationId ?? null,
+    githubProject: { enabled, owner, repo, projectNumber, projectTitle: projectTitle && preview(projectTitle, 160), syncing },
+  };
+}
+
+export function briefLedger(ledger: LedgerRecord, limit: number): LedgerRecord {
+  return {
+    progressEstimate: ledger.progressEstimate, updatedAt: ledger.updatedAt, current: preview(ledger.current, 384),
+    history: ledger.history.slice(-limit).map(({ ts, text }) => ({ ts, text: preview(text, 192) })),
+  };
+}
+
+export function taskBrief(task: TaskRecord, label: (id: string) => string): TaskBrief {
+  return {
+    id: label(task.id), title: preview(task.title, 160), status: task.status, priority: task.priority ?? 'Medium',
+    parentTaskId: task.parentTaskId ? label(task.parentTaskId) : null, stage: task.stage ?? null, updatedAt: task.updatedAt,
+  };
+}
+
+// 优先保留整页和可回查的标识符。只有缩短标题仍超出预算时才减少行数。
+export function fitTaskRows<T extends TaskBrief>(rows: T[], budget: number): T[] {
+  const excess = jsonBytes(rows) - budget;
+  if (!rows.length || excess <= 0) return rows;
+  const titleBytes = rows.reduce((sum, t) => sum + jsonBytes(t.title), 0);
+  const perTitle = Math.max(32, Math.floor((titleBytes - excess) / rows.length));
+  return boundedList(rows.map(t => ({ ...t, title: preview(t.title, perTitle) })), budget);
+}
+
+export function workerBrief(workers: WorkerRunMeta[], label: (id: string) => string): WorkstreamBrief['workers'] {
+  const active = workers.filter(w => w.status === 'running' || w.status === 'pending' ||
+    (hasWorkerResult(w) && !w.orchestratorNotified)).sort((a, b) => workerPriority(a) - workerPriority(b));
+  return {
+    total: workers.length,
+    running: active.filter(w => w.status === 'running').length,
+    pending: active.filter(w => w.status === 'pending').length,
+    unreviewed: active.filter(hasWorkerResult).length,
+    active: active.map(({ workerId, taskId, status, role, provider }) =>
+      ({ workerId, taskId: label(taskId), status, role, provider })),
+  };
 }
 
 function summaryLinks(links: TaskRecord['links']) {

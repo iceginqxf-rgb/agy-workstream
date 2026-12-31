@@ -42,6 +42,20 @@ import type {
 
 export { isDisallowedWorkspaceRoot };
 
+const statusOrder = new Map<TaskStatus, number>([
+  ['in_progress', 0], ['in_review', 1], ['staging', 2], ['todo', 3], ['backlog', 4],
+  ['done', 6], ['canceled', 7],
+]);
+const priorityOrder: Record<TaskPriority, number> = { Urgent: 0, High: 1, Medium: 2, Low: 3 };
+
+/** 仅用于总指挥的简报和分页，保留侧边栏及同步流程原有的创建顺序。 */
+export function compareTasks(a: TaskRecord, b: TaskRecord) {
+  return (statusOrder.get(a.status) ?? 5) - (statusOrder.get(b.status) ?? 5)
+    || priorityOrder[a.priority ?? 'Medium'] - priorityOrder[b.priority ?? 'Medium']
+    || b.updatedAt.localeCompare(a.updatedAt)
+    || a.id.localeCompare(b.id);
+}
+
 const TERMINAL_WORKER_STATUSES = new Set<WorkerRunMeta['status']>(['completed', 'failed', 'interrupted']);
 
 /** Serialize all Inbox writers, including task ID migrations, across hosts. */
@@ -917,10 +931,10 @@ export class WorkstreamStore {
     return fs.existsSync(this.taskDir(wanted)) ? `GH-${issue.number}` : wanted;
   }
 
-  getStatusColumns() {
+  getStatusColumns(tasks?: TaskRecord[]) {
     const { taskSource, githubProject } = this.getState();
     return taskSource === 'native' ? statusColumns(null, []) :
-      statusColumns(githubProject.enabled ? githubProject : {}, this.listTasks().tasks);
+      statusColumns(githubProject.enabled ? githubProject : {}, tasks ?? this.listTasks().tasks);
   }
 
   // MCP writes require a current destination. Internal lifecycle transitions
@@ -1652,7 +1666,7 @@ export class WorkstreamStore {
    * Snapshot lists scoped to the active task source. Entries that name no task
    * (or a deleted one) are kept.
    */
-  readActiveSourceView(allWorkers = this.listAllWorkers()) {
+  readActiveSourceView(allWorkers = this.listAllWorkers(), { brief = false } = {}) {
     const active = this.getTaskSource();
     const allTasks = this.listAllTasks().tasks;
     const hiddenTasks = new Set(allTasks.filter((t) => t.taskSource !== active).map((t) => t.id));
@@ -1661,7 +1675,7 @@ export class WorkstreamStore {
     return {
       tasks: allTasks.filter((t) => !hiddenTasks.has(t.id)),
       workers: allWorkers.filter((w) => !hiddenWorkers.has(w.workerId)),
-      handoffs: Object.fromEntries(
+      handoffs: brief ? {} : Object.fromEntries(
         Object.entries(this.listHandoffs()).filter(
           ([workerId, record]) => !hiddenWorkers.has(workerId) && shows(record.taskId)
         )
@@ -1669,7 +1683,7 @@ export class WorkstreamStore {
       pendingQuestions: this.listQuestionSets().filter((q) => shows(q.taskId) && !hiddenWorkers.has(q.owner)),
       attentionItems: this.listAttentionItems().filter((a) => shows(a.taskId)),
       // A post about both sources stays visible.
-      threads: this.listThreadPosts(200).filter((p) => !p.taskIds?.length || p.taskIds.some(shows)),
+      threads: brief ? [] : this.listThreadPosts(200).filter((p) => !p.taskIds?.length || p.taskIds.some(shows)),
     };
   }
 

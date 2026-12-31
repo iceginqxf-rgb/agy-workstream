@@ -22,10 +22,10 @@ import {
 } from '../server/github/github-sync.js';
 import { createSshHostResolver } from '../server/github/remote-url.js';
 import { HandoffSubmissionSchema } from '../server/schemas.js';
-import { WorkstreamStore } from '../server/storage.js';
+import { compareTasks, WorkstreamStore } from '../server/storage.js';
 import { WORKER_ADAPTERS, buildWorkerBrief } from '../server/workers/adapters.js';
 import { parseWorkerTranscript } from '../server/workers/transcript.js';
-import type { TranscriptRound } from '../server/types.js';
+import type { TaskRecord, TranscriptRound } from '../server/types.js';
 import { stripRawHandoffJson } from '../ui/utils/handoff-display.js';
 import { MarkdownView } from '../ui/components/MarkdownView.js';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -36,6 +36,14 @@ function makeTempDir(prefix: string): string {
 }
 
 describe('WorkstreamStore', () => {
+  it('总指挥按状态、优先级、更新时间降序查看任务，自定义列排在终态之前', () => {
+    const statuses = ['in_progress', 'in_review', 'staging', 'todo', 'backlog', 'gh:P:X', 'done', 'canceled'] as const;
+    const priorities = ['Urgent', 'High', 'Medium', 'Low'] as const;
+    const expected = statuses.flatMap(status => priorities.flatMap(priority => ['2026-12-31', '2026-12-30'].map(updatedAt =>
+      ({ status, priority, updatedAt } as TaskRecord))));
+    assert.deepEqual([...expected].reverse().sort(compareTasks), expected);
+  });
+
   it('supports task CRUD, plan.md generation, and 5-type link dedupe/removal', () => {
     const tmp = makeTempDir('ws-store-');
     try {

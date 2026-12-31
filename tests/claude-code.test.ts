@@ -14,7 +14,7 @@ import { projectRoot } from '../server/project-root.js';
 import { claimOnOpen, requireOrchestrator, takeOver } from '../server/orchestrator.js';
 import { adoptIssueIds } from '../server/renumber.js';
 import { WorkstreamStore } from '../server/storage.js';
-import type { TaskRecord, WorkerRunMeta } from '../server/types.js';
+import type { TaskBrief, TaskRecord, WorkerRunMeta } from '../server/types.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const readJson = (file: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, file), 'utf8'));
@@ -475,27 +475,27 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     const { store, call } = await deferredBoard(t);
     store.updateTask('TASK-2', { parentTaskId: 'TASK-1' });
     const listed = await call('list_tasks');
-    const { tasks } = listed.structuredContent as { tasks: TaskRecord[] };
-    const taskId = tasks[1].id;
+    const { tasks } = listed.structuredContent as { tasks: TaskBrief[] };
+    const taskId = tasks.find(t => t.parentTaskId)!.id;
     const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord; planPath: string };
     assert.equal(read.task.githubIssue?.number, 9);
-    assert.deepEqual(tasks.map(t => [t.id, t.parentTaskId]), [['TASK-2', null], ['TASK-9', 'TASK-2']]);
-    assert.deepEqual(read.task, tasks[1]);
+    assert.deepEqual(tasks.map(t => [t.id, t.parentTaskId]).sort(), [['TASK-2', null], ['TASK-9', 'TASK-2']]);
+    assert.ok(tasks.every(t => !('githubIssue' in t) && !('notes' in t)));
     assert.equal(read.planPath, store.taskPlanPath('TASK-2'));
     const updated = (await call('update_task', { taskId, notes: 'Issue 9', status: 'staging' })).structuredContent as { task: TaskRecord };
     assert.deepEqual([updated.task.id, updated.task.parentTaskId, updated.task.githubIssue?.number], ['TASK-9', 'TASK-2', 9]);
     assert.equal(store.readTask('TASK-2')?.notes, 'Issue 9');
     assert.equal(store.readTask('TASK-1')?.notes, '');
 
-    for (const name of ['open_workstream', 'app_get_snapshot']) {
-      const snap = (await call(name)).structuredContent as { tasks: TaskRecord[] };
-      assert.deepEqual(snap.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-1', null], ['TASK-2', 'TASK-1']], name);
-    }
+    const brief = (await call('open_workstream')).structuredContent as { activeTasks: TaskBrief[] };
+    assert.deepEqual(brief.activeTasks.map(t => [t.id, t.parentTaskId]), [['TASK-9', 'TASK-2'], ['TASK-2', null]]);
+    const snap = (await call('app_get_snapshot')).structuredContent as { tasks: TaskRecord[] };
+    assert.deepEqual(snap.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-1', null], ['TASK-2', 'TASK-1']]);
     assert.equal(store.readTask('TASK-2')?.status, 'staging');
-    const filtered = (await call('list_tasks', { statuses: ['staging'] })).structuredContent as { tasks: TaskRecord[] };
+    const filtered = (await call('list_tasks', { statuses: ['staging'] })).structuredContent as { tasks: TaskBrief[] };
     assert.deepEqual(filtered.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-9', 'TASK-2']]);
 
-    const created = (await call('create_task', { title: 'Draft', parentTaskId: tasks[0].id })).structuredContent as { task: TaskRecord };
+    const created = (await call('create_task', { title: 'Draft', parentTaskId: tasks.find(t => !t.parentTaskId)!.id })).structuredContent as { task: TaskRecord };
     assert.equal(created.task.parentTaskId, 'TASK-2');
     assert.equal(store.readTask(created.task.id)?.parentTaskId, 'TASK-1');
     const finalized = (await call('finalize_task_review', {

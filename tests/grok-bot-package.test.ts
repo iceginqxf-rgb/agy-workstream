@@ -6,7 +6,7 @@ import { it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { HOST_REGISTRY } from '../server/host-types.js';
-import type { WorkstreamSnapshot } from '../server/types.js';
+import type { WorkstreamBrief } from '../server/types.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const plugin = path.join(root, 'grok-bot');
@@ -110,7 +110,7 @@ it('完整包移至 /tmp 后，在桌面守护进程受限环境中离线选仓�
     assert.ok(result.structuredContent);
     return result.structuredContent as Record<string, unknown>;
   }
-  const open = async (args = {}) => await call('open_workstream', args) as unknown as WorkstreamSnapshot;
+  const open = async (args = {}) => await call('open_workstream', args) as unknown as WorkstreamBrief;
   const empty = await open();
   assert.equal(empty.host, 'grok-bot');
   assert.equal(empty.state.workspaceRoot, '');
@@ -120,8 +120,16 @@ it('完整包移至 /tmp 后，在桌面守护进程受限环境中离线选仓�
   const repoA = path.join(home, 'A'), repoB = path.join(home, 'B');
   for (const repo of [repoA, repoB]) execFileSync('git', ['init', '-q', repo], options);
   assert.equal((await call('select_project', { workspaceRoot: repoA })).workspaceRoot, repoA);
+  const selected = await open();
+  assert.equal(selected.state.initialized, false);
+  assert.equal(selected.state.workspaceRoot, repoA);
+  assert.equal(selected.board.totalTasks, 0);
+  assert.ok(!('detectedClis' in selected));
+  assert.ok(!fs.existsSync(path.join(repoA, '.workstream')));
   const opened = await open({ workspaceRoot: repoA });
   assert.equal(opened.state.workspaceRoot, repoA);
+  assert.equal(opened.board.totalTasks, 0);
+  assert.ok(!('detectedClis' in opened) && !('tasks' in opened));
   const created = await call('create_task', { workspaceRoot: repoA, title: '离线任务' });
   assert.ok(typeof created.planPath === 'string');
   assert.ok(created.planPath.startsWith(path.join(repoA, '.workstream') + path.sep));

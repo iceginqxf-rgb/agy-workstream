@@ -11,7 +11,7 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { HOST_REGISTRY } from '../server/host-types.js';
 import { ProjectPicker } from '../server/picker.js';
 import { WorkstreamStore, readPickerBinding } from '../server/storage.js';
-import type { PickerState, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
+import type { PickerState, WorkerRunMeta, WorkstreamBrief, WorkstreamSnapshot } from '../server/types.js';
 import { otherHostInfo } from '../ui/utils/orchestrator-messages.js';
 
 const host = 'grok-bot';
@@ -93,13 +93,14 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
   });
 
   await t.test('未选不泄露项目，拒绝派工、隐式绑定及无效路径', async () => {
-    const empty = await call('open_workstream') as unknown as WorkstreamSnapshot;
+    const empty = await call('open_workstream') as unknown as WorkstreamBrief;
     assert.equal(empty.state.workspaceRoot, '');
     assert.equal(empty.knownProjects?.[0].workspaceRoot, a);
     assert.equal(empty.pickerState?.bindingVersion, 0);
-    assert.deepEqual(empty.tasks, []);
-    assert.deepEqual(empty.ledger.history, []);
-    assert.ok(!empty.detectedClis.some(cli => cli.native));
+    assert.deepEqual(empty.activeTasks, []);
+    assert.deepEqual(empty.ledger.recentHistory, []);
+    assert.ok(!('detectedClis' in empty));
+    assert.deepEqual(Object.keys(empty.knownProjects![0]).sort(), ['title', 'workspaceRoot']);
     await call('spawn_worker', dispatch, true);
     await call('list_tasks', {}, true);
     await call('list_tasks', { workspaceRoot: a }, true);
@@ -183,7 +184,7 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
     await call('open_workstream', { workspaceRoot: b, orchestratorConversationId: 'wrong-project' }, true);
     assert.deepEqual(readPickerBinding(data), before);
     assert.equal(before.workspaceRoot, a);
-    const opened = await call('open_workstream', { workspaceRoot: path.join(home, 'alias') }) as unknown as WorkstreamSnapshot;
+    const opened = await call('open_workstream', { workspaceRoot: path.join(home, 'alias') }) as unknown as WorkstreamBrief;
     assert.equal(opened.state.workspaceRoot, a);
     assert.deepEqual(readPickerBinding(data), before);
     untouched();
@@ -249,7 +250,7 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
     store.saveWorkerMeta(worker);
     const restarted = await connect();
     const opened = await restarted.callTool({ name: 'open_workstream', arguments: {} });
-    assert.equal((opened.structuredContent as WorkstreamSnapshot).pickerState?.locked, true);
+    assert.equal((opened.structuredContent as WorkstreamBrief).pickerState?.locked, true);
     untouched();
   });
 
@@ -269,12 +270,12 @@ it('桌面模型和独立界面共享绑定，阶段锁覆盖整个旧项目', a
 
   await t.test('失效目录允许断开或重新选择，重连后仍使用持久版本', async () => {
     fs.renameSync(moved, a);
-    const invalid = await call('open_workstream') as unknown as WorkstreamSnapshot;
+    const invalid = await call('open_workstream') as unknown as WorkstreamBrief;
     assert.equal(invalid.state.workspaceRoot, '');
     assert.equal(invalid.pickerState?.locked, false);
     const version = readPickerBinding(data).bindingVersion;
     assert.equal((await call('disconnect_project', { expectedVersion: version })).bindingVersion, version + 1);
-    const opened = await call('open_workstream', { workspaceRoot: b }) as unknown as WorkstreamSnapshot;
+    const opened = await call('open_workstream', { workspaceRoot: b }) as unknown as WorkstreamBrief;
     assert.equal(opened.pickerState?.bindingVersion, version + 2);
     assert.equal(opened.state.workspaceRoot, b);
     assert.ok(fs.existsSync(path.join(b, '.workstream/state.json')));

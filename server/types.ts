@@ -1,5 +1,5 @@
 import type { OrchestratorHost } from './host-types.js';
-import type { StatusOption, TaskStatus } from './task-status.js';
+import type { StatusColumn, StatusOption, TaskStatus } from './task-status.js';
 export type { StatusOption, TaskStatus };
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
@@ -496,6 +496,39 @@ export interface PickerState {
   busyCount: number;
   unreviewedCount: number;
   blockingSources: TaskSource[];
+}
+
+export type TaskBrief = Pick<TaskRecord, 'id' | 'title' | 'status' | 'priority' | 'parentTaskId' | 'stage' | 'updatedAt'>;
+
+export interface WorkstreamBrief {
+  state: Pick<WorkstreamState, 'active' | 'title' | 'workspaceRoot' | 'taskSource' | 'orchestratorHost' | 'orchestratorConversationId'> & {
+    initialized: boolean;
+    githubProject: Pick<GitHubProjectConfig, 'enabled' | 'owner' | 'repo' | 'projectNumber' | 'projectTitle' | 'syncing'>;
+  };
+  host: OrchestratorHost;
+  workspaceBlockedReason?: WorkspaceBlockedReason;
+  pickerState?: PickerState;
+  ledger: Omit<LedgerRecord, 'history'> & { recentHistory: LedgerHistoryEntry[] };
+  board: {
+    countsByStatus: Record<string, number>;
+    totalTasks: number;
+    activeTasksTotal: number;
+    doneTasksTotal: number;
+    columns: StatusColumn[];
+  };
+  activeTasks: TaskBrief[];
+  activeTasksTruncated: boolean;
+  workers: {
+    running: number;
+    pending: number;
+    unreviewed: number;
+    total: number;
+    active: Pick<WorkerRunMeta, 'workerId' | 'taskId' | 'status' | 'role' | 'provider'>[];
+    truncated?: boolean;
+  };
+  pendingQuestionsTotal: number;
+  attentionItemsTotal: number;
+  knownProjects?: Pick<KnownProjectSummary, 'workspaceRoot' | 'title'>[];
 }
 
 export interface WorkstreamSnapshot {
