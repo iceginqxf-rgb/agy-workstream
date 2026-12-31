@@ -460,7 +460,7 @@ function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamS
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
   return compactSnapshot({
     state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
-    tasks,
+    tasks: tasks.map(task => ({ ...task, planPath: store.taskPlanPath(task.id) })),
     waitingTaskIds,
     ledger: store.getLedger(),
     workers,
@@ -1859,7 +1859,11 @@ server.registerTool(
         return { ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true };
       }
     }
-    const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
+    // Recording an answer can be retried. Claiming permission to merge must succeed only once.
+    const result = await runMergeAndVerifyPipeline({
+      ...createDefaultMergePipelineDeps(runtime),
+      answerQuestionSet: (id, answers) => runtime.store.answerQuestionSet(id, answers, { requirePending: true }),
+    }, input);
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';
     const done =

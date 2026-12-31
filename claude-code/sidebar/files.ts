@@ -2,6 +2,7 @@ import {
   SPACE, button, callout, capped, code, column, dim, empty, fixed, flexible, hairline, icon, iconButton, inset, isDesktop, listRow, markdown, row,
   sectionTitle, type Node, type View,
 } from './kit';
+import { taskPlanPath } from '../../ui/utils/orchestrator-messages';
 import { ICONS } from './icons';
 
 const MAX_PREVIEW = 60_000;
@@ -21,9 +22,9 @@ export function drawFiles(v: View): Node {
       ])),
     ], isDesktop(v) ? { rowGap: SPACE.rows } : {});
   return column(v, [
-    section(t('files.taskPlans'), t('files.noPlans'), snapshot.tasks.map(({ id }) => ({
-      label: `${sb.taskLabel(id)} / plan.md`,
-      path: `${snapshot.state.workstreamDir}/tasks/${id}/plan.md`,
+    section(t('files.taskPlans'), t('files.noPlans'), snapshot.tasks.map(task => ({
+      label: `${sb.taskLabel(task.id)} / plan.md`,
+      path: taskPlanPath(task, snapshot.state.workstreamDir),
     }))),
     section(t('files.sharedFolder'), t('files.empty'), snapshot.sharedFiles.map((f) => ({
       label: f.relativePath,

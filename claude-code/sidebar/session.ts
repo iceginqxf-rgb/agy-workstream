@@ -1,7 +1,7 @@
 import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
 import type { HandoffRecord, ReasoningEffort, TranscriptRound, TranscriptSegment, WorkerRunMeta } from '../../ui/types';
 import { resolveEffortChoices, buildModelOptions } from '../../ui/utils/cli-models';
-import { hostName } from '../../ui/utils/orchestrator-messages';
+import { hostName, hostProvider } from '../../ui/utils/orchestrator-messages';
 import { actionLine, receiptStatusPill, stepsSummary } from '../../ui/utils/session-labels';
 import {
   countOperations,
@@ -87,7 +87,7 @@ function foldedBrief(v: View, value: string): Node {
   ]);
 }
 
-const promptLogo = (host?: string) => brandSvg(host === 'claude-code' ? 'claude' : 'antigravity');
+const promptLogo = (host?: string) => brandSvg(hostProvider(host));
 
 function prompt(v: View, session: Session, { prompt: p, index }: TranscriptRound): Node | null {
   const { t } = v.sb;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as McpApp,
   applyDocumentTheme,
@@ -44,7 +44,7 @@ import {
   mergeFailureSummary,
   workerReportMessage,
   type BufferedInboxAnswer,
-  otherHostName,
+  otherHostInfo,
   takeOverMessage,
 } from './utils/orchestrator-messages';
 
@@ -67,6 +67,19 @@ const DEFAULT_TABS: DynamicTab[] = [
   { id: 'agents', kind: 'builtin', title: 'Agents' },
   { id: 'inbox', kind: 'builtin', title: 'Inbox' },
 ];
+
+// Only messages can be retried. Never put a backend action in this queue.
+type InboxMessage = BufferedInboxAnswer | string;
+const inboxScope = (key = '') => ({ key, refused: false, sending: false, submitting: new Set<string>() });
+
+function inboxKey({ workspaceRoot, taskSource, githubProject }: WorkstreamSnapshot['state']) {
+  return JSON.stringify([workspaceRoot, taskSource, githubProject.owner, githubProject.repo, githubProject.projectId]);
+}
+
+async function sendInboxMessage(app: McpApp, text: string) {
+  const result = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+  if (result?.isError) throw new Error('Message refused');
+}
 
 export function App() {
   useEffect(() => {
@@ -126,7 +139,8 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [bufferedAnswers, setBufferedAnswers] = useState<BufferedInboxAnswer[]>([]);
+  const inboxRef = useRef(inboxScope());
+  const [bufferedAnswers, setBufferedAnswers] = useState<InboxMessage[]>([]);
   const [mergingSetId, setMergingSetId] = useState<string | null>(null);
   const mergeInFlightRef = useRef(false);
   const reportingRef = useRef(new Set<string>());
@@ -160,10 +174,15 @@ export function App() {
     return boundWorkspaceRef.current ? { workspaceRoot: boundWorkspaceRef.current } : {};
   }, []);
 
+  const resetInbox = useCallback((key = '') => {
+    inboxRef.current = inboxScope(key);
+    setBufferedAnswers([]);
+    setNotice(null);
+  }, []);
+
   const resetProjectScopedUi = useCallback(() => {
     setTabs(DEFAULT_TABS);
     setActiveTabId('tasks');
-    setBufferedAnswers([]);
   }, []);
 
   // A root may be disconnected and reconnected before an old response arrives.
@@ -186,6 +205,8 @@ export function App() {
       }
       if (nextRoot) {
         boundWorkspaceRef.current = nextRoot;
+        const key = inboxKey(snap.state);
+        if (key !== inboxRef.current.key) resetInbox(key);
         // Open sessions belong to workers that the new task source hides.
         const nextSource = snap.state.taskSource;
         if (nextRoot === prevRoot && taskSourceRef.current && taskSourceRef.current !== nextSource) {
@@ -219,7 +240,7 @@ export function App() {
       markHydrated();
       setSnapshot({ ...snap, requiresProjectConfirmation: requiresConfirmation, workspaceBlockedReason: blockedReasonRef.current });
     },
-    [resetProjectScopedUi, markHydrated, advanceBinding]
+    [resetProjectScopedUi, resetInbox, markHydrated, advanceBinding]
   );
 
   const flashNotice = useCallback((msg: string) => {
@@ -260,7 +281,7 @@ export function App() {
   );
 
   // The conversation takes the project over, because only it knows its own ID.
-  const otherHost = otherHostName(snapshot);
+  const otherHost = otherHostInfo(snapshot);
   const takeOver = async () => {
     try {
       await appRef.current?.sendMessage({
@@ -505,36 +526,37 @@ export function App() {
     [refreshSnapshot, wsArg]
   );
 
-  const flushBufferedAnswers = useCallback(
-    async (items: BufferedInboxAnswer[]) => {
-      const app = appRef.current;
-      if (!app) return;
-      if (items.length === 0) return;
-      // Emptied first, so that a poll meanwhile does not send them again.
-      setBufferedAnswers([]);
-      flashNotice(
-        items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length })
-      );
-      try {
-        await app.sendMessage({
-          role: 'user',
-          content: [{ type: 'text', text: answersMessage(items, taskLabelRef.current) }],
-        });
-      } catch {
-        // Surface may not support sendMessage
-      }
-    },
-    [flashNotice, t]
-  );
-
-  // Auto-flush: if all pending questions are gone (e.g. withdrawn externally)
-  // while answers are still buffered, send them so they are not lost.
-  useEffect(() => {
-    if (bufferedAnswers.length === 0) return;
-    const stillPending = snapshot.pendingQuestions.filter((q) => q.status === 'pending').length;
-    if (stillPending === 0) {
-      void flushBufferedAnswers(bufferedAnswers);
+  const flushBufferedAnswers = useCallback(async () => {
+    const app = appRef.current;
+    const scope = inboxRef.current;
+    const items = bufferedAnswers;
+    if (!app || scope.sending || !items.length || scope.key !== inboxKey(snapshot.state)) return;
+    scope.sending = true;
+    scope.refused = false;
+    const answers = items.filter(item => typeof item !== 'string');
+    const messages = items.filter(item => typeof item === 'string');
+    if (answers.length) messages.push(answersMessage(answers, taskLabelRef.current));
+    try {
+      await sendInboxMessage(app, messages.join('\n\n'));
+      if (scope !== inboxRef.current) return;
+      // New answers may have arrived during the send.
+      setBufferedAnswers(prev => prev.slice(items.length));
+      flashNotice(items.length === 1 ? t('app.decisionSent') : t('app.decisionsSent', { count: items.length }));
+    } catch {
+      if (scope !== inboxRef.current) return;
+      scope.refused = true;
+      flashNotice(t('session.sendError.generic'));
+    } finally {
+      scope.sending = false;
     }
+  }, [bufferedAnswers, flashNotice, t, snapshot.state]);
+
+  // A failed send waits for "Send now", even if polling returns an empty Inbox.
+  useEffect(() => {
+    if (!bufferedAnswers.length || inboxRef.current.refused) return;
+    const pending = snapshot.pendingQuestions.some(q => q.status === 'pending' &&
+      !bufferedAnswers.some(item => typeof item !== 'string' && item.setId === q.id));
+    if (!pending) void flushBufferedAnswers();
   }, [bufferedAnswers, snapshot.pendingQuestions, flushBufferedAnswers]);
 
   const runBackendMerge = async (
@@ -544,6 +566,7 @@ export function App() {
   ) => {
     const app = appRef.current;
     if (!app || mergeInFlightRef.current) return;
+    const scope = inboxRef.current;
     mergeInFlightRef.current = true;
     setMergingSetId(set.id);
     const ws = wsArg();
@@ -552,11 +575,16 @@ export function App() {
     const target = mergeAndVerifyTarget(action);
     // Computed before the pipeline runs, while the snapshot still matches the decision.
     const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
-    const tellOrchestrator = async (text: string) => {
+    const tellOrchestrator = async (text: string, notice: string) => {
+      if (scope !== inboxRef.current) return;
       try {
-        await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+        await sendInboxMessage(app, text);
+        if (scope === inboxRef.current) flashNotice(notice);
       } catch {
-        // Surface may not support sendMessage
+        if (scope !== inboxRef.current) return;
+        scope.refused = true;
+        setBufferedAnswers(prev => [...prev, text]);
+        flashNotice(t('session.sendError.generic'));
       }
     };
     try {
@@ -587,39 +615,42 @@ export function App() {
         failure = mergeFailureSummary(undefined, err instanceof Error ? err.message : String(err));
       }
 
+      if (scope !== inboxRef.current) return;
       if (res?.staleApproval === true) {
         flashNotice(res.error || failure || 'Approval is still pending. Review the linked pull request.');
         await refreshSnapshot();
         return;
       }
 
-      if (rest.length > 0) {
-        setBufferedAnswers((prev) => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
-      }
-
+      let recorded = failure === null;
       if (failure !== null) {
         // The pipeline may fail before persisting the answer, which would leave the card
         // approvable a second time. Re-writing the same answer is harmless.
         try {
-          await app.callServerTool({
+          const saved = await app.callServerTool({
             name: 'app_answer_question',
             arguments: { questionSetId: set.id, answers, ...ws },
           });
+          recorded = !saved.isError;
         } catch {
           // The next snapshot shows the card again if nothing was persisted.
         }
         await tellOrchestrator(
-          `[Workstream] ${accept ? 'Auto-accept' : 'Auto-merge'} failed for ${prs}: ${failure}. Please inspect and resolve.`
+          `[Workstream] ${accept ? 'Auto-accept' : 'Auto-merge'} failed for ${prs}: ${failure}. Please inspect and resolve.`,
+          t(accept ? 'app.acceptFailedFallback' : 'app.mergeFailedFallback')
         );
-        flashNotice(t(accept ? 'app.acceptFailedFallback' : 'app.mergeFailedFallback'));
       } else if (res?.needsPluginReload) {
         const commit = res.headCommit ? ` (${res.headCommit})` : '';
         await tellOrchestrator(
-          `[Workstream] ${accept ? 'Accepted' : 'Merged & verified'} ${prs}${commit}. Please reload plugin (RefreshMcpServers).`
+          `[Workstream] ${accept ? 'Accepted' : 'Merged & verified'} ${prs}${commit}. Please reload plugin (RefreshMcpServers).`,
+          accept ? t('app.accepted', { taskId: prs }) : t('app.mergeVerifiedReload', { prs })
         );
-        flashNotice(accept ? t('app.accepted', { taskId: prs }) : t('app.mergeVerifiedReload', { prs }));
       } else {
         flashNotice(accept ? t('app.accepted', { taskId: prs }) : t('app.mergeVerified', { prs }));
+      }
+      if (scope !== inboxRef.current) return;
+      if (recorded && rest.length > 0) {
+        setBufferedAnswers(prev => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
       }
       await refreshSnapshot();
     } finally {
@@ -634,31 +665,33 @@ export function App() {
   ) => {
     const app = appRef.current;
     if (!app) return;
-    const action = resolveBackendAction(set, answers, snapshot);
-    if (action) {
-      await runBackendMerge(set, answers, action);
-      return;
-    }
-    const result = await app.callServerTool({
-      name: 'app_answer_question',
-      arguments: { questionSetId: set.id, answers, ...wsArg() },
-    });
-    if (result.isError) {
-      flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
+    const scope = inboxRef.current;
+    if (scope.key !== inboxKey(snapshot.state) || scope.submitting.has(set.id) ||
+        bufferedAnswers.some(item => typeof item !== 'string' && item.setId === set.id)) return;
+    scope.submitting.add(set.id);
+    try {
+      const action = resolveBackendAction(set, answers, snapshot);
+      if (action) {
+        await runBackendMerge(set, answers, action);
+        return;
+      }
+      const result = await app.callServerTool({
+        name: 'app_answer_question',
+        arguments: { questionSetId: set.id, answers, ...wsArg() },
+      });
+      if (scope !== inboxRef.current) return;
+      if (result.isError) {
+        flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
+      } else {
+        setBufferedAnswers(prev => [...prev, { setId: set.id, taskId: set.taskId, answers }]);
+        flashNotice(t('app.queuedReady', { count: bufferedAnswers.length + 1 }));
+      }
       await refreshSnapshot();
-      return;
+    } catch (error) {
+      if (scope === inboxRef.current) flashNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      scope.submitting.delete(set.id);
     }
-    const remainingPending = snapshot.pendingQuestions.filter(
-      (q) => q.status === 'pending' && q.id !== set.id
-    ).length;
-    const nextBuffer = [...bufferedAnswers, { setId: set.id, taskId: set.taskId, answers }];
-    if (remainingPending === 0) {
-      void flushBufferedAnswers(nextBuffer);
-    } else {
-      setBufferedAnswers(nextBuffer);
-      flashNotice(t('app.queuedReady', { count: nextBuffer.length }));
-    }
-    await refreshSnapshot();
   };
 
   const handleDismissAttention = async (id: string) => {
@@ -908,13 +941,14 @@ export function App() {
     blockedReasonRef.current = undefined;
     acceptAfterRef.current = new Date().toISOString();
     resetProjectScopedUi();
+    resetInbox();
     setSnapshot((prev) => {
       const next = createFallbackSnapshot();
       next.profiles.uiLanguage = prev.profiles.uiLanguage;
       return next;
     });
     void refreshSnapshot();
-  }, [advanceBinding, resetProjectScopedUi, refreshSnapshot]);
+  }, [advanceBinding, resetProjectScopedUi, resetInbox, refreshSnapshot]);
 
   const handleRefreshClis = async (opts?: { silent?: boolean }) => {
     const app = appRef.current;
@@ -993,8 +1027,8 @@ export function App() {
       {otherHost && activeTab.kind !== 'agent_session' && (
         <div className="ws-inline-callout ws-take-over">
           <span className="ws-inline-callout-text">
-            <AgentBrandIcon provider={otherHost === 'Claude Code' ? 'claude' : 'antigravity'} size={14} />
-            <span className="ws-take-over-text">{t('takeOver.by', { host: otherHost })}</span>
+            <AgentBrandIcon provider={otherHost.provider} size={14} />
+            <span className="ws-take-over-text">{t('takeOver.by', { host: otherHost.name })}</span>
           </span>
           <button type="button" className="ws-btn ws-btn-sm" onClick={() => void takeOver()}>{t('takeOver.action')}</button>
         </div>
@@ -1115,7 +1149,7 @@ export function App() {
             onDismissAttention={handleDismissAttention}
             onOpenFile={handleOpenFile}
             bufferedCount={bufferedAnswers.length}
-            onFlushBuffered={() => void flushBufferedAnswers(bufferedAnswers)}
+            onFlushBuffered={() => void flushBufferedAnswers()}
             mergingSetId={mergingSetId}
           />
         ) : (

@@ -28,7 +28,7 @@ import {
   splitReply,
   type ReplyState,
 } from '../utils/session-view';
-import { hostName } from '../utils/orchestrator-messages';
+import { hostName, hostProvider } from '../utils/orchestrator-messages';
 import { actionLine, receiptStatusPill, stepsSummary } from '../utils/session-labels';
 
 interface AgentSessionTabProps {
@@ -251,7 +251,7 @@ function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: Transcrip
           <span className="ws-msg-icon" aria-hidden="true"><IconUser /></span>
         ) : (
           <span className="ws-msg-icon" role="img" aria-label={source} title={source}>
-            <AgentBrandIcon provider={prompt.host === 'claude-code' ? 'claude' : 'antigravity'} size={14} />
+            <AgentBrandIcon provider={hostProvider(prompt.host)} size={14} />
           </span>
         )}
         {isUser ? <span className="ws-role-chip ws-role-user">{t('session.you')}</span> : <RoleChip role="orchestrator" />}

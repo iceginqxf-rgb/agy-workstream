@@ -1,4 +1,4 @@
-import type { OrchestratorHost } from '../server/data-dir.js';
+import type { OrchestratorHost } from '../server/host-types.js';
 import type { StatusOption, TaskStatus } from '../server/task-status.js';
 export type { StatusOption, TaskStatus };
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
@@ -41,6 +41,7 @@ export interface WorkerProfileSelection {
 }
 
 export interface TaskRecord {
+  planPath?: string;
   id: string;
   title: string;
   notes: string;

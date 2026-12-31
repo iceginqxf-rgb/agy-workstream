@@ -1,4 +1,4 @@
-import React from 'react';
+import { taskPlanPath } from '../utils/orchestrator-messages';
 import { taskLabels } from '../../server/task-label';
 import type { WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
@@ -15,7 +15,7 @@ export function FilesTab({ snapshot, onOpenFile }: FilesTabProps) {
   const planFiles = snapshot.tasks.map((t) => ({
     id: t.id,
     label: `${taskLabel(t.id)} / plan.md`,
-    absPath: `${snapshot.state.workstreamDir}/tasks/${t.id}/plan.md`,
+    absPath: taskPlanPath(t, snapshot.state.workstreamDir),
   }));
 
   return (

@@ -1298,3 +1298,35 @@ describe('task source Settings UI', () => {
     assert.ok(descAt > cardClose, 'ws-source-desc follows the card close');
   });
 });
+
+it('archives terminal workers only on a remote transition to Done or Canceled', async () => {
+  const store = newStore();
+  const { sync } = fakeGitHub(store);
+  await sync.bindProject({ projectNumber: 1 });
+  const columns = ['Todo', 'Done', 'Canceled', 'In Progress'].map(name => ({ id: 'o_' + name.toLowerCase().replace(' ', '_'), name }));
+  store.saveState({ githubProject: { ...store.getState().githubProject, statusColumns: columns } });
+  const remote = columns.slice(1).map(({ id, name }, i) => {
+    const number = i + 1;
+    const itemId = 'pv_' + number;
+    const url = 'https://github.com/acme/widgets/issues/' + number;
+    const task = store.createTask({ title: name, status: 'todo', importedIssue: {
+      owner: 'acme', repo: 'widgets', number, url, projectItemId: itemId, lastSyncedAt: new Date().toISOString(),
+    } });
+    store.saveWorkerMeta(meta(task, { workerId: id, orchestratorNotified: false }));
+    store.saveWorkerMeta(meta(task, { workerId: id + '_kept', archived: false }));
+    store.saveWorkerMeta(meta(task, { workerId: id + '_pending', status: 'pending' }));
+    return { title: name, repo: 'acme/widgets', number, itemId, url, statusOptionId: id };
+  });
+  sync.pullFromProject = async () => remote;
+  const result = await sync.syncAllTasks();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.pulledUpdated, 3);
+  for (const { statusOptionId: id } of remote) {
+    const worker = store.readWorkerMeta(id)!;
+    const terminal = id !== 'o_in_progress';
+    assert.equal(worker.archived, terminal ? true : undefined);
+    assert.equal(worker.orchestratorNotified, terminal);
+    assert.equal(store.readWorkerMeta(id + '_kept')!.archived, false);
+    assert.equal(store.readWorkerMeta(id + '_pending')!.archived, undefined);
+  }
+});

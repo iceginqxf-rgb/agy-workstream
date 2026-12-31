@@ -104,6 +104,7 @@ it('#214 bounds actual UTF-8 stdio lines, preserves the last reply and acknowled
     assert.equal(snap.pendingQuestionsTotal, 2);
     assert.equal(snap.pendingQuestions.length, 2);
     assert.equal(snap.tasks.length, 220);
+    assert.equal(snap.tasks[0].planPath, store.taskPlanPath(snap.tasks[0].id));
     assert.equal(snap.workers.length, 310);
     assert.ok(snap.tasks[0].links.some((link: object) => 'document' in link));
     assert.equal(snap.sharedFilesTotal, 3101);
@@ -624,3 +625,31 @@ for (const name of ['spawn_worker', 'spawn_validator']) {
     } else assert.match(worker.nativeSubagentBrief, /Independently review/);
   });
 }
+
+it('keeps snapshots usable and external dispatch identifiable with 525 KB titles', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-title-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const store = new WorkstreamStore({ workspaceRoot: path.join(home, 'project'), pluginDataDir: path.join(home, 'data') });
+  const title = '大'.repeat(175000);
+  store.initializeProject(title);
+  const task = store.createTask({ title: 'Small' });
+  // Keep the CLI unavailable: an external dispatch still returns a durable worker record.
+  const { call } = await session(t, home, store, { PATH: '/usr/bin:/bin' });
+  for (const name of ['open_workstream', 'app_get_snapshot']) {
+    const snap = (await call(name)).structuredContent;
+    assert.equal(snap.state.workspaceRoot, store.workspaceRoot);
+    assert.ok(jsonBytes(snap.state.title) <= 512);
+    assert.match(snap.state.title, /^大+…$/);
+    assert.equal(snap.tasks[0].planPath, store.taskPlanPath(task.id));
+  }
+  assert.equal(store.getState().title, title);
+  const result = await call('spawn_worker', {
+    taskId: task.id, title, prompt: 'Inspect this project', provider: 'droid', role: 'research', skills: [],
+  });
+  const [worker] = store.listWorkers();
+  assert.equal(result.structuredContent.truncated, true);
+  assert.deepEqual(result.structuredContent.worker, {
+    workerId: worker.workerId, taskId: task.id, provider: 'droid', status: worker.status,
+  });
+  assert.ok(result.content[0].text.includes(worker.workerId));
+});

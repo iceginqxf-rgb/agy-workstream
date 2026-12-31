@@ -262,3 +262,132 @@ it('keeps agent groups exclusive with terminal tasks, explicit archive preferenc
   assert.deepEqual(grouped(snap.workers.slice(idle.length, -2), '1h'), [['waiting', ['a']], ['running', ['b', 'c']]]);
   assert.deepEqual(countActiveAgents(snap), { waitingCount: 2, runningCount: 2 });
 });
+
+const chrome = process.env.CHROME_BIN;
+if (chrome) it('opens canonical plans and retries only undelivered Inbox messages within their source', async t => {
+  const { build } = await import('vite');
+  const { execFileSync } = await import('node:child_process');
+  const { default: fs } = await import('node:fs');
+  const { default: path } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const tmp = fs.mkdtempSync(path.join(tmpdir(), 'ws-inbox-ui-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
+  const snap = snapshot();
+  snap.host = 'antigravity';
+  snap.state.initialized = true;
+  snap.state.orchestratorHost = 'claude-code';
+  snap.state.githubProject = { enabled: true, owner: 'org', repo: 'one', autoSyncOnTaskUpdate: false };
+  snap.tasks = [{ ...task, planPath: '/canonical/plan.md' },
+    { ...task, id: 'TASK-2', links: [{ document: { path: 'other.md' } }] }];
+  const bridge = `
+    export const applyDocumentTheme = () => {}, applyHostStyleVariables = () => {};
+    export class App {
+      async connect() { window.bridge = this; window.dispatchEvent(new Event('ready')); }
+      getHostContext() { return { locale: 'en' }; }
+      request({ params }) { window.opened = params.uri; }
+      sendMessage({ content }) { return window.send(content[0].text); }
+      callServerTool({ name }) {
+        if (name === 'app_answer_question' || name === 'app_merge_and_verify') {
+          window.writes.push(name);
+          window.snap.pendingQuestions = [];
+          return { structuredContent: { ok: true, needsPluginReload: true } };
+        }
+        return { structuredContent: structuredClone(window.snap) };
+      }
+    }`;
+  const probe = `
+    import '../ui/main';
+    const snap = window.snap = ${JSON.stringify(snap)};
+    const writes = window.writes = [], messages = [];
+    const tick = () => new Promise(resolve => setTimeout(resolve, 60));
+    const check = (ok, name) => { if (!ok) throw Error(name + ' ' + document.body.innerText.slice(-180)); };
+    const click = async (selector, index = 0) => {
+      const el = document.querySelectorAll(selector)[index];
+      check(el, selector);
+      el.click();
+      await tick();
+    };
+    const show = async () => {
+      window.bridge.ontoolresult({ structuredContent: structuredClone(snap) });
+      await tick();
+    };
+    const submit = async (id, merge = false) => {
+      snap.pendingQuestions = [{ id, owner: 'orchestrator', status: 'pending', questions: [{
+        header: 'Scope', question: merge ? 'Merge PR #7?' : 'Size?', context: 'https://github.com/org/one/pull/7',
+        options: [merge ? 'Merge' : 'Small'],
+      }] }];
+      await show();
+      await click('.ws-decision-confirm');
+    };
+    const resend = '.ws-inbox-batch-bar-send';
+    async function run() {
+      await show();
+      check(document.querySelector('.ws-take-over img') && document.body.innerText.includes('Claude Code'), 'holder');
+      await click('.ws-plus-wrap button');
+      await click('.ws-popover-item', 3);
+      await click('.ws-file-card button');
+      check(window.opened === 'file:///canonical/plan.md', 'canonical');
+      await click('.ws-file-card button', 1);
+      check(window.opened === 'file:///demo/.workstream/tasks/TASK-2/plan.md', 'fallback');
+      await click('.ws-dtab', 2);
+      window.send = text => { messages.push(text); throw Error('offline'); };
+      await submit('ordinary');
+      await show();
+      check(messages.length === 1 && document.body.innerText.includes('Failed to send message'), 'silent or repeated send');
+      check(!document.body.innerText.includes('Decision sent') && document.querySelector(resend), 'false success');
+      window.send = text => { messages.push(text); return {}; };
+      await click(resend);
+      check(messages.length === 2 && messages[0] === messages[1] && writes.length === 1, 'replayed answer');
+      check(!document.querySelector(resend) && document.body.innerText.includes('Decision sent'), 'missing success');
+      window.send = text => { messages.push(text); return { isError: true }; };
+      await submit('merge', true);
+      await show();
+      check(messages.length === 3 && messages[2].includes('reload plugin'), 'merge notice lost');
+      window.send = text => { messages.push(text); return {}; };
+      await click(resend);
+      check(messages[3] === messages[2] && writes.join() === 'app_answer_question,app_merge_and_verify', 'replayed merge');
+      let reject;
+      window.send = () => new Promise((_, fail) => { reject = fail; });
+      await submit('late');
+      snap.state.taskSource = 'github_project';
+      await show();
+      reject(Error('late'));
+      await tick();
+      check(!document.querySelector(resend), 'stale retry after source change');
+      window.send = () => { throw Error('offline'); };
+      await submit('rebind');
+      check(document.querySelector(resend), 'missing retry');
+      snap.state.githubProject.repo = 'two';
+      await show();
+      check(!document.querySelector(resend), 'stale retry after repository change');
+      await submit('other-project');
+      check(document.querySelector(resend), 'missing retry after repository change');
+      snap.state.workspaceRoot = '/another';
+      await show();
+      await click('.ws-dtab', 2);
+      check(!document.querySelector(resend), 'stale retry after project change');
+      return 'PASS';
+    }
+    window.addEventListener('ready', () => run().catch(String).then(result => document.body.textContent = result));
+  `;
+  const entry = path.resolve(import.meta.dirname, 'inbox-probe.tsx');
+  const output = await build({
+    configFile: false, logLevel: 'error', define: { 'process.env.NODE_ENV': '"production"' },
+    plugins: [{
+      name: 'inbox-probe', enforce: 'pre',
+      resolveId: id => id === entry || id === '@modelcontextprotocol/ext-apps' ? id : null,
+      load: id => id === entry ? probe : id === '@modelcontextprotocol/ext-apps' ? bridge : null,
+    }],
+    build: { write: false, lib: { entry, formats: ['iife'], name: 'InboxProbe' } },
+  });
+  assert.ok(Array.isArray(output));
+  const page = path.join(tmp, 'probe.html');
+  fs.writeFileSync(path.join(tmp, 'probe.js'), output[0].output[0].code);
+  fs.writeFileSync(page, '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="probe.js"></script>');
+  const html = execFileSync(chrome, [
+    '--headless=new', '--no-first-run', '--disable-background-networking', '--virtual-time-budget=5000',
+    '--user-data-dir=' + path.join(tmp, 'chrome'), '--dump-dom', pathToFileURL(page).href,
+  ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
+  assert.match(html.slice(0, 500), /<body>PASS<\/body>/);
+});

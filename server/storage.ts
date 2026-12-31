@@ -9,6 +9,7 @@ import {
 import { isCurrentStatus, isStandardStatus, projectStatus, statusColumns, statusIndex } from './task-status.js';
 import { withStateLock } from './state-lock.js';
 import { issueTaskId, taskLabel } from './task-label.js';
+import { isDeepStrictEqual } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -489,19 +490,6 @@ export function recordConversationWorkspace(
     writeJsonAtomic(mapPath, map);
   } catch {
     // Non-fatal
-  }
-}
-
-export function readConversationWorkspace(
-  pluginDataDir: string,
-  conversationId: string
-): string | null {
-  try {
-    const map = readJsonSafe<Record<string, string>>(conversationWorkspacesPath(pluginDataDir), {});
-    const root = map?.[conversationId];
-    return typeof root === 'string' && root ? path.resolve(root) : null;
-  } catch {
-    return null;
   }
 }
 
@@ -1399,13 +1387,24 @@ export class WorkstreamStore {
     return readJsonSafe<PendingQuestionSet[]>(this.questionsPath, []);
   }
 
+  private withQuestionsLock<T>(edit: (sets: PendingQuestionSet[]) => T): T {
+    const unlock = lockFileSync(this.workstreamDir, 'pending-questions');
+    try {
+      // A failed read must not turn the next enqueue into a replacement of the whole Inbox.
+      const sets = fs.existsSync(this.questionsPath) ? JSON.parse(fs.readFileSync(this.questionsPath, 'utf8')) : [];
+      if (!Array.isArray(sets)) throw new Error('Invalid pending question list');
+      return edit(sets);
+    } finally {
+      unlock();
+    }
+  }
+
   queueQuestions(input: {
     owner?: string;
     threadId?: string | null;
     taskId?: string | null;
     questions: AskQuestionItem[];
   }): PendingQuestionSet {
-    const sets = this.listQuestionSets();
     const task = input.taskId ? this.readTask(input.taskId) : null;
     const created: PendingQuestionSet = {
       prUrls: task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []) ?? [],
@@ -1418,35 +1417,50 @@ export class WorkstreamStore {
       createdAt: nowIso(),
       resolvedAt: null,
     };
-    sets.push(created);
-    writeJsonAtomic(this.questionsPath, sets);
+    this.withQuestionsLock(sets => {
+      sets.push(created);
+      writeJsonAtomic(this.questionsPath, sets);
+    });
     return created;
   }
 
   answerQuestionSet(
     questionSetId: string,
-    answers: Array<{ header: string; question: string; answer: string | string[] }>
+    answers: NonNullable<PendingQuestionSet['answers']>,
+    { requirePending = false } = {}
   ): PendingQuestionSet {
-    const sets = this.listQuestionSets();
-    const target = sets.find((s) => s.id === questionSetId);
-    if (!target) throw new Error(`Question set ${questionSetId} not found`);
-    const normalized = normalizeQuestionAnswers(target, answers);
-    if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
-    target.status = 'answered';
-    target.answers = normalized;
-    target.resolvedAt = nowIso();
-    writeJsonAtomic(this.questionsPath, sets);
-    return target;
+    return this.withQuestionsLock(sets => {
+      const target = sets.find(s => s.id === questionSetId);
+      if (!target) throw new Error(`Question set ${questionSetId} not found`);
+      if (target.status !== 'pending' && target.status !== 'answered') {
+        throw new Error(`Question set ${questionSetId} is ${target.status}`);
+      }
+      const normalized = normalizeQuestionAnswers(target, answers);
+      if (!normalized) throw new Error('Answers do not match the stored questions or allowed selections.');
+      if (target.status === 'answered') {
+        if (requirePending) throw new Error(`Question set ${questionSetId} already consumed`);
+        if (isDeepStrictEqual(target.answers, normalized)) return target;
+        throw new Error(`Question set ${questionSetId} already answered differently`);
+      }
+      target.status = 'answered';
+      target.answers = normalized;
+      target.resolvedAt = nowIso();
+      writeJsonAtomic(this.questionsPath, sets);
+      return target;
+    });
   }
 
   withdrawQuestionSet(questionSetId: string): PendingQuestionSet {
-    const sets = this.listQuestionSets();
-    const target = sets.find((s) => s.id === questionSetId);
-    if (!target) throw new Error(`Question set ${questionSetId} not found`);
-    target.status = 'withdrawn';
-    target.resolvedAt = nowIso();
-    writeJsonAtomic(this.questionsPath, sets);
-    return target;
+    return this.withQuestionsLock(sets => {
+      const target = sets.find(s => s.id === questionSetId);
+      if (!target) throw new Error(`Question set ${questionSetId} not found`);
+      if (target.status === 'withdrawn') return target;
+      if (target.status !== 'pending') throw new Error(`Question set ${questionSetId} is ${target.status}`);
+      target.status = 'withdrawn';
+      target.resolvedAt = nowIso();
+      writeJsonAtomic(this.questionsPath, sets);
+      return target;
+    });
   }
 
   listAttentionItems(): AttentionItem[] {

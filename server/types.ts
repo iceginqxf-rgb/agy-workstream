@@ -1,13 +1,11 @@
-import type { OrchestratorHost } from './data-dir.js';
-import type { STATUS_TO_GITHUB, StatusOption, TaskStatus } from './task-status.js';
+import type { OrchestratorHost } from './host-types.js';
+import type { StatusOption, TaskStatus } from './task-status.js';
 export type { StatusOption, TaskStatus };
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
 
 /** Where tasks come from. Only one source is active; records of the other stay on disk, hidden. */
 export type TaskSource = 'native' | 'github_project';
-
-export type GitHubProjectStatusOption = typeof STATUS_TO_GITHUB[keyof typeof STATUS_TO_GITHUB];
 
 export type TaskLink =
   | { session_id: string }
@@ -494,7 +492,7 @@ export interface WorkstreamSnapshot {
   /** The host this server runs in. */
   host?: OrchestratorHost;
   state: WorkstreamState;
-  tasks: TaskRecord[];
+  tasks: Array<TaskRecord & { planPath?: string }>;
   tasksTotal?: number;
   waitingTaskIds: string[];
   ledger: LedgerRecord;
