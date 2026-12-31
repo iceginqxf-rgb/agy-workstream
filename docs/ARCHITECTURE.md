@@ -198,9 +198,13 @@ After a confirmed merge, `cleanupMergedHead` removes the worktree and branch of 
 
 ## 7. Hosts
 
-For the current external CLI lifecycle on both hosts, see the [multi-host design](MULTI-HOST-ARCHITECTURE.md), which supersedes the server-owned Antigravity worker description below.
+For the current external CLI lifecycle across hosts, see the [multi-host design](MULTI-HOST-ARCHITECTURE.md), which supersedes the server-owned Antigravity worker description below.
 
 Antigravity reads `plugin.json`, `mcp_config.json` and `hooks.json`. Claude Code reads `.claude-plugin/plugin.json`, which declares the MCP server inline and points to `claude-code/hooks.json`. Both load `skills/` and `agents/`. Both work on the same `.workstream/` in a project, so either can continue what the other began. `claude-code/mcp-server.mjs` and `claude-code/hook.mjs` set `WORKSTREAM_HOST`. `server/data-dir.ts` and `hooks/plugin-data.mjs` read it to select the Worker settings file and the native provider.
+
+Codex Desktop 的本地 marketplace 位于 `codex/.agents/plugins/marketplace.json`，指向可整体复制的 `codex/harness-workstream/`。运行 `pnpm build:codex` 后，`scripts/build-codex-package.mjs` 将编译后的服务端、单文件 UI（小于 1 MiB）、共享 Hook、watcher 和已解引用的服务端生产依赖放入包内 `runtime/`。该目录不提交。已有构建时可用 `node scripts/build-codex-package.mjs --out <空目录>` 单独生成运行目录。
+
+包根 `plugin.json` 和 `mcp.json` 分别声明展示信息、Hook 和 stdio 入口。`mcp/server.mjs` 跳过 Worker 进程，`hooks/adapter.mjs` 转译 SessionStart、PreToolUse 和 Stop。包内 `skills/workstream/SKILL.md` 要求显式传入真实仓库的绝对路径，避免将缓存工作目录当作项目。Codex 使用线程内 MCP App，保存项目设置时写入 `.workstream/profiles.codex.json`，仅派发外部 CLI Worker，通过包内 watcher 等待结果。
 
 The plugin manifests, `package.json` and the MCP server in `server/index.ts` share version `0.1.0`. The MCP App client in `ui/App.tsx` reports its own version, `0.2.0`. These versions alone cannot identify a running build.
 

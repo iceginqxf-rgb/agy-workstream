@@ -32,9 +32,9 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     }
     assert.ok(isRegisteredHost(host.id));
     assert.equal(getHostDescriptor(host.id), host);
-    // Phase 3B 才会添加独立安装包，已有清单仍须校验。
-    if (host.id === 'codex') assert.equal(host.installEntry, 'codex/harness-workstream/plugin.json');
-    else assert.ok(JSON.parse(read(host.installEntry)).name);
+    const { name, version } = JSON.parse(read(host.installEntry));
+    assert.equal(name, 'harness-workstream');
+    assert.equal(version, JSON.parse(read('package.json')).version);
   }
   for (const id of [undefined, 'unknown', '__proto__', 'constructor']) {
     assert.equal(isRegisteredHost(id), false);
@@ -61,6 +61,30 @@ it('keeps host selection in the registry and prevents new host branches in share
         allowed.splice(index, 1);
       }
     }
+  }
+});
+
+it('三个宿主及共享模块不得导入其他宿主的实现或类型', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const hosts = new Set<string>(Object.keys(HOST_REGISTRY));
+  function check(dir: string, owner: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (file !== path.join(root, 'codex/harness-workstream/runtime')) check(file, owner);
+      } else if (/\.[cm]?[jt]sx?$/.test(file)) {
+        for (const { fileName } of ts.preProcessFile(readFileSync(file, 'utf8'), true, true).importedFiles) {
+          const target = fileName.startsWith('.') || path.isAbsolute(fileName)
+            ? path.relative(root, path.resolve(dir, fileName)) : fileName;
+          const host = target.split(path.sep)[0];
+          assert.ok(!hosts.has(host) || host === owner, file + ' 导入了 ' + fileName);
+        }
+      }
+    }
+  }
+  const entries = readdirSync(root).filter(dir => hosts.has(dir));
+  for (const dir of [...entries, 'server', 'hooks', 'scripts', 'ui']) {
+    check(path.join(root, dir), dir);
   }
 });
 
