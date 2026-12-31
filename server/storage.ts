@@ -13,7 +13,7 @@ import { isDeepStrictEqual } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, HOST_DESCRIPTOR, isDisallowedWorkspaceRoot } from './data-dir.js';
+import { DATA_DIR, HOST_DESCRIPTOR, isDisallowedWorkspaceRoot, pluginDataDir } from './data-dir.js';
 import { defaultExternalProfile } from './workers/adapters.js';
 import type {
   AttentionItem,
@@ -196,6 +196,24 @@ function writeJsonAtomicIfChanged(filePath: string, data: unknown): void {
     // Fall through to write
   }
   writeJsonAtomic(filePath, data);
+}
+
+export interface PickerBinding {
+  workspaceRoot: string | null;
+  bindingVersion: number;
+  updatedAt: string;
+}
+
+export function readPickerBinding(dataDir: string): PickerBinding {
+  const file = path.join(dataDir, 'picker-binding.json');
+  if (!fs.existsSync(file)) return { workspaceRoot: null, bindingVersion: 0, updatedAt: '' };
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+export function writePickerBinding(dataDir: string, workspaceRoot: string | null, bindingVersion: number) {
+  const binding: PickerBinding = { workspaceRoot, bindingVersion, updatedAt: nowIso() };
+  writeJsonAtomic(path.join(dataDir, 'picker-binding.json'), binding);
+  return binding;
 }
 
 // === Known Projects Registry (machine-global, under pluginDataDir) ===
@@ -599,11 +617,7 @@ export class WorkstreamStore {
     pluginDataDir?: string;
     createIfMissing?: boolean;
   }) {
-    this.pluginDataDir =
-      options.pluginDataDir ||
-      process.env.WORKSTREAM_DATA_DIR ||
-      process.env.PLUGIN_DATA ||
-      path.join(process.env.HOME || '/tmp', '.gemini', 'config', 'plugin-data', 'harness-workstream');
+    this.pluginDataDir = options.pluginDataDir || pluginDataDir();
     this.createIfMissing = options.createIfMissing !== false;
 
     if (options.workspaceRoot) {
@@ -1638,10 +1652,9 @@ export class WorkstreamStore {
    * Snapshot lists scoped to the active task source. Entries that name no task
    * (or a deleted one) are kept.
    */
-  readActiveSourceView() {
+  readActiveSourceView(allWorkers = this.listAllWorkers()) {
     const active = this.getTaskSource();
     const allTasks = this.listAllTasks().tasks;
-    const allWorkers = this.listAllWorkers();
     const hiddenTasks = new Set(allTasks.filter((t) => t.taskSource !== active).map((t) => t.id));
     const hiddenWorkers = new Set(allWorkers.filter((w) => w.taskSource !== active).map((w) => w.workerId));
     const shows = (taskId?: string | null) => !taskId || !hiddenTasks.has(taskId);

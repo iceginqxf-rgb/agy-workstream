@@ -1,7 +1,8 @@
-import type { OrchestratorHost } from '../server/host-types.js';
+import type { HostBrand, OrchestratorHost } from '../server/host-types.js';
 import type { StatusOption, TaskStatus } from '../server/task-status.js';
 export type { StatusOption, TaskStatus };
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
+export type AgentBrand = WorkerProvider | HostBrand;
 export type ReasoningEffort =
   | 'none'
   | 'off'
@@ -328,7 +329,18 @@ export interface KnownProjectSummary {
   runningWorkerCount: number;
 }
 
+export interface PickerState {
+  selectedWorkspaceRoot: string | null;
+  bindingVersion: number;
+  locked: boolean;
+  lockReason: string | null;
+  busyCount: number;
+  unreviewedCount: number;
+  blockingSources: TaskSource[];
+}
+
 export interface WorkstreamSnapshot {
+  pickerState?: PickerState;
   /** Shared active-context discovery needs explicit confirmation before editing project settings. */
   requiresProjectConfirmation?: boolean;
   workspaceBlockedReason?: 'non_project_dir';

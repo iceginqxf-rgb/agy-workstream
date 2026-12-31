@@ -488,7 +488,18 @@ export interface WorkspaceCapabilities {
   githubOrigin?: string;
 }
 
+export interface PickerState {
+  selectedWorkspaceRoot: string | null;
+  bindingVersion: number;
+  locked: boolean;
+  lockReason: string | null;
+  busyCount: number;
+  unreviewedCount: number;
+  blockingSources: TaskSource[];
+}
+
 export interface WorkstreamSnapshot {
+  pickerState?: PickerState;
   /** The host this server runs in. */
   host?: OrchestratorHost;
   state: WorkstreamState;

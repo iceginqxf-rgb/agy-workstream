@@ -75,6 +75,14 @@ describe('dictionaries', () => {
     }
   });
 
+  it('单仓选择器在所有语言中都显示阻塞数量和隐藏任务源', () => {
+    for (const locale of ALL_LOCALES) {
+      const text = translate(locale, 'picker.locked', { busy: 17, review: 29 });
+      assert.ok(text.includes('17') && text.includes('29'));
+      assert.ok(translate(locale, 'picker.hidden', { source: 'github_project' }).includes('github_project'));
+    }
+  });
+
   it('includes all status and sync messages', () => {
     for (const locale of ALL_LOCALES) {
       for (const key of ['backlog', 'staging', 'pending', 'unset', 'unavailable'] as const) {

@@ -2,8 +2,9 @@ import antigravityUrl from '../assets/agent-icons/antigravity.svg';
 import claudeUrl from '../assets/agent-icons/claude.svg';
 import codexUrl from '../assets/agent-icons/codex.svg';
 import factoryUrl from '../assets/agent-icons/factory.svg';
+import grokUrl from '../assets/agent-icons/grok.svg';
 import piUrl from '../assets/agent-icons/pi.svg';
-import type { TaskStatus, WorkerProvider } from '../types';
+import type { TaskStatus, AgentBrand } from '../types';
 
 const p = {
   width: 14,
@@ -357,13 +358,14 @@ export function IconPriorityBars({
 }
 
 const BRAND_ICON_SPECS: Record<
-  WorkerProvider,
+  AgentBrand,
   { url: string; mode: 'color' | 'mono'; rounded?: boolean }
 > = {
   droid: { url: factoryUrl, mode: 'mono' },
   codex: { url: codexUrl, mode: 'color', rounded: true },
   claude: { url: claudeUrl, mode: 'color' },
   antigravity: { url: antigravityUrl, mode: 'color' },
+  grok: { url: grokUrl, mode: 'mono' },
   pi: { url: piUrl, mode: 'mono' },
 };
 
@@ -377,7 +379,7 @@ export function AgentBrandIcon({
   statusDot = null,
   size = 16,
 }: {
-  provider: WorkerProvider;
+  provider: AgentBrand;
   running?: boolean;
   statusDot?: 'waiting' | 'failed' | null;
   size?: number;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,6 +43,8 @@ function assertSource(snap: Snapshot, source: TaskSource, { taskId, workerId }: 
 
 for (const descriptor of listRegisteredHosts()) {
   const { id: host, uiTier, nativeProvider, profilesFile } = descriptor;
+  const picker = descriptor.workspaceMode === 'picker';
+  const hasResource = uiTier === 'shared-web' && !picker;
   it(`${host} serves compatible snapshots across binding and source changes`, async t => {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-snapshot-')));
     const workspaceRoot = path.join(home, 'project');
@@ -56,6 +59,7 @@ for (const descriptor of listRegisteredHosts()) {
       args: ['--import', import.meta.resolve('tsx'), path.resolve(import.meta.dirname, '../server/index.ts')],
       cwd: home,
       env: {
+        ...(picker && { WORKSTREAM_EXPOSE_APP_TOOLS: '1' }),
         WORKSTREAM_UI_HTML: path.resolve(import.meta.dirname, '../ui/index.html'),
         HOME: home, WORKSTREAM_DATA_DIR: pluginDataDir, PLUGIN_DATA: pluginDataDir, WORKSTREAM_HOST: host,
         ...(project && { WORKSTREAM_PROJECT_DIR: project }),
@@ -70,8 +74,8 @@ for (const descriptor of listRegisteredHosts()) {
           const open = (await session.listTools()).tools.find(tool => tool.name === 'open_workstream');
           assert.ok(open);
           const ui = open._meta?.ui as { resourceUri?: string } | undefined;
-          assert.equal(ui?.resourceUri, uiTier === 'shared-web' ? 'ui://workstream/app.html' : undefined);
-          assert.equal(Boolean(session.getServerCapabilities()?.resources), uiTier === 'shared-web');
+          assert.equal(ui?.resourceUri, hasResource ? 'ui://workstream/app.html' : undefined);
+          assert.equal(Boolean(session.getServerCapabilities()?.resources), hasResource);
           if (!ui?.resourceUri) continue;
           const [resource] = (await session.listResources()).resources;
           const [content] = (await session.readResource({ uri: ui.resourceUri })).contents;
@@ -111,7 +115,8 @@ for (const descriptor of listRegisteredHosts()) {
     }
 
     await t.test('returns an empty snapshot without a project', async () => {
-      const empty = await snapshot({});
+      const empty = picker ? (await call('open_workstream', {})).structuredContent as Snapshot : await snapshot({});
+      assert.equal(empty.pickerState?.bindingVersion, picker ? 0 : undefined);
       assert.equal(empty.state.workspaceRoot, '');
       assert.equal(empty.state.initialized, false);
       assert.equal(empty.state.taskSource, 'native');
@@ -126,22 +131,38 @@ for (const descriptor of listRegisteredHosts()) {
       fs.mkdirSync(cache, { recursive: true });
       fs.symlinkSync(cache, alias, 'dir');
       for (const root of [cache, alias, path.join(alias, 'new'), path.join(home, '.claude/plugins/cache/other')]) {
+        if (picker) {
+          const result = await client.callTool({ name: 'open_workstream', arguments: { workspaceRoot: root } });
+          assert.equal(result.isError, true);
+          assert.equal((result.structuredContent as { code: string }).code, 'invalid_workspace');
+          assert.equal(fs.existsSync(path.join(root, '.workstream')), false);
+          continue;
+        }
         const result = await call('open_workstream', { workspaceRoot: root });
         assert.match(JSON.stringify(result.content), /插件缓存目录.*真实仓库路径.*workspaceRoot/);
         assert.equal((result.structuredContent as Snapshot).workspaceBlockedReason, 'non_project_dir');
         assert.equal(fs.existsSync(path.join(root, '.workstream')), false);
       }
       for (const name of ['app_get_snapshot', 'app_init_workstream']) {
+        if (picker) {
+          assert.equal((await client.callTool({ name, arguments: { workspaceRoot: alias } })).isError, true);
+          continue;
+        }
         const result = await call(name, { workspaceRoot: alias });
         assert.equal((result.structuredContent as Snapshot).workspaceBlockedReason, 'non_project_dir');
       }
       const error = await client.callTool({ name: 'create_task', arguments: { workspaceRoot: cache, title: '测试' } });
       assert.equal(error.isError, true);
-      assert.match(JSON.stringify(error.content), /插件缓存目录/);
+      assert.match(JSON.stringify(error.content), picker ? /select_project/ : /插件缓存目录/);
       assert.equal(fs.existsSync(path.join(cache, '.workstream')), false);
-      assert.equal((await snapshot({})).state.workspaceRoot, '');
+      const empty = picker ? (await call('open_workstream', {})).structuredContent as Snapshot : await snapshot({});
+      assert.equal(empty.state.workspaceRoot, '');
     });
 
+    if (picker) {
+      execFileSync('git', ['init', '-q', workspaceRoot]);
+      await call('select_project');
+    }
     const store = new WorkstreamStore({ workspaceRoot, pluginDataDir });
     store.initializeProject();
     const native = seedRun(store, 'local');

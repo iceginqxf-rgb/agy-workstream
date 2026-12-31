@@ -121,7 +121,7 @@ function mockPage(snapshot: Record<string, unknown>) {
   const themes = new Set<(theme: UiTheme) => void>();
   const results = new Set<(result: UiToolResult) => void>();
   const bridge: UiHostBridge = {
-    hostId: 'grok', workspaceMode: 'picker',
+    hostId: 'grok-bot', workspaceMode: 'picker',
     async connect() {},
     onToolInput() { return () => {}; },
     onToolResult(listener) {
@@ -136,6 +136,16 @@ function mockPage(snapshot: Record<string, unknown>) {
       },
     },
     async callTool({ name, arguments: args }) {
+      if (name === 'select_project' || name === 'disconnect_project') {
+        writes.push({ name, ...args });
+        const picker = snapshot.pickerState as { bindingVersion: number; selectedWorkspaceRoot: string | null };
+        if (args.expectedVersion !== picker.bindingVersion) return { isError: true };
+        picker.bindingVersion++;
+        picker.selectedWorkspaceRoot = args.workspaceRoot as string ?? null;
+        Object.assign(snapshot.state as object, { workspaceRoot: picker.selectedWorkspaceRoot ?? '', orchestratorHost: null });
+        snapshot.workers = [];
+        return { structuredContent: { bindingVersion: picker.bindingVersion } };
+      }
       if (name === 'app_get_snapshot') {
         polls.push(args);
         return { structuredContent: structuredClone(snapshot) };
@@ -173,6 +183,11 @@ if (chrome) it('drives the real sidebar through an injected page without loading
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));
   const snap = createFallbackSnapshot();
   Object.assign(snap.state, { workspaceRoot: '/demo', initialized: true, orchestratorHost: 'claude-code' });
+  snap.pickerState = {
+    selectedWorkspaceRoot: '/demo', bindingVersion: 1, locked: true, lockReason: '待复核',
+    busyCount: 0, unreviewedCount: 1, blockingSources: ['github_project'],
+  };
+  snap.knownProjects = [{ workspaceRoot: '/next', title: 'Next', lastOpenedAt: '', taskCount: 0, runningWorkerCount: 0 }];
   snap.workers = [{
     workerId: 'wrk_report', taskId: 'TASK-233', title: 'Bridge', status: 'completed',
     role: 'implementation', provider: 'codex', model: 'model', reasoningEffort: 'high',
@@ -193,7 +208,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
   const probe = `
     import { createRoot } from 'react-dom/client';
     import { App } from '../ui/App';
-    const snapshot = { ...${JSON.stringify(snap)}, host: 'grok' };
+    const snapshot = { ...${JSON.stringify(snap)}, host: 'grok-bot' };
     const page = (${mockPage.toString()})(snapshot);
     const { bridge, messages, polls, writes, copies, themes, results, acks, deliveries } = page;
     const root = createRoot(document.querySelector('#root'));
@@ -208,7 +223,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
     async function run() {
       root.render(<App bridge={bridge} />);
       await tick(350);
-      check(polls.length === 1 && polls[0].acceptActiveContextAfter, 'initial poll');
+      check(polls.length === 1 && !Object.keys(polls[0]).length, 'initial poll');
       const html = document.documentElement;
       check(html.dataset.theme === 'dark', 'initial theme');
       for (const change of themes) change({ theme: 'light', variables: { '--font-sans': 'demo' } });
@@ -288,6 +303,28 @@ if (chrome) it('drives the real sidebar through an injected page without loading
         await click(selector + ' + button');
         check(!path.isConnected, '关闭失败');
       }
+      const picker = () => document.querySelector('.ws-picker');
+      check(picker().querySelectorAll(':disabled').length >= 4 && picker().innerText.includes('GitHub'), '锁定与任务源提示');
+      snapshot.pickerState.locked = false;
+      const old = structuredClone(snapshot);
+      for (const result of results) result({ structuredContent: old });
+      await tick();
+      const select = picker().querySelector('select');
+      select.value = '/next';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await tick();
+      check(writes.at(-1).expectedVersion === 1 && writes.at(-1).workspaceRoot === '/next', '已知项目切换');
+      for (const result of results) result({ structuredContent: old });
+      await tick();
+      check(picker().querySelector('option').textContent === '/next' && !document.querySelector('.ws-file-card'), '迟到快照覆盖了新项目');
+      await click('.ws-picker button');
+      check(writes.at(-1).name === 'disconnect_project' && writes.at(-1).expectedVersion === 2, '断开连接');
+      const input = picker().querySelector('input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '/manual');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+      await click('.ws-picker button', -1);
+      check(writes.at(-1).workspaceRoot === '/manual' && !input.value, '绝对路径选择或输入清理失败');
       root.unmount();
       check(!results.size && !themes.size, 'unsubscribe');
       return 'PASS';

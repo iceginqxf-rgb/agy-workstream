@@ -46,9 +46,22 @@ export const HOST_REGISTRY = {
     wakeupMode: 'wait',
     installEntry: 'codex/harness-workstream/plugin.json',
   },
+  'grok-bot': {
+    id: 'grok-bot',
+    displayName: 'Grok Bot',
+    brand: 'grok',
+    profilesFile: 'profiles.grok-bot.json',
+    nativeProvider: null,
+    workspaceMode: 'picker',
+    uiTier: 'shared-web',
+    wakeupMode: 'wait',
+    installEntry: 'grok-bot/plugin.json',
+  },
 } as const satisfies Record<string, HostCapabilityDescriptor>;
 
 export type OrchestratorHost = keyof typeof HOST_REGISTRY;
+
+export type HostBrand = (typeof HOST_REGISTRY)[OrchestratorHost]['brand'];
 
 export function isRegisteredHost(id: unknown): id is OrchestratorHost {
   return typeof id === 'string' && Object.hasOwn(HOST_REGISTRY, id);
