@@ -162,12 +162,26 @@ it('离线复制到 /tmp 后从插件缓存启动 MCP 和 Hook', async t => {
   assert.deepEqual(hook('PreToolUse', { ...edit, tool_input: { path: '.workstream/plan.md' } }), {});
   assert.deepEqual(hook('PreToolUse', { ...edit, session_id: 'other' }), {});
   assert.deepEqual(hook('PreToolUse', { ...edit, tool_target_is_remote: true }), {});
-  for (const args of [edit, {
-    tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** Add File: .workstream/plan.md\n+p\n*** Update File: src.ts\n*** End Patch' },
-  }]) {
+  const plan = '*** Add File: .workstream/plan.md\n+计划';
+  const source = '*** Update File: src.ts\n@@\n-old\n+new';
+  const patch = (...changes: string[]) => ['*** Begin Patch', ...changes, '*** End Patch'].join('\n');
+  const applyPatch = (command: string) => ({ tool_name: 'apply_patch', tool_input: { command } });
+  assert.deepEqual(hook('PreToolUse', applyPatch(patch(plan))), {});
+  assert.deepEqual(hook('PreToolUse', { ...applyPatch(patch(source)), session_id: 'other' }), {});
+  assert.deepEqual(hook('PreToolUse', { ...edit, tool_input: { path: '../artifact.md' } }), {});
+  for (const args of [
+    edit,
+    applyPatch(patch(source)),
+    applyPatch(patch(plan, source)),
+    applyPatch(patch(plan, '*** Add File: ../artifact.md\n+内容')),
+    applyPatch(patch('*** Delete File: src.ts')),
+    applyPatch(patch('*** Update File: .workstream/plan.md\n*** Move to: src.ts\n@@\n-old\n+new')),
+    { tool_name: 'apply_patch', tool_input: { command: patch(source), patch: patch(plan) } },
+    { tool_name: 'apply_patch', tool_input: { patch: patch(plan, source) } },
+  ]) {
     const output = hook('PreToolUse', args).hookSpecificOutput;
+    assert.equal(output?.permissionDecision, 'deny', JSON.stringify(args));
     assert.equal(output.hookEventName, 'PreToolUse');
-    assert.equal(output.permissionDecision, 'deny');
     assert.match(output.permissionDecisionReason, /spawn_worker/);
   }
   const run = path.join(workstream, 'runs/wrk_test');

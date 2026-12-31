@@ -52,13 +52,15 @@ function findActiveWorkstream(conversationId, workspacePaths = []) {
   return null;
 }
 
-function isAllowedOrchestratorWrite(targetPath, workstreamDir, workspacePaths = []) {
+function isAllowedOrchestratorWrite(targetPath, workstreamDir, workspacePaths, workstreamOnly) {
   if (!targetPath || typeof targetPath !== 'string') return true;
   const resolved = path.resolve(targetPath);
   // Allow writing inside the data folder (plan.md, shared/, ledger/, docs)
   if (resolved === workstreamDir || resolved.startsWith(workstreamDir + path.sep)) {
     return true;
   }
+  // 仅限工作流目录的编辑也不得写入工作区外的路径。
+  if (workstreamOnly) return false;
   // Allow writing outside workspace roots (e.g. artifacts directory)
   const inWorkspace = workspacePaths.some((ws) => {
     const root = path.resolve(ws);
@@ -94,7 +96,7 @@ async function main() {
 
     if (toolName === 'write_file' || toolName === 'edit_file') {
       const targetPath = args.Path || args.path;
-      if (!isAllowedOrchestratorWrite(targetPath, active.workstreamDir, workspacePaths)) {
+      if (!isAllowedOrchestratorWrite(targetPath, active.workstreamDir, workspacePaths, payload.workstreamOnly === true)) {
         process.stdout.write(JSON.stringify({
           decision: 'deny',
           reason:

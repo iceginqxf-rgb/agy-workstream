@@ -15,7 +15,7 @@ function runHook(script, payload) {
 // 补丁可能同时修改计划和源码，逐个路径交给共享规则判断。
 function editPaths(tool, input) {
   if (tool === 'apply_patch') {
-    const patch = typeof input === 'string' ? input : input?.patch ?? input?.input;
+    const patch = typeof input === 'string' ? input : input?.command ?? input?.patch ?? input?.input;
     if (typeof patch === 'string') {
       return Array.from(patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm), m => m[1].trim());
     }
@@ -39,7 +39,7 @@ function adapt(event) {
     for (const file of editPaths(event.tool_name, event.tool_input)) {
       if (typeof file !== 'string' || !file) continue;
       const toolCall = { name: 'edit_file', args: { path: path.resolve(cwd, file) } };
-      const result = runHook('pre-tool-use', { ...payload, toolCall });
+      const result = runHook('pre-tool-use', { ...payload, toolCall, workstreamOnly: event.tool_name === 'apply_patch' });
       if (result.decision === 'deny') {
         return { hookSpecificOutput: {
           hookEventName, permissionDecision: 'deny', permissionDecisionReason: result.reason,
