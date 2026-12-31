@@ -1449,7 +1449,10 @@ export class WorkstreamStore {
   answerQuestionSet(
     questionSetId: string,
     answers: NonNullable<PendingQuestionSet['answers']>,
-    { requirePending = false } = {}
+    { requirePending = false, validatePending }: {
+      requirePending?: boolean;
+      validatePending?: (set: Readonly<PendingQuestionSet>) => void;
+    } = {}
   ): PendingQuestionSet {
     return withInboxLock(this.workstreamDir, () => {
       const sets = this.questionsForWrite();
@@ -1465,6 +1468,7 @@ export class WorkstreamStore {
         if (isDeepStrictEqual(target.answers, normalized)) return target;
         throw new Error(`Question set ${questionSetId} already answered differently`);
       }
+      validatePending?.(target);
       target.status = 'answered';
       target.answers = normalized;
       target.resolvedAt = nowIso();

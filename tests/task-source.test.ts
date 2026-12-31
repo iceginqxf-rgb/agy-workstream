@@ -347,7 +347,7 @@ describe('GitHub sync and task source', () => {
 });
 
 describe('task source over MCP', () => {
-  async function withServer(run: (call: Client['callTool']) => Promise<void>, home = tmpDir(), setup?: string) {
+  async function withServer<T>(run: (call: Client['callTool']) => Promise<T>, home = tmpDir(), setup?: string) {
     const client = new Client({ name: 'task-source-test', version: '0.0.0' });
     await client.connect(
       new StdioClientTransport({
@@ -358,10 +358,44 @@ describe('task source over MCP', () => {
       })
     );
     try {
-      await run(client.callTool.bind(client));
+      return await run(client.callTool.bind(client));
     } finally {
       await client.close();
     }
+  }
+
+  async function callAtInboxLock(store: WorkstreamStore, request: Parameters<Client['callTool']>[0], interleave: () => void) {
+    const home = tmpDir();
+    const setup = path.join(home, 'pause.mjs');
+    // Stop the MCP writer just before acquiring the Inbox lock. The other host wins it first.
+    fs.writeFileSync(setup, `
+      import fs from 'node:fs';
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (to === ${JSON.stringify(path.join(store.workstreamDir, 'locks', 'pending-questions.lock'))}) {
+          fs.renameSync = rename;
+          fs.writeFileSync('ready', '');
+          const deadline = Date.now() + 5000;
+          while (!fs.existsSync('resume')) {
+            if (Date.now() > deadline) throw Error('Competing writer timed out');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+          }
+        }
+        return rename(from, to);
+      };
+    `);
+    return withServer(async call => {
+      const pending = call(request);
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(path.join(home, 'ready')) && Date.now() < deadline) await delay(5);
+      try {
+        assert.ok(fs.existsSync(path.join(home, 'ready')), 'MCP writer reached the lock');
+        interleave();
+      } finally {
+        fs.writeFileSync(path.join(home, 'resume'), '');
+      }
+      return pending;
+    }, home, setup);
   }
 
   for (const name of ['queue_ask_user', 'finalize_task_review']) {
@@ -374,50 +408,51 @@ describe('task source over MCP', () => {
         store.createTask({ id, title: 'Issue ' + number, links: [{ pr_url: pr(number) }],
           importedIssue: { ...repo, number, url: 'https://github.com/org/r/issues/' + number } });
       }
-      const home = tmpDir();
-      const setup = path.join(home, 'pause.mjs');
-      // Stop the MCP writer just before acquiring the Inbox lock. The other host wins it first.
-      fs.writeFileSync(setup, `
-        import fs from 'node:fs';
-        const rename = fs.renameSync;
-        fs.renameSync = (from, to) => {
-          if (to === ${JSON.stringify(path.join(store.workstreamDir, 'locks', 'pending-questions.lock'))}) {
-            fs.renameSync = rename;
-            fs.writeFileSync('ready', '');
-            const deadline = Date.now() + 5000;
-            while (!fs.existsSync('resume')) {
-              if (Date.now() > deadline) throw Error('No competing renumber');
-              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-            }
-          }
-          return rename(from, to);
-        };
-      `);
-      await withServer(async call => {
-        const question = { header: 'Review', question: 'Ready?', context: 'Issue 2', options: ['Yes', 'No'] };
-        const finalize = name === 'finalize_task_review';
-        const pending = call({ name, arguments: {
-          workspaceRoot: store.workspaceRoot, taskId: 'TASK-2',
-          ...(finalize ? { summary: 'Reviewed', prUrl: pr(20), question } : { questions: [question] }),
-        } });
-        const deadline = Date.now() + 5000;
-        while (!fs.existsSync(path.join(home, 'ready')) && Date.now() < deadline) await delay(5);
-        try {
-          assert.ok(fs.existsSync(path.join(home, 'ready')), 'MCP writer reached the lock');
-          assert.equal(adoptIssueIds(store), 2);
-        } finally {
-          fs.writeFileSync(path.join(home, 'resume'), '');
-        }
-        const result = await pending;
-        assert.notEqual(result.isError, true, JSON.stringify(result.content));
-        const [card] = store.listQuestionSets();
-        assert.equal(card.taskId, 'TASK-2');
-        assert.equal(store.requireActiveTask(card.taskId).githubIssue?.number, 2);
-        assert.deepEqual(card.prUrls, finalize ? [pr(2), pr(20)] : [pr(2)]);
-        assert.deepEqual(store.computeWaitingTaskIds([], [card]), ['TASK-2']);
-        assert.equal(store.requireActiveTask('TASK-2').status, 'in_review');
-        assert.equal(store.requireActiveTask('TASK-1').status, 'todo');
-      }, home, setup);
+      const question = { header: 'Review', question: 'Ready?', context: 'Issue 2', options: ['Yes', 'No'] };
+      const finalize = name === 'finalize_task_review';
+      const result = await callAtInboxLock(store, { name, arguments: {
+        workspaceRoot: store.workspaceRoot, taskId: 'TASK-2',
+        ...(finalize ? { summary: 'Reviewed', prUrl: pr(20), question } : { questions: [question] }),
+      } }, () => assert.equal(adoptIssueIds(store), 2));
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      const [card] = store.listQuestionSets();
+      assert.equal(card.taskId, 'TASK-2');
+      assert.equal(store.requireActiveTask(card.taskId).githubIssue?.number, 2);
+      assert.deepEqual(card.prUrls, finalize ? [pr(2), pr(20)] : [pr(2)]);
+      assert.deepEqual(store.computeWaitingTaskIds([], [card]), ['TASK-2']);
+      assert.equal(store.requireActiveTask('TASK-2').status, 'in_review');
+      assert.equal(store.requireActiveTask('TASK-1').status, 'todo');
+    });
+  }
+
+  for (const change of ['swaps task IDs', 'links a PR']) {
+    it('app_merge_and_verify keeps approval pending when another process ' + change + ' before claim', async () => {
+      const store = newStore();
+      const repo = { owner: 'org', repo: 'r' };
+      store.saveState({ githubProject: { ...store.getState().githubProject, ...repo, enabled: true, autoSyncOnTaskUpdate: false } });
+      for (const [id, number] of [['TASK-1', 2], ['TASK-2', 1]] as const) {
+        store.createTask({ id, title: 'Issue ' + number, status: 'in_review',
+          importedIssue: { ...repo, number, url: 'https://github.com/org/r/issues/' + number } });
+      }
+      const question = { header: 'Review', question: 'Ready?', context: 'Issue 2', options: ['Yes', 'No'] };
+      const card = store.queueQuestions({ taskId: 'TASK-1', questions: [question] });
+      const swap = change === 'swaps task IDs';
+      const result = await callAtInboxLock(store, { name: 'app_merge_and_verify', arguments: {
+        workspaceRoot: store.workspaceRoot, taskId: card.taskId, action: 'accept', questionSetId: card.id,
+        answers: [{ header: question.header, question: question.question, answer: 'Yes' }],
+      } }, () => {
+        if (swap) assert.equal(adoptIssueIds(store), 2);
+        else store.updateTask('TASK-1', { addLinks: [{ pr_url: 'https://github.com/org/r/pull/2' }] });
+      });
+      for (const id of ['TASK-1', 'TASK-2']) {
+        const task = store.requireActiveTask(id);
+        assert.equal(task.status, 'in_review', 'Issue #' + task.githubIssue?.number + ' must remain in review');
+      }
+      const taskId = swap ? 'TASK-2' : 'TASK-1';
+      assert.equal(store.requireActiveTask(taskId).githubIssue?.number, 2);
+      assert.deepEqual(store.listQuestionSets(), [{ ...card, taskId }]);
+      assert.equal(result.isError, true);
+      assert.equal((result.structuredContent as { staleApproval: boolean }).staleApproval, true);
     });
   }
 

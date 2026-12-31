@@ -1830,7 +1830,6 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    if (input.taskId) input.taskId = runtime.store.resolveTaskId(input.taskId, { preferInternalId: true });
     // Validate the original card before the pipeline records any answers or runs gh.
     const readCard = () => runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
     let set = input.questionSetId ? readCard() : undefined;
@@ -1848,19 +1847,36 @@ server.registerTool(
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
       }
-    } else if (input.taskId) {
-      // The card or sidebar snapshot can predate a PR. Check disk before consuming the answer.
-      const task = runtime.store.requireActiveTask(input.taskId);
+    }
+    // Resolve sidebar IDs and check for new PRs under the same lock as the claim and renumbering.
+    const checkDelivery = (card?: typeof set) => {
+      if (!input.taskId || input.prNumbers?.length) return;
+      const taskId = runtime.store.resolveTaskId(input.taskId, { preferInternalId: true });
+      if (card && card.taskId !== taskId) return 'Task ID changed. Approval is still pending. Refresh before delivery.';
+      const task = runtime.store.requireActiveTask(taskId);
       if (task.links.some(link => 'pr_url' in link)) {
-        const error = `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
-        return { ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true };
+        return `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
       }
+      input.taskId = task.id;
+    };
+    const staleApproval = (error: string) => ({ ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true });
+    if (!input.questionSetId || !input.answers) {
+      const error = checkDelivery();
+      if (error) return staleApproval(error);
     }
     // Recording an answer can be retried. Claiming permission to merge must succeed only once.
+    let approvalError: string | undefined;
     const result = await runMergeAndVerifyPipeline({
       ...createDefaultMergePipelineDeps(runtime),
-      answerQuestionSet: (id, answers) => runtime.store.answerQuestionSet(id, answers, { requirePending: true }),
+      answerQuestionSet: (id, answers) => runtime.store.answerQuestionSet(id, answers, {
+        requirePending: true,
+        validatePending: card => {
+          approvalError = checkDelivery(card);
+          if (approvalError) throw new Error(approvalError);
+        },
+      }),
     }, input);
+    if (approvalError) return staleApproval(approvalError);
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';
     const done =
