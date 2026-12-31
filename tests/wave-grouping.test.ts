@@ -326,3 +326,39 @@ it('Done 列被删除后不重试旧目标，也不在合并时改动卡片', as
   assert.deepEqual(f.edits, []);
   assert.equal((await f.sync.syncAllTasks()).synced, 0);
 });
+
+for (const source of ['merge', 'issue'] as const) {
+  it(`${source === 'merge' ? '合并 PR' : '关闭 Issue'} 后自动完成失败时，Worker 交接和两次同步均保留 QA 与空列`, async (t: TestContext) => {
+    const f = fixture(t);
+    for (const n of [215, 216]) {
+      f.card(n, '0', source === 'merge' ? 'OPEN' : 'CLOSED');
+      f.fail.add(n);
+    }
+    const pull = await f.sync.syncAllTasks();
+    if (source === 'merge') {
+      assert.deepEqual(pull.errors, []);
+      const result = await f.sync.mergePullRequest({ prNumber: 300, expectedRepo: 'org/r', deleteBranch: false });
+      if (!result.merged) throw new Error(result.reason);
+      assert.equal(result.syncErrors.length, 2);
+    } else {
+      assert.equal(pull.errors.length, 2);
+    }
+
+    f.fail.clear();
+    f.card(215, '3', 'CLOSED');
+    f.card(216, null, 'CLOSED');
+    for (const id of ['TASK-215', 'TASK-216']) {
+      const pending = f.store.requireActiveTask(id);
+      assert.equal(pending.status, 'in_progress');
+      assert.equal(pending.githubAutoDone, source);
+      f.store.requestTaskReview(id);
+      assert.deepEqual(f.store.requireActiveTask(id), pending);
+    }
+    for (let round = 0; round < 2; round++) {
+      assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
+      assert.deepEqual(f.edits, []);
+      assert.equal(f.store.requireActiveTask('TASK-215').status, 'gh:P:3');
+      assert.equal(f.store.requireActiveTask('TASK-216').status, 'gh:P:');
+    }
+  });
+}

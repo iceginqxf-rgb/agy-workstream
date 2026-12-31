@@ -964,7 +964,7 @@ export class WorkstreamStore {
 
   requestTaskReview(taskId: string): void {
     const task = this.readTask(taskId);
-    if (task && (task.status === 'todo' || task.status === 'in_progress')) {
+    if (task && !task.githubAutoDone && (task.status === 'todo' || task.status === 'in_progress')) {
       this.updateTask(taskId, { status: 'in_review' });
     }
   }
