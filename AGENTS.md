@@ -6,7 +6,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 
 ## Project Mission
 
-`harness-workstream` 支持 Antigravity、Claude Code 和 Codex Desktop，三个宿主共享服务端、Hook 规则和 watcher。下文以 Antigravity 为例，宿主差异见 [Hosts](docs/ARCHITECTURE.md#7-hosts)。
+`harness-workstream` 支持 Antigravity、Claude Code、Codex Desktop 和 Grok Bot，四个宿主共享服务端和 watcher。下文以 Antigravity 为例，宿主差异见 [Hosts](docs/ARCHITECTURE.md#7-hosts)。
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
 - The **right sidebar (MCP App `aux_pane`)** has six built-in panels. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. Threads and ledger records live in the backend without a ThreadsTab.
@@ -22,6 +22,7 @@ harness-workstream/
 ├── codex/
 │   ├── .agents/plugins/marketplace.json  # 本地 marketplace
 │   └── harness-workstream/     # 独立插件清单、MCP、Hook、Skill 和生成的 runtime/
+├── grok-bot/                   # 桌面连接器入口、分发清单、Bot Skill 和生成的 runtime/
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop
@@ -62,6 +63,8 @@ harness-workstream/
 │   ├── types.ts                # Snapshot types mirroring server responses
 │   └── components/             # Tasks, Agents, Inbox, PRs, Files, Settings and sessions
 ├── scripts/build-codex-package.mjs  # 整理可独立复制的 Codex 运行目录
+├── scripts/build-grok-bot-package.mjs  # 生成运行目录或单服务连接器 JSON
+├── scripts/lib/stage-runtime.mjs  # 两个独立包共用的运行文件和依赖复制逻辑
 ├── scripts/watch-worker.mjs    # Single-worker and wave watcher
 ├── tests/                      # Node test runner suites
 │   ├── fixtures/launchd.mjs    # Isolated launchctl observations and failure injection
@@ -77,6 +80,7 @@ pnpm install --frozen-lockfile  # Install locked dependencies
 pnpm typecheck      # Type-check server, UI, and tests
 pnpm build          # Build dist/server/index.js and single-file dist/ui/index.html
 pnpm build:codex    # 构建服务端与 UI，生成 codex/harness-workstream/runtime/（不提交）
+pnpm build:grok-bot # 构建服务端与 UI，生成 grok-bot/runtime/（不提交）
 pnpm build:server   # Build MCP server only
 pnpm build:ui       # Build single-file MCP App UI only
 pnpm test           # Run tests (node --test)
@@ -92,18 +96,19 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Inactive PreToolUse and Stop calls MUST immediately return `{}`. SessionStart / PreInvocation may record discovery context via the tracker.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
-3. **三个宿主**:
+3. **四个宿主**:
    - Follow the [multi-host design](docs/MULTI-HOST-ARCHITECTURE.md) when adding a host. Register capabilities in one place. Keep host-specific `if/else` branches out of the core. Hosts must never import one another, even for types.
    - Design for real user workflows. Prefer simple product rules such as explicit takeover. Avoid redundant safeguards for hypothetical, extremely rare races. Preserve ownership and approval checks.
    - All hosts work on the same `.workstream/` in a project. Only the Worker settings are separate. Take names from `server/data-dir.ts` or `hooks/plugin-data.mjs`, never write them out. One host orchestrates at a time (`server/orchestrator.ts`): a new tool that plans or delegates calls `resolveOrchestratorRuntime`.
-   - 以 `isNativeWorker(meta)` 或 `cli.native` 判断是否原生，禁止按提供方名称判断。Codex Desktop 的 `nativeProvider` 为 `null`。
+   - 以 `isNativeWorker(meta)` 或 `cli.native` 判断是否原生，禁止按提供方名称判断。Codex Desktop 和 Grok Bot 的 `nativeProvider` 为 `null`。
    - Keep Claude Code entry points and host instructions in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. The adapter `claude-code/hook.mjs` translates payloads. Change shared Hook rules in `hooks/`.
    - Select lifecycle capabilities in `server/index.ts` (session project and MCP App resource). Keep process management in `server/workers/`. All hosts use the same `HostedWorkerRunner`, project records, tool schemas and handoff protocol.
    - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Update sidebar actions in both `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
    - Check the runtime imports reachable from `claude-code/sidebar/register.ts` after type erasure. Use only relative paths, no packages, React, Node or native timers. Use `$.clock` in the entry point. Audit the source graph including type imports separately. The module test in `tests/claude-sidebar.test.ts` skips type-only imports. Use `ui/i18n/translate.ts` and import host types from `server/host-types.ts`. Keep `ui/i18n/index.ts` and `server/data-dir.ts` out of the sidebar graph.
    - 仓库根目录禁止新增 `.mcp.json` 或 `hooks/hooks.json`。 Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
    - Codex 的入口、Hook 和 Skill 放在 `codex/harness-workstream/`。仅从包内 `runtime/` 加载共享代码，UI 小于 1 MiB。打开项目必须显式传入真实仓库的绝对路径。
-   - Keep `name` and `version` equal in `plugin.json`, `.claude-plugin/plugin.json` and `codex/harness-workstream/plugin.json`. Match the plugin version in `package.json` and the MCP server. The MCP App client is versioned separately (see [Hosts](docs/ARCHITECTURE.md#7-hosts)). Run `claude plugin validate .` after changing Claude Code files.
+   - Grok Bot 的入口和 Skill 放在 `grok-bot/`。入口仅从包内 `runtime/` 加载服务，默认不暴露 `app_*` 工具。连接器 JSON 只写本机绝对路径，不写机密。用 `select_project` 显式选仓。
+   - `plugin.json`、`.claude-plugin/plugin.json`、`codex/harness-workstream/plugin.json`、`grok-bot/plugin.json` 与 `package.json` 的 `name` 和 `version` 必须一致，MCP 服务端版本同步。MCP App 客户端单独维护版本，详见 [Hosts](docs/ARCHITECTURE.md#7-hosts)。修改 Claude Code 文件后运行 `claude plugin validate .`。
 4. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.

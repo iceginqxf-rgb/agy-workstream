@@ -22,6 +22,11 @@ it('registers complete host descriptors with distinct IDs and project profiles',
   ].sort();
   const hosts = listRegisteredHosts();
   assert.deepEqual(hosts.map(h => h.id).sort(), ['antigravity', 'claude-code', 'codex', 'grok-bot']);
+  assert.deepEqual(hosts.map(h => h.installEntry).sort(), [
+    '.claude-plugin/plugin.json', 'codex/harness-workstream/plugin.json', 'grok-bot/plugin.json', 'plugin.json',
+  ]);
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(pkg.name, 'harness-workstream');
   assert.equal(new Set(hosts.map(h => h.id)).size, hosts.length);
   assert.equal(new Set(hosts.map(h => h.profilesFile)).size, hosts.length);
   for (const host of hosts) {
@@ -32,14 +37,9 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     }
     assert.ok(isRegisteredHost(host.id));
     assert.equal(getHostDescriptor(host.id), host);
-    // Phase 4B 才提供安装包；清单落地后自动纳入版本检查。
-    if (host.id === 'grok-bot' && !existsSync(new URL('../' + host.installEntry, import.meta.url))) {
-      assert.equal(host.installEntry, 'grok-bot/plugin.json');
-      continue;
-    }
     const { name, version } = JSON.parse(read(host.installEntry));
-    assert.equal(name, 'harness-workstream');
-    assert.equal(version, JSON.parse(read('package.json')).version);
+    assert.equal(name, pkg.name, host.installEntry);
+    assert.equal(version, pkg.version, host.installEntry);
   }
   for (const id of [undefined, 'unknown', '__proto__', 'constructor']) {
     assert.equal(isRegisteredHost(id), false);
@@ -69,14 +69,21 @@ it('keeps host selection in the registry and prevents new host branches in share
   }
 });
 
+it('仓库根不注册会被其他宿主自动加载的配置', () => {
+  for (const file of ['.mcp.json', 'hooks/hooks.json']) {
+    assert.ok(!existsSync(new URL('../' + file, import.meta.url)), file);
+  }
+});
+
 it('四个宿主及共享模块不得导入其他宿主的实现或类型', () => {
   const root = path.resolve(import.meta.dirname, '..');
   const hosts = new Set<string>(Object.keys(HOST_REGISTRY));
+  const generated = new Set(['codex/harness-workstream/runtime', 'grok-bot/runtime'].map(dir => path.join(root, dir)));
   function check(dir: string, owner: string) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (file !== path.join(root, 'codex/harness-workstream/runtime')) check(file, owner);
+        if (!generated.has(file)) check(file, owner);
       } else if (/\.[cm]?[jt]sx?$/.test(file)) {
         for (const { fileName } of ts.preProcessFile(readFileSync(file, 'utf8'), true, true).importedFiles) {
           const target = fileName.startsWith('.') || path.isAbsolute(fileName)

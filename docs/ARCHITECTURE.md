@@ -206,6 +206,10 @@ Codex Desktop 的本地 marketplace 位于 `codex/.agents/plugins/marketplace.js
 
 包根 `plugin.json` 和 `mcp.json` 分别声明展示信息、Hook 和 stdio 入口。`mcp/server.mjs` 跳过 Worker 进程，`hooks/adapter.mjs` 转译 SessionStart、PreToolUse 和 Stop。包内 `skills/workstream/SKILL.md` 要求显式传入真实仓库的绝对路径，避免将缓存工作目录当作项目。Codex 使用线程内 MCP App，保存项目设置时写入 `.workstream/profiles.codex.json`，仅派发外部 CLI Worker，通过包内 watcher 等待结果。
 
+Grok Bot 桌面连接器使用独立的 [grok-bot/](../grok-bot/README.md)。`pnpm build:grok-bot` 与 Codex 共用 `scripts/lib/stage-runtime.mjs`，将服务端、小于 1 MiB 的单文件 UI、watcher 和解引用后的生产依赖放入不提交的 `grok-bot/runtime/`，不打包 Hook。`node scripts/build-grok-bot-package.mjs --print-connector-json` 输出含本机 Node 和入口绝对路径的单服务 JSON。
+
+`grok-bot/mcp/server.mjs` 从自身位置加载服务，默认隐藏 `app_*` 工具。对话通过 `select_project` 选择一个真实仓库，绑定可跨对话共享。由 Grok Bot 编排时，项目内任一任务源有运行中、排队中或待复核的 Worker 都会阻止切仓和断开。外部 CLI 交付通过 30 秒一轮的 Shell 监听复核。Page 接入待真机验证。
+
 The plugin manifests, `package.json` and the MCP server in `server/index.ts` share version `0.1.0`. The MCP App client in `ui/App.tsx` reports its own version, `0.2.0`. These versions alone cannot identify a running build.
 
 Each `orchestrator_brief`, `orchestrator_steer` and `orchestrator_rework` in `events.jsonl` records the sending `host`, including rework on automatic retry. The transcript keeps that host on the corresponding round across takeovers. The web sidebar displays the Claude icon for `claude-code` and the Antigravity icon for `antigravity`, missing or unknown values. Direct user messages have no host. Older records and events from a process still running pre-upgrade code may lack `host`. The fallback icon does not identify the sender. Check the process start time against the installed build, let active workers finish before reloading the service, then verify a new event.
