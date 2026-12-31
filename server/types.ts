@@ -32,6 +32,8 @@ export interface TaskRecord {
   notes: string;
   status: TaskStatus;
   githubStatusPending?: boolean;
+  /** 自动完成只记录来源，核实看板写入成功后再完成任务。 */
+  githubAutoDone?: 'issue' | 'merge';
   /** Automatic same-board recovery may only fill an unset Status. */
   githubStatusRestore?: true;
   /** The legacy timestamp comparison still needs confirmation against the board. */
@@ -214,6 +216,8 @@ export interface WorkerRunMeta {
   nativeSubagentBrief?: string | null;
   createdAt: string;
   updatedAt: string;
+  /** 恢复后从本轮起点计算并发区间，首次启动和旧记录沿用 createdAt。 */
+  turnStartedAt?: string;
   finishedAt?: string | null;
   /** Runs as a subagent of the host that dispatched it, not as a CLI. */
   native?: boolean;

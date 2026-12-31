@@ -615,6 +615,7 @@ export interface UpdateTaskInput {
   removeLinks?: TaskLink[];
   githubIssue?: TaskRecord['githubIssue'];
   githubStatusPending?: boolean;
+  githubAutoDone?: TaskRecord['githubAutoDone'];
   githubStatusRestore?: true;
   /** For sync bookkeeping writes, which must not reorder "recently updated" views. */
   preserveUpdatedAt?: boolean;
@@ -963,7 +964,7 @@ export class WorkstreamStore {
 
   requestTaskReview(taskId: string): void {
     const task = this.readTask(taskId);
-    if (task && (task.status === 'todo' || task.status === 'in_progress')) {
+    if (task && !task.githubAutoDone && (task.status === 'todo' || task.status === 'in_progress')) {
       this.updateTask(taskId, { status: 'in_review' });
     }
   }
@@ -1154,6 +1155,9 @@ export class WorkstreamStore {
     if (input.githubStatusPending === false && !issue?.projectItemId) {
       // Rebinding detaches the old board's identity.
       change = { githubStatusPending: false, githubStatusOptionId: undefined };
+    } else if (input.githubAutoDone && input.status === undefined) {
+      // 自动完成只排队复查远端卡片，不能将本地列当成显式写入目标。
+      change = { githubStatusPending: true };
     } else if (input.githubStatusPending === true && status === existing.status && existing.githubStatusOptionId) {
       // Migrating a timestamp-based pending write is not a new selection. The
       // current catalog may already contain a different option with this name.
@@ -1191,9 +1195,14 @@ export class WorkstreamStore {
     };
     // Preserve recovery across metadata edits and option renames. An explicit
     // selection supersedes it, even when reselecting the same status key.
+    if (input.githubAutoDone) {
+      updated.githubAutoDone = input.githubAutoDone;
+      delete updated.githubStatusRestore;
+    }
     if (input.githubStatusRestore) updated.githubStatusRestore = true;
     if (!updated.githubStatusPending || (input.status !== undefined && input.githubStatusPending === undefined)) {
       delete updated.githubStatusRestore;
+      delete updated.githubAutoDone;
     }
     writeJsonAtomic(this.taskJsonPath(taskId), updated);
     return updated;

@@ -267,7 +267,7 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
       role: w.role, provider: w.provider, native: w.native, model: preview(w.model, 128),
       reasoningEffort: w.reasoningEffort, status: w.status, failureReason: w.failureReason,
       orchestratorNotified: w.orchestratorNotified, archived: w.archived, finishedAt: w.finishedAt,
-      createdAt: w.createdAt, updatedAt: w.updatedAt,
+      createdAt: w.createdAt, turnStartedAt: w.turnStartedAt, updatedAt: w.updatedAt,
     }));
     open = open.map(t => ({ ...t, title: preview(t.title, 80), notes: '', fields: {} }));
   }

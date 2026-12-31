@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WorkerRunMeta } from '../types';
 import { useI18n } from '../i18n';
-import { workerStatusLabelKey, type getWaveState } from '../utils/agent-groups';
+import { waveLabel, workerStatusLabelKey, type getWaveState } from '../utils/agent-groups';
 import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
@@ -55,21 +55,9 @@ export function MilestoneBar({ wave, taskLabel, onOpenAgentSession }: MilestoneB
     };
   }, [open]);
 
-  const total = activeWorkers.length;
-  const completedCount = activeWorkers.filter((w) => w.status === 'completed').length;
-  const progress = total > 0 ? completedCount / total : 0;
-
+  const progress = activeWorkers.length ? wave.done / activeWorkers.length : 0;
   const dotClass = hasFailed ? 'ws-wave-dot failed' : 'ws-wave-dot running';
-
-  let label: string;
-  if (total >= 2) {
-    label = t('wave.waveProgress', { done: completedCount, total });
-  } else if (total === 1) {
-    const only = activeWorkers[0];
-    label = hasFailed ? t('wave.failedTask', { taskId: taskLabel(only.taskId) }) : t('wave.runningTask', { taskId: taskLabel(only.taskId) });
-  } else {
-    label = '';
-  }
+  const label = waveLabel(wave, t, taskLabel);
 
   const handleRowClick = (w: WorkerRunMeta) => {
     onOpenAgentSession(w);

@@ -95,6 +95,8 @@ export interface WorkerRunMeta {
   archived?: boolean;
   createdAt: string;
   updatedAt?: string;
+  /** 恢复后从本轮起点计算并发区间，首次启动和旧记录沿用 createdAt。 */
+  turnStartedAt?: string;
   finishedAt?: string | null;
   autoRetryCount?: number;
 }

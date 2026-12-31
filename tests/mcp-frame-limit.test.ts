@@ -221,10 +221,12 @@ it('#214 prioritizes older running, waiting, pending and unacknowledged workers 
   const important = [worker(0, 'running', false), worker(1, 'waiting', false),
     worker(2, 'completed', false), worker(3, 'pending', false), worker(4, 'failed', false)];
   const history = Array.from({ length: 310 }, (_, i) => worker(314 - i, 'completed', true));
+  important[0]!.turnStartedAt = '2026-12-31T00:00:00Z';
   source.workers = [...history, ...important];
   const snap = compactSnapshot(source);
   assert.equal(getWaveState(source).visible, true);
   assert.equal(getWaveState(snap).visible, true);
+  assert.equal(snap.workers.find(w => w.workerId === 'wrk_0')?.turnStartedAt, important[0]!.turnStartedAt);
   for (const { workerId, taskId } of important) {
     assert.ok(snap.workers.some(w => w.workerId === workerId), workerId);
     assert.ok(snap.tasks.some(t => t.id === taskId), taskId);

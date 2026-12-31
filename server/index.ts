@@ -1902,7 +1902,7 @@ appServer?.registerTool(
   {
     title: 'Merge Pull Request (UI)',
     description:
-      'Merge an open pull request via gh pr merge with a scoped GH_TOKEN, then mark the linked local task done, sync its GitHub Project v2 status to Done, and close the backing issue.',
+      '使用仓库对应的 GH_TOKEN 合并 PR，确认合并后完成所有关联任务，同步到 GitHub Projects v2 并关闭关联 Issue。',
     inputSchema: toolObject({
       prNumber: IntegerSchema.positive(),
       expectedRepo: NonEmptyStringSchema,
@@ -1921,10 +1921,10 @@ appServer?.registerTool(
       deleteBranch: deleteBranch ?? true,
     });
     if (result.merged !== true) return { ...jsonResult(result.reason, result), isError: true };
-    const cleanup = result.taskId && deleteBranch !== false
-      ? runtime.runner.cleanupWorktreesForTask(result.taskId, result)
-      : undefined;
-    return jsonResult(`Merged PR #${result.prNumber} via ${result.method}.`, { ...result, cleanup });
+    const cleanupResults = deleteBranch === false ? [] :
+      result.taskIds.map(id => runtime.runner.cleanupWorktreesForTask(id, result));
+    return jsonResult(`已通过 ${result.method} 合并 PR #${result.prNumber}。${result.syncErrors.join('。')}`,
+      { ...result, cleanup: cleanupResults[0], cleanupResults });
   }
 );
 

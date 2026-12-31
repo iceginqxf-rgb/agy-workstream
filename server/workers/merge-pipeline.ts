@@ -26,6 +26,7 @@ export interface MergeAndVerifyResult {
   mergedBranches?: string[];
   mergedPrs: number[];
   cleanedTaskIds: string[];
+  syncErrors?: string[];
   cleanupResults: CleanupResult[];
   remoteBranches: Array<RemoteBranchResult & { prNumber: number }>;
   headCommit?: string | null;
@@ -54,6 +55,8 @@ export interface MergePipelineDeps {
     merged: boolean;
     reason?: string;
     taskId: string | null;
+    taskIds?: string[];
+    syncErrors?: string[];
     remoteBranch?: RemoteBranchResult;
   } & MergedHead>;
   cleanupWorktreesForTask(taskId: string, head: MergedHead): CleanupResult;
@@ -176,6 +179,7 @@ function report(
   result.ok = true;
   const details = [
     current,
+    result.syncErrors?.join('。'),
     tasks && (zh ? `任务：${tasks}` : `Tasks: ${tasks}`),
     checks ? (zh ? `验证通过：${checks}` : `Verified: ${checks}`) : zh ? '未运行验证。' : 'Verification not run.',
     result.needsPluginReload && (zh ? '需要重新加载插件。' : 'Reload the plugin.'),
@@ -287,9 +291,11 @@ async function mergePullRequests(
     result.mergedPrs.push(prNumber);
     if (pr.remoteBranch) result.remoteBranches.push({ prNumber, ...pr.remoteBranch });
     const { taskId, headRefName, headSha } = pr;
-    if (!taskId) continue;
-    if (!linkedTaskIds.includes(taskId)) linkedTaskIds.push(taskId);
-    if (input.deleteBranch !== false) recordCleanup(ctx, taskId, { headRefName, headSha });
+    if (pr.syncErrors?.length) (result.syncErrors ??= []).push(...pr.syncErrors);
+    for (const id of pr.taskIds ?? (taskId ? [taskId] : [])) {
+      if (!linkedTaskIds.includes(id)) linkedTaskIds.push(id);
+      if (input.deleteBranch !== false) recordCleanup(ctx, id, { headRefName, headSha });
+    }
   }
 
   const branch = deps.capabilities().defaultBranch;
