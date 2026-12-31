@@ -277,8 +277,9 @@ if (chrome) it('opens canonical plans and retries only undelivered Inbox message
   snap.host = 'antigravity';
   snap.state.initialized = true;
   snap.state.orchestratorHost = 'claude-code';
+  snap.state.taskSource = 'github_project';
   snap.state.githubProject = { enabled: true, owner: 'org', repo: 'one', autoSyncOnTaskUpdate: false };
-  snap.tasks = [{ ...task, planPath: '/canonical/plan.md' },
+  snap.tasks = [{ ...task, githubIssue: { ...task.githubIssue!, owner: 'org', repo: 'one' }, planPath: '/canonical/plan.md' },
     { ...task, id: 'TASK-2', links: [{ document: { path: 'other.md' } }] }];
   const bridge = `
     export const applyDocumentTheme = () => {}, applyHostStyleVariables = () => {};
@@ -313,7 +314,7 @@ if (chrome) it('opens canonical plans and retries only undelivered Inbox message
       await tick();
     };
     const submit = async (id, merge = false) => {
-      snap.pendingQuestions = [{ id, owner: 'orchestrator', status: 'pending', questions: [{
+      snap.pendingQuestions = [{ id, taskId: snap.tasks[0].id, owner: 'orchestrator', status: 'pending', questions: [{
         header: 'Scope', question: merge ? 'Merge PR #7?' : 'Size?', context: 'https://github.com/org/one/pull/7',
         options: [merge ? 'Merge' : 'Small'],
       }] }];
@@ -333,12 +334,15 @@ if (chrome) it('opens canonical plans and retries only undelivered Inbox message
       await click('.ws-dtab', 2);
       window.send = text => { messages.push(text); throw Error('offline'); };
       await submit('ordinary');
+      check(messages[0]?.includes('TASK-151'), 'missing Issue label');
+      snap.tasks[0].id = 'TASK-151';
       await show();
       check(messages.length === 1 && document.body.innerText.includes('Failed to send message'), 'silent or repeated send');
       check(!document.body.innerText.includes('Decision sent') && document.querySelector(resend), 'false success');
       window.send = text => { messages.push(text); return {}; };
       await click(resend);
-      check(messages.length === 2 && messages[0] === messages[1] && writes.length === 1, 'replayed answer');
+      check(messages.length === 2 && writes.length === 1, 'replayed answer');
+      check(messages[0] === messages[1], 'retry changed after renumbering: ' + messages.join(' vs '));
       check(!document.querySelector(resend) && document.body.innerText.includes('Decision sent'), 'missing success');
       window.send = text => { messages.push(text); return { isError: true }; };
       await submit('merge', true);
@@ -350,7 +354,7 @@ if (chrome) it('opens canonical plans and retries only undelivered Inbox message
       let reject;
       window.send = () => new Promise((_, fail) => { reject = fail; });
       await submit('late');
-      snap.state.taskSource = 'github_project';
+      snap.state.taskSource = 'native';
       await show();
       reject(Error('late'));
       await tick();

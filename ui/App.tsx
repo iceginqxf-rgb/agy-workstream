@@ -535,7 +535,7 @@ export function App() {
     scope.refused = false;
     const answers = items.filter(item => typeof item !== 'string');
     const messages = items.filter(item => typeof item === 'string');
-    if (answers.length) messages.push(answersMessage(answers, taskLabelRef.current));
+    if (answers.length) messages.push(answersMessage(answers));
     try {
       await sendInboxMessage(app, messages.join('\n\n'));
       if (scope !== inboxRef.current) return;
@@ -561,7 +561,7 @@ export function App() {
 
   const runBackendMerge = async (
     set: PendingQuestionSet,
-    answers: BufferedInboxAnswer['answers'],
+    reply: BufferedInboxAnswer,
     action: BackendAction
   ) => {
     const app = appRef.current;
@@ -574,6 +574,7 @@ export function App() {
     const prs = action.kind === 'pr' ? action.prNumbers.map((n) => '#' + n).join(', ') : taskLabelRef.current(action.taskId);
     const target = mergeAndVerifyTarget(action);
     // Computed before the pipeline runs, while the snapshot still matches the decision.
+    const { answers } = reply;
     const rest = unhandledAnswers(action, set, answers, snapshot?.capabilities);
     const tellOrchestrator = async (text: string, notice: string) => {
       if (scope !== inboxRef.current) return;
@@ -650,7 +651,7 @@ export function App() {
       }
       if (scope !== inboxRef.current) return;
       if (recorded && rest.length > 0) {
-        setBufferedAnswers(prev => [...prev, { setId: set.id, taskId: set.taskId, answers: rest }]);
+        setBufferedAnswers(prev => [...prev, { ...reply, answers: rest }]);
       }
       await refreshSnapshot();
     } finally {
@@ -670,9 +671,12 @@ export function App() {
         bufferedAnswers.some(item => typeof item !== 'string' && item.setId === set.id)) return;
     scope.submitting.add(set.id);
     try {
+      const reply: BufferedInboxAnswer = {
+        setId: set.id, taskLabel: set.taskId ? taskLabelRef.current(set.taskId) : undefined, answers,
+      };
       const action = resolveBackendAction(set, answers, snapshot);
       if (action) {
-        await runBackendMerge(set, answers, action);
+        await runBackendMerge(set, reply, action);
         return;
       }
       const result = await app.callServerTool({
@@ -683,7 +687,7 @@ export function App() {
       if (result.isError) {
         flashNotice(result.content?.map(c => c.type === 'text' ? c.text : '').join(' ') || 'Answer rejected');
       } else {
-        setBufferedAnswers(prev => [...prev, { setId: set.id, taskId: set.taskId, answers }]);
+        setBufferedAnswers(prev => [...prev, reply]);
         flashNotice(t('app.queuedReady', { count: bufferedAnswers.length + 1 }));
       }
       await refreshSnapshot();

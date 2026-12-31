@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { GitHubProjectSync } from '../server/github/github-sync.js';
+import { adoptIssueIds } from '../server/renumber.js';
 import { inferRecordTaskSource, inferStateTaskSource, WorkstreamStore } from '../server/storage.js';
 import type { DetectedCliInfo, TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../server/types.js';
 import { createDefaultMergePipelineDeps, runMergeAndVerifyPipeline } from '../server/workers/merge-pipeline.js';
@@ -361,6 +362,63 @@ describe('task source over MCP', () => {
     } finally {
       await client.close();
     }
+  }
+
+  for (const name of ['queue_ask_user', 'finalize_task_review']) {
+    it(name + ' queues against the original Issue when another process swaps task IDs', async () => {
+      const store = newStore();
+      const repo = { owner: 'org', repo: 'r' };
+      store.saveState({ githubProject: { ...store.getState().githubProject, ...repo, enabled: true } });
+      const pr = (number: number) => 'https://github.com/org/r/pull/' + number;
+      for (const [id, number] of [['TASK-1', 2], ['TASK-2', 1]] as const) {
+        store.createTask({ id, title: 'Issue ' + number, links: [{ pr_url: pr(number) }],
+          importedIssue: { ...repo, number, url: 'https://github.com/org/r/issues/' + number } });
+      }
+      const home = tmpDir();
+      const setup = path.join(home, 'pause.mjs');
+      // Stop the MCP writer just before acquiring the Inbox lock. The other host wins it first.
+      fs.writeFileSync(setup, `
+        import fs from 'node:fs';
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          if (to === ${JSON.stringify(path.join(store.workstreamDir, 'locks', 'pending-questions.lock'))}) {
+            fs.renameSync = rename;
+            fs.writeFileSync('ready', '');
+            const deadline = Date.now() + 5000;
+            while (!fs.existsSync('resume')) {
+              if (Date.now() > deadline) throw Error('No competing renumber');
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            }
+          }
+          return rename(from, to);
+        };
+      `);
+      await withServer(async call => {
+        const question = { header: 'Review', question: 'Ready?', context: 'Issue 2', options: ['Yes', 'No'] };
+        const finalize = name === 'finalize_task_review';
+        const pending = call({ name, arguments: {
+          workspaceRoot: store.workspaceRoot, taskId: 'TASK-2',
+          ...(finalize ? { summary: 'Reviewed', prUrl: pr(20), question } : { questions: [question] }),
+        } });
+        const deadline = Date.now() + 5000;
+        while (!fs.existsSync(path.join(home, 'ready')) && Date.now() < deadline) await delay(5);
+        try {
+          assert.ok(fs.existsSync(path.join(home, 'ready')), 'MCP writer reached the lock');
+          assert.equal(adoptIssueIds(store), 2);
+        } finally {
+          fs.writeFileSync(path.join(home, 'resume'), '');
+        }
+        const result = await pending;
+        assert.notEqual(result.isError, true, JSON.stringify(result.content));
+        const [card] = store.listQuestionSets();
+        assert.equal(card.taskId, 'TASK-2');
+        assert.equal(store.requireActiveTask(card.taskId).githubIssue?.number, 2);
+        assert.deepEqual(card.prUrls, finalize ? [pr(2), pr(20)] : [pr(2)]);
+        assert.deepEqual(store.computeWaitingTaskIds([], [card]), ['TASK-2']);
+        assert.equal(store.requireActiveTask('TASK-2').status, 'in_review');
+        assert.equal(store.requireActiveTask('TASK-1').status, 'todo');
+      }, home, setup);
+    });
   }
 
   const success = {

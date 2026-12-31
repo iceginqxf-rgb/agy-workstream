@@ -574,6 +574,13 @@ export function updateGlobalProfiles(pluginDataDir: string, patch: ProfilePatch)
   return readGlobalProfiles(pluginDataDir);
 }
 
+interface QueueQuestionsInput {
+  owner?: string;
+  threadId?: string | null;
+  taskId?: string | null;
+  questions: AskQuestionItem[];
+}
+
 export interface CreateTaskInput {
   id?: string;
   title: string;
@@ -1396,21 +1403,32 @@ export class WorkstreamStore {
     return readJsonSafe<PendingQuestionSet[]>(this.questionsPath, []);
   }
 
-  private withQuestionsLock<T>(edit: (sets: PendingQuestionSet[]) => T): T {
-    return withInboxLock(this.workstreamDir, () => {
-      // A failed read must not turn the next enqueue into a replacement of the whole Inbox.
-      const sets = fs.existsSync(this.questionsPath) ? JSON.parse(fs.readFileSync(this.questionsPath, 'utf8')) : [];
-      if (!Array.isArray(sets)) throw new Error('Invalid pending question list');
-      return edit(sets);
+  private questionsForWrite(): PendingQuestionSet[] {
+    // A failed read must not turn the next enqueue into a replacement of the whole Inbox.
+    const sets = fs.existsSync(this.questionsPath) ? JSON.parse(fs.readFileSync(this.questionsPath, 'utf8')) : [];
+    if (!Array.isArray(sets)) throw new Error('Invalid pending question list');
+    return sets;
+  }
+
+  /** Keep resolution, review edits and optional enqueue together while task IDs cannot move. */
+  withQuestionQueue<T>(run: (enqueue: (input: QueueQuestionsInput) => PendingQuestionSet) => T): T {
+    return withInboxLock(this.workstreamDir, () => run(input => this.queueQuestionsLocked(input)));
+  }
+
+  queueQuestions(input: QueueQuestionsInput & { rawTaskRef?: string }): PendingQuestionSet {
+    return this.withQuestionQueue(enqueue => {
+      // Public references name Issues. Internal callers already have a local ID.
+      if (!input.rawTaskRef) return enqueue(input);
+      const taskId = this.resolveTaskId(input.rawTaskRef);
+      if (this.readTask(taskId)) this.requireActiveTask(taskId);
+      const set = enqueue({ ...input, taskId });
+      this.requestTaskReview(taskId);
+      return set;
     });
   }
 
-  queueQuestions(input: {
-    owner?: string;
-    threadId?: string | null;
-    taskId?: string | null;
-    questions: AskQuestionItem[];
-  }): PendingQuestionSet {
+  private queueQuestionsLocked(input: QueueQuestionsInput): PendingQuestionSet {
+    const sets = this.questionsForWrite();
     const task = input.taskId ? this.readTask(input.taskId) : null;
     const created: PendingQuestionSet = {
       prUrls: task?.links.flatMap(link => 'pr_url' in link ? [link.pr_url] : []) ?? [],
@@ -1423,10 +1441,8 @@ export class WorkstreamStore {
       createdAt: nowIso(),
       resolvedAt: null,
     };
-    this.withQuestionsLock(sets => {
-      sets.push(created);
-      writeJsonAtomic(this.questionsPath, sets);
-    });
+    sets.push(created);
+    writeJsonAtomic(this.questionsPath, sets);
     return created;
   }
 
@@ -1435,7 +1451,8 @@ export class WorkstreamStore {
     answers: NonNullable<PendingQuestionSet['answers']>,
     { requirePending = false } = {}
   ): PendingQuestionSet {
-    return this.withQuestionsLock(sets => {
+    return withInboxLock(this.workstreamDir, () => {
+      const sets = this.questionsForWrite();
       const target = sets.find(s => s.id === questionSetId);
       if (!target) throw new Error(`Question set ${questionSetId} not found`);
       if (target.status !== 'pending' && target.status !== 'answered') {
@@ -1457,7 +1474,8 @@ export class WorkstreamStore {
   }
 
   withdrawQuestionSet(questionSetId: string): PendingQuestionSet {
-    return this.withQuestionsLock(sets => {
+    return withInboxLock(this.workstreamDir, () => {
+      const sets = this.questionsForWrite();
       const target = sets.find(s => s.id === questionSetId);
       if (!target) throw new Error(`Question set ${questionSetId} not found`);
       if (target.status === 'withdrawn') return target;

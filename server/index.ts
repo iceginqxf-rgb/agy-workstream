@@ -1176,13 +1176,17 @@ server.registerTool(
   async ({ taskId: ref, prUrl, summary, ledgerCurrent, ledgerHistoryEntry, progressEstimate, question, workspaceRoot }) => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const { store } = runtime;
-    const taskId = store.resolveTaskId(ref);
-    const current = store.requireActiveTask(taskId);
-    const updated = store.updateTask(taskId, {
-      status: current.status === 'in_review' ? undefined : 'in_review',
-      addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
+    const { task, questionSet } = store.withQuestionQueue(enqueue => {
+      const taskId = store.resolveTaskId(ref);
+      const current = store.requireActiveTask(taskId);
+      const updated = store.updateTask(taskId, {
+        status: current.status === 'in_review' ? undefined : 'in_review',
+        addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
+      });
+      ackTerminalWorkersForTask(store, taskId);
+      const questionSet = question ? enqueue({ taskId, questions: [question] }) : null;
+      return { task: publicTask(store, updated), questionSet };
     });
-    ackTerminalWorkersForTask(store, taskId);
     if (store.getState().githubProject.enabled) {
       // Interval 0: the default freshness gate would skip pushing this change.
       runtime.github.maybeAutoSync(0);
@@ -1191,8 +1195,6 @@ server.registerTool(
     if (ledgerCurrent !== undefined || ledgerHistoryEntry !== undefined || progressEstimate !== undefined) {
       store.updateLedger({ current: ledgerCurrent, historyEntry: ledgerHistoryEntry, progressEstimate });
     }
-    const questionSet = question ? store.queueQuestions({ taskId, questions: [question] }) : null;
-    const task = publicTask(store, updated);
     return jsonResult(
       `Finalized ${task.id} (${task.status})${questionSet ? `; queued ${questionSet.id}` : ''}.`,
       { task, questionSet: questionSet && { ...questionSet, taskId: task.id } }
@@ -1277,12 +1279,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, questions, threadId, taskId: ref, owner }) => {
     const { store } = await resolveOrchestratorRuntime(workspaceRoot);
-    const taskId = ref && store.resolveTaskId(ref);
-    if (taskId && store.readTask(taskId)) store.requireActiveTask(taskId);
-    const set = store.queueQuestions({ questions, threadId, taskId, owner });
-    if (taskId && store.readTask(taskId)) {
-      store.requestTaskReview(taskId);
-    }
+    const set = store.queueQuestions({ questions, threadId, rawTaskRef: ref, owner });
     return jsonResult(`Queued question set ${set.id} (${set.questions.length} question(s)).`, { questionSet: set });
   }
 );
