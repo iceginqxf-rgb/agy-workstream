@@ -4,6 +4,8 @@ last-verified: 2026-12-31
 
 本页约定仓库如何交付和复核。运行时配置见[架构说明](ARCHITECTURE.md)，开发护栏见 [AGENTS.md](../AGENTS.md)。
 
+提交 PR 时请复制[全栈开发约束](DEVELOPMENT-STANDARDS.md)第六章的验收清单，附上各宿主的验证证据。
+
 ## 真源、角色与项目例外
 
 - 用户确定目标、验收范围和发布授权。Orchestrator 在 `.workstream/tasks/<taskId>/plan.md` 写边界、取舍和可复现验收条件。Worker 负责变更、测试和交接，审查者核对实际 diff 与消费者，维护者核准合并、例外和治理记录。

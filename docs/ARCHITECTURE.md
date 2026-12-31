@@ -2,6 +2,8 @@
 
 last-verified: 2026-12-30
 
+扩展宿主、Worker 或 MCP 工具时，请按[全栈开发约束](DEVELOPMENT-STANDARDS.md)核对注册步骤、权限边界和响应预算。
+
 This document defines the architecture of `harness-workstream`, adapting Factory Workstream orchestration mechanics to Antigravity's plugin, MCP App, and lifecycle hook primitives, while integrating a **standalone GitHub Projects v2 incremental sync layer** and **pluggable local Coding Agent CLIs**.
 
 ## 1. High-Level Topology
