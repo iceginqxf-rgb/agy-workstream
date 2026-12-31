@@ -884,7 +884,7 @@ describe('GitHub Project sync with a working pull', () => {
         return task;
       };
       await sync.syncAllTasks();
-      return { task: store.readTask(created.id)!, pushed };
+      return { task: store.readTask('TASK-10')!, pushed };
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1122,6 +1122,19 @@ describe('Lifecycle hooks', () => {
   function runStopCheck(tmp: string, conversationId: string) {
     return runHook('stop-check.mjs', { conversationId, workspacePaths: [tmp], continuationActive: false });
   }
+
+  it('stop-check calls a task on a board by its Issue', (t) => {
+    const tmp = makeTempDir('ws-stop-issue-');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    activateWorkstream(tmp, 'conv-orch');
+    writeWorkerMeta(tmp, 'wrk_a', 'completed');
+    const file = path.join(tmp, '.workstream/state.json');
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...state, taskSource: 'github_project', githubProject: { enabled: true, owner: 'org', repo: 'r' } }));
+    fs.mkdirSync(path.join(tmp, '.workstream/tasks/TASK-1'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.workstream/tasks/TASK-1/task.json'), JSON.stringify({ id: 'TASK-1', githubIssue: { owner: 'org', repo: 'r', number: 188 } }));
+    assert.match(runStopCheck(tmp, 'conv-orch').reason ?? '', /wrk_a \(TASK-188: completed\)/);
+  });
 
   for (const continuationActive of [false, true, undefined, null, 0]) {
     it(`stop-check handles continuationActive=${continuationActive} with pending work`, (t) => {

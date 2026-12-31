@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pluginDataDir } from './plugin-data.mjs';
+import { DATA_DIR, isOrchestrator, pluginDataDir } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -25,7 +25,7 @@ function findWorkstreamDir(conversationId, workspacePaths = []) {
   const candidates = [];
   for (const ws of workspacePaths) {
     if (typeof ws === 'string' && ws.length > 0) {
-      candidates.push(path.join(ws, '.workstream'));
+      candidates.push(path.join(ws, DATA_DIR));
     }
   }
   const registryPath = path.join(pluginDataDir(), 'active-orchestrators.json');
@@ -44,7 +44,7 @@ function findWorkstreamDir(conversationId, workspacePaths = []) {
     if (!fs.existsSync(stateFile)) continue;
     try {
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      if (state && state.active && state.orchestratorConversationId === conversationId) {
+      if (isOrchestrator(state, conversationId)) {
         return dir;
       }
     } catch {
@@ -62,6 +62,16 @@ function readJson(file) {
   }
 }
 
+/** Keep aligned with server/task-label.ts. */
+function taskLabel(workstreamDir, taskId) {
+  const project = readJson(path.join(workstreamDir, 'state.json'))?.githubProject;
+  const issue = readJson(path.join(workstreamDir, 'tasks', String(taskId), 'task.json'))?.githubIssue;
+  if (!issue?.number || !project?.enabled) return taskId;
+  const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  return same(issue.owner, project.owner) && same(issue.repo, project.repo)
+    ? `TASK-${issue.number}` : `${issue.owner}/${issue.repo}#${issue.number}`;
+}
+
 function inspectWorkers(workstreamDir) {
   const runsDir = path.join(workstreamDir, 'runs');
   const result = { runningCount: 0, unackedCompleted: [], unackedFailed: [] };
@@ -77,7 +87,8 @@ function inspectWorkers(workstreamDir) {
       if (meta.taskSource && meta.taskSource !== activeSource) continue;
       if (meta.status === 'running') {
         result.runningCount += 1;
-      } else if (meta.status === 'failed' && !meta.orchestratorNotified) {
+      } else if (!meta.orchestratorNotified && (meta.status === 'failed' ||
+        (meta.status === 'interrupted' && meta.failureReason === 'process_exited_unexpectedly'))) {
         result.unackedFailed.push(meta);
       } else if (meta.status === 'completed' && !meta.orchestratorNotified) {
         result.unackedCompleted.push(meta);
@@ -114,12 +125,14 @@ async function main() {
     }
     const { runningCount, unackedCompleted, unackedFailed } = inspectWorkers(wsDir);
     const formatWorker = (w) =>
-      `${w.workerId} (${w.taskId}: ${w.status}${w.failureReason ? `/${w.failureReason}` : ''})`;
+      `${w.workerId} (${taskLabel(wsDir, w.taskId)}: ${w.status}${w.failureReason ? `/${w.failureReason}` : ''})`;
     if (unackedFailed.length > 0) {
       const summary = unackedFailed.slice(0, 5).map(formatWorker).join(', ');
+      const resume = unackedFailed.some((w) => w.status === 'interrupted')
+        ? ' Resume unexpectedly interrupted workers with send_worker_message.' : '';
       process.stdout.write(JSON.stringify({
         decision: 'continue',
-        reason: `Fail-Fast! Unreviewed worker failure(s): ${summary}. Inspect the failure handoff/logs, decide whether to retry or escalate, update task statuses and ledger/progress.json, and post a concise update if the user needs to know.`,
+        reason: `Fail-Fast! Unreviewed worker failure(s): ${summary}.${resume} Inspect the failure handoff/logs, decide whether to retry or escalate, update task statuses and ledger/progress.json, and post a concise update if the user needs to know.`,
       }));
       return;
     }

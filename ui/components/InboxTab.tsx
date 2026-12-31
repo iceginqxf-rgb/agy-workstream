@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { taskLabels } from '../../server/task-label';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
 import { parseOption, resolveBackendAction } from '../utils/inbox-actions';
 import { AgentBrandIcon } from './Icons';
-import { ORCHESTRATOR } from '../utils/orchestrator';
 
 interface InboxTabProps {
   snapshot: WorkstreamSnapshot;
@@ -69,6 +69,7 @@ export function InboxTab({
   mergingSetId = null,
 }: InboxTabProps) {
   const { t } = useI18n();
+  const taskLabel = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const pending = useMemo(
     () => snapshot.pendingQuestions.filter((q) => q.status === 'pending'),
     [snapshot.pendingQuestions]
@@ -239,10 +240,10 @@ export function InboxTab({
         {/* Band 1 — Header */}
         <div className="ws-decision-head">
           <div className="ws-decision-head-left">
-            <AgentBrandIcon provider={ORCHESTRATOR} size={13} />
+            <AgentBrandIcon provider="antigravity" size={13} />
             <span className="ws-decision-author">{t('inbox.orchestrator')}</span>
             <span className="ws-decision-sep">·</span>
-            {set.taskId && <span className="ws-decision-task">{set.taskId}</span>}
+            {set.taskId && <span className="ws-decision-task">{taskLabel(set.taskId)}</span>}
           </div>
           <div className="ws-decision-head-right">
             {primary?.header && (
@@ -418,10 +419,10 @@ export function InboxTab({
       {/* Band 1 — Header */}
       <div className="ws-decision-head">
         <div className="ws-decision-head-left">
-          <AgentBrandIcon provider={ORCHESTRATOR} size={13} />
+          <AgentBrandIcon provider="antigravity" size={13} />
           <span className="ws-decision-author">{t('inbox.review')}</span>
           <span className="ws-decision-sep">·</span>
-          {item.taskId && <span className="ws-decision-task">{item.taskId}</span>}
+          {item.taskId && <span className="ws-decision-task">{taskLabel(item.taskId)}</span>}
         </div>
         <div className="ws-decision-head-right">
           {queueItems.length >= 2 && (
@@ -495,7 +496,7 @@ export function InboxTab({
                   className={`ws-inbox-queue-dot ${item.kind === 'decision' ? 'decision' : 'attention'}`}
                   aria-hidden="true"
                 />
-                {taskId && <span className="ws-inbox-queue-task">{taskId}</span>}
+                {taskId && <span className="ws-inbox-queue-task">{taskLabel(taskId)}</span>}
                 <span className="ws-inbox-queue-label">{queueLabel(item, t)}</span>
               </button>
             );

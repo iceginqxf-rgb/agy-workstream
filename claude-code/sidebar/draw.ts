@@ -1,17 +1,18 @@
 import { countActiveAgents, getWaveState, workerStatusLabelKey } from '../../ui/utils/agent-groups';
+import { otherHostName } from '../../ui/utils/orchestrator-messages';
 import type { BuiltinTabKey } from '../../ui/types';
 import { drawAgents } from './agents';
 import { drawFile, drawFiles } from './files';
 import { drawInbox, queueOf } from './inbox';
 import {
-  button, callout, card, chevron, clip, column, dim, empty, flexible, icon, iconButton, isDesktop, listRow, picture, pillButton, press, row, spacer, text, workerIcon, type Node,
-  type View,
+  FILL, LIFT, LINE, RAISED, SIZE, SPACE, TINT, backdrop, badge, button, callout, caption, card, chevron, clip, column, dim, dot, empty, fixed, flatButton, flexible, floatingToggle, floated, hairline, hung, icon,
+  iconButton, isDesktop, listRow, nativeButton, page, ph, picture, press, px, py, row, soft, spacer, text, wordWidth, workerIcon, type Node, type View,
 } from './kit';
 import { ICONS, brandSvg } from './icons';
 import { drawPrs } from './prs';
-import { drawComposer, drawSession } from './session';
+import { composerHeight, dockComposer, drawComposer, drawSession } from './session';
 import { drawSettings, knownProjects } from './settings';
-import type { Tab } from './sidebar';
+import type { Session, Sidebar, Tab } from './sidebar';
 import { drawTasks } from './tasks';
 
 const VIEWS: BuiltinTabKey[] = ['tasks', 'agents', 'prs', 'files', 'inbox', 'settings'];
@@ -22,8 +23,8 @@ const MAX_NAMED_TABS = 4;
 function tabIcon(v: View, tab: Tab): Node | null {
   if (tab.kind === 'builtin') return icon(v, ICONS[tab.id], '');
   if (tab.kind === 'file') return icon(v, ICONS.files, '');
-  const provider = v.sb.sessions.get(tab.workerId)?.worker?.provider;
-  return provider ? picture(v, brandSvg(provider), '', null) : null;
+  const worker = v.sb.snapshot.workers.find((w) => w.workerId === tab.workerId) ?? v.sb.sessions.get(tab.workerId)?.worker;
+  return worker ? picture(v, brandSvg(worker.provider, undefined, 16, worker.status === 'running'), '', null) : null;
 }
 
 /** What waits for the person, and otherwise what runs. */
@@ -32,87 +33,210 @@ function tabCounts({ sb }: View) {
   return { waitingCount, inbox: queueOf(sb).length, agents: waitingCount || runningCount };
 }
 
+const shorten = (title: string) => (title.length > MAX_TAB_LABEL ? `${title.slice(0, MAX_TAB_LABEL - 1)}…` : title);
+
+/** Pixels that a tab takes with its name. */
+const tabWidth = (title: string, tally: number, closable: boolean) =>
+  38 + wordWidth(shorten(title)) + (tally > 0 ? 24 : 0) + (closable ? 20 : 0);
+
+/** The tabs of the desktop app, as in `.ws-topbar`. The open one keeps its name, and the others do while all fit. */
+function flatTabs(v: View, tabs: Array<{ tab: Tab; title: string; tally: number; alert: boolean }>): Node {
+  const { sb } = v;
+  const wide = tabs.reduce((sum, { tab, title, tally }) => sum + tabWidth(title, tally, !sb.isPinned(tab.id)), 0);
+  const active = tabs.findIndex(({ tab }) => tab.id === sb.activeTab.id);
+  const available = (v.columns ?? 36) * 8.4 - 36;
+  const roomy = v.columns === undefined ? tabs.length <= MAX_NAMED_TABS : wide <= available;
+  // Leave space for an icon, a short title and the close button before scrolling the other tabs.
+  const compact = tabs.reduce((sum, { tab, tally }, i) =>
+    sum + (i === active ? 80 : 34 + (tally ? 17 + wordWidth(String(tally)) : 0) + (sb.isPinned(tab.id) ? 0 : 24)), 0);
+  const crowded = !roomy && compact > available;
+  const strip = tabs.map(({ tab, title, tally, alert }, index) => {
+    const on = index === active;
+    const mark = tabIcon(v, tab);
+    const label = tally > 0 ? `${title} ${tally}` : title;
+    const closable = !sb.isPinned(tab.id);
+    const inside = [
+        mark,
+        (on || !mark || roomy) && flexible(v, shorten(title), { size: 'caption', weight: 'medium', dimColor: !on }),
+        tally > 0 && row(v, [fixed(v, String(tally), { weight: 'semibold', tabular: true, ...(alert && { color: 'warning', dimColor: false }) })], {
+          ...soft(alert ? TINT.warning : FILL.rest, px(5), ph(16), 'round'), flexShrink: 0,
+        }),
+    ];
+    const look = { ...soft(FILL.none, px(7), SIZE.control), columnGap: SPACE.tight };
+    return row(v, [
+      // The open one has nothing to press, and so no highlight under the pointer.
+      on ? row(v, inside, { ...look, flexShrink: 1, minWidth: 0 }) : flatButton(v, `tab:${tab.id}`, label, () => sb.select(tab.id), inside, look),
+      closable && iconButton(v, `close:${tab.id}`, ICONS.close, sb.t('tabbar.closeTab'), () => sb.close(tab.id), false, 'small'),
+    ], {
+      ...soft(on ? FILL.rest : FILL.none, 0, SIZE.control), columnGap: 0, ...(closable && { paddingRight: px(4) }),
+      ...(on && crowded ? { width: px(Math.max(80, Math.min(156, available / 2, tabWidth(title, tally, closable)))), flexShrink: 0 }
+        : on ? { flexShrink: 1, minWidth: px(closable ? 76 : 56) } : { flexShrink: 0 }),
+    });
+  });
+  // A horizontal scroller forces max-content on unsized descendants. Keep the active title outside it.
+  const track = { flexGrow: 1, flexShrink: 1, minWidth: 0, columnGap: px(2) };
+  const visible = crowded
+    ? [row(v, strip.filter((_, i) => i !== active), { ...track, overflowX: 'scroll' }), strip[active]]
+    : strip;
+  return column(v, [
+    row(v, [
+      row(v, visible, track),
+      v.el.Box({ flexShrink: 0, children: [hung(v, iconButton(v, 'tab-menu', ICONS.plus, sb.t('tabbar.openView'), floatingToggle(v, sb.menuOpen, () => {
+        sb.menuOpen = true;
+      }), sb.menuOpen), sb.menuOpen && viewRows(v), { width: 280, right: true })] }),
+    ], { columnGap: px(4) }),
+    hairline(v),
+  ], { rowGap: SPACE.blocks });
+}
+
 function tabBar(v: View): Node {
   const { sb } = v;
   const { t } = sb;
   const { waitingCount, inbox, agents } = tabCounts(v);
-  const count = (tab: Tab): string => {
-    if (tab.id === 'agents' && agents > 0) return ` ${agents}`;
-    return tab.id === 'inbox' && inbox > 0 ? ` ${inbox}` : '';
-  };
-  const strip = sb.tabs.map((tab) => {
+  const tabs = sb.tabs.map((tab) => ({
+    tab,
+    title: tab.kind === 'builtin' ? t(`tab.${tab.id}`) : tab.title,
+    tally: tab.id === 'agents' ? agents : tab.id === 'inbox' ? inbox : 0,
+    alert: tab.id === 'inbox' || waitingCount > 0,
+  }));
+  if (isDesktop(v)) return flatTabs(v, tabs);
+  const strip = tabs.map(({ tab, title, tally, alert }) => {
     const on = tab.id === sb.activeTab.id;
-    const tally = count(tab);
-    const label = `${tab.kind === 'builtin' ? t(`tab.${tab.id}`) : tab.title}${tally}`;
-    const mark = tabIcon(v, tab);
-    const named = on || !mark || sb.tabs.length <= MAX_NAMED_TABS;
-    const alert = tab.id === 'inbox' ? inbox > 0 : tab.id === 'agents' && waitingCount > 0;
-    const shown = text(v, label.length > MAX_TAB_LABEL ? `${label.slice(0, MAX_TAB_LABEL - 1)}…` : label, {
-      wrap: 'truncate-end',
-      ...(on ? { weight: 'semibold', ...(!isDesktop(v) && { underline: true }) } : { dimColor: true }),
-      ...(alert && { color: 'warning' }),
-    });
+    const label = tally > 0 ? `${title} ${tally}` : title;
     return row(v, [
-      isDesktop(v)
-        ? pillButton(v, `tab:${tab.id}`, label, () => sb.select(tab.id), { on, children: named ? [mark, shown] : [mark, tally && text(v, tally.trim(), alert ? { color: 'warning' } : { dimColor: true })] })
-        : v.el.Button({ key: `tab:${tab.id}`, label, plain: true, onPress: press(v, () => sb.select(tab.id)), children: [shown] }),
+      v.el.Button({
+        key: `tab:${tab.id}`, label, plain: true, onPress: press(v, () => sb.select(tab.id)),
+        children: [text(v, shorten(label), {
+          wrap: 'truncate-end',
+          ...(on ? { weight: 'semibold', underline: true } : { dimColor: true }),
+          ...(tally > 0 && alert && { color: 'warning' }),
+        })],
+      }),
       !sb.isPinned(tab.id) && iconButton(v, `close:${tab.id}`, ICONS.close, t('tabbar.closeTab'), () => sb.close(tab.id)),
     ], { columnGap: 0, flexShrink: 0 });
   });
-  // One line, as in Antigravity. Tabs that do not fit scroll sideways where the app can.
   return row(v, [
-    v.el.Box({
-      flexDirection: 'row', flexGrow: 1, flexShrink: 1, minWidth: 0, alignItems: 'center', children: strip,
-      ...(isDesktop(v) ? { overflowX: 'scroll', columnGap: 0 } : { flexWrap: 'wrap', columnGap: 2 }),
-    }),
+    row(v, strip, { flexGrow: 1, flexShrink: 1, minWidth: 0, flexWrap: 'wrap', columnGap: 2 }),
     iconButton(v, 'tab-menu', ICONS.plus, t('tabbar.openView'), () => {
       sb.menuOpen = !sb.menuOpen;
-    }, sb.menuOpen, false),
+    }, sb.menuOpen),
   ]);
 }
 
-/** What the plus button lists. It pushes the view down, because a floating box cannot follow the theme. */
-function viewMenu(v: View): Node | null {
+/** What the plus button lists. */
+const viewRows = (v: View): Node[] => VIEWS.map((id) => {
   const { sb } = v;
   const { t } = sb;
-  if (!sb.menuOpen) return null;
-  return card(v, VIEWS.map((id) => listRow(v, `open:${id}`, t(`tab.${id}`), {
+  const flat = isDesktop(v);
+  return listRow(v, `open:${id}`, t(`tab.${id}`), {
     lead: [icon(v, ICONS[id], '')],
-    title: v.el.Box({
-      flexDirection: 'column', flexGrow: 1, flexShrink: 1, minWidth: 0,
-      children: [text(v, t(`tab.${id}`), { weight: 'medium' }), dim(v, t(`tabbar.${id}Desc`), { wrap: 'truncate-end' })],
-    }),
-    trail: [sb.tabs.some((tab) => tab.id === id) && dim(v, t('tabbar.open'))],
+    title: flat ? flexible(v, t(`tab.${id}`), { size: 'caption', weight: 'medium' }) : column(v, [
+      text(v, t(`tab.${id}`), { weight: 'medium' }), dim(v, t(`tabbar.${id}Desc`), { wrap: 'truncate-end' }),
+    ], { flexGrow: 1, flexShrink: 1, minWidth: 0 }),
+    under: flat && caption(v, t(`tabbar.${id}Desc`), { wrap: 'truncate-end' }),
+    trail: [sb.tabs.some((tab) => tab.id === id) && (flat ? icon(v, ICONS.tick, t('tabbar.open')) : dim(v, t('tabbar.open')))],
     act: () => sb.open(id),
-  })));
-}
+  });
+});
+
+/** The desktop app floats the same rows under the button. */
+const viewMenu = (v: View): Node | null => (v.sb.menuOpen && !isDesktop(v) ? card(v, viewRows(v)) : null);
+
+/** The tone of a worker's status pill in the wave popover, as `.ws-wave-popover-pill`. */
+const WAVE_TONES = { running: 'success', completed: 'success', failed: 'error', waiting: 'inactive', pending: 'inactive', interrupted: 'inactive' } as const;
 
 /** Tasks under way right now, one press from their sessions. */
 function wave(v: View): Node | null {
   const { sb } = v;
   const { t } = sb;
+  if (sb.activeTab.kind === 'session' || (isDesktop(v) && sb.menuOpenForPage)) return null;
   const { activeWorkers, hasFailed, visible } = getWaveState(sb.snapshot);
   const [only] = activeWorkers;
-  if (!visible || !only || sb.activeTab.kind === 'session') return null;
+  if (!visible || !only) return null;
   const done = activeWorkers.filter((w) => w.status === 'completed').length;
   const label = activeWorkers.length > 1 ? t('wave.waveProgress', { done, total: activeWorkers.length })
-    : t(hasFailed ? 'wave.failedTask' : 'wave.runningTask', { taskId: only.taskId });
-  return column(v, [
-    listRow(v, 'wave', label, {
-      lead: [text(v, '●', { color: hasFailed ? 'error' : 'suggestion' })],
-      title: flexible(v, label, { size: 'footnote' }),
-      trail: [chevron(v, !sb.waveOpen)],
-      act: () => {
-        sb.waveOpen = !sb.waveOpen;
-      },
+    : t(hasFailed ? 'wave.failedTask' : 'wave.runningTask', { taskId: sb.taskLabel(only.taskId) });
+
+  if (!isDesktop(v)) {
+    return column(v, [
+      listRow(v, 'wave', label, {
+        height: SIZE.control,
+        lead: [dot(v, hasFailed ? 'failed' : 'running', hasFailed ? 'error' : 'suggestion')],
+        title: flexible(v, label, { size: 'footnote' }),
+        trail: [chevron(v, !sb.waveOpen)],
+        act: () => {
+          sb.waveOpen = !sb.waveOpen;
+        },
+      }),
+      ...(sb.waveOpen ? activeWorkers.map((w) => listRow(v, `wave:${w.workerId}`, w.title, {
+        height: SIZE.control,
+        lead: [workerIcon(v, w), dim(v, sb.taskLabel(w.taskId), { mono: true })],
+        title: flexible(v, w.title),
+        trail: [dim(v, t(workerStatusLabelKey(w.status)))],
+        act: () => sb.openSession(w),
+      })) : []),
+    ]);
+  }
+
+  const toggle = floatingToggle(v, sb.waveOpen, () => {
+    sb.waveOpen = true;
+  });
+  const progress = done / activeWorkers.length;
+  const capsule = flatButton(v, 'wave', label, toggle, [
+    text(v, '●', { color: hasFailed ? 'error' : 'success', size: 'caption' }),
+    flexible(v, label, { size: 'caption', weight: 'medium', dimColor: true }),
+    v.el.Box({
+      width: px(44), minHeight: ph(3), flexShrink: 0, flexDirection: 'row', overflow: 'hidden', borderStyle: 'round', borderColor: FILL.none,
+      backgroundColor: FILL.rest, padding: 0,
+      children: [v.el.Box({ width: px(44 * progress), minHeight: ph(3), backgroundColor: 'subtle', children: [] })],
     }),
-    ...(sb.waveOpen ? activeWorkers.map((w) => listRow(v, `wave:${w.workerId}`, w.title, {
-      lead: [workerIcon(v, w), dim(v, w.taskId, { mono: true })],
-      title: flexible(v, w.title),
-      trail: [dim(v, t(workerStatusLabelKey(w.status)))],
-      act: () => sb.openSession(w),
-    })) : []),
-  ]);
+    icon(v, sb.waveOpen ? ICONS.down : ICONS.up, ''),
+  ], {
+    ...soft(RAISED, px(11), DOCK_HEIGHT, 'round'), borderColor: LINE, columnGap: SPACE.gap,
+  });
+  const popover = sb.waveOpen ? column(v, activeWorkers.map((w) => flatButton(v, `wave:${w.workerId}`, w.title, () => sb.openSession(w), [
+    workerIcon(v, w, false, 13, true),
+    fixed(v, sb.taskLabel(w.taskId), { tabular: true, weight: 'medium' }),
+    flexible(v, w.title, { size: 'caption', dimColor: true }),
+    badge(v, t(workerStatusLabelKey(w.status)), WAVE_TONES[w.status] ?? 'inactive'),
+  ], { ...soft(FILL.none, px(8), SIZE.control), width: '100%', columnGap: SPACE.gap })), {
+    borderStyle: 'round', borderColor: LINE, backgroundColor: RAISED, paddingX: px(4), paddingY: py(2),
+  }) : null;
+  return waveDock(v, capsule, popover);
+}
+
+const DOCK_HEIGHT = ph(34);
+const DOCK_OFFSET = ph(10);
+
+/** The app scrolls the whole tree. Anchor to the visible bottom when the host reports it. */
+function waveDock(v: View, capsule: Node, popover: Node | null): Node {
+  // A zero-height anchor leaves the space beside the capsule clickable through to the backdrop.
+  const anchor = v.rows === undefined ? { bottom: DOCK_OFFSET + DOCK_HEIGHT }
+    : { top: (v.scrollOffset ?? 0) + v.rows - DOCK_OFFSET - DOCK_HEIGHT };
+  return column(v, [
+    popover && column(v, floated(v, [popover]), {
+      position: 'absolute', bottom: ph(6), left: px(10), right: px(10),
+    }),
+    column(v, floated(v, [capsule]), { flexShrink: 0, minWidth: 0 }),
+  ], { position: 'absolute', ...anchor, height: 0, left: 0, right: 0, alignItems: 'center', paddingX: px(10) });
+}
+
+/** Both hosts show the project, but one plans in it. */
+function elsewhere(v: View): Node | null {
+  const { sb } = v;
+  const host = otherHostName(sb.snapshot);
+  if (!host || sb.activeTab.kind === 'session') return null;
+  const by = sb.t('takeOver.by', { host });
+  const action = sb.t('takeOver.action');
+  if (!isDesktop(v)) return callout(v, by, 'suggestion', [button(v, 'take-over', action, () => sb.run(sb.takeOver()))]);
+  const provider = host === 'Claude Code' ? 'claude' : 'antigravity';
+  return row(v, [
+    picture(v, brandSvg(provider), '', null),
+    flexible(v, by, { size: 'caption', dimColor: true }),
+    row(v, [flatButton(v, 'take-over', action, () => sb.run(sb.takeOver()), [fixed(v, action, { weight: 'medium', dimColor: false })], {
+      ...soft(LIFT, px(8), SIZE.inner, 'tiny'), flexShrink: 0,
+    })], { ...soft(RAISED, 0, SIZE.inner, 'tiny'), flexShrink: 0 }),
+  ], { ...soft(FILL.group, px(9), SIZE.control), columnGap: SPACE.gap });
 }
 
 function gate(v: View): Node | null {
@@ -186,8 +310,8 @@ export function drawLauncher(v: View, open: () => void, below?: Node | null): No
     text(v, 'Workstream', { weight: 'semibold' }),
     ...counts,
     spacer(v),
-    button(v, 'launcher-open', t('app.openSidebar'), open),
-    button(v, 'launcher-dismiss', '×', () => {
+    nativeButton(v, 'launcher-open', t('app.openSidebar'), open),
+    nativeButton(v, 'launcher-dismiss', '×', () => {
       sb.launcherDismissed = true;
     }, { plain: true, dimColor: true }),
   ]);
@@ -196,20 +320,154 @@ export function drawLauncher(v: View, open: () => void, below?: Node | null): No
 
 /** Stands in when Claude Code refuses a view, so that the other tabs stay in reach. */
 export function drawBroken(v: View, reason: string): Node {
-  return column(v, [tabBar(v), viewMenu(v), callout(v, clip(reason, 1_000), 'error')], { rowGap: 'xs' });
+  return page(v, [backdrop(v), tabBar(v), viewMenu(v), callout(v, clip(reason, 1_000), 'error')], v.sb.floating);
 }
 
-export function drawSidebar(v: View): Node {
+/** Keeps the composer at the foot of the pane, and room over it for its lists, which open upwards. */
+function sessionHeight(v: View, workerId: string): number {
+  const least = v.sb.popup ? ph(360) : 0;
+  return Math.max(least, (v.rows ?? 0) - TABS_HEIGHT - composerHeight(v, workerId));
+}
+/** The tabs, the line under them, and the space on both sides of the session. */
+const TABS_HEIGHT = ph(56);
+
+/** The rows of `.ws-shell[data-wave]` clearance: the dock, its offset and the gap above it. */
+const DOCK_CLEAR = py(56);
+
+type After = (ms: number, callback: () => void) => { cancel(): void };
+interface Scroll {
+  offset: number;
+  bodyRows: number;
+  contentRows: number;
+  by: number;
+  origin: { kind: 'person' | 'plugin' };
+}
+
+// Following new output changes the render offset without a scroll event. Only a person's gesture folds the field.
+export function paneRenderer() {
+  let id: string | undefined;
+  let page: Session['page'] | undefined;
+  let atEnd = false;
+  let timer: ReturnType<After> | undefined;
+  let body: Node | undefined;
+  let folded: Node | undefined;
+  let viewport: { rows: number; columns?: number; offset: number } | undefined;
+
+  function cancel() {
+    timer?.cancel();
+    timer = undefined;
+    folded = undefined;
+    body = undefined;
+  }
+
+  function session(sb: Sidebar) {
+    const tab = sb.activeTab;
+    const current = tab.kind === 'session' ? sb.sessions.get(tab.workerId) : undefined;
+    if (id !== tab.id || page !== current?.page) {
+      cancel();
+      id = tab.id;
+      page = current?.page;
+      viewport = undefined;
+      if (!current) atEnd = false;
+    }
+    return current;
+  }
+
+  return {
+    invalidate() {
+      if (!timer) body = undefined;
+    },
+    toEnd(sb: Sidebar) {
+      if (!session(sb)) return;
+      cancel();
+      atEnd = true;
+    },
+    scroll(sb: Sidebar, e: Scroll, after: After) {
+      if (!session(sb) || !viewport) return;
+      const person = e.origin.kind === 'person';
+      const left = e.contentRows - e.offset - e.bodyRows;
+      // A shorter page can clamp the old offset from beyond its new end before ResizeObserver runs.
+      if (person && e.by < 0 && left <= 1 && -e.by > left) {
+        const tab = sb.activeId;
+        if (atEnd) return () => {
+          if (atEnd && tab === sb.activeId) sb.host.scrollToEnd();
+        };
+        return;
+      }
+      // The app rounds the offset but rounds content rows up. An upward step leaves the end.
+      const wasPinned = atEnd;
+      atEnd = left <= 0 || (left === 1 && (!person || e.by >= 0));
+      if (!person) {
+        const redraw = timer || wasPinned !== atEnd;
+        cancel();
+        if (redraw && viewport.offset === e.offset) sb.host.redraw();
+        return;
+      }
+      if (!e.by) return;
+      const first = !timer;
+      timer?.cancel();
+      timer = after(120, () => {
+        timer = undefined;
+        folded = undefined;
+        body = undefined;
+        sb.host.redraw();
+      });
+      if (sb.popup) sb.closeFloating();
+      // The render carrying this offset may already have finished.
+      if (first && viewport.offset === e.offset) sb.host.redraw();
+    },
+    render(v: View) {
+      if (!isDesktop(v) || !session(v.sb)) return drawSidebar(v);
+      const { rows, columns, scrollOffset: offset } = v;
+      if (!rows || offset === undefined) {
+        cancel();
+        viewport = undefined;
+        return drawSidebar(v);
+      }
+      if (viewport && (viewport.rows !== rows || viewport.columns !== columns)) cancel();
+      const moved = viewport && viewport.offset !== offset;
+      viewport = { rows, columns, offset };
+      if (timer) {
+        folded ??= drawSidebar(v, true, body);
+        return folded;
+      }
+      // Offset-only renders can beat ui.scroll. Model changes invalidate the conversation separately.
+      if (!moved || !body) body = content(v, v.sb.activeTab);
+      return drawSidebar({ ...v, atEnd }, false, body);
+    },
+  };
+}
+
+export function drawSidebar(v: View, scrolling = false, body?: Node): Node {
   const { sb } = v;
   const tab = sb.activeTab;
-  return column(v, [
+  const progress = wave(v);
+  const dock = isDesktop(v) && progress !== null;
+  const composer = tab.kind === 'session' && drawComposer(v, tab.workerId);
+  const floating = composer && isDesktop(v) && !!v.rows && v.scrollOffset !== undefined;
+  const overlay = floating && dockComposer(v, composer, scrolling);
+  const covered = sb.floating && !sb.popup;
+  const children = [
+    covered && overlay,
+    !(floating && sb.popup) && backdrop(v),
     tabBar(v),
     viewMenu(v),
-    wave(v),
+    elsewhere(v),
+    progress,
     sb.hydrated && sb.error && text(v, sb.error, { color: 'error', size: 'footnote', maxLines: 2 }),
     // The terminal keeps what is above and below this box in place. The desktop app ignores
     // `overflowY` for now and scrolls the whole pane.
-    column(v, [content(v, tab)], { overflowY: 'scroll' }),
-    tab.kind === 'session' && drawComposer(v, tab.workerId),
-  ], { rowGap: 'xs' });
+    column(v, [body ?? content(v, tab)], {
+      overflowY: 'scroll',
+      ...(isDesktop(v) && tab.kind === 'session' && (floating
+        ? { paddingBottom: composerHeight(v, tab.workerId) * 2 }
+        : { minHeight: sessionHeight(v, tab.workerId) })),
+      // Room for the floating dock, so the last row can scroll clear of it.
+      ...(dock && { paddingBottom: DOCK_CLEAR }),
+    }),
+    floating ? !covered && overlay : composer,
+  ];
+  // Clip stale offsets when a page shrinks, so the overlay never extends the scroll range.
+  return floating ? column(v, children, { rowGap: SPACE.blocks, minHeight: v.rows, overflow: 'hidden' })
+    : page(v, children, dock || sb.floating);
 }

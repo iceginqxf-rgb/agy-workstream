@@ -1,3 +1,4 @@
+import { adoptIssueIds } from '../renumber.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseGitHubRemote, type SshHostResolver } from './remote-url.js';
@@ -142,6 +143,7 @@ export interface RemoteProjectItemPatch {
 export interface ReconcileResult {
   updates: Array<{ taskId: string; patch: RemoteProjectItemPatch }>;
   creates: Array<{
+    id?: string;
     title: string;
     notes: string;
     status: TaskStatus;
@@ -352,9 +354,9 @@ export function stripTaskPrefix(title: string): string {
   return title.replace(TASK_PREFIX_RE, '').trim();
 }
 
-function taskIdFromTitle(title: string): string | null {
-  const m = TASK_PREFIX_RE.exec(title);
-  return m ? m[1] : null;
+/** The local ID a task had when its Issue was opened: in the body, and in older Issues in the title. */
+function draftIdOf({ title, body }: { title: string; body?: string }): string | undefined {
+  return /<!-- harness-workstream:task ([\w-]+) -->/.exec(body ?? '')?.[1] ?? TASK_PREFIX_RE.exec(title)?.[1];
 }
 
 function sameRepo(a: { owner: string; repo: string }, b: { owner: string; repo: string }): boolean {
@@ -516,7 +518,7 @@ export function reconcileRemoteProjectItems(
     const [owner, repo] = repoName.split('/');
     const mappedStatus = statuses.read(item);
     const cleanTitle = stripTaskPrefix(item.title);
-    const tid = repoName.toLowerCase() === boundRepo ? taskIdFromTitle(item.title) : undefined;
+    const tid = repoName.toLowerCase() === boundRepo ? draftIdOf(item) : undefined;
     const linked = byItem.get(item.itemId) ?? byIssueNumber.get(issueKey);
     const candidate = tid ? byTaskId.get(tid.toUpperCase()) : undefined;
     // Local numbers can be reused in a different workspace on the same repo.
@@ -1050,7 +1052,10 @@ export class GitHubProjectSync {
       if (!this.isProjectSource() || task.taskSource === 'native' ||
           projectId !== this.store.getState().githubProject.projectId) return task;
       const latest = this.store.requireActiveTask(task.id);
-      return this.pushTask(latest, { parentChanged });
+      const pushed = await this.pushTask(latest, { parentChanged });
+      if (adoptIssueIds(this.store) === 0 || !pushed.githubIssue) return pushed;
+      const { owner, repo, number } = pushed.githubIssue;
+      return this.store.requireActiveTask(this.store.resolveTaskId(`${owner}/${repo}#${number}`));
     });
   }
 
@@ -1067,6 +1072,15 @@ export class GitHubProjectSync {
     ], owner).catch(() => {
       // Already linked or unsupported on repo.
     });
+  }
+
+  /** A label is only for filtering, so a failure must not hold up the task. */
+  private async labelResearch(ref: { repo: string; number: number }, owner: string): Promise<void> {
+    const repo = `${owner}/${ref.repo}`;
+    const label = '调研';
+    // Fails when the repository has it already.
+    await this.runGh(['label', 'create', label, '-R', repo, '--description', 'Ends without a pull request'], owner).catch(() => {});
+    await this.runGh(['issue', 'edit', String(ref.number), '-R', repo, '--add-label', label], owner).catch(() => {});
   }
 
   private async pushTask(
@@ -1172,7 +1186,7 @@ export class GitHubProjectSync {
           `<!-- harness-workstream:task ${task.id} -->`,
         ].join('\n');
         const createdUrl = await this.runGh(
-          ['issue', 'create', '-R', `${gh.owner}/${gh.repo}`, '--title', `[${task.id}] ${task.title}`, '--body', body],
+          ['issue', 'create', '-R', `${gh.owner}/${gh.repo}`, '--title', task.title, '--body', body],
           gh.owner
         );
         const numMatch = /\/issues\/(\d+)/.exec(createdUrl);
@@ -1180,6 +1194,7 @@ export class GitHubProjectSync {
         const number = Number(numMatch[1]);
         ref = { owner: gh.owner, repo: gh.repo, number, url: createdUrl };
         saveRef(ref);
+        if (task.fields.research === true) await this.labelResearch(ref, gh.owner);
       }
       if (!ref.nodeId) {
         ref.nodeId = await this.runGh(
@@ -1294,7 +1309,11 @@ export class GitHubProjectSync {
     errors: Array<{ taskId: string; error: string }>;
   }> {
     if (this.syncInFlight) return this.syncInFlight;
-    this.syncInFlight = this.enqueue(() => this.runSyncAllTasks()).finally(() => {
+    this.syncInFlight = this.enqueue(async () => {
+      const result = await this.runSyncAllTasks();
+      if (this.isProjectSource()) adoptIssueIds(this.store);
+      return result;
+    }).finally(() => {
       this.syncInFlight = null;
     });
     return this.syncInFlight;

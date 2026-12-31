@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR, type OrchestratorHost } from '../data-dir.js';
 import type {
   ProducedFileRef,
   TranscriptAction,
@@ -193,7 +194,7 @@ function inferStatus(next: RoundBuilder, rb: RoundBuilder, provider?: WorkerProv
   if (next.prompt.isSteer) return 'interrupted';
   if (next.prompt.kind === 'auto_retry' || rb.segments.some((s) => s.kind === 'error')) return 'failed';
   // These CLIs always report completion, so a missing report means the turn was cut off.
-  const reportsCompletion = provider === 'droid' || provider === 'codex' || provider === 'claude';
+  const reportsCompletion = provider !== undefined && provider !== 'pi';
   return reportsCompletion ? 'interrupted' : 'completed';
 }
 
@@ -253,6 +254,8 @@ export function parseWorkerTranscript(
   let seenBrief = false;
   let lastAssistantText = '';
   let lastPrompt = '';
+  // Antigravity sends a reply in pieces.
+  let reply = '';
 
   // Round state — use a ref object so TS doesn't narrow `current` to `null`
   const roundState: { current: RoundBuilder | null } = { current: null };
@@ -379,7 +382,7 @@ export function parseWorkerTranscript(
   const recordProducedFile = (rawPath: string, kind: 'created' | 'edited') => {
     if (!rawPath) return;
     // Skip internal handoff JSON writes from produced code/doc cards
-    if (rawPath.includes('/.workstream/handoffs/') || rawPath.includes('handoff-schema.json')) {
+    if (rawPath.includes(`/${DATA_DIR}/handoffs/`) || rawPath.includes('handoff-schema.json')) {
       return;
     }
     const baseRoot = worktreePath || fallbackWorkspaceRoot || '';
@@ -436,13 +439,19 @@ export function parseWorkerTranscript(
     kind: 'orchestrator' | 'user',
     text: string,
     ts?: string,
-    isSteer?: boolean
+    isSteer?: boolean,
+    host?: OrchestratorHost
   ) => {
     flushActions();
     lastAssistantText = '';
-    if (kind === 'orchestrator') seenBrief = true;
-    entries.push({ type: kind === 'user' ? 'user_followup' : 'orchestrator_brief', text, ts });
-    startNewRound(kind, text, ts, isSteer);
+    const rb = startNewRound(kind, text, ts, isSteer);
+    if (kind === 'orchestrator') {
+      seenBrief = true;
+      if (host) rb.prompt.host = host;
+      entries.push({ type: 'orchestrator_brief', text, ts, ...(host && { host }) });
+    } else {
+      entries.push({ type: 'user_followup', text, ts });
+    }
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -467,20 +476,18 @@ export function parseWorkerTranscript(
         addPrompt('user', outer.text, outerTs, outer.type === 'user_steer' || undefined);
         continue;
       }
-      if (outer.type === 'orchestrator_rework') {
+      if (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_steer' || outer.type === 'orchestrator_rework') {
+        const host = outer.host === 'claude-code' || outer.host === 'antigravity' ? outer.host : undefined;
         const rb = roundState.current;
         // The retry prompt is machine-written; it belongs to the retry notice.
-        if (rb?.prompt.kind === 'auto_retry' && !rb.prompt.text) {
+        if (outer.type === 'orchestrator_rework' && rb?.prompt.kind === 'auto_retry' && !rb.prompt.text) {
           rb.prompt.text = outer.text;
+          if (host) rb.prompt.host = host;
           lastPrompt = outer.text;
           lastAssistantText = '';
           continue;
         }
-        addPrompt('orchestrator', outer.text, outerTs);
-        continue;
-      }
-      if (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_steer') {
-        addPrompt('orchestrator', outer.text, outerTs, outer.type === 'orchestrator_steer' || undefined);
+        addPrompt('orchestrator', outer.text, outerTs, outer.type === 'orchestrator_steer' || undefined, host);
         continue;
       }
     }
@@ -532,6 +539,42 @@ export function parseWorkerTranscript(
       typeof ev.timestamp === 'number'
         ? new Date(ev.timestamp).toISOString()
         : outerTs;
+
+    // === Antigravity stream-json ===
+    const step = asRecord(ev.step_update);
+    if (step) {
+      const id = `agy_${step.step_index}`;
+      if (step.step_type === 'tool') {
+        const info = asRecord(step.tool_info);
+        // The same step comes when it starts and when it is done.
+        if (!actionById.has(id)) addAction(id, String(step.tool_name || 'Tool'), asRecord(info?.parameters), evTs);
+        if (step.state !== 'ACTIVE') {
+          const output = typeof info?.output === 'string' ? info.output : '';
+          setResult(id, step.state === 'ERROR' || /^Command exited with code [1-9]/.test(output), output, evTs);
+        }
+      } else if (step.step_type === 'agent_response') {
+        if (typeof step.text_delta === 'string') reply += step.text_delta;
+        if (step.state !== 'ACTIVE') {
+          if (reply.trim()) addAssistantText(reply.trim(), evTs);
+          reply = '';
+        }
+      }
+      continue;
+    }
+    const outcome = ev.event === 'result' ? asRecord(ev.result) : undefined;
+    if (outcome) {
+      const seconds = outcome.duration_seconds;
+      if (typeof seconds === 'number') metrics.durationMs = Math.round(seconds * 1000);
+      if (typeof outcome.num_turns === 'number') metrics.numTurns = outcome.num_turns;
+      addUsage(outcome.usage);
+      if (outcome.status === 'SUCCESS') {
+        finishRound('completed', typeof outcome.response === 'string' ? outcome.response.trim() : '', evTs);
+      } else {
+        addError(String(outcome.error || 'Worker error'), evTs);
+        if (roundState.current) roundState.current.status = 'failed';
+      }
+      continue;
+    }
 
     // === Droid / generic stream-json ===
     if (evType === 'message') {

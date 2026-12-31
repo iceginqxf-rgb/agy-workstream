@@ -34,6 +34,10 @@ harness-workstream/
 ├── server/
 │   ├── index.ts                # MCP Server + ui://workstream/app.html resource + tools
 │   ├── types.ts                # Shared TypeScript interfaces
+│   ├── data-dir.ts             # Data folder, host and native provider
+│   ├── orchestrator.ts         # Which host orchestrates, and the takeover
+│   ├── task-label.ts           # Name and ID of a task by its Issue
+│   ├── renumber.ts             # Moves task IDs to their Issue numbers
 │   ├── task-status.ts          # Browser-safe shared task status contract
 │   ├── schemas.ts              # Zod validation schemas (Task, Handoff, AskUser, GitHub Project, etc.)
 │   ├── storage.ts              # File-as-truth WorkstreamStore
@@ -43,6 +47,9 @@ harness-workstream/
 │       ├── adapters.ts         # codex / droid / pi / claude / antigravity adapters
 │       ├── runner.ts           # Background worker process, git worktree & handoff runner
 │       ├── hosted-runner.ts    # Claude Code: hands each worker to a detached worker-host.ts
+│       ├── launchd.ts          # Verifies the macOS relay and waits for job removal before dispatch
+│       ├── worker-relay.ts     # Checks launchd project access and passes fd 3 to the detached host
+│       ├── worker-host.ts      # Receives work on fd 3 and owns the CLI through retries and handoff
 │       └── worker-owner.ts     # Which process runs a worker, and how others make it stop
 ├── ui/
 │   ├── index.html
@@ -53,6 +60,8 @@ harness-workstream/
 │   └── components/             # Tasks, Agents, Inbox, PRs, Files, Settings and sessions
 ├── scripts/watch-worker.mjs    # Single-worker and wave watcher
 ├── tests/                      # Node test runner suites
+│   ├── fixtures/launchd.mjs    # Isolated launchctl observations and failure injection
+│   └── worker-lifetime.test.ts  # Server exit, worker survival and interruption recovery
 ├── docs/workflow-profile.md    # Gates, ownership and evidence
 └── docs/ARCHITECTURE.md        # Detailed protocol and lifecycle architecture
 ```
@@ -78,7 +87,9 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Inactive PreToolUse and Stop calls MUST immediately return `{}`. SessionStart / PreInvocation may record discovery context via the tracker.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
-3. **Host separation**:
+3. **Two hosts**:
+   - Both hosts work on the same `.workstream/` in a project. Only the Worker settings are separate. Take names from `server/data-dir.ts` or `hooks/plugin-data.mjs`, never write them out. One host orchestrates at a time (`server/orchestrator.ts`): a new tool that plans or delegates calls `resolveOrchestratorRuntime`.
+   - The provider that is the host itself is native, the other host's is a CLI. Ask `isNativeWorker(meta)` or `cli.native`, never compare with a provider name.
    - Claude Code specifics live only in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. `claude-code/hook.mjs` translates payloads and runs the scripts in `hooks/`. Change a rule there, never in the adapter.
    - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Files reachable from `claude-code/sidebar/register.ts` import by relative path only: no packages, React, Node or timers. A change to a sidebar action belongs in `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
    - Do not add `.mcp.json` or `hooks/hooks.json`. Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
@@ -90,7 +101,7 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Do NOT hardcode agent-attribution HTML comments (e.g. `<!-- rail:agent ... -->`) inside the plugin; that belongs in user-controlled skills such as `rail-kanban`.
 5. **Zero-directory-exposure UX**:
    - Do NOT ask users to configure workspace directories, git worktree paths, shared folder paths, or handoff schema file paths in the Settings UI.
-   - Settings exposes global language, known projects, task source / GitHub binding, delegation mode, default CLI / model / effort and per-role overrides. Save Worker settings and mode to project `.workstream/profiles.json`. Global `profiles.json` supplies language and an initial template. Ignore legacy `worker-profiles.json`.
+   - Settings exposes global language, known projects, task source / GitHub binding, delegation mode, default CLI / model / effort and per-role overrides. Save Worker settings and mode to the host's own profiles file in `.workstream/`. Global `profiles.json` supplies language and an initial template. Ignore legacy `worker-profiles.json`.
 6. **MCP App CSP & Isolation**:
    - `dist/ui/index.html` MUST compile to a single self-contained HTML document via `vite-plugin-singlefile` (under 10 MiB).
    - Register `app.ontoolinput`, `app.ontoolresult`, `app.onhostcontextchanged` BEFORE calling `app.connect()`.

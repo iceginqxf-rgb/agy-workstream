@@ -2,64 +2,140 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isNativeWorker, type WorkerRunMeta } from '../types.js';
+import type { WorkstreamStore } from '../storage.js';
 import { pidMayBeAlive } from './worktree-cleanup.js';
 
-/**
- * Files in a worker's run directory by which the processes of one project agree on who runs it.
- *
- * - `host.pid` names the worker host (worker-host.ts) that owns the CLI process.
- * - `release` asks the owner, a host or another server, to end the CLI without calling the turn
- *   interrupted, because the asking process carries on with the same session.
- */
 const HOST_FILE = 'host.pid';
 const RELEASE_FILE = 'release';
 const RELEASE_TIMEOUT_MS = 6000;
 
-function readPid(file: string): number | null {
+function readMarker(file: string): string | null {
   try {
-    return Number(fs.readFileSync(file, 'utf8')) || null;
+    return fs.readFileSync(file, 'utf8').trim();
   } catch {
     return null;
   }
 }
 
-/** The host names its worker in its arguments, so a PID that was given out again is not taken for it. */
-function isHostOf(pid: number, runDir: string): boolean {
-  if (!pidMayBeAlive(pid)) return false;
-  try {
-    const command = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-    return command.includes(path.basename(runDir));
-  } catch (err) {
-    // ps exits with 1 when the process has just ended. Without ps, the PID has to do.
-    return (err as { status?: number | null }).status !== 1;
-  }
+function ownerMarker(runDir: string) {
+  return readMarker(path.join(runDir, HOST_FILE));
 }
 
-/** PID of the live host that owns the worker. */
-export function readHost(runDir: string): number | null {
-  const pid = readPid(path.join(runDir, HOST_FILE));
-  return pid && isHostOf(pid, runDir) ? pid : null;
+function ownerPid(marker: string | null): number | null {
+  if (!marker || !/^(server:)?[1-9]\d*$/.test(marker)) return null;
+  const pid = Number(marker.replace(/^server:/, ''));
+  return Number.isSafeInteger(pid) ? pid : null;
 }
 
-/** Makes this process the host of a worker until it exits. */
-export function claimHost(runDir: string): void {
-  const file = path.join(runDir, HOST_FILE);
-  if (readPid(file) === process.pid) return;
-  if (readHost(runDir)) throw new Error(`Worker ${path.basename(runDir)} is already being resumed.`);
-  fs.rmSync(file, { force: true });
+// Probe all owners in one ps invocation per refresh. null means absent, undefined means unknown.
+function probe(pids: number[], field: 'command' | 'lstart' = 'command') {
+  const result = new Map<number, string | null>();
+  const live = [...new Set(pids)].filter(pid => {
+    try {
+      return process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') result.set(pid, null);
+      return false;
+    }
+  });
+  if (!live.length) return result;
   try {
-    fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
+    const rows = execFileSync('ps', ['-ww', '-o', `pid=,${field}=`, '-p', live.join(',')], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    for (const row of rows.split('\n')) {
+      const match = row.trim().match(/^(\d+)\s+(.+)$/);
+      if (match) result.set(Number(match[1]), match[2]);
+    }
   } catch {
-    throw new Error(`Worker ${path.basename(runDir)} is already being resumed.`);
+    // ps failure cannot establish that any live PID was reused.
   }
-  process.once('exit', () => {
-    if (readPid(file) === process.pid) fs.rmSync(file, { force: true });
+  return result;
+}
+
+function ownerGone(marker: string, runDir: string, command: string | null | undefined) {
+  if (!command) return command === null;
+  if (marker.startsWith('server:')) return marker !== SERVER && !command.includes('server/index.js');
+  return !command.includes('worker-host.js') || !command.includes(path.basename(runDir));
+}
+
+export function readHost(runDir: string): number | null {
+  const marker = ownerMarker(runDir);
+  const pid = ownerPid(marker);
+  return marker && pid && !ownerGone(marker, runDir, probe([pid]).get(pid)) ? pid : null;
+}
+
+function clearOwner(runDir: string, marker: string) {
+  if (ownerMarker(runDir) === marker) fs.rmSync(path.join(runDir, HOST_FILE), { force: true });
+}
+
+const SERVER = `server:${process.pid}`;
+
+export function clearServer(runDir: string) {
+  clearOwner(runDir, SERVER);
+}
+
+export function claimServer(runDir: string) {
+  claim(runDir, SERVER);
+}
+
+export function claimHost(runDir: string) {
+  const marker = String(process.pid);
+  claim(runDir, marker);
+  process.once('exit', code => {
+    if (code === 0) clearOwner(runDir, marker);
   });
 }
 
+function claim(runDir: string, marker: string) {
+  const previous = ownerMarker(runDir);
+  if (previous === marker) return;
+  if (previous && !readHost(runDir)) clearOwner(runDir, previous);
+  try {
+    fs.writeFileSync(path.join(runDir, HOST_FILE), marker, { flag: 'wx' });
+  } catch {
+    throw new Error(`Worker ${path.basename(runDir)} is already being resumed.`);
+  }
+}
+
+export function reconcileWorkers(store: WorkstreamStore, workers: WorkerRunMeta[]) {
+  const candidates = workers.flatMap(meta => {
+    if (isNativeWorker(meta) || !meta.pid || meta.pid < 1 || !Number.isSafeInteger(meta.pid)) return [];
+    const runDir = store.workerRunDir(meta.workerId);
+    const marker = ownerMarker(runDir);
+    const owner = ownerPid(marker);
+    return marker && owner && marker !== SERVER ? [{ meta, runDir, marker, owner, pid: meta.pid }] : [];
+  });
+  const owners = probe(candidates.map(c => c.owner));
+  for (const { meta, runDir, marker, owner, pid } of candidates) {
+    if (!ownerGone(marker, runDir, owners.get(owner))) continue;
+    // A CLI can rename itself. Only a process started after the PID was saved proves reuse.
+    const start = probe([pid], 'lstart').get(pid);
+    if (start !== null && !(start && Date.parse(start) > Date.parse(meta.updatedAt))) continue;
+    const current = store.readWorkerMeta(meta.workerId);
+    if (!current) continue;
+    if (current.status !== 'running' || current.pid !== pid || current.updatedAt !== meta.updatedAt ||
+        ownerMarker(runDir) !== marker || fs.existsSync(path.join(runDir, RELEASE_FILE))) {
+      Object.assign(meta, current);
+      continue;
+    }
+    const finishedAt = new Date().toISOString();
+    const interrupted: WorkerRunMeta = {
+      ...current, status: 'interrupted', failureReason: 'process_exited_unexpectedly',
+      latestActivity: 'Worker interrupted unexpectedly. Resume with send_worker_message.',
+      finishedAt, updatedAt: finishedAt, orchestratorNotified: false,
+    };
+    store.saveWorkerMeta(interrupted, { preserveUpdatedAt: true });
+    store.appendWorkerEvent(meta.workerId, { type: 'interrupted', reason: interrupted.failureReason });
+    clearOwner(runDir, marker);
+    Object.assign(meta, interrupted);
+  }
+}
+
 export function isReleaseRequested(runDir: string, childPid: number | undefined): boolean {
-  const pid = readPid(path.join(runDir, RELEASE_FILE));
-  return pid !== null && (pid === process.pid || pid === childPid);
+  const pid = Number(readMarker(path.join(runDir, RELEASE_FILE)));
+  return pid === process.pid || pid === childPid;
 }
 
 export interface WorkerOwner {
@@ -71,7 +147,7 @@ export interface WorkerOwner {
 export function findOwner(runDir: string, childPid: number | null | undefined): WorkerOwner | null {
   const host = readHost(runDir);
   const child = childPid && pidMayBeAlive(childPid) ? childPid : null;
-  return host !== process.pid && (host || child) ? { host, child } : null;
+  return (host && host !== process.pid) || child ? { host, child } : null;
 }
 
 /**
@@ -84,7 +160,7 @@ export async function releaseWorker(runDir: string, { host, child }: WorkerOwner
   try {
     const hostFile = path.join(runDir, HOST_FILE);
     const deadline = Date.now() + RELEASE_TIMEOUT_MS;
-    while (pidMayBeAlive(child) || (host && readPid(hostFile) === host && pidMayBeAlive(host))) {
+    while (pidMayBeAlive(child) || (host && ownerPid(readMarker(hostFile)) === host && pidMayBeAlive(host))) {
       if (Date.now() > deadline) {
         throw new Error(`Worker ${path.basename(runDir)} is still running in another session. Its process ${child ?? host} did not stop.`);
       }

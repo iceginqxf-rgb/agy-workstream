@@ -279,7 +279,7 @@ export function SettingsTab({
         label: cli.label,
         icon: <AgentBrandIcon provider={cli.provider} size={15} />,
         badge: cli.available
-          ? cli.provider === 'antigravity'
+          ? cli.native
             ? t('settings.badge.builtin')
             : t('settings.badge.ready')
           : t('settings.badge.missing'),
@@ -656,7 +656,7 @@ export function SettingsTab({
             const hasInstallCommand = Boolean(cli.installCommand);
             const unauthenticated =
               cli.available &&
-              cli.provider !== 'antigravity' &&
+              !cli.native &&
               cli.authStatus === 'unauthenticated';
             return (
               <div
@@ -755,7 +755,7 @@ export function SettingsTab({
                         <span>{t('settings.auth.recheck')}</span>
                       </button>
                     </>
-                  ) : cli.provider === 'antigravity' ? (
+                  ) : cli.native ? (
                     <span className="ws-badge ok">{t('settings.badge.builtin')}</span>
                   ) : (
                     <span className="ws-badge ok">{t('settings.badge.ready')}</span>
@@ -769,22 +769,12 @@ export function SettingsTab({
 
       <div className="ws-section">
         <div className="ws-section-title">
-          <span>{t('settings.taskSource.title')}</span>
+          <span>{initialized ? `${t('settings.taskSource.title')} · ${t(bound ? 'settings.githubProject' : 'settings.taskSource.native')}` : t('settings.taskSource.title')}</span>
         </div>
         <div className="ws-card">
-          {initialized && (
-            <div style={{ marginBottom: 10 }}>
-              <span className="ws-badge info">
-                {t(bound ? 'settings.githubProject' : 'settings.taskSource.native')}
-              </span>
-              <div className="ws-field-help">
-                {t(bound ? 'settings.taskSource.githubDesc' : 'settings.taskSource.nativeDesc')}
-              </div>
-              {busyCount > 0 && (
-                <div className="ws-source-busy" role="status">
-                  {t('settings.taskSource.busy', { count: busyCount })}
-                </div>
-              )}
+          {initialized && busyCount > 0 && (
+            <div className="ws-source-busy" role="status">
+              {t('settings.taskSource.busy', { count: busyCount })}
             </div>
           )}
           {bound ? (
@@ -825,21 +815,21 @@ export function SettingsTab({
                   </span>
                 </div>
               )}
-              <div className="ws-card-status">
-                {snapshot.state.githubProject.syncing ? (
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <IconRefresh spin />
-                    {t('settings.syncing')}
-                  </span>
-                ) : snapshot.state.githubProject.lastSyncedAt ? (
-                  <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                    {t('settings.autoSync')} · {t('settings.synced', { time: formatTimeShort(snapshot.state.githubProject.lastSyncedAt, rawLocale) })}
-                  </span>
-                ) : (
-                  <span>{t('settings.autoSyncEnabled')}</span>
-                )}
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
+              <div className="ws-source-foot">
+                <span className="ws-source-status">
+                  {snapshot.state.githubProject.syncing ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <IconRefresh spin />
+                      {t('settings.syncing')}
+                    </span>
+                  ) : snapshot.state.githubProject.lastSyncedAt ? (
+                    <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {t('settings.autoSync')} · {t('settings.synced', { time: formatTimeShort(snapshot.state.githubProject.lastSyncedAt, rawLocale) })}
+                    </span>
+                  ) : (
+                    <span>{t('settings.autoSyncEnabled')}</span>
+                  )}
+                </span>
                 <button
                   type="button"
                   className="ws-btn"
@@ -901,6 +891,11 @@ export function SettingsTab({
             </div>
           )}
         </div>
+        {initialized && (
+          <div className="ws-source-desc">
+            {t(bound ? 'settings.taskSource.githubDesc' : 'settings.taskSource.nativeDesc')}
+          </div>
+        )}
       </div>
       </fieldset>
       {confirming && (

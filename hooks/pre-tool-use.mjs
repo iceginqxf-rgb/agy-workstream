@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pluginDataDir } from './plugin-data.mjs';
+import { DATA_DIR, isOrchestrator, pluginDataDir } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -24,7 +24,7 @@ function findActiveWorkstream(conversationId, workspacePaths = []) {
   const candidates = [];
   for (const ws of workspacePaths) {
     if (typeof ws === 'string' && ws.length > 0) {
-      candidates.push(path.join(ws, '.workstream', 'state.json'));
+      candidates.push(path.join(ws, DATA_DIR, 'state.json'));
     }
   }
   const registryPath = path.join(pluginDataDir(), 'active-orchestrators.json');
@@ -42,7 +42,7 @@ function findActiveWorkstream(conversationId, workspacePaths = []) {
     if (!fs.existsSync(file)) continue;
     try {
       const state = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (state && state.active && state.orchestratorConversationId === conversationId) {
+      if (isOrchestrator(state, conversationId)) {
         return { state, stateFile: file, workstreamDir: path.dirname(file) };
       }
     } catch {
@@ -55,7 +55,7 @@ function findActiveWorkstream(conversationId, workspacePaths = []) {
 function isAllowedOrchestratorWrite(targetPath, workstreamDir, workspacePaths = []) {
   if (!targetPath || typeof targetPath !== 'string') return true;
   const resolved = path.resolve(targetPath);
-  // Allow writing inside .workstream/ (plan.md, shared/, ledger/, docs)
+  // Allow writing inside the data folder (plan.md, shared/, ledger/, docs)
   if (resolved === workstreamDir || resolved.startsWith(workstreamDir + path.sep)) {
     return true;
   }

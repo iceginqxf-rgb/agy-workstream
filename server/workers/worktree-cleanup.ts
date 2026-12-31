@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DATA_DIR } from '../data-dir.js';
 import type { WorkstreamStore } from '../storage.js';
 
 export interface MergedHead {
@@ -55,7 +56,7 @@ export function worktreeObstacle(
   const root = store.workspaceRoot;
   const wt = path.join(store.worktreesDir, workerId);
   const real = fs.realpathSync(wt);
-  if (real !== path.join(fs.realpathSync(root), '.workstream', 'worktrees', workerId) ||
+  if (real !== path.join(fs.realpathSync(root), DATA_DIR, 'worktrees', workerId) ||
       fs.lstatSync(wt).isSymbolicLink()) return 'Unexpected real path';
   const common = (cwd: string) => fs.realpathSync(git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim());
   const records = registry(root).filter((r) => r.includes(`branch ${ref}`));

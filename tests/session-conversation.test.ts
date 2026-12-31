@@ -213,7 +213,62 @@ const STEERED = [
   event(70, { type: 'interrupted' }),
 ];
 
+describe('Antigravity CLI transcript', () => {
+  const step = (seconds: number, step_index: number, body: Record<string, unknown>) =>
+    out(seconds, { event: 'step_update', step_update: { step_index, state: 'DONE', ...body } });
+
+  it('joins the pieces of a reply and shows each tool once', () => {
+    const tool = (state: string, output?: string) => ({
+      state, step_type: 'tool', tool_name: 'run_command',
+      tool_info: { parameters: { CommandLine: 'cat a.txt' }, ...(output && { output }) },
+    });
+    const { rounds, metrics } = parse([
+      brief(0),
+      step(1, 1, { ...tool('ACTIVE') }),
+      step(2, 1, { ...tool('DONE', 'Command exited with code 1.') }),
+      step(3, 2, { state: 'ACTIVE', step_type: 'agent_response', text_delta: 'DO' }),
+      step(4, 2, { step_type: 'agent_response', text_delta: 'NE\n' }),
+      out(5, { event: 'result', result: { status: 'SUCCESS', response: 'DONE\n', duration_seconds: 4.5, num_turns: 1 } }),
+    ], 'antigravity');
+    assert.equal(rounds.length, 1);
+    assert.equal(rounds[0].status, 'completed');
+    assert.deepEqual(rounds[0].segments.map((s) => (s.kind === 'activity' ? s.steps.length : [s.kind, s.text])), [
+      1, ['conclusion', 'DONE'],
+    ]);
+    assert.equal(metrics?.durationMs, 4500);
+  });
+
+  it('marks a run that ended with an error as failed', () => {
+    const { rounds } = parse([
+      brief(0), out(1, { event: 'result', result: { status: 'ERROR', response: '', error: 'No quota' } }),
+    ], 'antigravity');
+    assert.equal(rounds[0].status, 'failed');
+  });
+});
+
 describe('multi-round conversations', () => {
+  it('keeps each prompt’s host through steering and retry merging without tagging user or legacy messages', () => {
+    const { rounds, entries } = parse([
+      event(0, { type: 'orchestrator_brief', text: 'first', host: 'claude-code' }),
+      event(1, { type: 'user_steer', text: 'redirect', host: 'claude-code' }),
+      event(2, { type: 'orchestrator_steer', text: 'next', host: 'antigravity' }),
+      event(3, { type: 'auto_retry', attempt: 1, limit: 1 }),
+      event(4, { type: 'orchestrator_rework', text: 'retry', host: 'claude-code' }),
+      event(5, { type: 'orchestrator_rework', text: 'legacy' }),
+      event(6, { type: 'orchestrator_rework', text: 'again', host: 'claude-code' }),
+      event(7, { type: 'orchestrator_steer', text: 'unknown', host: 'other' }),
+      event(8, { type: 'user_followup', text: 'finish', host: 'antigravity' }),
+    ], 'codex');
+    assert.deepEqual(rounds.map(({ prompt }) => [prompt.text, prompt.host]), [
+      ['first', 'claude-code'], ['redirect', undefined], ['next', 'antigravity'], ['retry', 'claude-code'],
+      ['legacy', undefined], ['again', 'claude-code'], ['unknown', undefined], ['finish', undefined],
+    ]);
+    assert.equal(rounds[3].prompt.kind, 'auto_retry');
+    assert.deepEqual(entries.filter(e => e.type === 'orchestrator_brief').map(e => e.host),
+      ['claude-code', 'antigravity', undefined, 'claude-code', undefined]);
+    for (const e of entries.filter(e => e.type === 'user_followup')) assert.ok(!('host' in e));
+  });
+
   it('separates steering, rework and automatic retries', () => {
     const { rounds } = parse(STEERED, 'droid');
     assert.deepEqual(

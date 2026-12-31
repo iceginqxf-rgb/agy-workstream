@@ -13,7 +13,7 @@ const PROVIDER_EFFORT_LADDER: Record<WorkerProvider, string[]> = {
   droid: ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   claude: ['low', 'medium', 'high'],
-  antigravity: ['low', 'medium', 'high', 'xhigh'],
+  antigravity: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 
 function clampEffortToLadder(effort: string, ladder: string[]): string {
@@ -85,9 +85,7 @@ const CLI_PRIORITY: WorkerProvider[] = ['droid', 'codex', 'claude', 'pi', 'antig
 
 /** The best ready CLI to fall back to when the selected one is missing. */
 export function bestAvailableCli(clis: DetectedCliInfo[]): DetectedCliInfo | null {
-  for (const provider of CLI_PRIORITY) {
-    const cli = clis.find((c) => c.provider === provider && c.available);
-    if (cli) return cli;
-  }
-  return null;
+  const ready = CLI_PRIORITY.flatMap((provider) => clis.filter((c) => c.provider === provider && c.available));
+  // The host's own subagents are always there, so they come last.
+  return ready.find((c) => !c.native) ?? ready[0] ?? null;
 }

@@ -72,6 +72,11 @@ export const TaskIdSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'Task ID must be alphanumeric with _ or -, max 64 chars');
 
+/** A task as tools take it: its ID, or its Issue. */
+export const TaskRefSchema = z
+  .string()
+  .regex(/^(?:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|(?:[\w.-]+\/[\w.-]+)?#[1-9]\d*)$/, 'Task must be an ID such as TASK-188, or an Issue such as #188 or owner/repo#12');
+
 export const StageSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, 'Stage must be alphanumeric with _ or -, max 64 chars');

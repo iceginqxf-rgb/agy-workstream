@@ -195,7 +195,7 @@ describe('Project-scoped WorkstreamStore', () => {
       assert.equal(storeA.getProfiles().autoNotifyOrchestrator, false);
       assert.equal(storeA.getProfiles().delegationMode, 'default');
       assert.deepEqual(storeB.resolveProfileForRole('review'), review);
-      assert.equal(storeB.getProfiles().defaultProfile.provider, 'droid');
+      assert.equal(storeB.getProfiles().defaultProfile.provider, 'antigravity');
       assert.equal(storeB.getProfiles().autoNotifyOrchestrator, true);
       assert.equal(storeB.getProfiles().delegationMode, 'balanced');
       assert.equal(fs.existsSync(storeB.profilesPath), false);
@@ -247,7 +247,7 @@ describe('Project-scoped WorkstreamStore', () => {
       });
       const profilesB2 = storeB.getProfiles();
       assert.equal(profilesB2.uiLanguage, 'en');
-      assert.equal(profilesB2.defaultProfile.provider, 'droid');
+      assert.equal(profilesB2.defaultProfile.provider, 'antigravity');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

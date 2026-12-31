@@ -6,8 +6,8 @@ last-verified: 2026-12-28
 
 ## 真源、角色与项目例外
 
-- 用户确定目标、验收范围和发布授权。Orchestrator 用 `TASK-N` 标识交付物，在 `.workstream/tasks/TASK-N/plan.md` 写边界、取舍和可复现验收条件。Worker 负责变更、测试和交接，审查者核对实际 diff 与消费者，维护者核准合并、例外和治理记录。
-- 以当前任务源的 `task.json` 及关联计划追踪执行。原生任务不创建 Issue。绑定 Projects v2 后，按 Issue 和看板选项 ID 对账，插件创建的 Issue 标题为 `[TASK-N] 标题`。切换源保留原记录，禁止跨源复用任务或 Worker。
+- 用户确定目标、验收范围和发布授权。GitHub 模式下任务编号就是 Issue 号（`TASK-188` 对应 Issue #188），私有模式下 `TASK-N` 依次递增。Orchestrator 在 `.workstream/tasks/TASK-N/plan.md` 写边界、取舍和可复现验收条件。Worker 负责变更、测试和交接，审查者核对实际 diff 与消费者，维护者核准合并、例外和治理记录。
+- 以当前任务源的 `task.json` 及关联计划追踪执行。原生任务不创建 Issue。绑定 Projects v2 后，按 Issue 和看板选项 ID 对账，插件创建的 Issue 标题不带编号。切换源保留原记录，禁止跨源复用任务或 Worker。
 - 本仓 PR 基于 `main`。后端按 Worker 创建 `ws/<workerId>`，可由 `runs/<workerId>/meta.json` 回查任务、分支和基线。一个任务可能有多次尝试，PR 写明任务号、实际分支、提交和关联 Issue，合并前复核获准的 head。保留自动分支名与任务前缀，提交主题可直接描述交付结果，兼容既有非 Conventional Commits 历史。
 - 入口保留 `README.md`、`AGENTS.md` 和兼容路径 `docs/ARCHITECTURE.md`。`skills/workstream/`、`rules/AGENTS.md`、`agents/ws-worker.md`、`.claude-plugin/`、`claude-code/` 是宿主运行资产，按原位置和文件名维护。稳定产品需求、定稿研究、运维手册按需放入 `docs/prd/`、`docs/research/`、`docs/ops/`。架构决策使用三位序号，定稿研究、决策和日期治理报告以新增记录追溯变化。
 - `BACKLOG.md`、`docs/handoff/` 和 `.workstream/` 留在本地。PR 仅引用脱敏结论，避免粘贴个人路径、内部网络配置、凭据和原始日志。

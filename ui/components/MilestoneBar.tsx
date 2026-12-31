@@ -6,6 +6,7 @@ import { AgentBrandIcon } from './Icons';
 
 interface MilestoneBarProps {
   wave: ReturnType<typeof getWaveState>;
+  taskLabel: (taskId: string) => string;
   onOpenAgentSession: (worker: WorkerRunMeta) => void;
 }
 
@@ -24,7 +25,7 @@ function statusPillClass(status: WorkerRunMeta['status']): string {
   }
 }
 
-export function MilestoneBar({ wave, onOpenAgentSession }: MilestoneBarProps) {
+export function MilestoneBar({ wave, taskLabel, onOpenAgentSession }: MilestoneBarProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -65,7 +66,7 @@ export function MilestoneBar({ wave, onOpenAgentSession }: MilestoneBarProps) {
     label = t('wave.waveProgress', { done: completedCount, total });
   } else if (total === 1) {
     const only = activeWorkers[0];
-    label = hasFailed ? t('wave.failedTask', { taskId: only.taskId }) : t('wave.runningTask', { taskId: only.taskId });
+    label = hasFailed ? t('wave.failedTask', { taskId: taskLabel(only.taskId) }) : t('wave.runningTask', { taskId: taskLabel(only.taskId) });
   } else {
     label = '';
   }
@@ -87,7 +88,7 @@ export function MilestoneBar({ wave, onOpenAgentSession }: MilestoneBarProps) {
               title={w.title}
             >
               <AgentBrandIcon provider={w.provider} running={w.status === 'running'} size={13} />
-              <span className="ws-wave-popover-row-task" title={w.taskId}>{w.taskId}</span>
+              <span className="ws-wave-popover-row-task" title={w.taskId}>{taskLabel(w.taskId)}</span>
               <span className="ws-wave-popover-row-title">{w.title}</span>
               <span className={statusPillClass(w.status)}>{t(workerStatusLabelKey(w.status))}</span>
             </button>

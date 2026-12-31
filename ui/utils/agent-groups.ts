@@ -1,3 +1,4 @@
+import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
 /** Pure Agent grouping, shared by both sidebars and the node --test suite. */
 import { isTerminalStatus } from '../../server/task-status';
 import type { MessageKey } from '../i18n/translate';
@@ -64,7 +65,7 @@ function bucketAgents(workers: WorkerRunMeta[], taskStatusMap: Map<string, strin
     } else if (
       w.status === 'waiting' ||
       waitingTaskSet.has(w.taskId) ||
-      ((w.status === 'completed' || w.status === 'failed') && !w.orchestratorNotified)
+      (hasWorkerResult(w) && !w.orchestratorNotified)
     ) {
       buckets.waiting.push(w);
     } else if (w.status === 'running' || w.status === 'pending') {
@@ -129,7 +130,7 @@ export function getWaveState(snapshot: WorkstreamSnapshot) {
 
     const taskStatus = taskStatusMap.get(w.taskId);
     const isRunning = w.status === 'running';
-    const isUnackedFailed = w.status === 'failed' && !w.orchestratorNotified;
+    const isUnackedFailed = (w.status === 'failed' || unexpectedInterruption(w)) && !w.orchestratorNotified;
     const isTaskActive = taskStatus === 'in_progress' || taskStatus === 'in_review' || taskStatus === 'staging';
 
     if (isRunning || isUnackedFailed || isTaskActive) {
@@ -148,7 +149,7 @@ export function getWaveState(snapshot: WorkstreamSnapshot) {
 
   const activeWorkers = Array.from(activeSet.values());
   const hasRunning = activeWorkers.some((w) => w.status === 'running');
-  const hasFailed = activeWorkers.some((w) => w.status === 'failed' && !w.orchestratorNotified);
+  const hasFailed = activeWorkers.some((w) => (w.status === 'failed' || unexpectedInterruption(w)) && !w.orchestratorNotified);
   return { activeWorkers, hasFailed, visible: hasRunning || hasFailed };
 }
 
@@ -160,6 +161,8 @@ export function workerStatusLabelKey(status: WorkerRunMeta['status']): MessageKe
       return 'wave.done';
     case 'failed':
       return 'wave.failed';
+    case 'interrupted':
+      return 'session.status.interrupted';
     case 'waiting':
       return 'wave.waiting';
     default:

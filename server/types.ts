@@ -1,3 +1,4 @@
+import type { OrchestratorHost } from './data-dir.js';
 import type { STATUS_TO_GITHUB, StatusOption, TaskStatus } from './task-status.js';
 export type { StatusOption, TaskStatus };
 
@@ -179,6 +180,7 @@ export type WorkerFailureReason =
   | 'process_error'
   | 'cli_not_found'
   | 'interrupted'
+  | 'process_exited_unexpectedly'
   | 'invalid_handoff';
 
 export interface WorkerRunMeta {
@@ -211,7 +213,19 @@ export interface WorkerRunMeta {
   createdAt: string;
   updatedAt: string;
   finishedAt?: string | null;
+  /** Runs as a subagent of the host that dispatched it, not as a CLI. */
+  native?: boolean;
 }
+
+/** Before both hosts could run either way, the one native provider was antigravity. */
+export const isNativeWorker = (meta: Pick<WorkerRunMeta, 'provider' | 'native'>): boolean =>
+  meta.native ?? meta.provider === 'antigravity';
+
+export const unexpectedInterruption = (w: { status: string; failureReason?: string | null }): boolean =>
+  w.status === 'interrupted' && w.failureReason === 'process_exited_unexpectedly';
+
+export const hasWorkerResult = (w: { status: string; failureReason?: string | null }): boolean =>
+  w.status === 'completed' || w.status === 'failed' || unexpectedInterruption(w);
 
 export interface AskQuestionItem {
   header: string;
@@ -289,6 +303,8 @@ export interface WorkstreamState {
   workspaceRoot: string;
   workstreamDir: string;
   orchestratorConversationId?: string | null;
+  /** The host whose conversation plans and delegates. Unset until one does. */
+  orchestratorHost?: OrchestratorHost | null;
   /** true when .workstream/state.json exists on disk; false when inspecting an uninitialized project. */
   initialized?: boolean;
   taskSource: TaskSource;
@@ -309,6 +325,8 @@ export type CliInstallState = 'idle' | 'installing' | 'installed' | 'error';
 
 export interface DetectedCliInfo {
   provider: WorkerProvider;
+  /** Subagents of the host itself: nothing to install or sign in to. */
+  native?: boolean;
   label: string;
   binary: string | null;
   available: boolean;
@@ -356,6 +374,7 @@ export interface TranscriptAction {
 export type TranscriptEntry =
   | {
       type: 'orchestrator_brief';
+      host?: OrchestratorHost;
       text: string;
       ts?: string;
     }
@@ -412,6 +431,7 @@ export interface TranscriptRound {
   index: number; // 1-based
   prompt: {
     kind: 'orchestrator' | 'user' | 'auto_retry';
+    host?: OrchestratorHost;
     /** Empty when the event stream never recorded the brief. */
     text: string;
     ts?: string;
@@ -467,6 +487,8 @@ export interface WorkspaceCapabilities {
 }
 
 export interface WorkstreamSnapshot {
+  /** The host this server runs in. */
+  host?: OrchestratorHost;
   state: WorkstreamState;
   tasks: TaskRecord[];
   waitingTaskIds: string[];

@@ -21,8 +21,9 @@ import type {
   WorkerTranscript,
   WorkstreamSnapshot,
 } from '../../ui/types';
-import type { TimeWindow } from '../../ui/utils/agent-groups';
+import { getWaveState, type TimeWindow } from '../../ui/utils/agent-groups';
 import { createFallbackSnapshot } from '../../ui/utils/fallback-snapshot';
+import { taskLabel } from '../../server/task-label';
 import { resolveBackendAction, unhandledAnswers, type BackendAction } from '../../ui/utils/inbox-actions';
 import {
   answersMessage,
@@ -30,6 +31,7 @@ import {
   mergeFailureSummary,
   workerReportMessage,
   type BufferedInboxAnswer,
+  takeOverMessage,
 } from '../../ui/utils/orchestrator-messages';
 import type { TaskSortDirection, TaskSortField } from '../../ui/utils/task-filter';
 import { errorText, resultData, resultText, type Host } from './host';
@@ -92,13 +94,16 @@ export interface Session {
   sending: boolean;
   error: string | null;
   open: Set<string>;
-  roundsShown: number;
+  page: { first: string; last: string } | null;
 }
 
 const tasksView = () => ({
   view: 'list' as 'list' | 'board',
   query: new Field(),
   filterOpen: false,
+  /** The part of the floating filter on screen, and what narrows it. */
+  filterPage: 'root' as 'root' | 'agent' | 'order',
+  filterQuery: new Field(),
   statuses: [] as TaskStatus[],
   agentIds: [] as string[],
   sortField: 'updatedAt' as TaskSortField,
@@ -173,6 +178,11 @@ export class Sidebar {
   activeId: string = 'tasks';
   waveOpen = false;
   menuOpen = false;
+  /** The picker whose list floats open on the desktop app, and what the person typed to narrow it. */
+  popup: string | null = null;
+  popupQuery = new Field();
+  /** The key of the control that has the keyboard, as Claude Code tells it. */
+  focused: string | null = null;
   /** How many rows a long group shows, once the person asked for more. */
   rowsShown = new Map<string, number>();
   /** What the person typed to narrow a list that is too long for one picker. */
@@ -339,6 +349,7 @@ export class Sidebar {
     }
     this.hydrated = true;
     this.snapshot = { ...snap, requiresProjectConfirmation: confirm };
+    if (this.waveOpen && !getWaveState(this.snapshot).visible) this.waveOpen = false;
     if (this.activeId === 'prs' && !this.prs.loaded) this.run(this.loadPrs());
 
     // Answers left behind when the last question was withdrawn elsewhere still have to go out.
@@ -358,6 +369,7 @@ export class Sidebar {
     this.activeId = 'tasks';
     this.rowsShown.clear();
     this.pickers.clear();
+    this.popup = null;
     this.tasks = tasksView();
     this.agents = agentsView();
     this.inbox = inboxView();
@@ -428,10 +440,32 @@ export class Sidebar {
 
   // ---------------------------------------------------------------- Tabs
 
+  /** Whether something floats over the page on the desktop app. */
+  get floating(): boolean {
+    return this.waveOpen || this.menuOpenForPage;
+  }
+
+  get menuOpenForPage(): boolean {
+    return this.popup !== null || this.menuOpen
+      || (this.activeId === 'tasks' && this.tasks.filterOpen) || (this.activeId === 'agents' && this.agents.menu !== null)
+      || (this.activeId === 'settings' && (this.settings.modeHelp !== null || this.settings.requestedMode !== null));
+  }
+
+  closeFloating(surface = 'desktop'): void {
+    this.popup = null;
+    this.menuOpen = false;
+    if (surface === 'desktop') this.waveOpen = false;
+    this.tasks.filterOpen = false;
+    this.agents.menu = null;
+    this.settings.modeHelp = null;
+    this.settings.requestedMode = null;
+  }
+
   select(id: string): void {
     this.activeId = id;
     this.waveOpen = false;
     this.menuOpen = false;
+    this.popup = null;
     this.tasks.query.resume();
     this.agents.query.resume();
     this.prs.query.resume();
@@ -462,7 +496,7 @@ export class Sidebar {
         sending: false,
         error: null,
         open: new Set(),
-        roundsShown: ROUNDS_STEP,
+        page: null,
       });
     }
     this.select(id);
@@ -503,6 +537,12 @@ export class Sidebar {
   }
 
   // ---------------------------------------------------------------- Tasks
+
+  /** What to call a task: its Issue number on a GitHub board. */
+  readonly taskLabel = (taskId: string): string => {
+    const task = this.snapshot.tasks.find(({ id }) => id === taskId);
+    return task ? taskLabel(task, this.snapshot.state.githubProject) : taskId;
+  };
 
   async updateTaskStatus(taskId: string, status: TaskStatus): Promise<void> {
     this.tasks.failed = false;
@@ -585,6 +625,12 @@ export class Sidebar {
     await this.refresh();
   }
 
+  /** The conversation takes the project over, because only it knows its own ID. */
+  async takeOver(): Promise<void> {
+    const refused = await this.host.say(takeOverMessage(this.snapshot.state.workspaceRoot), 'user');
+    if (refused) this.host.toast(refused);
+  }
+
   /** Hands a finished Worker to the Orchestrator, and marks it reported once the turn has started. */
   async report(worker: WorkerRunMeta): Promise<void> {
     const { workerId } = worker;
@@ -592,7 +638,7 @@ export class Sidebar {
     this.reporting.add(workerId);
     try {
       this.host.toast(this.t('app.updateSent'));
-      const refused = await this.host.say(workerReportMessage(worker), 'user');
+      const refused = await this.host.say(workerReportMessage(worker, this.taskLabel), 'user');
       if (refused) {
         this.host.toast(refused);
         return;
@@ -616,7 +662,7 @@ export class Sidebar {
       items.length === 1 ? this.t('app.decisionSent') : this.t('app.decisionsSent', { count: items.length })
     );
     this.run(
-      this.host.say(answersMessage(items), 'user').then((refused) => {
+      this.host.say(answersMessage(items, this.taskLabel), 'user').then((refused) => {
         if (!refused) return;
         this.buffered = [...items, ...this.buffered];
         this.flushRefused = true;
@@ -656,7 +702,7 @@ export class Sidebar {
     this.mergingSetId = set.id;
     this.host.redraw();
     const accept = action.kind === 'accept';
-    const what = action.kind === 'pr' ? action.prNumbers.map((n) => `#${n}`).join(', ') : action.taskId;
+    const what = action.kind === 'pr' ? action.prNumbers.map((n) => `#${n}`).join(', ') : this.taskLabel(action.taskId);
     // Computed before the pipeline runs, while the snapshot still matches the decision.
     const rest = unhandledAnswers(action, set, answers, this.snapshot.capabilities);
     const scope = this.args();
@@ -908,5 +954,3 @@ export class Sidebar {
     if (await this.host.copy(text)) this.host.toast(text);
   }
 }
-
-export const ROUNDS_STEP = 6;

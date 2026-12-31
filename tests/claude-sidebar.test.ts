@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { drawBroken, drawLauncher, drawSidebar } from '../claude-code/sidebar/draw';
+import backdrop from '../claude-code/sidebar/backdrop';
+import { drawBroken, drawLauncher, drawSidebar, paneRenderer } from '../claude-code/sidebar/draw';
 import type { Host, ToolResult } from '../claude-code/sidebar/host';
-import type { Elements } from '../claude-code/sidebar/kit';
+import { brandSvg, CHECK_SVG, CI_SVG, ICONS } from '../claude-code/sidebar/icons';
+import { code, FILL, markdown, ph, px, RAISED, text, type Elements } from '../claude-code/sidebar/kit';
 import { Sidebar } from '../claude-code/sidebar/sidebar';
 import { SUPPORTED_LOCALES } from '../ui/i18n/translate';
-import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkstreamSnapshot } from '../ui/types';
+import type { PendingQuestionSet, TaskRecord, WorkerRunMeta, WorkerTranscript, WorkstreamSnapshot } from '../ui/types';
 import { createFallbackSnapshot } from '../ui/utils/fallback-snapshot';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
@@ -17,11 +19,12 @@ const AT = '2026-01-02T03:04:05.000Z';
 // ---------------------------------------------------------------- What Claude Code accepts
 
 const BOX = `key hover flexDirection flexGrow flexShrink flexWrap alignItems alignSelf justifyContent gap columnGap rowGap
-  width minWidth padding paddingX paddingY paddingTop paddingBottom paddingLeft paddingRight borderStyle borderColor
-  backgroundColor overflow overflowX overflowY`;
+  width height minWidth padding paddingX paddingY paddingTop paddingBottom paddingLeft paddingRight borderStyle borderColor
+  backgroundColor overflow overflowX overflowY display position top bottom left right minHeight marginTop marginBottom marginLeft marginRight blur`;
 const PROPS: Record<keyof Elements, string[]> = {
+  Client: ['key', 'module', 'width', 'height'],
   Box: BOX.split(/\s+/),
-  Text: 'color backgroundColor dimColor size weight mono tabular italic underline wrap maxLines'.split(' '),
+  Text: 'hover color backgroundColor dimColor size weight mono tabular italic underline wrap maxLines'.split(' '),
   Button: 'key label hotkey plain dimColor variant onPress'.split(' '),
   Input: 'key label placeholder value submitLabel rows onInput onSubmit'.split(' '),
   Select: 'key label options value onSelect'.split(' '),
@@ -30,10 +33,31 @@ const PROPS: Record<keyof Elements, string[]> = {
   Link: ['href', 'label'],
   Svg: ['source', 'alt', 'width', 'height'],
 };
+// claude-code.d.ts 2.1.358. In particular only alignItems accepts stretch.
+const ENUMS: Record<string, readonly (string | boolean)[]> = {
+  alignSelf: ['flex-start', 'center', 'flex-end', 'auto'],
+  alignItems: ['flex-start', 'center', 'flex-end', 'stretch'],
+  justifyContent: ['flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly'],
+  flexDirection: ['row', 'column', 'row-reverse', 'column-reverse'],
+  flexWrap: ['nowrap', 'wrap', 'wrap-reverse'],
+  position: ['relative', 'absolute'],
+  overflow: ['visible', 'hidden'],
+  overflowX: ['visible', 'scroll'],
+  overflowY: ['scroll'],
+  display: ['flex', 'none'],
+  size: ['caption', 'footnote', 'body', 'heading', 'title'],
+  weight: ['regular', 'medium', 'semibold', 'bold'],
+  wrap: ['wrap', 'end', 'middle', 'truncate', 'truncate-start', 'truncate-middle', 'truncate-end', 'clip'],
+  variant: ['primary', 'secondary'],
+  plain: [true],
+};
 // Tab and newline are the only control characters a tree may hold.
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f]/;
-const LEAVES = new Set(['Input', 'Select', 'Markdown', 'Code', 'Link', 'Svg']);
-const COLORS = new Set(['success', 'error', 'warning', 'suggestion', 'inactive', 'merged', 'subtle']);
+const LEAVES = new Set(['Client', 'Input', 'Select', 'Markdown', 'Code', 'Svg']);
+const COLORS = new Set([
+  'text', 'inverseText', 'success', 'error', 'warning', 'suggestion', 'inactive', 'merged', 'subtle', 'promptBorderShimmer',
+  'userMessageBackground', 'userMessageBackgroundHover',
+]);
 
 // Fills are see-through hex colors, which only the desktop app blends.
 const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/;
@@ -60,7 +84,10 @@ function element(type: keyof Elements) {
     if (type === 'Box' || type === 'Text' || type === 'Button') {
       for (const child of children) assert.ok(child && (typeof child === 'object' || typeof child === 'string'));
     }
-    if (props.hover) {
+    if (props.hover && type === 'Text') {
+      assert.deepEqual(Object.keys(props.hover), ['color']);
+      checkColor(props.hover.color);
+    } else if (props.hover) {
       assert.ok(props.key, 'A hover needs a key to scope it');
       assert.deepEqual(Object.keys(props.hover), ['backgroundColor']);
       checkColor(props.hover.backgroundColor);
@@ -69,6 +96,10 @@ function element(type: keyof Elements) {
       assert.equal(surface, 'desktop', 'Only the desktop app draws an Svg');
       assert.match(props.source, /^<svg [^]*<\/svg>$/);
       assert.equal(typeof props.alt, 'string');
+    }
+    if (type === 'Button') {
+      const pulled = children.flatMap((c: Drawn | string) => (typeof c === 'string' ? [] : walk(c))).find((n: Drawn) => Object.entries(n.props).some(([name, x]) => name.startsWith('margin') && Number(x) < 0));
+      assert.equal(pulled, undefined, 'Claude Code refuses a negative margin inside a Button');
     }
     if (type === 'Text') assert.ok(children.every((c: unknown) => typeof c === 'string' && !CONTROL.test(c)));
     if (type === 'Box') assert.ok(children.every((c: unknown) => typeof c === 'object'));
@@ -79,6 +110,12 @@ function element(type: keyof Elements) {
       const inside = (node: Drawn | string): void => {
         if (typeof node === 'string') return;
         assert.ok(['Box', 'Text', 'Svg'].includes(node.type), `A Button cannot hold a ${node.type}`);
+        if (node.type === 'Box') {
+          assert.notEqual(node.props.position, 'absolute');
+          assert.equal(node.props.blur, undefined);
+          assert.notEqual(node.props.overflowX, 'scroll');
+          assert.notEqual(node.props.overflowY, 'scroll');
+        }
         node.children.forEach(inside);
       };
       children.forEach(inside);
@@ -105,10 +142,29 @@ const walk = (node: Drawn | string): Drawn[] =>
 class Screen {
   readonly nodes: Drawn[];
   readonly tree: Drawn;
-  constructor(sb: Sidebar, on = 'desktop') {
+  constructor(private readonly sb: Sidebar, on = 'desktop', columns?: number, scroll?: { rows: number; scrollOffset: number }) {
     surface = on;
-    this.tree = drawSidebar({ sb, el, surface }) as unknown as Drawn;
+    this.tree = drawSidebar({ sb, el, surface, ...scroll, ...(columns && { columns }) }) as unknown as Drawn;
     this.nodes = walk(this.tree);
+    for (const { type, props } of this.nodes) {
+      for (const [key, value] of Object.entries(props)) {
+        const allowed = ENUMS[key];
+        if (allowed) assert.ok(allowed.includes(value), `${type}.${key} rejects ${value}`);
+        if (/^(padding|margin|gap|rowGap|columnGap)/.test(key) && typeof value !== 'number') {
+          assert.ok(['xs', 'sm', 'md', 'lg', 'xl'].includes(value), `Invalid spacing ${key}=${value}`);
+        }
+      }
+      if (props.maxLines !== undefined) assert.ok(Number.isInteger(props.maxLines) && props.maxLines >= 1);
+      if (props.blur !== undefined) assert.ok(props.blur >= 0 && props.blur <= 4);
+    }
+    const shadows = this.nodes.filter((n) => n.props.blur !== undefined);
+    assert.ok(shadows.length <= 4);
+    for (const shadow of shadows) {
+      assert.equal(shadow.children.length, 0);
+      assert.equal(shadow.props.position, 'absolute');
+      assert.equal(shadow.props.borderStyle, 'round');
+      assert.ok(shadow.props.left > 0 && shadow.props.left === shadow.props.right);
+    }
     const keys = this.nodes.filter((n) => n.type !== 'Box').flatMap((n) => (n.props.key === undefined ? [] : [n.props.key]));
     assert.deepEqual(keys.filter((k, i) => keys.indexOf(k) !== i), [], 'Keys must be unique');
     assert.ok(this.nodes.length < 20_000);
@@ -116,6 +172,11 @@ class Screen {
     assert.ok(depth(this.tree) <= 32);
     const scrollers = this.nodes.filter((n) => n.props.overflowY === 'scroll');
     assert.equal(scrollers.length, 1);
+  }
+  parent(child: Drawn): Drawn {
+    const parent = this.nodes.find((n) => n.children.includes(child));
+    if (!parent) throw new Error('Expected a parent box');
+    return parent;
   }
   get text(): string {
     return this.nodes.flatMap((n) => [
@@ -132,7 +193,21 @@ class Screen {
     return node;
   }
   press(key: string | RegExp) {
-    this.get(key).props.onPress({ surface: 'desktop' });
+    const node = this.get(key);
+    if (node.type !== 'Client') return node.props.onPress({ surface: 'desktop' });
+    assert.equal(node.props.module, './backdrop.ts');
+    backdrop(null, {
+      elements: { Box: element('Box') },
+      onPointer: (send) => {
+        send({ type: 'move' });
+        send({ type: 'down', button: 'left' });
+        send({ type: 'up', button: 'left' });
+      },
+      post: (data) => {
+        assert.equal(data, 'dismiss');
+        this.sb.closeFloating();
+      },
+    });
   }
 }
 
@@ -376,6 +451,502 @@ describe('Claude Code sidebar: look', () => {
     }
   });
 
+  it('gives the task list the sizes of the web page on the desktop app', async () => {
+    const { sb, show } = await start();
+    const line = (key: string) => show().get(key).children[0] as Drawn;
+    // Each is 4px higher than what shows, for the highlight under the pointer to lose its own corners.
+    assert.equal(line('group:waiting').props.height, 1.6);
+    assert.equal(line('task:TASK-3').props.height, 2);
+    assert.equal(line('task:TASK-3').props.backgroundColor, undefined);
+    sb.tasks.expanded.add('TASK-3');
+    assert.match(line('task:TASK-3').props.backgroundColor, /^#/);
+    // The corners come from a see-through frame around the button. One that shows would double the fill.
+    const around = (inner: Drawn) => show().nodes.find((n) => n.children.some((c) => typeof c === 'object' && (c === inner || (c.props.key !== undefined && c.props.key === inner.props.key))));
+    const held = around(show().get('task:TASK-3'))!;
+    assert.ok(held.props.marginTop < 0 && held.props.marginLeft < 0);
+    const corner = show().nodes.find((n) => n.props.borderStyle === 'bold' && walk(n).some((c) => c.props.key === 'task:TASK-3'))!;
+    assert.equal(corner.props.borderStyle, 'bold');
+    assert.equal(corner.props.borderColor, '#00000000');
+    assert.equal(show('terminal').get('task:TASK-3').children.some((c) => typeof c === 'object' && 'height' in c.props), false);
+  });
+
+  it('gives every page controls and rows of the same few heights on the desktop app', async () => {
+    const { sb } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    for (const tab of ['tasks', 'agents', 'inbox', 'prs', 'files', 'settings', 'session'] as const) {
+      if (tab === 'session') sb.openSession(sb.snapshot.workers[0]!);
+      else sb.open(tab);
+      const { nodes } = new Screen(sb);
+      const pressed = new Set(nodes.filter((n) => n.type === 'Button').map((n) => n.children[0]));
+      for (const node of nodes) {
+        const { type, props } = node;
+        if (type !== 'Box' || props.height === undefined) continue;
+        // The clipped Markdown and its fade have their own line height.
+        if (node.children.some((c) => typeof c !== 'string' && (c.type === 'Markdown' || c.props.source?.includes('id="fade"')))) continue;
+        const sizes = [0, 0.05, 0.8, 0.9, 1, 1.1, 1.2, 1.4, 1.6, 1.8, 2];
+        // What a button holds is 2px or 3px larger on each side than what shows of it.
+        const shown = pressed.has(node) ? [0, 0.2, 0.3].map((by) => Math.round((props.height - by) * 100) / 100) : [props.height];
+        assert.ok(shown.some((height) => sizes.includes(height)), `${tab} has a box of ${props.height} lines`);
+      }
+    }
+  });
+
+  it('shows a bare clock and muted label only on the two time filters', async () => {
+    const snapshot = full();
+    snapshot.workers.push(worker('idle', 'TASK-2', { status: 'completed', orchestratorNotified: true }));
+    const { sb, show } = await start(snapshot);
+    sb.open('agents');
+    for (const key of ['window-idle', 'window-archived']) {
+      const trigger = (screen: Screen) => {
+        const control = screen.get(key);
+        const icons = walk(control).filter((n) => n.type === 'Svg');
+        assert.deepEqual(icons.map((n) => n.props.source), [ICONS.clock.source, ICONS.smallDown.source]);
+        const row = control.children[0] as Drawn;
+        assert.ok(row.props.key);
+        assert.equal(row.props.backgroundColor, undefined);
+        const label = walk(row).find((n) => n.type === 'Text')!;
+        assert.equal(label.props.size, 'caption');
+        assert.equal(label.props.weight, 'medium');
+        assert.equal(label.props.color, '#8b8f9a');
+        assert.equal(label.props.hover.color, 'subtle');
+      };
+      trigger(show());
+      show().press(key);
+      const open = show();
+      trigger(open);
+      assert.equal(open.nodes.filter((n) => n.props.key?.startsWith(`pick:${key}:`)).length, 7);
+      open.press(`pick:${key}:1h`);
+      assert.equal(sb.popup, null);
+      assert.equal(show().get(key).props.label, '1 hour');
+      assert.equal(show('terminal').get(key).type, 'Select');
+    }
+    for (const key of ['default-cli', 'model:w1']) {
+      if (key === 'default-cli') sb.open('settings');
+      else sb.openSession(snapshot.workers[0]!);
+      await settle();
+      assert.ok(!walk(show().get(key)).some((n) => n.props.source === ICONS.clock.source));
+    }
+  });
+
+  it('drops the names beside logos and icons in a narrow pane', async () => {
+    const { sb } = await start();
+    sb.open('files');
+    const words = (columns: number, key: string) =>
+      walk(new Screen(sb, 'desktop', columns).get(key)).flatMap((n) => n.children).filter((c) => typeof c === 'string');
+    assert.ok(words(90, 'tab:tasks').includes('Tasks'));
+    assert.ok(!words(36, 'tab:tasks').includes('Tasks'));
+    assert.equal(new Screen(sb, 'desktop', 36).find('tab:files'), undefined, 'The open tab has nothing to press');
+    assert.ok(new Screen(sb, 'desktop', 36).text.split('\n').includes('Files'));
+    sb.open('tasks');
+    assert.ok(words(90, 'task:TASK-3').length > words(36, 'task:TASK-3').length);
+  });
+
+  for (const [tab, key] of [
+    ['tasks', 'filter'], ['tasks', 'tab-menu'], ['tasks', 'wave'], ['agents', 'wave'], ['agents', 'window-archived'], ['agents', 'agent-menu:w1'],
+    ['settings', 'default-cli'], ['settings', 'mode-help:balanced'], ['settings', 'mode:extreme'], ['prs', 'method:7'],
+    ['session', 'model:w1'], ['session', 'effort:w1'], ['board', /^status:TASK-2:/], ['tasks', /^status:TASK-2:/],
+  ] as const) {
+    it(`closes ${key} in ${tab} on either press or both orders and reopens it`, async () => {
+      const { sb, show, host } = await start();
+      if (tab === 'session') sb.openSession(sb.snapshot.workers[0]!);
+      else if (tab === 'board') sb.tasks.view = 'board';
+      else sb.open(tab);
+      await settle();
+      if (tab === 'tasks' && key instanceof RegExp) sb.tasks.expanded.add('TASK-2');
+      const outside = 'close-floating';
+      const placed = (screen: Screen) => screen.nodes.filter((n) => n.props.position === 'absolute' && n.props.width !== undefined).length;
+      assert.equal(show().find(outside), undefined);
+      for (const sequence of [[key], [outside], [outside, key], [key, outside]]) {
+        show().press(key);
+        const open = show();
+        assert.ok(sb.floating);
+        open.get(outside);
+        if (key === 'wave') open.get('wave:w1');
+        else if (key === 'filter') open.get('filter-agents');
+        else if (key === 'tab-menu') open.get('open:files');
+        else if (key === 'agent-menu:w1') open.get('agent-open:w1');
+        else if (key === 'mode:extreme') open.get('mode-confirm');
+        else if (key === 'mode-help:balanced') assert.match(open.text, /moderate Worker calls/);
+        else open.get(/^pick:/);
+        if (tab === 'board') {
+          const choice = open.get(/^pick:/);
+          const board = open.nodes.find((n) => n.props.overflowX === 'scroll' && walk(n).includes(choice))!;
+          assert.ok(walk(board).some((n) => n.props.position === 'absolute'), 'Inline choices stand above the backdrop');
+        }
+        if (tab !== 'board' && key !== 'wave' && !String(key).startsWith('mode')) assert.equal(placed(open), 1);
+        assert.ok(!open.nodes.some((n) => n.type === 'Select'));
+        // Dispatch both handlers from the same drawing, even if the first requested a redraw.
+        for (const target of sequence) open.press(target);
+        assert.equal(sb.floating, false, sequence.join(' then '));
+        const closed = show();
+        assert.equal(closed.find(outside), undefined);
+        assert.equal(placed(closed), 0);
+        assert.equal(closed.find('mode-confirm'), undefined);
+      }
+      show().press(key);
+      assert.ok(show().get(outside));
+      assert.equal(host.of('app_update_worker_profile').length, 0);
+    });
+  }
+
+  it('covers the tabs and blank space below a short page with the backdrop client', async () => {
+    const { sb } = await start(project());
+    const draw = () => new Screen(sb, 'desktop', 36, { rows: 50, scrollOffset: 0 });
+    draw().press('tab-menu');
+    const screen = draw();
+    const cover = screen.tree.children[0] as Drawn;
+    assert.equal(screen.tree.props.minHeight, 50);
+    assert.equal(cover.props.position, 'absolute');
+    assert.deepEqual(['top', 'left', 'right', 'bottom'].map((edge) => cover.props[edge]), [0, 0, 0, 0]);
+    assert.equal(cover.props.flexDirection, 'column');
+    const area = screen.get('close-floating');
+    assert.equal(area.type, 'Client');
+    assert.equal(screen.parent(area), cover);
+    assert.equal(area.props.width, '100%');
+    assert.ok(area.props.height >= 50);
+    const scrolled = new Screen(sb, 'desktop', 36, { rows: 50, scrollOffset: 2100 });
+    assert.ok(scrolled.get('close-floating').props.height >= 2150);
+  });
+
+  it('posts only on left release and paints nothing on hover', () => {
+    const messages: string[] = [];
+    const area = backdrop(null, {
+      elements: { Box: element('Box') },
+      post: (data) => messages.push(data),
+      onPointer(send) {
+        send({ type: 'move' });
+        send({ type: 'up', button: 'right' });
+        send({ type: 'down', button: 'left' });
+        assert.deepEqual(messages, []);
+        send({ type: 'up', button: 'left' });
+      },
+    });
+    assert.deepEqual(messages, ['dismiss']);
+    assert.deepEqual(area, { type: 'Box', props: {}, children: [] });
+  });
+
+  it('draws the words of an empty field itself, until the field has the keyboard or text', async () => {
+    const { sb, show } = await start();
+    const { key, placeholder } = show().get(/^tasks-search/).props;
+    const words = 'Search tasks...';
+    const drawn = () => show().text.split('\n').includes(words);
+    assert.equal(placeholder, undefined);
+    assert.ok(drawn());
+    sb.focused = key;
+    assert.ok(!drawn());
+    sb.focused = null;
+    show().get(key).props.onInput('x');
+    assert.ok(!drawn());
+    assert.equal(show('terminal').get(/^tasks-search/).props.placeholder, words);
+  });
+
+  it('keeps multi-line activity, titles and paths on one line without flattening prose or code', async () => {
+    const { sb, show } = await start();
+    const lines = Array.from({ length: 16 }, (_, i) => `cmd  \t${i}`);
+    const worker = sb.snapshot.workers[0]!;
+    worker.latestActivity = lines.join('\r\n');
+    worker.title = '  First\n   second';
+    sb.select('agents');
+    for (const surface of ['desktop', 'terminal', 'vscode']) {
+      const screen = show(surface);
+      const labels = screen.nodes.filter((n) => n.props.wrap === 'truncate-end').flatMap((n) => n.children);
+      assert.ok(labels.includes(lines.map((_, i) => `cmd ${i}`).join(' ')));
+      assert.ok(labels.includes('First second'));
+      const v = { sb, el, surface };
+      const value = 'first\n  second\tword';
+      const label = text(v, value, { wrap: 'truncate-start' }) as Drawn;
+      assert.deepEqual(label.children, ['first second word']);
+      assert.deepEqual((text(v, value, { maxLines: 2 }) as Drawn).children, [value]);
+      assert.equal((markdown(v, value) as Drawn).props.text, value);
+      assert.equal((code(v, value, 100) as Drawn).props.source, value);
+    }
+  });
+
+  const shadeFill = (tree: Drawn) => walk(tree).find((n) => n.props.backgroundColor === 'userMessageBackground');
+
+  it('covers the sides and bottom of the floating composer with one spare row for rounding', async () => {
+    const { sb, show } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    const draw = () => new Screen(sb, 'desktop', 33, { rows: 28, scrollOffset: 12 });
+    const check = (screen: Screen, cardHeight: number) => {
+      const fill = shadeFill(screen.tree)!;
+      assert.equal(fill.props.flexGrow, 1);
+      const shade = screen.parent(fill);
+      const { position, left, right, height, bottom } = shade.props;
+      assert.deepEqual([position, left, right, bottom], ['absolute', 0, 0, -1]);
+      assert.equal(height, ph(20 + cardHeight + 11) + 1);
+      const fade = shade.children[0] as Drawn;
+      assert.equal(fade.type, 'Svg');
+      assert.match(fade.props.source, /width="100%" height="20"/);
+      assert.match(fade.props.source, /#fff.*prefers-color-scheme:dark.*#191919/);
+      assert.match(fade.props.source, /stop-opacity="0".*offset="0.9" stop-opacity="1"/);
+      const stack = screen.parent(shade);
+      assert.equal(stack.children[0], shade);
+      assert.ok(walk(stack.children.at(-1)!).includes(screen.get(/^draft:/)));
+      assert.equal(walk(stack).filter((n) => n.props.blur).length, 1);
+    };
+    const first = draw();
+    check(first, 78);
+    first.get(/^draft:/).props.onInput('a\nb\nc');
+    sb.sessions.get('w1')!.error = 'Failed to send a message';
+    check(draw(), 118);
+    for (const screen of [show(), show('terminal'), show('vscode')]) assert.equal(shadeFill(screen.tree), undefined);
+  });
+
+  it('anchors the desktop composer within the page and reserves room for notices and draft growth', async () => {
+    const { sb, show } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    const session = sb.sessions.get('w1')!;
+    const draw = () => new Screen(sb, 'desktop', 33, { rows: 28, scrollOffset: 12 });
+    const space = (screen: Screen) => screen.nodes.find((n) => n.props.overflowY)?.props.paddingBottom;
+    const first = draw();
+    assert.equal(first.tree.props.overflow, 'hidden');
+    assert.equal(first.tree.props.minHeight, 28);
+    const dock = first.tree.children.at(-1) as Drawn;
+    assert.equal(dock.props.position, 'absolute');
+    assert.equal(dock.props.top, 39);
+    assert.equal(dock.props.bottom, 0);
+    assert.equal((dock.children[0] as Drawn).props.flexShrink, 1);
+    assert.ok(walk(dock).includes(first.get('session-stop')));
+    assert.equal(first.find('wave'), undefined);
+    assert.equal(space(first), 12.7);
+    const capsule = walk(dock).find((n) => n.props.backgroundColor === FILL.group && n.props.height === ph(22))!;
+    assert.equal(capsule.props.paddingX, px(8));
+    assert.equal(capsule.props.borderStyle, 'round');
+    const backing = walk(dock).find((n) => n.children.includes(capsule))!;
+    assert.equal(backing.props.backgroundColor, RAISED);
+    assert.equal(backing.props.alignSelf, 'flex-start');
+    assert.equal(backing.props.borderStyle, 'round');
+    first.get(/^draft:/).props.onInput('a\nb\nc');
+    const grown = draw();
+    assert.equal(Math.round((space(grown) - space(first)) * 10), 40);
+    grown.get('session-send');
+    session.error = 'Failed to send a message';
+    assert.ok(space(draw()) > space(grown));
+    const tail = drawSidebar({ sb, el, surface: 'desktop', rows: 28, scrollOffset: 12, atEnd: true }) as Drawn;
+    assert.equal((tail.children.at(-1) as Drawn).props.bottom, 0);
+    assert.equal((tail.children.at(-1) as Drawn).props.top, undefined);
+    for (const key of ['model:w1', 'effort:w1']) {
+      draw().press(key);
+      const menu = draw();
+      assert.ok(menu.nodes.some((n) => n.props.bottom > 0 && walk(n).includes(menu.get(/^pick:/))));
+      const target = menu.parent(menu.get('close-floating'));
+      const stack = menu.parent(menu.parent(shadeFill(menu.tree)!));
+      assert.equal(stack.children[1], target);
+      assert.deepEqual([target.props.top, target.props.bottom], [-28, -1]);
+      menu.press('close-floating');
+      assert.equal(sb.floating, false);
+    }
+    draw().press('tab-menu');
+    const menu = draw();
+    assert.ok(walk(menu.tree.children[0]!).includes(menu.get(/^draft:/)));
+    assert.ok(walk(menu.tree.children[1]!).includes(menu.get('close-floating')));
+    menu.press('close-floating');
+    for (const screen of [show(), show('terminal'), show('vscode')]) {
+      assert.equal((screen.tree.children.at(-1) as Drawn).props.position, undefined);
+    }
+  });
+
+  for (const order of ['scroll first', 'render first']) it(`folds only for a person and pins on return (${order})`, async () => {
+    const { sb, host } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    surface = 'desktop';
+    const pane = paneRenderer();
+    const pending = new Set<() => void>();
+    const draw = (scrollOffset: number, rows = 28) =>
+      pane.render({ sb, el, surface: 'desktop', columns: 36, scrollOffset, rows }) as Drawn;
+    const move = (offset: number, by: number, contentRows: number, kind: 'person' | 'plugin' = 'person') => {
+      if (order === 'render first') draw(offset);
+      const follow = pane.scroll(sb, { offset, by, bodyRows: 28, contentRows, origin: { kind } }, (ms, fn) => {
+        assert.equal(ms, 120);
+        pending.add(fn);
+        return { cancel: () => pending.delete(fn) };
+      });
+      follow?.();
+    };
+    const rest = () => {
+      assert.equal(pending.size, 1);
+      for (const finish of pending) finish();
+      pending.clear();
+    };
+    const draft = (tree: Drawn) => walk(tree).find((n) => n.type === 'Input' && /^draft:/.test(n.props.key))!;
+    const anchor = (tree: Drawn) => (tree.children.at(-1) as Drawn).props;
+    const pinned = (tree: Drawn) => {
+      assert.equal(shadeFill(tree), undefined);
+      assert.equal(anchor(tree).bottom, 0);
+      assert.equal(anchor(tree).top, undefined);
+      assert.equal(anchor(tree).height, undefined);
+      assert.equal(pending.size, 0);
+    };
+    const session = sb.sessions.get('w1')!;
+    session.draft.set('unfinished');
+    const initial = draft(draw(0));
+    pane.toEnd(sb);
+    const body = (tree: Drawn) => walk(tree).find((n) => n.props.overflowY === 'scroll')!.children[0];
+    const current = draw(10);
+    pinned(current);
+    for (let offset = 11; offset <= 19; offset++) {
+      const next = draw(offset);
+      pinned(next);
+      assert.equal(body(next), body(current));
+    }
+    pane.invalidate();
+    const updated = draw(20);
+    pinned(updated);
+    assert.notEqual(body(updated), body(current));
+    const before = host.redraws;
+    move(18, -2, 48);
+    assert.equal(host.redraws, before + Number(order === 'render first'));
+    const first = draw(18);
+    assert.equal(body(first), body(updated));
+    assert.equal(anchor(first).height, 0);
+    assert.equal(anchor(first).overflow, 'hidden');
+    assert.ok(shadeFill(first.children.at(-1) as Drawn));
+    assert.equal(draft(first).props.key, initial.props.key);
+    assert.equal(draft(first).props.value, 'unfinished');
+    for (const offset of [17, 16, 15]) {
+      move(offset, -1, 48);
+      assert.equal(draw(offset), first);
+    }
+    const folded = host.redraws;
+    rest();
+    assert.equal(host.redraws, folded + 1);
+    assert.ok(shadeFill(draw(15)));
+    assert.equal(anchor(draw(15)).top, 42);
+    session.error = 'New content';
+    assert.equal(anchor(draw(15)).top, 42);
+    move(19, 4, 48);
+    rest();
+    pinned(draw(19)); // Offset rounded down, content rows rounded up.
+    draft(draw(19)).props.onInput('a\nb\nc');
+    pinned(draw(21));
+    move(20, -1, 49);
+    rest();
+    assert.equal(anchor(draw(20)).top, 47);
+    move(21, 1, 49, 'plugin');
+    pinned(draw(21));
+    let follows = 0;
+    host.scrollToEnd = () => { follows++; };
+    move(18, -3, 47); // The old offset is beyond the end of a shorter page.
+    pinned(draw(18));
+    move(18, 0, 47, 'plugin');
+    assert.equal(follows, 1);
+    move(12, -6, 47);
+    draw(12);
+    session.page = { first: 'a', last: 'b' };
+    assert.equal(anchor(draw(0)).top, 27);
+    assert.equal(pending.size, 0);
+    move(4, 4, 47);
+    draw(4);
+    assert.equal(anchor(draw(4, 34)).top, 37);
+    assert.equal(pending.size, 0);
+    move(8, 4, 47);
+    sb.openSession(sb.snapshot.workers[1]!);
+    await settle();
+    const other = draw(0, 34);
+    assert.match(draft(other).props.key, /^draft:w2/);
+    assert.equal(anchor(other).top, 33);
+    assert.equal(pending.size, 0);
+  });
+
+  it('rounds and shadows the composer and keeps all three discs the same size', async () => {
+    const { sb, show } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    const session = sb.sessions.get('w1')!;
+    for (const action of ['session-stop', 'session-send', 'idle']) {
+      if (action === 'session-send') show().get(/^draft:/).props.onInput('Hello');
+      session.sending = action === 'idle';
+      const screen = show();
+      const card = screen.nodes.find((n) => n.props.backgroundColor === 'userMessageBackgroundHover' && walk(n).includes(screen.get(/^draft:/)))!;
+      assert.equal(card.props.borderStyle, 'round');
+      assert.deepEqual([card.props.paddingX, card.props.paddingY, card.props.rowGap], [0.952, 0.8, 0.4]);
+      const shadow = screen.nodes.find((n) => n.props.blur)!;
+      const frame = screen.parent(screen.parent(shadow));
+      const spread = 3 * shadow.props.blur * 8.4;
+      assert.ok((frame.props.paddingX + shadow.props.left) * 8.4 >= spread);
+      assert.ok(frame.props.paddingBottom * 10 + shadow.props.bottom * 20 >= spread);
+      const disc = action === 'idle' ? walk(card).find((n) => n.props.borderStyle === 'round' && n.props.width)
+        : screen.get(action).children[0] as Drawn;
+      assert.deepEqual([disc?.props.width, disc?.props.height], [2.857, 1.2]);
+    }
+    show().press('tab-menu');
+    const covered = show();
+    const composer = covered.tree.children.at(-1)!;
+    assert.ok(!walk(composer).some((n) => n.props.position === 'absolute'));
+  });
+
+  it('keeps the composer of a session at one line, and lets it grow with the text', async () => {
+    const { host, sb, show } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
+    await settle();
+    const field = () => show().get(/^draft:/).props;
+    const height = () => show().nodes.find((n) => n.props.justifyContent === 'center' && n.type === 'Box' && walk(n).some((c) => /^draft:/.test(c.props.key ?? '')))!.props.height;
+    assert.deepEqual([field().rows, height()], [2, 1.6]);
+    field().onInput('Hi');
+    assert.equal(height(), 1.6);
+    const before = host.redraws;
+    field().onInput('Hi there');
+    assert.equal(host.redraws, before, 'A letter that changes nothing draws nothing');
+    field().onInput('Hi\nthere');
+    assert.equal(host.redraws, before + 1);
+    assert.deepEqual([field().rows, height()], [2, 2.6]);
+    field().onInput('字'.repeat(60));
+    assert.ok(field().rows >= 2 && height() >= 2.6, 'A long line wraps');
+    field().onInput('a\n'.repeat(40));
+    assert.deepEqual([field().rows, height()], [6, 6.6]);
+    assert.equal(show('terminal').get(/^draft:/).props.rows, 3);
+  });
+
+  it('picks from a floating list, and narrows a long one', async () => {
+    const snap = full();
+    const cli = snap.detectedClis.find((c) => c.provider === 'droid')!;
+    cli.available = true;
+    cli.modelOptions = Array.from({ length: 114 }, (_, i) => ({ id: `m-${i}`, label: `Model ${i}` }));
+    snap.profiles.defaultProfile = { provider: 'droid', model: 'm-100', reasoningEffort: 'high' };
+    const { sb, show, press } = await start(snap);
+    sb.open('settings');
+    await press('default-model');
+    const offered = () => show().nodes.map((n) => n.props.key).filter((k) => /^pick:default-model:/.test(k ?? ''));
+    assert.equal(offered().length, 10);
+    assert.equal(offered()[0], 'pick:default-model:m-100');
+    show().get(/^find:default-model/).props.onInput('model 113');
+    assert.deepEqual(offered(), ['pick:default-model:m-100', 'pick:default-model:m-113']);
+    await press('pick:default-model:m-113');
+    assert.equal(sb.popup, null);
+    assert.equal(sb.settings.profile!.model, 'm-113');
+  });
+
+  it('has pages for the agents and the order in the floating filter', async () => {
+    const { sb, show, press } = await start();
+    await press('filter');
+    await press('filter-agents');
+    await press('filter-agent:w1');
+    assert.deepEqual(sb.tasks.agentIds, ['w1']);
+    await press('filter-back');
+    await press('filter-order');
+    await press('order:asc');
+    await press('order:createdAt');
+    assert.deepEqual([sb.tasks.sortField, sb.tasks.sortDirection], ['createdAt', 'asc']);
+    await press('filter-back');
+    show().get(/^filter-search/).props.onInput('no such thing');
+    assert.equal(show().find('filter-status:todo'), undefined);
+  });
+
+  it('keeps clearing the filter in reach with the panel closed and nothing found', async () => {
+    const { sb, show, press } = await start();
+    sb.tasks.statuses = ['backlog'];
+    assert.ok(show().find('filter-clear'));
+    await press('filter');
+    assert.ok(show().find('filter-clear'));
+    await press('filter-clear');
+    assert.deepEqual(sb.tasks.statuses, []);
+  });
+
   it('stays within the size that Claude Code draws, however long the project ran', async () => {
     const snap = full();
     snap.waitingTaskIds = [];
@@ -408,19 +979,19 @@ describe('Claude Code sidebar: long lists', () => {
     snap.workers[0] = { ...snap.workers[0]!, provider: 'droid', model: 'm-113' };
     const { sb, host, show, press } = await start(snap);
     sb.open('settings');
-    const picker = () => show().get('default-model').props;
+    const picker = () => show('terminal').get('default-model').props;
     assert.equal(picker().options.length, 64);
     assert.equal(picker().options[0].value, 'm-100');
-    show().get(/^find:default-model/).props.onInput('model 113');
+    show('terminal').get(/^find:default-model/).props.onInput('model 113');
     assert.deepEqual(picker().options.map((o: { value: string }) => o.value), ['m-100', 'm-113']);
     picker().onSelect('m-113');
     assert.equal(picker().value, 'm-113');
     await press('roles');
-    show().get('role:review').props.onSelect('droid');
-    assert.equal(show().get('role-model:review').props.options.length, 64);
+    show('terminal').get('role:review').props.onSelect('droid');
+    assert.equal(show('terminal').get('role-model:review').props.options.length, 64);
     sb.openSession(host.snapshot.workers[0]!);
     await settle();
-    assert.equal(show().get('model:w1').props.value, 'm-113');
+    assert.equal(show('terminal').get('model:w1').props.value, 'm-113');
   });
 
   it('keeps the tabs in reach when Claude Code refuses a view', async () => {
@@ -431,6 +1002,272 @@ describe('Claude Code sidebar: long lists', () => {
     assert.ok(nodes.some((n) => n.children.includes('Select options must be 1 to 64 entries')));
     nodes.find((n) => n.props.key === 'tab:tasks')!.props.onPress();
     assert.equal(sb.activeId, 'tasks');
+  });
+});
+
+function drawnChars(screen: Screen) {
+  return screen.nodes.reduce((sum, { children, props }) => {
+    const words = children.reduce((n, c) => n + (typeof c === 'string' ? c.length : 0), 0);
+    const fields = [props.text, props.source, props.label, props.alt, props.placeholder, props.value];
+    return sum + words + fields.reduce((n, field) => n + (field?.length ?? 0), 0);
+  }, 0);
+}
+
+describe('Claude Code sidebar: session budget', () => {
+  async function conversation(completed = false) {
+    const snap = full();
+    const meta = snap.workers[0];
+    if (completed) meta.status = 'completed';
+    const view = await start(snap);
+    const transcript: WorkerTranscript = {
+      workerId: 'w1', entries: [], producedFiles: [], eventCount: 300, metrics: {},
+      rounds: [{
+        index: 1, prompt: { kind: 'orchestrator', text: 'Brief', ts: AT }, producedFiles: [],
+        segments: Array.from({ length: 300 }, (_, i) => i % 2 === 0
+          ? { kind: 'commentary', text: `segment-${i} ${'文'.repeat(1_500)}` }
+          : { kind: 'activity', steps: [{ kind: 'thinking', text: `step-${i} ${'想'.repeat(20)}` }] }),
+      }],
+    };
+    view.host.answers.app_get_worker_transcript = () => ({ structuredContent: { worker: meta, transcript, handoff: null } });
+    view.sb.openSession(meta);
+    await settle();
+    if (completed) {
+      assert.ok(!view.show().find('fold:reply:1:299'));
+      view.show().press('fold:reply:1');
+    }
+    return { ...view, transcript };
+  }
+
+  function page(screen: Screen) {
+    const chars = drawnChars(screen);
+    assert.ok(chars < 100_000, `Page drew ${chars} characters`);
+    screen.get(/^draft:w1/);
+    screen.get('model:w1');
+    return screen.nodes.flatMap(({ type, props }) => {
+      const match = type === 'Markdown' ? /^segment-(\d+) /.exec(props.text) : /^fold:reply:1:(\d+)$/.exec(props.key);
+      return match ? [Number(match[1])] : [];
+    });
+  }
+
+  for (const completed of [false, true]) {
+    const state = completed ? 'expanded completed' : 'running';
+    it(`pages through all 300 ${state} segments in both directions`, async () => {
+      const { show, host, sb } = await conversation(completed);
+      const latest = show();
+      assert.equal(page(latest).at(-1), 299);
+      assert.deepEqual(page(new Screen(sb, 'desktop', 33, { rows: 28, scrollOffset: 12 })), page(latest));
+      assert.ok(latest.text.includes(sb.t(completed ? 'session.messagePlaceholder' : 'session.steerPlaceholder')));
+      if (!completed) latest.get('session-stop');
+      const all = Array.from({ length: 300 }, (_, i) => i);
+      for (const key of ['session-earlier', 'session-later']) {
+        const seen = new Set<number>();
+        for (let n = 0; ; n++) {
+          assert.ok(n < 30, 'Paging did not reach the other end');
+          const screen = show();
+          for (const i of page(screen)) seen.add(i);
+          if (!screen.find(key)) break;
+          const before = host.redraws;
+          screen.press(key);
+          assert.equal(host.redraws, before + 1);
+        }
+        assert.deepEqual([...seen].sort((a, b) => a - b), all, key);
+      }
+      assert.deepEqual(page(show()), page(latest));
+      assert.ok(!show().find('session-latest'));
+    });
+
+    it(`pins the visible ${state} segments across updates and follows the tail on return`, async () => {
+      const { show, sb, transcript } = await conversation(completed);
+      show().press('session-earlier');
+      const pinned = page(show());
+      assert.ok(pinned.length && !pinned.includes(299));
+      const refresh = async () => {
+        await sb.loadSession('w1');
+        assert.deepEqual(page(show()), pinned);
+      };
+      transcript.rounds[0].segments.push({ kind: 'commentary', text: 'First update' });
+      await refresh();
+      transcript.rounds.push({
+        index: 2, prompt: { kind: 'user', text: 'Continue', ts: AT }, producedFiles: [],
+        segments: [{ kind: 'commentary', text: 'New round' }],
+      });
+      await refresh();
+      show().press('session-latest');
+      assert.ok(show().text.includes('New round'));
+      transcript.rounds[1].segments.push({ kind: 'commentary', text: 'Newest reply' });
+      await sb.loadSession('w1');
+      assert.ok(show().text.includes('Newest reply'));
+      page(show());
+    });
+  }
+
+  it('marks oversized prose, error labels and expanded activity with an ellipsis', async () => {
+    const { show, transcript } = await conversation();
+    const round = transcript.rounds[0];
+    const text = 'long'.repeat(60_000);
+    round.segments = [{ kind: 'commentary', text }];
+    assert.ok(show().nodes.some((n) => n.type === 'Markdown' && n.props.text.endsWith('…')));
+    page(show());
+    round.segments = [{ kind: 'error', text }];
+    assert.ok(show().get('fold:reply:1:0').props.label.endsWith('…'));
+    page(show());
+    round.segments = [{ kind: 'activity', steps: Array.from({ length: 300 }, () => ({ kind: 'thinking', text: 'x'.repeat(900) })) }];
+    show().press('fold:reply:1:0');
+    assert.ok(show().text.includes('…'));
+    page(show());
+  });
+
+  it('charges only visible steps and counts both the label and the child of an error button', async () => {
+    const { show, transcript } = await conversation();
+    const round = transcript.rounds[0];
+    round.segments = Array.from({ length: 80 }, () => ({
+      kind: 'activity', steps: Array.from({ length: 10 }, () => ({ kind: 'thinking', text: 'x'.repeat(900) })),
+    }));
+    assert.equal(page(show()).length, 80);
+    for (let i = 79; i >= 76; i--) show().press(`fold:reply:1:${i}`);
+    assert.ok(page(show()).length < 10);
+    round.segments = Array.from({ length: 20 }, () => ({ kind: 'error', text: 'e'.repeat(4_000) }));
+    assert.equal(page(show()).length, 4);
+  });
+
+  it('chooses each orchestrator logo by its own host and defaults to Antigravity', async () => {
+    const { transcript, show } = await conversation(true);
+    transcript.rounds = ['claude-code', 'antigravity', undefined, 'future'].map((host, i) => ({
+      index: i + 1, prompt: { kind: 'orchestrator', text: 'Brief', host: host as 'claude-code' | 'antigravity' | undefined },
+      segments: [], producedFiles: [],
+    }));
+    const logos = show().nodes.filter((n) => n.type === 'Svg' && ['Claude Code', 'Antigravity'].includes(n.props.alt));
+    assert.deepEqual(logos.map((n) => n.props.alt), ['Claude Code', 'Antigravity', 'Antigravity', 'Antigravity']);
+    assert.deepEqual(logos.map((n) => n.props.source), logos.map((_, i) => brandSvg(i ? 'antigravity' : 'claude')));
+    assert.ok(!show('terminal').nodes.some((n) => n.type === 'Svg'));
+  });
+
+  it('fades whole lines of folded Markdown below menus and above the expand button', async () => {
+    const { show, transcript } = await conversation(true);
+    const round = transcript.rounds[0]!;
+    round.segments = [];
+    const fade = (screen: Screen) => screen.nodes.find((n) => n.props.source?.includes('id="fade"'));
+    for (const [prefix, height] of [['', 108], ['Intro\n\n', 114], ['# Title\n\n', 135]] as const) {
+      round.prompt.text = prefix + (prefix ? '- one\n' : 'one\n').repeat(10);
+      const screen = show();
+      const gradient = fade(screen)!;
+      assert.match(gradient.props.source, /width="100%".*height="24"/);
+      assert.match(gradient.props.source, /#fff.*prefers-color-scheme:dark.*#191919/);
+      assert.match(gradient.props.source, /linearGradient.*stop-opacity="0".*offset="0\.875" stop-opacity="1"/);
+      const band = screen.parent(gradient);
+      const body = screen.parent(band);
+      const clip = body.children[0] as Drawn;
+      assert.equal(clip.props.height * 20, height);
+      assert.equal(clip.props.overflow, 'hidden');
+      assert.equal(band.props.marginTop * 10, -24);
+      assert.ok(!walk(body).some((n) => n.props.position === 'absolute'));
+      assert.ok(!walk(body).includes(screen.get('prompt:1')));
+      screen.press('prompt:1');
+      assert.equal(fade(show()), undefined);
+      show().press('prompt:1');
+    }
+    round.prompt.text = 'Short';
+    assert.equal(fade(show()), undefined);
+    assert.equal(show().find('prompt:1'), undefined);
+    round.prompt.text = 'long '.repeat(100);
+    for (const surface of ['terminal', 'vscode']) {
+      assert.equal(fade(show(surface)), undefined);
+      assert.ok(show(surface).nodes.some((n) => n.props.maxLines === 5));
+    }
+  });
+
+  for (const host of [undefined, 'claude-code', 'antigravity'] as const) it(`charges the logo and gradient to the page for ${host}`, async () => {
+    const { show, transcript } = await conversation(true);
+    transcript.rounds = Array.from({ length: 60 }, (_, i) => ({
+      index: i + 1, prompt: { kind: 'orchestrator', host, text: 'x'.repeat(500) }, segments: [], producedFiles: [],
+    }));
+    let seen = 0;
+    for (;;) {
+      const screen = show();
+      const fades = screen.nodes.filter((n) => n.props.source?.includes('id="fade"'));
+      assert.ok(fades.length > 0);
+      const perBrief = 500 + brandSvg(host === 'claude-code' ? 'claude' : 'antigravity').length + fades[0]!.props.source.length + 128;
+      const remaining = 60 - seen;
+      assert.equal(fades.length, Math.min(remaining, Math.floor(40_000 / perBrief)));
+      seen += fades.length;
+      if (!screen.find('session-earlier')) break;
+      screen.press('session-earlier');
+    }
+    assert.equal(seen, 60);
+  });
+
+  it('budgets repeated Droid logos across rounds and uses clipped Markdown lengths', async () => {
+    const { sb, show, transcript } = await conversation();
+    sb.snapshot.workers[0].provider = 'droid';
+    transcript.rounds = Array.from({ length: 25 }, (_, i) => ({
+      index: i + 1, prompt: { kind: 'user', text: 'Continue' }, producedFiles: [],
+      segments: [{ kind: 'commentary', text: `round-${i}` }],
+    }));
+    const seen = new Set<string>();
+    for (let i = 0; i < 25; i++) {
+      const screen = show();
+      page(screen);
+      for (const match of screen.text.matchAll(/round-\d+/g)) seen.add(match[0]);
+      if (!screen.find('session-earlier')) break;
+      screen.press('session-earlier');
+    }
+    assert.equal(seen.size, 25);
+    show().press('session-latest');
+    transcript.rounds = transcript.rounds.slice(0, 2);
+    for (const round of transcript.rounds) round.segments = [{ kind: 'conclusion', text: 'y'.repeat(80_000) }];
+    assert.equal(show().nodes.filter((n) => n.props.text?.endsWith('…')).length, 2);
+    page(show());
+  });
+
+  it('pages through the expanded brief, receipt checks and produced files', async () => {
+    const { sb, show, transcript } = await conversation(true);
+    const round = transcript.rounds[0];
+    round.prompt.text = 'Brief'.repeat(6_000);
+    round.segments = [];
+    round.producedFiles = Array.from({ length: 100 }, (_, i) => ({
+      name: `file-${i}`, relativePath: `${'path/'.repeat(200)}file-${i}`, absPath: `/file-${i}`, kind: 'created', ext: '',
+    }));
+    const session = sb.sessions.get('w1')!;
+    const commandsRun = Array.from({ length: 20 }, (_, i) => ({
+      command: `check-${i} ${'x'.repeat(8_000)}`, exitCode: 0, observation: 'ok',
+    }));
+    session.handoff = {
+      ...HANDOFF, successState: 'partial', workerId: 'w1',
+      handoff: { ...HANDOFF.handoff, verification: { commandsRun }, discoveredIssues: [] },
+    };
+    show().press('prompt:1');
+    show().press('reply:1:receipt');
+    show().press('reply:1:files');
+    const checks = new Set<string>();
+    const files = new Set<string>();
+    for (let i = 0; i < 30; i++) {
+      const screen = show();
+      page(screen);
+      for (const match of screen.text.matchAll(/check-\d+/g)) checks.add(match[0]);
+      for (const node of screen.nodes) if (node.props.key?.startsWith('reply:1:file:')) files.add(node.props.key);
+      if (!screen.find('session-earlier')) break;
+      screen.press('session-earlier');
+    }
+    assert.equal(checks.size, commandsRun.length);
+    assert.equal(files.size, round.producedFiles.length);
+    assert.ok(show().nodes.some((n) => n.props.text === round.prompt.text.slice(0, 12_000) + '…'));
+  });
+
+  it('keeps a short reply and its timeline nested on all surfaces', async () => {
+    const { sb, show, host } = await start();
+    sb.openSession(host.snapshot.workers[1]);
+    await settle();
+    for (const id of ['reply:1', 'reply:1:0', 'reply:1:1', 'reply:1:files', 'reply:2:receipt']) sb.sessions.get('w2')!.open.add(id);
+    for (const on of ['desktop', 'terminal', 'vscode']) {
+      const screen = show(on);
+      const prose = screen.nodes.find((n) => n.props.text === 'Finished **it**')!;
+      const reply = screen.parent(prose);
+      assert.equal(reply.children.indexOf(prose), 2);
+      assert.equal(reply.props.rowGap, on === 'desktop' ? 0.5 : 'xs');
+      assert.ok(walk(reply.children[1]).includes(screen.get('fold:reply:1:0')));
+      assert.ok(walk(reply).includes(screen.get('reply:1:files')));
+      assert.ok(!screen.find('session-earlier'));
+    }
   });
 });
 
@@ -445,12 +1282,37 @@ describe('Claude Code sidebar: tab bar', () => {
     assert.equal(show().find('open:files'), undefined);
   });
 
+  it('keeps the active title and close target outside the scrolling tabs', async () => {
+    const { sb } = await start();
+    sb.openSession(sb.snapshot.workers[1]!);
+    const title = '打磨弹窗收回、渐隐和输入框';
+    sb.openSession({ ...sb.snapshot.workers[0]!, title });
+    await settle();
+    for (const width of [50, 33]) {
+      const screen = new Screen(sb, 'desktop', width);
+      const close = screen.get('close:agent:w1');
+      const label = screen.nodes.find((n) => n.children.includes(title))!;
+      assert.equal(label.props.wrap, 'truncate-end');
+      assert.equal(screen.parent(label).props.minWidth, 0);
+      const track = screen.nodes.find((n) => n.props.overflowX === 'scroll');
+      if (width === 33) {
+        assert.ok(track && walk(track).includes(screen.get('tab:agent:w2')));
+        assert.ok(!walk(track).includes(screen.get('tab-menu')));
+      }
+      assert.ok(!track || (!walk(track).includes(close) && !walk(track).includes(label)));
+      const group = screen.nodes.filter((n) => walk(n).includes(close) && walk(n).includes(label)).at(-1)!;
+      assert.equal((group.children.at(-1) as Drawn).props.flexShrink, 0);
+    }
+    new Screen(sb, 'desktop', 33).press('close:agent:w1');
+    assert.ok(!sb.tabs.some((tab) => tab.id === 'agent:w1'));
+  });
+
   it('names only the open tab once there are many', async () => {
     const { sb, show } = await start();
     sb.open('files');
     sb.open('settings');
     const words = (key: string) => walk(show().get(key)).flatMap((n) => n.children).filter((c) => typeof c === 'string');
-    assert.deepEqual(words('tab:settings'), ['Settings']);
+    assert.ok(show().text.split('\n').includes('Settings'));
     assert.deepEqual(words('tab:tasks'), []);
     assert.equal(show().get('tab:tasks').props.label, 'Tasks');
   });
@@ -591,7 +1453,7 @@ describe('Claude Code sidebar: tasks', () => {
     assert.equal(show().find('task:TASK-3'), undefined);
 
     await press('task:TASK-2');
-    const picker = () => show().get(/^status:TASK-2/);
+    const picker = () => show('terminal').get(/^status:TASK-2/);
     assert.equal(picker().props.value, 'in_progress|');
     picker().props.onSelect('in_progress|');
     picker().props.onSelect('done|');
@@ -617,6 +1479,25 @@ describe('Claude Code sidebar: tasks', () => {
     sb.select('agents');
     sb.select('tasks');
     assert.equal(field().value, 'abc');
+  });
+
+  it('calls tasks on a board by their Issue, on screen and to the Orchestrator', async () => {
+    const snap = full();
+    snap.state.taskSource = 'github_project';
+    snap.state.githubProject = { ...snap.state.githubProject, enabled: true, owner: 'org', repo: 'r' };
+    snap.tasks.find(({ id }) => id === 'TASK-1')!.githubIssue = { owner: 'org', repo: 'r', number: 188, url: 'https://github.com/org/r/issues/188' };
+    const { host, press, sb, show } = await start(snap);
+    const texts = () => JSON.stringify(show().tree ?? show());
+    for (const tab of ['tasks', 'inbox', 'agents'] as const) {
+      sb.select(tab);
+      assert.doesNotMatch(texts(), /TASK-1\b(?!")/, tab);
+    }
+    sb.select('tasks');
+    assert.match(texts(), /TASK-188/);
+    sb.select('agents');
+    await press('agent-menu:w2');
+    await press('agent-report:w2');
+    assert.match(host.said[0]!.text, /^\[Workstream Worker completed\] `TASK-188` — w2 /);
   });
 
   it('syncs a bound board at most once a minute, and only on the tasks tab', async () => {
@@ -726,6 +1607,7 @@ describe('Claude Code sidebar: workers', () => {
     await press('agent-report:w2');
     assert.equal(host.of('app_ack_worker_event').length, 0);
     host.refuse = null;
+    await press('agent-menu:w2');
     await press('agent-report:w2');
     assert.match(host.said[0]!.text, /^\[Workstream Worker completed\] `TASK-1` — w2 /);
     assert.deepEqual(host.of('app_ack_worker_event'), [{ workerId: 'w2', finishedAt: AT, workspaceRoot: ROOT }]);
@@ -748,6 +1630,13 @@ describe('Claude Code sidebar: workers', () => {
     sb.openSession(host.snapshot.workers[0]!);
     await settle();
     const draft = () => show().get(/^draft:w1/).props;
+    // A worker at rest shows where to send, and has nothing to press there until there is text.
+    host.snapshot.workers[0]!.status = 'completed';
+    sb.sessions.get('w1')!.worker = { ...host.snapshot.workers[0]! };
+    assert.equal(show().find('session-send'), undefined);
+    assert.ok(show().text.split('\n').includes('↑'));
+    host.snapshot.workers[0]!.status = 'running';
+    sb.sessions.get('w1')!.worker = { ...host.snapshot.workers[0]! };
     draft().onInput('Use tabs');
     assert.equal(show().find('session-stop'), undefined);
     host.answers.app_send_worker_message = () => ({ isError: true, content: [{ type: 'text', text: 'Writing workers run one at a time' }] });
@@ -766,6 +1655,7 @@ describe('Claude Code sidebar: workers', () => {
     assert.equal(sb.activeId, 'inbox');
     assert.equal(sb.sessions.size, 0);
   });
+
 });
 
 describe('Claude Code sidebar: PRs and settings', () => {
@@ -774,12 +1664,107 @@ describe('Claude Code sidebar: PRs and settings', () => {
     sb.open('prs');
     await settle();
     assert.equal(show().find('merge:6'), undefined);
-    show().get('method:7').props.onSelect('rebase');
+    show('terminal').get('method:7').props.onSelect('rebase');
     await press('merge:7');
     assert.match(show().text, /Merge not confirmed/);
     assert.deepEqual(host.of('app_merge_pr'), [
       { prNumber: 7, method: 'rebase', deleteBranch: true, expectedRepo: 'o/r', workspaceRoot: ROOT },
     ]);
+  });
+
+  it('names the task source mode in the section title, not as a badge in the card', async () => {
+    const snap = project();
+    snap.state.taskSource = 'github_project';
+    snap.state.githubProject = {
+      ...snap.state.githubProject, enabled: true, owner: 'org', repo: 'r', projectNumber: 11,
+      projectTitle: 'Board', lastSyncedAt: AT,
+    };
+    const { sb, show } = await start(snap);
+    sb.open('settings');
+    await settle();
+    const tree = show('desktop');
+    const text = tree.text;
+    // Title carries the mode; the card shows the board, path, status and unbind only.
+    assert.match(text, /Task source · GitHub mode/);
+    assert.match(text, /Board/);
+    assert.match(text, /org\/r #11/);
+    assert.match(text, /Connected/);
+    assert.match(text, /Unbind, use private tasks/);
+    // No mode badge inside the bound card: 'GitHub mode' appears once, in the title. The badge
+    // text can land in a Text child's string rather than a node's label, so scan every leaf.
+    const leaves = tree.nodes.flatMap((n) => [
+      ...n.children.filter((c): c is string => typeof c === 'string'),
+      ...(n.children.length === 0 ? [n.props.label ?? n.props.text ?? ''] : []),
+    ].filter((s): s is string => typeof s === 'string' && s.includes('GitHub mode')));
+    assert.equal(leaves.length, 1, `mode name drawn once, got ${JSON.stringify(leaves)}`);
+    assert.ok(leaves[0].includes('Task source'), 'the one mode mention is the section title');
+    // The sync status is secondary caption text: dimColor and the caption size.
+    const status = tree.nodes.find((n) => n.type === 'Text' && n.children.some((c) => typeof c === 'string' && /Auto-sync/.test(c)));
+    assert.ok(status, 'sync status text drawn');
+    assert.equal(status!.props.dimColor, true);
+    assert.equal(status!.props.size, 'caption');
+  });
+
+  it('names the task source section plainly until the project is initialized', async () => {
+    const snap = project();
+    snap.state.taskSource = 'github_project';
+    snap.state.initialized = false;
+    snap.state.githubProject = {
+      enabled: true, autoSyncOnTaskUpdate: true, owner: 'org', repo: 'r', projectNumber: 11, projectTitle: 'Board',
+    };
+    const { sb } = await start(snap);
+    sb.open('settings');
+    await settle();
+    const tree = new Screen(sb, 'desktop');
+    const titles = tree.nodes.filter((n) => n.type === 'Text'
+      && n.children.some((c) => typeof c === 'string' && c.includes('Task source')));
+    assert.ok(titles.length >= 1, 'task source section title drawn');
+    for (const title of titles) {
+      assert.ok(!title.children.some((c) => typeof c === 'string' && c.includes('·')), 'no mode suffix before init');
+    }
+    assert.ok(!tree.text.includes('GitHub mode'), 'no mode name anywhere before init');
+  });
+
+  it('draws the repo path and the sync status with identical text styling', async () => {
+    for (const surface of ['desktop', 'vscode'] as const) {
+      const snap = project();
+      snap.state.taskSource = 'github_project';
+      snap.state.githubProject = {
+        enabled: true, autoSyncOnTaskUpdate: true, owner: 'org', repo: 'r', projectNumber: 11,
+        projectTitle: 'Board', lastSyncedAt: AT,
+      };
+      const { sb } = await start(snap);
+      sb.open('settings');
+      await settle();
+      const tree = new Screen(sb, surface);
+      const has = (n: Drawn, re: RegExp) => n.children.some((c) => typeof c === 'string' && re.test(c));
+      const path = tree.nodes.find((n) => n.type === 'Text' && has(n, /org\/r #11/));
+      const status = tree.nodes.find((n) => n.type === 'Text' && has(n, /Auto-sync/));
+      assert.ok(path && status, `${surface}: path and status drawn`);
+      assert.equal(path!.props.dimColor, status!.props.dimColor, `${surface}: dimColor`);
+      assert.equal(path!.props.size, status!.props.size, `${surface}: size`);
+    }
+  });
+
+  it('lets the sync status wrap instead of truncating in a narrow pane', async () => {
+    const snap = project();
+    snap.state.taskSource = 'github_project';
+    snap.state.githubProject = {
+      enabled: true, autoSyncOnTaskUpdate: true, owner: 'org', repo: 'r', projectNumber: 11,
+      projectTitle: 'Board', lastSyncedAt: AT,
+    };
+    const { sb } = await start(snap);
+    sb.open('settings');
+    await settle();
+    const tree = new Screen(sb, 'desktop', 32);
+    const status = tree.nodes.find((n) => n.type === 'Text'
+      && n.children.some((c) => typeof c === 'string' && /Auto-sync/.test(c)));
+    assert.ok(status, 'sync status drawn');
+    assert.notEqual(status!.props.wrap, 'truncate-end', 'status not end-truncated');
+    assert.notEqual(status!.props.wrap, 'truncate-start', 'status not start-truncated');
+    const row = tree.nodes.find((n) => n.type === 'Box' && n.props.flexWrap === 'wrap' && walk(n).includes(status!));
+    assert.ok(row, 'the status row wraps so the action drops to its own line');
+    assert.equal(row!.props.justifyContent, 'flex-end');
   });
 
   it('confirms before it switches the mode or the task source', async () => {
@@ -805,19 +1790,65 @@ describe('Claude Code sidebar: PRs and settings', () => {
     const { host, sb, show, press } = await start(project());
     sb.open('settings');
     await settle();
-    show().get('default-cli').props.onSelect('codex');
-    show().get('default-model').props.onSelect('m2');
+    show('terminal').get('default-cli').props.onSelect('codex');
+    show('terminal').get('default-model').props.onSelect('m2');
     await press('roles');
-    show().get('role:review').props.onSelect('claude');
+    show('terminal').get('role:review').props.onSelect('droid');
     await sb.tick(0);
-    assert.equal(show().get('default-model').props.value, 'm2');
+    assert.equal(show('terminal').get('default-model').props.value, 'm2');
     await press('save');
     const [patch] = host.of('app_update_worker_profile');
     assert.deepEqual(patch!.defaultProfile, { provider: 'codex', model: 'm2', reasoningEffort: 'high' });
     assert.deepEqual(patch!.roleOverrides, {
       research: null, implementation: null, verification: null,
-      review: { provider: 'claude', model: 'c1', reasoningEffort: 'high' },
+      review: { provider: 'droid', model: 'inherit', reasoningEffort: 'high' },
     });
+  });
+
+  it('offers its own subagents and the CLI of the other host', async () => {
+    const snap = project();
+    const like = snap.detectedClis[0]!;
+    snap.detectedClis.push(
+      { ...like, provider: 'claude', label: 'Claude Subagent', native: true, available: true },
+      { ...like, provider: 'antigravity', label: 'Antigravity CLI', available: true });
+    snap.profiles.defaultProfile = { provider: 'claude', model: 'inherit', reasoningEffort: 'high' };
+    const { sb, show, press } = await start(snap);
+    sb.open('settings');
+    await settle();
+    const { value, options } = show('terminal').get('default-cli').props;
+    assert.equal(value, 'claude');
+    assert.deepEqual(options.map((o: { value: string }) => o.value), ['codex', 'droid', 'claude', 'antigravity']);
+    assert.match(show().text, /Claude Subagent/);
+    // As in the page: a logo before each name, and the state behind it.
+    await press('default-cli');
+    const item = walk(show().get('pick:default-cli:droid'));
+    assert.ok(item.some((n) => n.type === 'Svg'));
+    assert.ok(item.some((n) => n.children.includes('missing')));
+    assert.ok(walk(show().get('default-cli')).some((n) => n.type === 'Svg'));
+  });
+
+  it('says when the other host orchestrates, and asks the conversation to take over', async () => {
+    const snap = { ...project(), host: 'claude-code' as const };
+    const { host, sb, show, press } = await start(snap);
+    assert.equal(show().find('take-over'), undefined);
+    snap.state.orchestratorHost = 'antigravity';
+    await sb.refresh();
+    assert.match(show().text, /Antigravity is orchestrating/);
+    const desk = show();
+    const action = desk.get('take-over');
+    const banner = desk.nodes.find((n) => n.props.backgroundColor === '#8b8f9a1d' && walk(n).includes(action));
+    if (!banner) throw new Error('Missing take-over banner');
+    assert.equal(banner.props.height, 1.4);
+    assert.ok(walk(banner).some((n) => n.props.source === brandSvg('antigravity')));
+    assert.ok(walk(action).some((n) => n.props.backgroundColor === '#ffffff24'));
+    for (const on of ['terminal', 'vscode']) {
+      const screen = show(on);
+      assert.ok(screen.get('take-over'));
+      const by = screen.nodes.find((n) => n.children.some((c) => typeof c === 'string' && c.includes('Antigravity is orchestrating')));
+      assert.equal(by?.props.color, 'suggestion');
+    }
+    await press('take-over');
+    assert.match(host.said.at(-1)!.text, /Call take_over_workstream/);
   });
 });
 
@@ -855,7 +1886,7 @@ describe('Claude Code sidebar: module', () => {
     const hooks: Record<string, { match: any; run: (...args: any[]) => any }> = {};
     register((event: string, match: any, run?: any) => {
       const name = event === 'ui.render' ? `${event} ${match.component}`
-        : event === 'tool.call' && !match.tool.endsWith('__open_workstream') ? `${event} ${match.tool}` : event;
+         : event;
       hooks[name] = { match: run ? match : null, run: run ?? match };
       return { catch: (recover: (...args: any[]) => any) => { hooks[`${name} catch`] = { match: null, run: recover }; } };
     });
@@ -863,23 +1894,20 @@ describe('Claude Code sidebar: module', () => {
     const log: any[][] = [];
     const last = (kind: string) => log.filter((entry) => entry[0] === kind).at(-1)!;
     let beat = () => {};
-    const later: Array<[number, () => void]> = [];
     const open = new Set<string>();
     let surfaces = ['terminal'];
-    let idle: Promise<void> | undefined;
-    let submitted = (input: any): any => ({ text: input.text });
     let answer: () => any = () => ({ isPlaced: true });
     const env: Record<string, string> = { WORKSTREAM_WORKER_ID: 'w1' };
     const $ = {
       env: { get: async (name: string) => env[name] },
       command: { register: async (spec: any) => log.push(['command', spec.name]) },
-      clock: { every: (ms: number, fn: () => void) => { beat = fn; log.push(['every', ms]); }, after: (ms: number, fn: () => void) => { later.push([ms, fn]); }, now: async () => 1 },
+      clock: { every: (ms: number, fn: () => void) => { beat = fn; log.push(['every', ms]); }, now: async () => 1 },
       mcp: { call: async (...args: any[]) => {
         log.push(['call', ...args]);
         return { content: [], structuredContent: full() };
       } },
       session: { surfaces: async () => surfaces },
-      prompt: { submit: async (input: any) => { log.push(['submit', input]); await idle; return submitted(input); } },
+      prompt: { submit: async (input: any) => { log.push(['submit', input]); return { text: input.text }; } },
       fs: { read: async () => '' },
       ui: {
         open: async ({ id, focus }: any) => {
@@ -922,6 +1950,60 @@ describe('Claude Code sidebar: module', () => {
     const tree = await hooks['ui.render Pane']!.run($, { requestId: 'workstream', surface: 'desktop' }, assert.fail);
     assert.ok(walk(tree).some((n) => n.props.key === 'task:TASK-1'));
 
+    // The words in an empty field make way for the keyboard, and Claude Code moves it as before.
+    const drawnWords = async () => walk(await hooks['ui.render Pane']!.run($, { requestId: 'workstream', surface: 'desktop' }, assert.fail)).some((n) => n.children.includes('Search tasks...'));
+    const field = walk(tree).find((n) => n.type === 'Input')!.props.key;
+    assert.equal(await drawnWords(), true);
+    for (const [move, shown] of [[{ requestId: 'workstream', element: field }, false], [{ requestId: 'someone-else' }, false], [{ requestId: 'workstream' }, true]] as const) {
+      assert.equal(await hooks['ui.focus']!.run($, move, async (e: unknown) => e), move);
+      assert.equal(await drawnWords(), shown);
+    }
+
+    const pane = async (isFocused: boolean, surface = 'desktop') => walk(await hooks['ui.render Pane']!.run($, {
+      requestId: 'workstream', surface, props: { isFocused },
+    }, assert.fail));
+    const menu = (nodes: Drawn[]) => nodes.some((n) => n.props.key === 'close-floating');
+    (await pane(false)).find((n) => n.props.key === 'tab-menu')!.props.onPress();
+    assert.ok(menu(await pane(false)), 'An unfocused redraw alone is not a loss of focus');
+    assert.ok(menu(await pane(true)));
+    await pane(false, 'terminal');
+    assert.ok(menu(await pane(true)));
+    assert.equal(menu(await pane(false)), false);
+
+    (await pane(true)).find((n) => n.props.key === 'tab-menu')!.props.onPress();
+    const dismiss = { requestId: 'workstream', surface: 'desktop', element: 'close-floating', data: 'dismiss' };
+    const message = (e: unknown) => hooks['ui.message']!.run($, e, async () => ({}));
+    for (const other of [{ requestId: 'other' }, { surface: 'terminal' }, { element: 'other' }, { data: 'other' }]) {
+      await message({ ...dismiss, ...other });
+      assert.ok(menu(await pane(true)));
+    }
+    await message(dismiss);
+    assert.equal(menu(await pane(true)), false);
+
+    (await pane(true)).find((n) => n.props.key === 'tab:agents')!.props.onPress();
+    (await pane(true)).find((n) => n.props.key === 'agent:w1')!.props.onPress();
+    await settle();
+    let finish: (() => void) | undefined;
+    const clock = { ...$.clock, after(ms: number, fn: () => void) {
+      assert.equal(ms, 120);
+      finish = fn;
+      return { cancel() { finish = undefined; } };
+    } };
+    const at = (offset: number) => hooks['ui.render Pane']!.run({ ...$, clock }, {
+      requestId: 'workstream', surface: 'desktop', props: { scroll: { offset, bodyRows: 30 } },
+    }, assert.fail);
+    assert.equal((await at(0)).children.at(-1).props.top, undefined);
+    const move = { origin: { kind: 'person' }, by: 15, component: 'Pane', requestId: 'workstream', offset: 15, bodyRows: 30, contentRows: 46 };
+    assert.equal(await hooks['ui.scroll']!.run({ ...$, clock }, move, async (event: unknown) => event), move);
+    assert.equal((await at(15)).children.at(-1).props.height, 0);
+    finish!();
+    const settled = await at(15);
+    assert.equal(settled.children.at(-1).props.top, undefined);
+    walk(settled).find((n) => n.props.key?.startsWith('draft:'))!.props.onInput('one\ntwo');
+    assert.equal((await at(17)).children.at(-1).props.top, undefined);
+    assert.equal((await at(20)).children.at(-1).props.bottom, 0);
+    (await pane(true)).find((n) => n.props.key === 'tab:tasks')!.props.onPress();
+
     const refused = Object.assign(async () => null, { error: { kind: 'throw', message: 'a tree Pane refuses' }, called: false });
     const broken = await hooks['ui.render Pane catch']!.run($, { requestId: 'workstream', surface: 'desktop' }, refused);
     assert.ok(walk(broken).some((n) => n.children.includes('a tree Pane refuses')));
@@ -932,13 +2014,6 @@ describe('Claude Code sidebar: module', () => {
     assert.equal(await run($, {}, async () => result), result);
     assert.deepEqual(last('open'), ['open', 'workstream', undefined]);
     assert.deepEqual(last('call')[3], {});
-    // In the desktop app Claude shows the page itself.
-    surfaces = ['desktop'];
-    const opens = () => log.filter((entry) => entry[0] === 'open').length;
-    const opened = opens();
-    await run($, {}, async () => result);
-    assert.equal(opens(), opened);
-    surfaces = ['terminal'];
     // The sidebar follows the project that the Orchestrator opened, as in Antigravity.
     await run($, { workspaceRoot: '/work/other' }, async () => result);
     assert.deepEqual(last('call')[3], { workspaceRoot: '/work/other' });
@@ -969,50 +2044,278 @@ describe('Claude Code sidebar: module', () => {
     assert.deepEqual(last('open'), ['open', 'workstream', true]);
     assert.equal(await band(), null);
 
-    // In the desktop app the press has Claude show the page beside the conversation, once.
-    answer = () => ({ isPlaced: false });
-    await run($, {}, async () => result);
+    // The desktop app is served like the others, and never at the cost of a turn of Claude's.
+    const opens = () => log.filter(([kind]: any[]) => kind === 'open');
     surfaces = ['desktop'];
     log.length = 0;
-    const press = walk(await band()).find((n) => n.props.key === 'launcher-open')!.props.onPress;
-    press();
-    press();
+    await run($, {}, async () => result);
+    assert.deepEqual(opens(), [['open', 'workstream', undefined]]);
+    for (const args of ['', 'simple']) assert.deepEqual(await hooks['command.run']!.run($, { args }), {});
+    assert.deepEqual(opens().slice(1), [['open', 'workstream', true], ['open', 'workstream', true]]);
+
+    // Before anything draws the session no pane is opened, because it would stay open unseen.
+    const attach = async (surface: string) => {
+      surfaces = [surface];
+      assert.deepEqual(await hooks['session.attach']!.run($, { surface, clientId: 'c' }, async () => ({ clientId: 'c' })), { clientId: 'c' });
+    };
+    for (const surface of ['desktop', 'vscode']) {
+      log.length = 0;
+      surfaces = [];
+      await run($, {}, async () => result);
+      assert.deepEqual(opens(), []);
+      await attach('mobile');
+      assert.deepEqual(opens(), []);
+      await attach(surface);
+      await attach(surface);
+      assert.deepEqual(opens(), [['open', 'workstream', undefined]], 'Only once');
+      surfaces = [];
+      assert.match((await hooks['command.run']!.run($, { args: '' })).text, /opens once/);
+      await run($, {}, async () => result);
+      await attach(surface);
+      assert.deepEqual(last('open'), ['open', 'workstream', true], 'The person asked for it');
+    }
+    assert.equal(log.some(([kind]: any[]) => kind === 'submit'), false);
+  });
+});
+
+describe('Claude Code sidebar: brand icons', () => {
+  it('draws an SVG for every CLI, with the status dot when there is one', async () => {
+    const { brandSvg } = await import('../claude-code/sidebar/icons');
+    const providers = ['claude', 'codex', 'droid', 'pi', 'antigravity'] as const;
+    for (const provider of providers) {
+      for (const mark of [undefined, 'running' as const, 'waiting' as const, 'failed' as const]) {
+        const svg = brandSvg(provider, mark, 16);
+        assert.match(svg, /^<svg [^]*<\/svg>$/, `${provider} ${mark}`);
+        if (mark) assert.match(svg, /<circle cx="19\.8"/, `${provider} ${mark} dot`);
+      }
+    }
+  });
+
+  it('keeps the brand vectors identical to the web agent-icons', async () => {
+    const { brandSvg } = await import('../claude-code/sidebar/icons');
+    // The native Factory and Pi marks are the same paths the web masks, on the same 24 grid.
+    const factory = brandSvg('droid');
+    const pi = brandSvg('pi');
+    const factoryAsset = fs.readFileSync(path.join(repoRoot, 'ui/assets/agent-icons/factory.svg'), 'utf8');
+    const piAsset = fs.readFileSync(path.join(repoRoot, 'ui/assets/agent-icons/pi.svg'), 'utf8');
+    for (const d of factoryAsset.matchAll(/d="([^"]{40,})"/g)) {
+      assert.ok(factory.includes(d[1].slice(0, 80)), 'factory path shared with web asset');
+      break;
+    }
+    for (const d of piAsset.matchAll(/d="([^"]+)"/g)) {
+      assert.ok(pi.includes(d[1]), 'pi path shared with web asset');
+    }
+    // Antigravity shares the web mask silhouette as its clipPath.
+    const ag = brandSvg('antigravity');
+    const agAsset = fs.readFileSync(path.join(repoRoot, 'ui/assets/agent-icons/antigravity.svg'), 'utf8');
+    const mask = agAsset.match(/<mask[^>]*>\s*<path d="([^"]+)"/);
+    assert.ok(mask, 'web antigravity mask found');
+    assert.ok(ag.includes(mask![1]), 'antigravity clipPath matches web mask');
+  });
+
+  it('keeps every url(#…) reference backed by a matching id, and brand scales non-zero', async () => {
+    const { brandSvg } = await import('../claude-code/sidebar/icons');
+    for (const provider of ['claude', 'codex', 'droid', 'pi', 'antigravity'] as const) {
+      const svg = brandSvg(provider);
+      const ids = new Set([...svg.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+      for (const ref of svg.matchAll(/url\(#([^)]+)\)/g)) {
+        assert.ok(ids.has(ref[1]), `${provider}: url(#${ref[1]}) has a matching id`);
+      }
+    }
+    // Factory and Pi wrap their mark in a scale(); a zero scale would collapse it to nothing.
+    for (const provider of ['droid', 'pi'] as const) {
+      const scale = brandSvg(provider).match(/scale\((-?[\d.]+)\)/);
+      assert.ok(scale && Number(scale[1]) !== 0, `${provider}: scale(${scale?.[1]}) is non-zero`);
+    }
+  });
+});
+
+describe('Claude Code sidebar: wave dock', () => {
+  it('bounds the shadow to the capsule inside the centered dock, with and without scroll data', async () => {
+    const { sb } = await start();
+    for (const scroll of [undefined, { rows: 28, scrollOffset: 0 }, { rows: 28, scrollOffset: 13 }]) {
+      const screen = new Screen(sb, 'desktop', 32, scroll);
+      const panel = screen.parent(screen.get('wave'));
+      const box = screen.parent(panel);
+      const dock = screen.parent(box);
+      assert.equal(dock.props.position, 'absolute');
+      assert.equal(dock.props.alignItems, 'center');
+      assert.equal(box.props.width, undefined);
+      assert.equal(box.props.position, undefined);
+      const shadow = box.children[0] as Drawn;
+      assert.ok(shadow.props.blur > 0 && shadow.props.blur * 3 * 8.4 <= 10 + shadow.props.left * 8.4);
+      assert.equal(shadow.props.position, 'absolute');
+      assert.equal((panel.children[0] as Drawn).props.position, 'absolute');
+      if (scroll) {
+        assert.equal(screen.tree.props.minHeight, scroll.rows);
+        assert.equal(dock.props.top, scroll.scrollOffset + scroll.rows - 2.2);
+      } else {
+        assert.equal(dock.props.bottom, 2.2);
+      }
+      assert.equal(screen.nodes.find((n) => n.props.overflowY === 'scroll')?.props.paddingBottom, 5.6);
+    }
+  });
+
+  it('opens above the capsule and closes on backdrop, toggle and worker presses', async () => {
+    const { sb, show } = await start();
+    assert.equal(show().find(/^wave:/), undefined);
+    show().press('wave');
+    const open = show();
+    assert.ok(sb.floating);
+    const list = open.nodes.find((n) => n.props.position === 'absolute' && walk(n).includes(open.get('wave:w1')) && !walk(n).includes(open.get('wave')));
+    assert.ok(list);
+    assert.equal(list.props.bottom, 0.3);
+    assert.equal(open.parent(list).props.height, 0, 'The dock must not intercept clicks beside the capsule');
+    assert.ok(open.get('wave:w2'));
+    open.press('close-floating');
+    assert.equal(sb.floating, false);
+    open.press('wave');
+    assert.equal(sb.waveOpen, false);
+    show().press('wave');
+    show().press('wave:w1');
+    assert.equal(sb.waveOpen, false);
+    assert.equal(sb.activeId, 'agent:w1');
+    assert.equal(show().find('wave'), undefined);
+  });
+
+  it('shows and reports unexpected interruptions', async () => {
+    const lost = worker('one', 'TASK-7', { status: 'interrupted', failureReason: 'process_exited_unexpectedly' });
+    const { sb, show, press } = await start(project({ workers: [lost] }));
+    sb.select('agents');
+    assert.match(JSON.stringify(show().tree), /Interrupted unexpectedly/);
+    await press('agent-menu:one');
+    assert.ok(show().get('agent-report:one'));
+  });
+
+  it('shows a single task on a short page and removes its backdrop when the wave ends', async () => {
+    const { sb, host, show } = await start(project({ workers: [worker('one', 'TASK-7')] }));
+    const screen = new Screen(sb, 'desktop', 32, { rows: 40, scrollOffset: 0 });
+    assert.match(screen.get('wave').props.label, /TASK-7/);
+    assert.equal(screen.tree.props.minHeight, 40);
+    screen.press('wave');
+    assert.ok(show().get('wave:one'));
+    host.snapshot.workers[0]!.status = 'failed';
+    await sb.refresh();
+    assert.match(show().get('wave').props.label, /failed/i);
+    host.snapshot.workers[0]!.orchestratorNotified = true;
+    await sb.refresh();
+    assert.equal(show().find('wave'), undefined);
+    assert.equal(show().find('close-floating'), undefined);
+    assert.equal(sb.waveOpen, false);
+  });
+
+  it('yields to menus and pickers on the current page only', async () => {
+    const { sb, show } = await start();
+    for (const key of ['filter', 'tab-menu', 'agent-menu:w1', 'default-cli']) {
+      if (key === 'agent-menu:w1') sb.select('agents');
+      if (key === 'default-cli') sb.open('settings');
+      show().press(key);
+      assert.equal(show().find('wave'), undefined, key);
+      show().press('close-floating');
+      assert.ok(show().get('wave'));
+    }
+    sb.tasks.filterOpen = true;
+    assert.ok(show().get('wave'));
+  });
+
+  it('keeps the inline list on terminal and VS Code', async () => {
+    const { sb, show } = await start();
+    sb.open('settings');
+    for (const on of ['terminal', 'vscode']) {
+      show(on).press('wave');
+      show(on).press(/^mode-help:/);
+      const open = show(on);
+      assert.ok(open.get('wave:w1'));
+      assert.equal(open.find('close-floating'), undefined);
+      assert.ok(!open.nodes.some((n) => n.props.position === 'absolute'));
+      open.press('wave');
+    }
+  });
+});
+
+describe('Claude Code sidebar: icons', () => {
+  it('keeps CI and check icons at their original sizes and viewBoxes', () => {
+    for (const svg of [CI_SVG.pass, CI_SVG.fail]) {
+      assert.match(svg, /width="14" height="14" viewBox="0 0 16 16"/);
+    }
+    for (const svg of [CI_SVG.pending, ...Object.values(CHECK_SVG.square), ...Object.values(CHECK_SVG.round)]) {
+      assert.match(svg, /width="14" height="14" viewBox="0 0 14 14"/);
+    }
+  });
+
+  it('masks the sweep to the logo and hides only the highlight for reduced motion', () => {
+    for (const provider of ['claude', 'codex', 'droid', 'pi', 'antigravity'] as const) {
+      const running = brandSvg(provider, undefined, 16, true);
+      assert.equal(running, brandSvg(provider, undefined, 16, true));
+      assert.match(running, /<mask id="ws-sh-sheen"[^>]*mask-type:alpha"><use href="#logo"\/>/);
+      assert.match(running, /<g id="highlight" mask="url\(#ws-sh-sheen\)">\s*<rect [^>]*fill="url\(#ws-sh-grad\)"/);
+      assert.match(running, /values="-30 0;30 0;30 0" keyTimes="0;0\.65;1" dur="1\.65s"/);
+      assert.match(running, /@media \(prefers-reduced-motion:reduce\)\{#highlight\{display:none\}\}/);
+      assert.doesNotMatch(brandSvg(provider), /animateTransform/);
+    }
+    assert.match(brandSvg('antigravity', undefined, 16, true), /<g id="logo">[^]*<rect [^>]*w-agc-red[^]*<g id="highlight"/);
+  });
+
+  const sheens = (node: Drawn) => walk(node).filter((n) => n.type === 'Svg' && n.props.source.includes('animateTransform'));
+
+  it('animates the running list and board chips at both widths, expanded worker and wave row, excluding filter choices', async () => {
+    const { sb, show } = await start();
+    show().press('task:TASK-2');
+    assert.equal(sheens(show().get('task-worker:TASK-2:w1')).length, 1);
+    show().press('wave');
+    assert.equal(sheens(show().get('wave:w1')).length, 1);
+    assert.equal(sheens(show().get('wave:w2')).length, 0);
+    show().press('close-floating');
+    show().press('filter');
+    show().press('filter-agents');
+    assert.equal(sheens(show().get('filter-agent:w1')).length, 0);
+    show().press('close-floating');
+    for (const view of ['list', 'board'] as const) {
+      sb.tasks.view = view;
+      const key = view === 'list' ? 'task' : 'card-worker';
+      for (const width of [32, 60]) {
+        const screen = new Screen(sb, 'desktop', width);
+        const chip = screen.get(key + ':TASK-2');
+        assert.equal(sheens(chip).length, 1);
+        assert.equal(walk(chip).some((n) => n.children.includes('codex')), width === 60);
+        assert.equal(sheens(screen.get(key + ':TASK-1')).length, 0);
+      }
+    }
+    for (const on of ['terminal', 'vscode']) assert.ok(show(on).get('card-worker:TASK-2'));
+  });
+
+  it('keeps waiting and failed dots in the agents list and drops the running dot', async () => {
+    const { sb, show } = await start();
+    sb.select('agents');
+    const mark = (id: string) => walk(show().get('agent:' + id)).find((n) => n.props.alt === 'codex')?.props.source;
+    assert.equal(mark('w1'), brandSvg('codex', undefined, 16, true));
+    assert.equal(mark('w2'), brandSvg('codex', 'waiting'));
+    sb.snapshot.workers[0]!.status = 'failed';
+    assert.equal(mark('w1'), brandSvg('codex', 'failed'));
+  });
+
+  it('animates the session tab, header and live reply, keeps history still and follows the latest snapshot', async () => {
+    const { sb, show, host } = await start();
+    sb.openSession(sb.snapshot.workers[0]!);
     await settle();
-    assert.deepEqual(log.filter(([kind]: any[]) => kind === 'submit').map(([, input]: any[]) => input), [
-      { text: 'Open the Workstream sidebar. Call the workstream tool right away and do nothing else.', asUser: true },
-    ]);
-    // The command does the same. The turn that runs already will show the page, so nothing more is sent.
-    const submits = () => log.filter(([kind]: any[]) => kind === 'submit').length;
-    const command = async () => { assert.deepEqual(await hooks['command.run']!.run($, { args: '' }), {}); await settle(); };
-    await command();
-    assert.equal(submits(), 1);
-    later.find(([ms]) => ms === 30_000)![1]();
-    let free = () => {};
-    idle = new Promise((resolve) => { free = resolve; });
-    later.length = 0;
-    await command();
-    assert.equal(submits(), 2, 'Once that turn has not shown it');
-    later[0]![1]();
-    assert.match(last('toast')[1], /Queued/);
-    submitted = () => ({ drop: 'Stopped' });
-    free();
-    await settle();
-    assert.equal(last('toast')[1], 'Stopped');
-    submitted = (input) => ({ text: input.text });
-    await command();
-    assert.equal(submits(), 3, 'A refused one can be repeated');
-    // The drawn sidebar stands in where the page cannot open, and where the person asks for it.
-    const embed = hooks[`tool.call mcp__plugin_${manifest.name}_${server}__workstream`]!;
-    answer = () => ({ isPlaced: true });
-    log.length = 0;
-    assert.equal(await embed.run($, {}, async () => result), result);
-    assert.equal(opens(), 0);
-    await embed.run($, { agentId: 'a' }, async () => ({ isError: true }));
-    assert.equal(opens(), 0);
-    assert.deepEqual(await embed.run($, {}, async () => ({ isError: true })), { isError: true });
-    assert.equal(opens(), 1);
-    await hooks['command.run']!.run($, { args: 'simple' });
-    assert.equal(opens(), 2);
-    assert.equal(submits(), 0);
+    const icons = () => show().nodes.filter((n) => n.type === 'Svg' && n.props.alt === 'codex').map((n) => n.props.source);
+    const rounds = sb.sessions.get('w1')!.transcript!.rounds;
+    rounds[1]!.endedAt = AT;
+    const running = brandSvg('codex', undefined, 16, true);
+    const still = brandSvg('codex');
+    assert.deepEqual(icons(), [running, still, running]);
+    sb.select('tasks');
+    assert.equal(sheens(show().get('tab:agent:w1')).length, 1);
+    sb.select('agent:w1');
+    const live = rounds.pop()!;
+    assert.deepEqual(icons(), [running, still]);
+    rounds.push(live);
+    for (const status of ['pending', 'waiting', 'failed', 'completed'] as const) {
+      host.snapshot.workers[0]!.status = status;
+      await sb.refresh();
+      assert.equal(sheens(show().tree).length, 0, status);
+      if (status === 'waiting') assert.equal(icons()[0], brandSvg('codex', 'waiting'));
+      if (status === 'failed') assert.equal(icons().at(-1), brandSvg('codex', 'failed'));
+    }
   });
 });

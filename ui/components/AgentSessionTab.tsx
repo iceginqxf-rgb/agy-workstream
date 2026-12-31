@@ -1,4 +1,6 @@
+import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { taskLabels } from '../../server/task-label';
 import type {
   HandoffRecord,
   ReasoningEffort,
@@ -12,7 +14,6 @@ import type {
 import { useI18n } from '../i18n';
 import { SelectMenu } from './Controls';
 import { AgentBrandIcon, IconAlert, IconChevron, IconSend, IconStop, IconUser } from './Icons';
-import { ORCHESTRATOR } from '../utils/orchestrator';
 import { RoleChip } from './WorkerIdentity';
 import { MarkdownView } from './MarkdownView';
 import {
@@ -27,6 +28,7 @@ import {
   splitReply,
   type ReplyState,
 } from '../utils/session-view';
+import { hostName } from '../utils/orchestrator-messages';
 import { actionLine, receiptStatusPill, stepsSummary } from '../utils/session-labels';
 
 interface AgentSessionTabProps {
@@ -241,12 +243,17 @@ function PromptMessage({ prompt, ...actions }: PromptProps & { prompt: Transcrip
   if (!prompt.text) return null;
 
   const isUser = prompt.kind === 'user';
+  const source = isUser ? undefined : hostName(prompt.host);
   return (
     <div className={`ws-msg ${isUser ? 'ws-msg-user' : 'ws-msg-orchestrator'}`}>
       <div className="ws-msg-head">
-        <span className="ws-msg-icon" aria-hidden="true">
-          {isUser ? <IconUser /> : <AgentBrandIcon provider={ORCHESTRATOR} size={14} />}
-        </span>
+        {isUser ? (
+          <span className="ws-msg-icon" aria-hidden="true"><IconUser /></span>
+        ) : (
+          <span className="ws-msg-icon" role="img" aria-label={source} title={source}>
+            <AgentBrandIcon provider={prompt.host === 'claude-code' ? 'claude' : 'antigravity'} size={14} />
+          </span>
+        )}
         {isUser ? <span className="ws-role-chip ws-role-user">{t('session.you')}</span> : <RoleChip role="orchestrator" />}
         {time && <time className="ws-msg-time">{time}</time>}
       </div>
@@ -424,7 +431,7 @@ function WorkerReply({
   const durationMs = running ? null : roundDurationMs(round, state, isLast, worker, Date.now());
   const operations = countOperations(process);
   const summaryParts: string[] = [];
-  if (state === 'interrupted') summaryParts.push(t('session.status.interrupted'));
+  if (state === 'interrupted') summaryParts.push(t(isLast && unexpectedInterruption(worker) ? 'session.status.unexpected' : 'session.status.interrupted'));
   if (state === 'failed') summaryParts.push(t('session.status.failed'));
   if (durationMs != null) summaryParts.push(t('session.processed', { duration: formatDuration(durationMs) }));
   if (state === 'completed' && operations > 0) {
@@ -575,7 +582,7 @@ function CliMissingCallout({
 }) {
   const { t } = useI18n();
   const label = cliInfo?.label || worker.provider;
-  const installable = Boolean(cliInfo?.installCommand) && worker.provider !== 'antigravity';
+  const installable = Boolean(cliInfo?.installCommand);
   return (
     <div className="ws-cli-missing-card">
       <div className="ws-cli-missing-title">{t('session.cliMissingTitle', { cli: label })}</div>
@@ -737,6 +744,7 @@ export function AgentSessionTab({
   onInstallCli,
 }: AgentSessionTabProps) {
   const { t } = useI18n();
+  const taskLabel = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const initialWorker = snapshot.workers.find((w) => w.workerId === workerId) || null;
   const [worker, setWorker] = useState<WorkerRunMeta | null>(initialWorker);
   const [handoff, setHandoff] = useState<HandoffRecord | null>(snapshot.handoffs[workerId] || null);
@@ -857,11 +865,11 @@ export function AgentSessionTab({
               />
             </span>
             <span className="ws-session-title" title={worker.title}>{worker.title}</span>
-            <button className="ws-chip" title={worker.taskId} onClick={onJumpToTask}>{worker.taskId}</button>
+            <button className="ws-chip" title={worker.taskId} onClick={onJumpToTask}>{taskLabel(worker.taskId)}</button>
           </div>
           {metadata && <div className="ws-session-meta-row">{metadata}</div>}
         </div>
-        {(worker.status === 'completed' || worker.status === 'failed') && !worker.orchestratorNotified && (
+        {hasWorkerResult(worker) && !worker.orchestratorNotified && (
           <button
             className="ws-btn ws-btn-sm primary ws-session-report"
             onClick={() => onNotifyOrchestrator(worker)}

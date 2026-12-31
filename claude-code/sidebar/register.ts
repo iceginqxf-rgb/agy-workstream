@@ -1,9 +1,8 @@
 /**
- * The Workstream sidebar for Claude Code. The desktop app gets the web page of `ui/`, the same as
- * Antigravity, as an MCP App. Elsewhere a mod draws the sidebar from Claude Code's own elements. This is the only
+ * The Workstream sidebar for Claude Code, a mod that draws it from Claude Code's own elements. This is the only
  * file that touches the mods API: every call on `$` is written out in full, because Claude Code reads the calls from the source before it loads it.
  */
-import { drawBroken, drawLauncher, drawSidebar } from './draw';
+import { drawBroken, drawLauncher, paneRenderer } from './draw';
 import { errorText, type Host } from './host';
 import type { Elements } from './kit';
 import { POLL_MS, Sidebar } from './sidebar';
@@ -12,14 +11,14 @@ const PANE = 'workstream';
 const CLOSED_BEATS = 5;
 const SERVER = 'plugin:harness-workstream:workstream';
 const OPEN_TOOL = 'mcp__plugin_harness-workstream_workstream__open_workstream';
-/** Shows the page as an MCP App. Only a call by Claude itself can show one, so a press costs a turn. */
-const EMBED_TOOL = 'mcp__plugin_harness-workstream_workstream__workstream';
 
 const sidebar = new Sidebar();
-/** A request for the embedded page that has not shown it yet. Another one would cost another turn. */
-let request: { started: boolean } | null = null;
-const REQUEST_MS = 30_000;
-const QUEUED_MS = 1_500;
+const renderer = paneRenderer();
+/**
+ * An open made before anything draws the session, as in a new one of the desktop app. A pane opened then
+ * stays open unseen, so it waits for `session.attach`.
+ */
+let waiting: 'person' | 'tool' | null = null;
 
 // The mods API is typed by Claude Code itself, which this repository's typecheck does not have.
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -36,8 +35,12 @@ function hostOf($: Api): Host {
     toast: (text) => {
       if (text) $.ui.toast(text);
     },
-    redraw: () => $.ui.invalidate('ui.render'),
+    redraw: () => {
+      renderer.invalidate();
+      $.ui.invalidate('ui.render');
+    },
     scrollToEnd: () => {
+      renderer.toEnd(sidebar);
       $.ui.scroll({ in: PANE, to: 'end' }).catch(() => undefined);
     },
     readFile: (path) => $.fs.read(path),
@@ -61,36 +64,14 @@ async function openPane($: Api, asked: boolean): Promise<string | null> {
   return sidebar.t('app.sidebarNotShown', { reason });
 }
 
-async function onDesktop($: Api): Promise<boolean> {
+/** Whether an app shows the session. */
+async function isDrawn($: Api): Promise<boolean> {
   const surfaces: string[] = await $.session.surfaces().catch(() => []);
-  return surfaces.includes('desktop');
-}
-
-/** Has Claude show the page beside the conversation, which waits until that is idle. Says so, and why it could not. */
-function askForPage($: Api): void {
-  if (request) return;
-  const mine = { started: false };
-  request = mine;
-  const done = () => {
-    if (request === mine) request = null;
-  };
-  sidebar.host = hostOf($);
-  $.clock.after(QUEUED_MS, () => {
-    if (request === mine && !mine.started) sidebar.host.toast(sidebar.t('app.askQueued'));
-  });
-  sidebar.host.say(sidebar.t('app.askEmbedded'), 'user').catch(errorText).then((refused) => {
-    if (refused) {
-      done();
-      sidebar.host.toast(refused);
-      return;
-    }
-    mine.started = true;
-    // Claude may end the turn without the call.
-    $.clock.after(REQUEST_MS, done);
-  });
+  return surfaces.length > 0;
 }
 
 let beats = 0;
+let desktopFocused = false;
 
 /** The open pane is read on every beat. While it is closed, the launcher needs its counts far less often. */
 async function poll($: Api): Promise<void> {
@@ -113,7 +94,6 @@ export function register(on: On) {
     await $.command.register({
       name: 'workstream-sidebar',
       description: 'Open the Workstream sidebar: tasks, agents, inbox, PRs, files and settings',
-      argumentHint: '[simple]',
       immediate: true,
     });
     $.clock.every(POLL_MS, () => {
@@ -122,56 +102,87 @@ export function register(on: On) {
     return next(e);
   });
 
-  on('command.run', { command: 'workstream-sidebar' }, async ($: Api, e: Api) => {
-    if (e.args?.trim() !== 'simple' && await onDesktop($)) {
-      askForPage($);
-      return {};
+  on('command.run', { command: 'workstream-sidebar' }, async ($: Api) => {
+    if (!(await isDrawn($))) {
+      waiting = 'person';
+      return { text: sidebar.t('app.sidebarWaiting') };
     }
     const problem = await openPane($, true);
     await sidebar.refresh();
     return problem ? { text: problem } : {};
   });
 
+  on('session.attach', async ($: Api, e: Api, next: Api) => {
+    const result = await next(e);
+    if (!waiting || e.surface === 'mobile') return result;
+    const by = waiting;
+    waiting = null;
+    await openPane($, by === 'person');
+    return result;
+  }).catch(($: Api, e: Api, next: Api) => next(e));
+
   // The tool that opens the panel in Antigravity opens the drawn sidebar here, on the project it was given.
   on('tool.call', { tool: OPEN_TOOL }, async ($: Api, e: Api, next: Api) => {
     const result = await next(e);
     if (e.agentId !== undefined || result.isError || result.deny !== undefined) return result;
     sidebar.launcherDismissed = false;
-    // In the desktop app Claude shows the page with its next call.
-    if (!(await onDesktop($))) await openPane($, false);
+    if (await isDrawn($)) await openPane($, false);
+    else waiting ??= 'tool';
     await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 
-  on('tool.call', { tool: EMBED_TOOL }, async ($: Api, e: Api, next: Api) => {
+  on('ui.scroll', { requestId: PANE }, async ($: Api, e: Api, next: Api) => {
+    if (e.component !== 'Pane') return next(e);
+    const follow = renderer.scroll(sidebar, e, (ms, run) => $.clock.after(ms, run));
     const result = await next(e);
-    if (e.agentId !== undefined) return result;
-    request = null;
-    // The drawn sidebar stands in where the page cannot open.
-    if (result.isError || result.deny !== undefined) await openPane($, true);
+    if (!result.deny) follow?.();
     return result;
   }).catch(($: Api, e: Api, next: Api) => next(e));
 
   on('ui.render', { component: 'Pane' }, async ($: Api, e: Api, next: Api) => {
     if (e.requestId !== PANE) return next(e);
     sidebar.host = hostOf($);
-    return drawSidebar({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface });
+    // Only a transition tells us the pane lost the keyboard. An unfocused pane can still take clicks.
+    if (e.surface === 'desktop' && typeof e.props?.isFocused === 'boolean') {
+      if (desktopFocused && !e.props.isFocused) sidebar.closeFloating();
+      desktopFocused = e.props.isFocused;
+    }
+    return renderer.render({
+      sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface, columns: e.props?.bodyColumns,
+      rows: e.props?.scroll?.bodyRows, scrollOffset: e.props?.scroll?.offset,
+    });
   }).catch(($: Api, e: Api, next: Api) => {
     // Also runs when Claude Code refuses the tree. It would leave the whole pane blank.
     if (e.requestId !== PANE) return next(e);
     sidebar.host = hostOf($);
     const reason = next.error?.message ?? next.error?.kind ?? 'unknown';
-    return drawBroken({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface }, reason);
+    return drawBroken({ sb: sidebar, el: $.ui.resolve(e) as Elements, surface: e.surface, columns: e.props?.bodyColumns, rows: e.props?.scroll?.bodyRows, scrollOffset: e.props?.scroll?.offset }, reason);
   });
+
+  on('ui.message', { component: 'Pane' }, ($: Api, e: Api, next: Api) => {
+    if (e.surface === 'desktop' && e.requestId === PANE && e.element === 'close-floating' && e.data === 'dismiss' && sidebar.floating) {
+      sidebar.closeFloating();
+      $.ui.invalidate('ui.render');
+    }
+    return next(e);
+  });
+
+  // Tells the words in an empty field to make way for what is typed.
+  on('ui.focus', { component: 'Pane' }, async ($: Api, e: Api, next: Api) => {
+    if (e.requestId === PANE && sidebar.focused !== (e.element ?? null)) {
+      sidebar.focused = e.element ?? null;
+      $.ui.invalidate('ui.render');
+    }
+    return next(e);
+  }).catch(($: Api, e: Api, next: Api) => next(e));
 
   on('ui.render', { component: 'AbovePrompt' }, async ($: Api, e: Api, next: Api) => {
     if (e.props.hasSurvey || !sidebar.launcherShown) return next(e);
     sidebar.host = hostOf($);
     const open = () => {
-      onDesktop($)
-        .then(async (desktop) => {
-          if (desktop) return askForPage($);
-          const problem = await openPane($, true);
+      openPane($, true)
+        .then(async (problem) => {
           if (problem) sidebar.host.toast(problem);
           await sidebar.refresh();
         })

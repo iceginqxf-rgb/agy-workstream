@@ -72,17 +72,25 @@ claude plugin install harness-workstream@harness-workstream
 
 终端和 Claude 桌面版的 Code 标签页共用这份安装。新开一个本地会话，用 `/harness-workstream:workstream` 启动。直接从 GitHub 安装暂不可用，因为 `dist/` 不入库。
 
-在桌面版里，侧栏就是 Antigravity 用的同一个网页，嵌在对话旁边。运行 `/harness-workstream:workstream`、点输入框上方那行的“打开侧栏”，或输入 `/workstream-sidebar` 都会打开它：对话里先出现一行小卡片，再点卡片上的“打开侧栏”，网页就停到右侧窗格。
+侧栏由 Claude Code 自己的组件绘制，桌面版、终端和 VS Code 用的是同一份。启动 Workstream 后它会在右侧打开。也可以输入 `/workstream-sidebar`，或点输入框上方那行的“打开侧栏”。这些都不占用对话。
 
-- 只有 Claude 自己调用工具才能显示这个网页，所以按钮和命令会用掉一轮对话，对话正忙时会排队。
-- 网页的每次刷新和操作都要经过 Claude 的权限检查。连续失败两次的刷新会停下，并提示是哪个工具、可以重试。
-- 收件箱回答和 Report 会作为消息发回主会话。没送达时答案留在网页上，可以点“立即发送”。
-- 关掉网页不影响 Worker 和 watcher。
-- Claude Code 不允许插件在菜单里加入口，窗格的标题和图标也由 Claude 决定。文件在网页内预览。
+- 看板不能拖拽，在卡片的下拉框里改状态。
+- 收件箱回答和 Report 会作为消息发回主会话。没送达时答案留在侧栏里，可以点“立即发送”。
+- 设置里默认用 Claude 子代理，也可以选 Codex、Droid、Pi 和 Antigravity CLI。
+- 关掉侧栏不影响 Worker 和 watcher。
+- Claude Code 不允许插件在菜单里加入口，窗格的标题和图标也由 Claude 决定。
+- 按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。
 
-终端、VS Code，或网页打不开时，改用 Claude Code 原生组件绘制的侧栏，在桌面版里也可以用 `/workstream-sidebar simple` 打开：看板不能拖拽，在卡片的下拉框里改状态；控件是 Claude Code 自带的样式。按 Claude Code 2.1.358 的接口编写，更旧的版本可能不显示。WSL 和 SSH 会话不显示侧栏。
+Antigravity 继续使用网页侧栏。
 
-数据和 Antigravity 一样跟着项目走：任务、设置、PR、Agents 和待办都存在项目的 `.workstream/`，同一项目的任何会话看到的都是同一份，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。
+两端共用项目里的 `.workstream/`，可以在一端做到一半，换到另一端接着做：
+
+- 任务、计划、智能体、收件箱、文档和看板绑定只有一份。默认 CLI、模型、编排模式和语言各端各设。
+- 同一时间只有一端负责编排。另一端的侧栏会显示当前是谁在编排，点“在这里接手”即可接过来。
+- 默认用本端自己的子代理。在 Claude Code 里还可以调用 Antigravity CLI（`agy`），在 Antigravity 里可以调用 Claude Code CLI。
+- 私有模式自己管理任务，编号依次递增，仍可关联 PR。GitHub 模式下每个任务都是一个 issue，`TASK-188` 就是 issue #188。
+
+Claude Code 里同一项目的任何会话看到的都是同一份数据，不同项目互不影响。在会话 worktree 里也使用主检出目录的数据。只有界面语言是全局的。Worker 也不依赖会话：关掉会话或退出 Claude Code 后照常运行、重试和交接，在任何会话里都能停止或续跑。重启电脑会中断它。
 
 两端的完整差异见[架构说明](./docs/ARCHITECTURE.md#7-hosts)。
 

@@ -135,6 +135,17 @@ async function interruptAndWait(runner: InstanceType<typeof WorkerRunner>, worke
   await sleep(200);
 }
 
+it('attributes a native brief to Antigravity', async () => {
+  const task = store.createTask({ title: 'native brief' });
+  const runner = new WorkerRunner(store);
+  const { workerId } = await runner.spawnWorker({
+    taskId: task.id, title: task.title, provider: 'antigravity', role: 'research', prompt: 'Review',
+  });
+  const brief = store.readWorkerLogs(workerId).map(line => JSON.parse(line)).find(e => e.type === 'orchestrator_brief');
+  assert.equal(brief?.host, 'antigravity');
+  runner.interruptWorker(workerId);
+});
+
 describe('WorkerRunner mid-run steering', () => {
   async function bufferedSession(t: TestContext) {
     const task = store.createTask({ title: 'buffered session header' });
@@ -217,8 +228,12 @@ describe('WorkerRunner mid-run steering', () => {
   for (const phase of ['running', 'exited']) {
     it(`resumes the original session when its header is still buffered at steer time (${phase})`, async (t) => {
       const { runner, child, workerId, launches } = await bufferedSession(t);
+      const observed: string[] = [];
       const steer = () => {
         const steering = runner.resumeWorker(workerId, 'redirect');
+        observed.push(store.listWorkers().find(w => w.workerId === workerId)!.status);
+        const marker = path.join(store.workerRunDir(workerId), 'host.pid');
+        observed.push(fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '');
         child.stdout.resume();
         return steering;
       };
@@ -230,6 +245,7 @@ describe('WorkerRunner mid-run steering', () => {
             child.kill('SIGTERM');
           });
 
+      assert.deepEqual(observed, ['running', 'server:' + process.pid]);
       assert.deepEqual(launches, [['start'], ['resume', 'sess-pending', 'redirect']]);
       assert.equal(resumed.sessionId, 'sess-pending');
       assert.equal(store.requireActiveWorker(workerId).sessionId, 'sess-pending');
@@ -351,10 +367,10 @@ describe('WorkerRunner mid-run steering', () => {
     assert.ok(processes.has(meta.workerId));
 
     const events = store.readWorkerLogs(meta.workerId, 500);
-    assert.ok(
-      events.some((l) => l.includes('"type":"orchestrator_steer"')),
-      `expected orchestrator_steer event in logs, got: ${events.join('\n')}`
-    );
+    const messages = events.map(line => JSON.parse(line)).filter(e => e.type?.startsWith('orchestrator_'));
+    assert.deepEqual(messages.map(e => [e.type, e.host]), [
+      ['orchestrator_brief', 'antigravity'], ['orchestrator_steer', 'antigravity'],
+    ]);
 
     // The resume path should have gone through buildResumeCommand with the
     // preserved session id and the steer message.
@@ -431,7 +447,8 @@ describe('WorkerRunner mid-run steering', () => {
     assert.equal(resumed.status, 'running');
 
     const events = store.readWorkerLogs(meta.workerId, 500);
-    assert.ok(events.some((l) => l.includes('"type":"user_steer"')));
+    const steer = events.map(line => JSON.parse(line)).find(e => e.type === 'user_steer');
+    assert.ok(steer && !('host' in steer));
 
     await interruptAndWait(runner, meta.workerId);
   });
@@ -450,7 +467,7 @@ describe('WorkerRunner mid-run steering', () => {
     });
     assert.equal(resumedOrch.status, 'running');
     const orchEvents = store.readWorkerLogs(orchMeta.workerId, 500);
-    assert.ok(orchEvents.some((l) => l.includes('"type":"orchestrator_rework"')));
+    assert.equal(orchEvents.map(line => JSON.parse(line)).find(e => e.type === 'orchestrator_rework')?.host, 'antigravity');
     assert.ok(!orchEvents.some((l) => l.includes('"type":"orchestrator_steer"')));
     assert.equal(resumedOrch.latestActivity, 'Resuming session sess-live-1...');
 
@@ -465,7 +482,8 @@ describe('WorkerRunner mid-run steering', () => {
     });
     assert.equal(resumedUser.status, 'running');
     const userEvents = store.readWorkerLogs(userMeta.workerId, 500);
-    assert.ok(userEvents.some((l) => l.includes('"type":"user_followup"')));
+    const followup = userEvents.map(line => JSON.parse(line)).find(e => e.type === 'user_followup');
+    assert.ok(followup && !('host' in followup));
     assert.ok(!userEvents.some((l) => l.includes('"type":"user_steer"')));
 
     await interruptAndWait(runner, orchMeta.workerId);

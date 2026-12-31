@@ -105,8 +105,7 @@ async function bothSources() {
   store.saveWorkerMeta(meta(native));
   await sync.bindProject({ projectNumber: 1 });
   const created = store.createTask({ title: 'board one' });
-  await sync.syncTask(created);
-  const board = store.readTask(created.id)!;
+  const board = await sync.syncTask(created);
   store.saveWorkerMeta(meta(board));
   await sync.unbindProject();
   calls.length = 0;
@@ -1189,7 +1188,7 @@ describe('task source Settings UI', () => {
     githubProject: { enabled: true, autoSyncOnTaskUpdate: true, projectNumber: 1 },
   };
   const unbindButton = (html: string) =>
-    html.match(/<button[^>]*>Unbind, use native tasks<\/button>/)?.[0];
+    html.match(/<button[^>]*>Unbind, use private tasks<\/button>/)?.[0];
 
   it('shows the current source and disables unbinding while a worker runs', () => {
     assert.ok(settings({}, false).includes(escaped('en', 'settings.taskSource.nativeDesc')));
@@ -1219,5 +1218,76 @@ describe('task source Settings UI', () => {
     const html = settings({ initialized: false }, false);
     assert.ok(html.includes(escaped('en', 'settings.taskSource.initFirst')));
     assert.ok(!html.includes(escaped('en', 'settings.noProjects')));
+  });
+
+  it('names the mode in the section title, not as a badge inside the card', () => {
+    const html = settings(boundState, false);
+    // The section title carries the mode; the card itself has no mode badge or description.
+    assert.ok(html.includes(`Task source · ${escaped('en', 'settings.githubProject')}`));
+    assert.ok(!html.includes('ws-badge info'));
+    // The mode name appears once, in the section title — no badge inside the card.
+    assert.equal(html.split(escaped('en', 'settings.githubProject')).length - 1, 1);
+    // The description moved below the card.
+    assert.ok(html.includes(escaped('en', 'settings.taskSource.githubDesc')));
+    assert.ok(html.indexOf('ws-source-desc') > html.indexOf('ws-source-foot'));
+  });
+
+  it('gives the sync status the project path size and colour without the mono face', () => {
+    const html = settings(boundState, false);
+    assert.ok(html.includes('ws-source-foot'));
+    assert.ok(!html.includes('ws-card-status'));
+    // The repo path keeps the project card's mono look; the sync status shares its size and
+    // colour but stays in the sans face, as `.ws-source-status` defines it.
+    const pathLine = html.match(/<div class="ws-mono ws-card-path">([^<]+)/);
+    assert.ok(pathLine, 'repo path drawn with the project path classes');
+    const statusLine = html.match(/<span class="ws-source-status">/);
+    assert.ok(statusLine, 'sync status drawn with its own meta styling');
+    assert.ok(!html.includes('ws-mono ws-source-status'), 'sync status is not monospace');
+    const css = fs.readFileSync(path.join(repoRoot, 'ui/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    // Collect every declaration block whose selector list mentions `selector` (rules may group).
+    const declsFor = (selector: string) => {
+      const out: string[] = [];
+      for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        const selectors = m[1].split(',').map((s) => s.trim());
+        if (selectors.includes(selector)) out.push(m[2]);
+      }
+      return out.join(' ');
+    };
+    const pathDecl = `${declsFor('.ws-mono')} ${declsFor('.ws-card-path')}`;
+    const statusDecl = declsFor('.ws-source-status');
+    for (const token of ['--text-tertiary', '--text-meta-size', '--leading-meta']) {
+      assert.ok(pathDecl.includes(token), `project path keeps ${token}`);
+      assert.ok(statusDecl.includes(token), `sync status matches project path ${token}`);
+    }
+    assert.ok(pathDecl.includes('var(--ws-mono)'), 'project path stays monospace');
+    assert.ok(!statusDecl.includes('var(--ws-mono)'), 'sync status drops the mono face');
+  });
+
+  it('keeps the mode name out of the title until the project is initialized', () => {
+    const bound = { ...boundState, initialized: true };
+    const on = settings(bound, false);
+    assert.ok(on.includes(`Task source · ${escaped('en', 'settings.githubProject')}`));
+    const off = settings({ ...bound, initialized: false }, false);
+    // Uninitialized: the title is just "Task source", with no mode suffix.
+    assert.ok(off.includes(`>${escaped('en', 'settings.taskSource.title')}<`));
+    assert.ok(!off.includes(`Task source ·`));
+    assert.ok(!off.includes(escaped('en', 'settings.githubProject')));
+  });
+
+  it('renders the mode description below the card, not inside it', () => {
+    const html = settings(boundState, false);
+    const footAt = html.indexOf('ws-source-foot');
+    // Find the task-source card (the ws-card that contains ws-source-foot) and pair its divs.
+    const cardTag = html.lastIndexOf('<div', html.lastIndexOf('class="ws-card"', footAt));
+    const tagRe = /<\/?div\b[^>]*>/g;
+    tagRe.lastIndex = cardTag;
+    let depth = 0, cardClose = -1, m: RegExpExecArray | null;
+    while ((m = tagRe.exec(html))) {
+      depth += m[0].startsWith('</') ? -1 : 1;
+      if (depth === 0) { cardClose = m.index; break; }
+    }
+    assert.ok(cardClose > 0, 'task-source card close found');
+    const descAt = html.indexOf('ws-source-desc');
+    assert.ok(descAt > cardClose, 'ws-source-desc follows the card close');
   });
 });

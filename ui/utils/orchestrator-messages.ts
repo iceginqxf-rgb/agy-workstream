@@ -8,22 +8,22 @@ export type BufferedInboxAnswer = {
   answers: Array<{ header: string; question: string; answer: string | string[] }>;
 };
 
-export function workerReportMessage(worker: WorkerRunMeta): string {
-  return `[Workstream Worker ${worker.status}] \`${worker.taskId}\` — ${worker.workerId} (${worker.provider}/${worker.model}): ${worker.latestActivity || worker.failureReason || 'Finished.'}. Review handoff via list_workers / get_worker_logs and update task status.`;
+export function workerReportMessage(worker: WorkerRunMeta, taskLabel: (taskId: string) => string): string {
+  return `[Workstream Worker ${worker.status}] \`${taskLabel(worker.taskId)}\` — ${worker.workerId} (${worker.provider}/${worker.model}): ${worker.latestActivity || worker.failureReason || 'Finished.'}. Review handoff via list_workers / get_worker_logs and update task status.`;
 }
 
 const answerLabel = (answer: string | string[]) => (Array.isArray(answer) ? answer.join(', ') : answer);
 
 /** One message for every buffered answer, so the Orchestrator takes a single turn. */
-export function answersMessage(items: BufferedInboxAnswer[]): string {
+export function answersMessage(items: BufferedInboxAnswer[], taskLabel: (taskId: string) => string): string {
   if (items.length === 1) {
     const [item] = items;
     const lines = item.answers.map((a) => `- ${a.header}: ${answerLabel(a.answer)}`);
-    const task = item.taskId ? ` for \`${item.taskId}\`` : '';
+    const task = item.taskId ? ` for \`${taskLabel(item.taskId)}\`` : '';
     return `[Answered AskUser ${item.setId}${task}]\n${lines.join('\n')}`;
   }
   const lines = items.map((item, idx) => {
-    const head = item.taskId ? `\`${item.taskId}\` · ` : '';
+    const head = item.taskId ? `\`${taskLabel(item.taskId)}\` · ` : '';
     return `${idx + 1}. ${head}${item.answers.map((a) => `${a.header}: ${answerLabel(a.answer)}`).join('; ')}`;
   });
   return `[Answered ${items.length} Inbox Decisions]\n${lines.join('\n')}`;
@@ -45,4 +45,19 @@ export function mergeFailureSummary(res: MergeAndVerifyResult | undefined, fallb
     .replace(/[.。]+$/, '');
   const merged = res?.mergedPrs?.map((n) => `#${n}`).join(', ');
   return merged ? `${reason} (already merged: ${merged})` : reason;
+}
+
+/** What "Continue here" says in the conversation. The call returns the state of the work. */
+export const takeOverMessage = (workspaceRoot: string): string =>
+  `[Workstream] Continue this project here. Call take_over_workstream with workspaceRoot "${workspaceRoot}" and this conversation's ID, then tell me what is under way.`;
+
+export function hostName(host?: string): string {
+  return host === 'claude-code' ? 'Claude Code' : 'Antigravity';
+}
+
+/** The name of the host that orchestrates the project, when it is not the one of this sidebar. */
+export function otherHostName(snapshot: { host?: string; state: { orchestratorHost?: string | null } }): string | null {
+  const { host, state: { orchestratorHost: holder } } = snapshot;
+  if (!holder || !host || holder === host) return null;
+  return hostName(holder);
 }

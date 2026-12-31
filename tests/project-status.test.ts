@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it, type TestContext } from 'node:test';
 import { GitHubProjectSync, selectTasksNeedingPush } from '../server/github/github-sync.js';
-import { TaskStatusSchema } from '../server/schemas.js';
+import { adoptIssueIds } from '../server/renumber.js';
+import { TaskRefSchema, TaskStatusSchema } from '../server/schemas.js';
 import { WorkstreamStore } from '../server/storage.js';
+import type { WorkerRunMeta } from '../server/types.js';
 import { projectStatus, statusColumns, statusIndex, STANDARD_STATUSES } from '../server/task-status.js';
 
 it('indexes canonical, ambiguous, numeric and legacy options without guessing from names', () => {
@@ -105,7 +107,8 @@ async function fixture(t: TestContext, mock: 'runGh' | 'runGhOnce' = 'runGh') {
   };
   await sync.bindProject({ projectNumber: 1 });
   const edits = () => calls.filter(c => c[1] === 'item-edit');
-  const task = () => store.requireActiveTask('TASK-1');
+  // The first item, or what was created here: a draft until its Issue, number 8, is open.
+  const task = () => ['TASK-1', 'TASK-8', 'TASK-77', 'DRAFT-1', 'GH-org-new-3'].map(id => store.readTask(id)).find(found => found !== null)!;
   return { store, sync, board, calls, edits, task };
 }
 
@@ -118,7 +121,7 @@ it('preserves option IDs on first pull, repeated transitions, metadata repairs a
     assert.deepEqual((await sync.syncAllTasks()).errors, []);
     assert.equal(task().status, key);
     assert.equal(task().githubStatusPending, false);
-    assert.equal(store.requireActiveTask('TASK-2').status, 'gh:P:Q');
+    assert.equal(store.listTasks().tasks.find(other => other.githubIssue?.repo === 'other')!.status, 'gh:P:Q');
     if (key !== 'todo') store.requestTaskReview(task().id);
     await sync.syncTask(store.updateTask(task().id, { notes: 'note' }));
     assert.deepEqual((await sync.syncAllTasks()).errors, []);
@@ -208,7 +211,7 @@ it('never claims a foreign [TASK-N] or writes its custom status, even with the s
   const { board, sync, store, edits, task } = await fixture(t);
   store.createTask({ title: 'Local' });
   const foreign = item('foreign', 'Q', 'org/other', 8);
-  foreign.content.title = '[TASK-1] Foreign';
+  foreign.content.title = '[DRAFT-1] Foreign';
   board.nodes = [foreign];
 
   for (let round = 0; round < 2; round++) {
@@ -217,7 +220,7 @@ it('never claims a foreign [TASK-N] or writes its custom status, even with the s
     assert.equal(task().githubIssue?.repo, 'r');
     assert.equal(task().githubIssue?.number, 8);
     assert.equal(store.listTasks().tasks.length, 2);
-    const imported = store.requireActiveTask('TASK-2');
+    const imported = store.requireActiveTask('GH-org-other-8');
     assert.equal(imported.githubIssue?.projectItemId, 'foreign');
     assert.equal(imported.status, 'gh:P:Q');
   }
@@ -237,7 +240,7 @@ it('imports a same-repository prefix collision separately without moving the exi
     assert.equal(task().githubIssue?.number, 8);
     assert.equal(task().status, 'todo');
     assert.equal(store.listTasks().tasks.length, 2);
-    const imported = store.requireActiveTask('TASK-2');
+    const imported = store.requireActiveTask('TASK-77');
     assert.equal(imported.githubIssue?.number, 77);
     assert.equal(imported.title, 'Existing remote');
     assert.equal(imported.status, 'gh:P:Q');
@@ -245,11 +248,12 @@ it('imports a same-repository prefix collision separately without moving the exi
   assert.deepEqual(edits().map(c => c[c.indexOf('--id') + 1]), ['added']);
 });
 
-it('adopts the board status on a matching prefix and title even for a new pending task', async t => {
+it('adopts the board status on a matching marker and title even for a new pending task', async t => {
   const { board, sync, store, task, edits, calls } = await fixture(t);
   store.createTask({ title: 'Existing remote' });
   board.nodes = [item('existing', 'Q', 'org/r', 77)];
-  board.nodes[0].content.title = '[TASK-1] Existing remote';
+  board.nodes[0].content.title = 'Existing remote';
+  Object.assign(board.nodes[0].content, { body: 'Notes\n\n<!-- harness-workstream:task DRAFT-1 -->' });
   for (let round = 0; round < 2; round++) {
     assert.deepEqual((await sync.syncAllTasks()).errors, []);
     assert.equal(task().githubIssue?.number, 77);
@@ -460,7 +464,7 @@ it('retries the first legacy Done edit on the existing item without importing un
   board.onEdit = () => { throw new Error('network'); };
   const first = await sync.syncAllTasks();
   assert.equal(first.pushed, 0);
-  assert.deepEqual(first.errors, [{ taskId: 'TASK-1', error: 'network' }]);
+  assert.deepEqual(first.errors, [{ taskId: 'DRAFT-1', error: 'network' }]);
   assert.equal(task().githubIssue?.projectItemId, 'added');
   assert.equal(task().githubStatusPending, true);
   assert.equal(task().githubStatusOptionId, 'D');
@@ -882,4 +886,158 @@ it('re-resolves renamed targets on immediate sync and skips an already matching 
   assert.equal(task().githubStatusPending, false);
   assert.equal(task().githubStatusOptionId, 'T');
   assert.deepEqual(edits().map(args => args.at(-1)), ['T']);
+});
+
+it('numbers a task on the board by its Issue, whatever its title says', async t => {
+  const { board, sync, store } = await fixture(t);
+  const native = store.createTask({ title: 'Native', taskSource: 'native' });
+  const titled = (id: string, number: number, title: string) => {
+    const node = item(id, 'T', 'org/r', number);
+    node.content.title = title;
+    return node;
+  };
+  board.nodes = [titled('A', 1, 'Plain'), titled('B', 2, '[TASK-3] Second'), titled('C', 3, '[TASK-3] Third')];
+  assert.deepEqual((await sync.syncAllTasks()).errors, []);
+  assert.deepEqual(Object.fromEntries(store.listTasks().tasks.map(task => [task.title, task.id])),
+    { Plain: 'GH-1', Second: 'TASK-2', Third: 'TASK-3' }, 'A native task keeps its number');
+  assert.equal(native.id, 'TASK-1');
+  assert.equal(store.taskLabel('GH-1'), 'TASK-1');
+  assert.equal(store.resolveTaskId('TASK-1'), 'GH-1', 'The active source comes first');
+  assert.equal((await sync.syncAllTasks()).pulledCreated, 0);
+});
+
+it('renumbers only structured references when an ID is also a status and GitHub owner', async t => {
+  const { store } = await fixture(t);
+  store.saveState({ githubProject: { ...store.getState().githubProject, owner: 'todo', repo: 'repo' } });
+  const issue = (number: number) => ({
+    owner: 'todo', repo: 'repo', number, nodeId: 'GH-1', projectItemId: 'todo',
+    url: `https://github.com/todo/repo/issues/${number}`,
+  });
+  const task = store.createTask({
+    id: 'todo', title: 'todo', notes: 'GH-1 todo', importedIssue: issue(7),
+    fields: { taskId: 'todo', path: 'tasks/todo/plan.md', tags: ['GH-1', 'todo'] },
+    links: [
+      { url: { url: issue(7).url, label: 'todo' } }, { pr_url: 'https://github.com/todo/repo/pull/1' },
+      { document: { path: 'shared/tasks/todo/plan.md' } }, { document: { path: 'tasks/todo-notes' } },
+      { experiment: { path: 'tasks/GH-1/todo/test', label: 'GH-1' } },
+      { document: { path: 'tasks/todo' } },
+    ],
+  });
+  store.createTask({ id: 'GH-1', parentTaskId: 'todo', title: 'GH-1', importedIssue: issue(1) });
+  const plan = readFileSync(store.taskPlanPath('todo'), 'utf8');
+  store.saveWorkerMeta({ workerId: 'wrk_a', taskId: 'todo', taskSource: 'github_project',
+    title: 'todo GH-1', status: 'completed', latestActivity: issue(7).url } as WorkerRunMeta);
+  const question = store.queueQuestions({ taskId: 'todo', owner: 'todo', questions: [
+    { header: 'todo', context: issue(7).url, question: 'GH-1', options: ['todo', 'GH-1'] },
+  ] });
+  const attention = store.addAttentionItem({ taskId: 'GH-1', target: 'tasks/todo/plan.md', note: 'todo' });
+  const post = store.postThreadUpdate({ text: 'todo GH-1', attachments: ['tasks/GH-1/plan.md', issue(7).url] });
+  const handoff = { taskId: 'GH-1', workerId: 'todo', handoff: { salientSummary: 'todo GH-1' } };
+  writeFileSync(join(store.handoffsDir, 'todo.json'), JSON.stringify(handoff));
+  const state = { ...store.getState(), taskId: 'todo', title: 'GH-1 todo' };
+  writeFileSync(store.statePath, JSON.stringify(state));
+
+  assert.equal(adoptIssueIds(store), 2);
+  assert.deepEqual(readdirSync(store.tasksDir).sort(), ['TASK-1', 'TASK-7']);
+  const moved = store.requireActiveTask('TASK-7');
+  assert.equal(moved.status, 'todo');
+  assert.deepEqual(moved.githubIssue, issue(7));
+  assert.deepEqual(moved, { ...task, id: 'TASK-7', links: [
+    ...task.links.slice(0, 4), { experiment: { path: 'tasks/TASK-1/todo/test', label: 'GH-1' } },
+    { document: { path: 'tasks/TASK-7' } }, { document: { path: 'tasks/TASK-7/plan.md', label: 'plan.md' } },
+  ] });
+  assert.equal(readFileSync(store.taskPlanPath('TASK-7'), 'utf8'), plan);
+  const child = store.requireActiveTask('TASK-1');
+  assert.deepEqual([child.id, child.parentTaskId, child.title], ['TASK-1', 'TASK-7', 'GH-1']);
+  const worker = store.readWorkerMeta('wrk_a')!;
+  assert.deepEqual([worker.taskId, worker.title, worker.latestActivity], ['TASK-7', 'todo GH-1', issue(7).url]);
+  assert.deepEqual(store.listQuestionSets(), [{ ...question, taskId: 'TASK-7' }]);
+  assert.deepEqual(store.listAttentionItems(), [{ ...attention, taskId: 'TASK-1', target: 'tasks/TASK-7/plan.md' }]);
+  assert.deepEqual(store.listThreadPosts(1), [{ ...post, attachments: ['tasks/TASK-1/plan.md', issue(7).url] }]);
+  assert.deepEqual(store.readHandoff('todo'), { ...handoff, taskId: 'TASK-1' });
+  assert.deepEqual(JSON.parse(readFileSync(store.statePath, 'utf8')), { ...state, taskId: 'TASK-7' });
+});
+
+it('migrates GH and custom IDs with their records and references in one pass', async t => {
+  const { store } = await fixture(t);
+  const issue = (number: number) => ({ owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` });
+  store.createTask({ id: 'GH-1', title: 'Parent', importedIssue: issue(1) });
+  store.createTask({ id: 'GH-old_repo-r-2', title: 'Child', importedIssue: issue(2), parentTaskId: 'GH-1' });
+  store.createTask({ id: 'id', title: 'Leaf', importedIssue: issue(3), parentTaskId: 'GH-old_repo-r-2' });
+  const post = store.postThreadUpdate({ text: 'GH-1\nGH-old_repo-r-2 id GH-10 GH-1-notes pre-GH-1' });
+  const plans = ['GH-1', 'GH-old_repo-r-2', 'id'].map(id => readFileSync(store.taskPlanPath(id), 'utf8'));
+  assert.equal(adoptIssueIds(store), 3);
+  assert.deepEqual(readdirSync(store.tasksDir).sort(), ['TASK-1', 'TASK-2', 'TASK-3']);
+  for (const number of [1, 2, 3]) {
+    const id = `TASK-${number}`;
+    const task = store.requireActiveTask(id);
+    assert.equal(task.id, id);
+    assert.equal(task.parentTaskId, number === 1 ? null : `TASK-${number - 1}`);
+    assert.ok(task.links.some(link => 'document' in link && link.document.path === `tasks/${id}/plan.md`));
+    assert.equal(readFileSync(store.taskPlanPath(id), 'utf8'), plans[number - 1]);
+  }
+  assert.equal(store.listThreadPosts(1)[0].text, post.text);
+  assert.equal(adoptIssueIds(store), 0);
+});
+
+it('moves older local numbers and their structured references without rewriting prose', async t => {
+  const { board, sync, store } = await fixture(t);
+  board.nodes = [item('A', 'T', 'org/r', 2), item('B', 'T', 'org/r', 9)];
+  // As an earlier version left it: TASK-1 is Issue 2, and TASK-2 is Issue 9.
+  const issue = (number: number, projectItemId: string) => ({ owner: 'org', repo: 'r', number, projectItemId, url: `https://github.com/org/r/issues/${number}` });
+  store.createTask({ id: 'TASK-1', title: 'Title', importedIssue: issue(2, 'A') });
+  store.createTask({ id: 'TASK-2', title: 'Title', importedIssue: issue(9, 'B'), parentTaskId: 'TASK-1' });
+  const post = store.postThreadUpdate({ text: 'See `TASK-1` and `TASK-2`, not TASK-1-notes.' });
+  const plan = readFileSync(store.taskPlanPath('TASK-2'), 'utf8');
+  const meta = { workerId: 'wrk_a', taskId: 'TASK-1', taskSource: 'github_project', title: 'Review TASK-1', status: 'running' } as WorkerRunMeta;
+  store.saveWorkerMeta(meta);
+
+  await sync.syncAllTasks();
+  assert.ok(store.readTask('TASK-1'), 'Nothing moves while a worker runs');
+  store.saveWorkerMeta({ ...meta, status: 'completed' });
+  await sync.syncAllTasks();
+  assert.deepEqual(store.listTasks().tasks.map(task => [task.id, task.githubIssue?.number, task.parentTaskId]).sort(),
+    [['TASK-2', 2, null], ['TASK-9', 9, 'TASK-2']]);
+  assert.equal(readFileSync(store.taskPlanPath('TASK-9'), 'utf8'), plan);
+  assert.ok(store.readTask('TASK-2')!.links.some(link => 'document' in link && link.document.path === 'tasks/TASK-2/plan.md'));
+  const [worker] = store.listAllWorkers();
+  assert.deepEqual([worker.taskId, worker.title], ['TASK-2', meta.title]);
+  const [thread] = store.listThreadPosts(1);
+  assert.equal(thread.text, post.text);
+  assert.deepEqual(thread.taskIds, ['TASK-2', 'TASK-9']);
+  const [backup] = readdirSync(join(store.workstreamDir, 'renumbered'));
+  assert.ok(readFileSync(join(store.workstreamDir, 'renumbered', backup, 'tasks/TASK-1/task.json'), 'utf8').includes('"TASK-1"'));
+  await sync.syncAllTasks();
+  assert.equal(readdirSync(join(store.workstreamDir, 'renumbered')).length, 1, 'Once is enough');
+});
+
+it('calls a task on the board by its Issue, and finds it by that name', async t => {
+  const { board, sync, store } = await fixture(t);
+  board.nodes = [item('A', 'T', 'org/r', 188), item('B', 'T', 'org/other', 188)];
+  await sync.syncAllTasks();
+  assert.deepEqual(store.listTasks().tasks.map(task => store.taskLabel(task.id)).sort(), ['TASK-188', 'org/other#188']);
+  for (const ref of ['TASK-188', '#188', 'org/r#188', 'Org/R#188']) assert.equal(store.resolveTaskId(ref), 'TASK-188', ref);
+  assert.equal(store.resolveTaskId('org/other#188'), 'GH-org-other-188');
+  assert.throws(() => store.resolveTaskId('#7'), /No task for Issue #7/);
+
+  const draft = store.createTask({ title: 'Not on GitHub yet' });
+  assert.deepEqual([draft.id, store.taskLabel(draft.id)], ['DRAFT-1', 'DRAFT-1']);
+  assert.equal((await sync.syncTask(draft)).id, 'TASK-8');
+  assert.equal(store.resolveTaskId('DRAFT-1'), 'TASK-8', 'The conversation may still use the draft ID');
+  assert.equal(store.createTask({ title: 'Next' }).id, 'DRAFT-2');
+  assert.equal(TaskRefSchema.safeParse('188#').success, false);
+  assert.equal(TaskRefSchema.safeParse('../x').success, false);
+});
+
+it('labels the Issue of a research task, and opens it even if that fails', async t => {
+  const { store, sync, calls } = await fixture(t);
+  const pushed = await sync.syncTask(store.createTask({ title: 'Which library?', fields: { research: true } }));
+  assert.equal(pushed.id, 'TASK-8');
+  assert.deepEqual(calls.filter(c => c.includes('调研')).map(c => c.slice(0, 2).join(' ')), ['label create', 'issue edit']);
+});
+
+it('leaves other Issues without the label', async t => {
+  const { store, sync, calls } = await fixture(t);
+  await sync.syncTask(store.createTask({ title: 'Build it' }));
+  assert.equal(calls.some(c => c.includes('调研')), false);
 });

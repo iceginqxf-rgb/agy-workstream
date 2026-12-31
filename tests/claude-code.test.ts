@@ -1,8 +1,8 @@
+import './fixtures/claude-data-dir.js';
 import assert from 'node:assert/strict';
-import { spawn as spawnChild, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
@@ -10,10 +10,11 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { build, type Rollup } from 'vite';
 import { projectRoot } from '../server/project-root.js';
+import { claimOnOpen, requireOrchestrator, takeOver } from '../server/orchestrator.js';
+import { adoptIssueIds } from '../server/renumber.js';
 import { WorkstreamStore } from '../server/storage.js';
-import type { WorkerRunMeta } from '../server/types.js';
+import type { TaskRecord, WorkerRunMeta } from '../server/types.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const readJson = (file: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, file), 'utf8'));
@@ -164,6 +165,16 @@ describe('Claude Code hooks', () => {
     ] as const) assert.deepEqual(fire(env, event, payload), {}, event);
   });
 
+  it('stands down while Antigravity orchestrates the project', (t) => {
+    const { project, dataDir, env } = setup(t);
+    const store = activate(project, dataDir);
+    writeWorker(project, 'completed');
+    const file = path.join(store.workstreamDir, 'state.json');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), orchestratorHost: 'antigravity' }));
+    assert.deepEqual(fire(env, 'PreToolUse', edit('Write', path.join(project, 'src/a.ts'))), {});
+    assert.deepEqual(fire(env, 'Stop', { stop_hook_active: false }), {});
+  });
+
   it('denies Orchestrator edits to source files with every edit tool', (t) => {
     const { project, dataDir, env } = setup(t);
     activate(project, dataDir);
@@ -254,53 +265,6 @@ async function until(what: string, done: () => boolean) {
   }
 }
 
-let hostScript: Promise<string> | undefined;
-
-/** The Claude desktop app with the page of `workstream` in a real browser. `script` runs in the page. */
-async function claudeApp({ tmp, stops }: ReturnType<typeof setup>, client: Client, { script, onMessage = () => true, onDrawn = () => {} }: {
-  script: string; onMessage?: (text: string) => boolean; onDrawn?: (html: string) => void;
-}) {
-  hostScript ??= build({
-    configFile: false, root: repoRoot, logLevel: 'error',
-    build: { write: false, target: 'es2022', lib: { entry: path.join(repoRoot, 'tests/fixtures/claude-host.ts'), formats: ['es'] } },
-  }).then((out) => ([out].flat()[0] as Rollup.RollupOutput).output[0].code);
-  const js = await hostScript;
-  const result = await client.callTool({ name: 'workstream', arguments: {} });
-  const [{ text: html }] = (await client.readResource({ uri: 'ui://workstream/app.html' })).contents as { text: string }[];
-  const routes: Record<string, (body: any) => unknown> = {
-    '/page': () => ({ result, html: html.replace(/<\/body>\s*<\/html>\s*$/, () => `<script>${script}</script></body></html>`) }),
-    '/tool': (params) => client.callTool(params),
-    '/message': ({ content }) => ({ isError: !onMessage(content[0].text) }),
-    '/drawn': ({ drawn }) => { onDrawn(drawn); return {}; },
-  };
-  const app = http.createServer(async (req, res) => {
-    const answer = routes[req.url!];
-    if (!answer) {
-      res.setHeader('content-type', req.url === '/host.js' ? 'text/javascript' : 'text/html');
-      return res.end(req.url === '/host.js' ? js : `<iframe></iframe>
-        <script>addEventListener('message', ({ data }) => data.drawn && fetch('/drawn', { method: 'POST', body: JSON.stringify(data) }));</script>
-        <script type="module" src="/host.js"></script>`);
-    }
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    res.end(JSON.stringify(await answer(JSON.parse(body))));
-  });
-  await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve));
-  const visit = () => {
-    const browser = spawnChild(process.env.CHROME_BIN!, ['--headless=new', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=0',
-      `--user-data-dir=${fs.mkdtempSync(path.join(tmp, 'chrome-'))}`, `http://127.0.0.1:${(app.address() as AddressInfo).port}/`], { stdio: 'ignore', detached: true });
-    const gone = new Promise((resolve) => browser.once('exit', resolve).once('error', resolve));
-    const leave = () => {
-      try { process.kill(-browser.pid!, 'SIGKILL'); } catch { /* Gone already. */ }
-      return gone;
-    };
-    stops.push(leave);
-    return leave;
-  };
-  stops.push(async () => { app.close(); app.closeAllConnections(); });
-  return { visit };
-}
-
 describe('Claude Code MCP server', { skip: needsBuild }, () => {
   const config = manifest.mcpServers.workstream as { command: string; args: string[]; env: Record<string, string> };
   const launch = (env: Record<string, string>) => ({
@@ -346,24 +310,23 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.equal(ofB.requiresProjectConfirmation, undefined, 'The project is certain, so Settings is open');
   });
 
-  it('offers the page as an MCP App, apart from open_workstream', async (t) => {
-    const { tmp, project, dataDir, env } = setup(t);
-    activate(project, dataDir);
-    const { client, call, tools } = await session(t, { ...env, LC_ALL: 'zh_CN.UTF-8' }, project);
-    const listed = await tools();
-    const { resourceUri } = listed.find(({ name }) => name === 'workstream')!._meta!.ui as { resourceUri: string };
-    assert.equal(listed.find(({ name }) => name === 'open_workstream')!._meta?.ui, undefined);
-    assert.equal((await call('workstream')).state.workspaceRoot, project);
-    const [content] = (await client.readResource({ uri: resourceUri })).contents as { text: string }[];
-    assert.match(content.text, /<html data-host="claude" data-locale="zh/);
+  it('offers the web page to Antigravity only', async (t) => {
+    const { project, env } = setup(t);
+    const inClaude = await session(t, env, project);
+    const tools = await inClaude.tools();
+    assert.ok(tools.some(({ name }) => name === 'open_workstream'));
+    assert.deepEqual(tools.filter(({ name, _meta }) => ['workstream', 'app_read_file'].includes(name) || (_meta?.ui as any)?.resourceUri), []);
+    assert.equal(inClaude.client.getServerCapabilities()?.resources, undefined);
 
-    fs.writeFileSync(path.join(project, 'plan.md'), '# Plan');
-    fs.writeFileSync(path.join(tmp, 'secret'), 'no');
-    fs.symlinkSync(path.join(tmp, 'secret'), path.join(project, 'link'));
-    assert.deepEqual(await call('app_read_file', { path: path.join(project, 'plan.md') }), { text: '# Plan' });
-    for (const file of ['link', '../secret']) {
-      await assert.rejects(call('app_read_file', { path: `${project}/${file}` }), /outside this project/);
-    }
+    const { WORKSTREAM_PROJECT_DIR: _, ...own } = env;
+    const antigravity = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
+    await antigravity.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env: own, cwd: project }));
+    t.after(() => antigravity.close());
+    const open = (await antigravity.listTools()).tools.find(({ name }) => name === 'open_workstream')!;
+    const { resourceUri } = open._meta!.ui as { resourceUri: string };
+    assert.ok(open._meta!['com.google.antigravity/ui']);
+    const [content] = (await antigravity.readResource({ uri: resourceUri })).contents as { text: string }[];
+    assert.match(content!.text, /<html /);
   });
 
   it('shows a new session the project as another session left it', async (t) => {
@@ -384,34 +347,13 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
   it('shows the project that the session opened, when its own folder is gone', async (t) => {
     const { tmp, project, dataDir, env } = setup(t);
     activate(project, dataDir);
-    for (const open of ['open_workstream', 'workstream']) {
-      const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
-      const onPage = async () => (await call('app_get_snapshot')).state.workspaceRoot;
-      assert.equal(await onPage(), '');
-      assert.equal((await call(open, { workspaceRoot: project })).state.workspaceRoot, project);
-      assert.equal(await onPage(), project, 'The open page follows');
-      assert.equal((await call('workstream')).state.workspaceRoot, project);
-      await call('create_task', { title: open });
-      assert.ok((await titles()).includes(open));
-    }
-  });
-
-  it('draws the card that connects a project', { skip: process.env.CHROME_BIN ? false : 'set CHROME_BIN' }, async (t) => {
-    const context = setup(t);
-    const { client, call } = await session(t, { ...context.env, LC_ALL: 'en_US.UTF-8' }, path.join(context.tmp, 'gone'));
-    let drawn = '';
-    const { visit } = await claudeApp(context, client, {
-      script: `setInterval(() => {
-        document.querySelector('.ws-open-card button')?.click();
-        const card = document.querySelector('.ws-card');
-        if (card) parent.postMessage({ drawn: card.outerHTML }, '*');
-      }, 200);`,
-      onDrawn: (html) => { drawn = html; },
-    });
-    assert.equal((await call('app_get_snapshot')).state.workspaceRoot, '');
-    visit();
-    await until('the card is drawn', () => drawn !== '');
-    assert.match(drawn, /^<div class="ws-card"><div class="ws-card-title">\s*Connect/);
+    const { call, titles } = await session(t, env, path.join(tmp, 'gone'));
+    const shown = async () => (await call('app_get_snapshot')).state.workspaceRoot;
+    assert.equal(await shown(), '');
+    assert.equal((await call('open_workstream', { workspaceRoot: project })).state.workspaceRoot, project);
+    assert.equal(await shown(), project, 'The open sidebar follows');
+    await call('create_task', { title: 'From here' });
+    assert.ok((await titles()).includes('From here'));
   });
 
   it('takes the project from its process, not from the spare session that Claude prepared', async (t) => {
@@ -436,7 +378,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     await call('create_task', { title: 'Two' });
     await call('app_update_worker_profile', { delegationMode: 'balanced', workspaceRoot: worktree });
     assert.equal((await call('app_init_workstream', { workspaceRoot: worktree })).tasks.length, 2);
-    assert.ok(fs.existsSync(path.join(project, '.workstream/profiles.json')));
+    assert.ok(fs.existsSync(path.join(project, '.workstream/profiles.claude-code.json')));
     assert.equal(fs.existsSync(path.join(worktree, '.workstream')), false);
   });
 
@@ -453,33 +395,245 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     }
   });
 
-  it('starts from the Antigravity template, then keeps a language of its own', async (t) => {
-    const { project, dataDir, home, env } = setup(t);
-    const folder = path.join(home, '.gemini/config/plugin-data/harness-workstream');
-    fs.mkdirSync(folder, { recursive: true });
-    const template = path.join(folder, 'profiles.json');
-    fs.writeFileSync(template, JSON.stringify({ delegationMode: 'balanced', uiLanguage: 'zh-CN' }));
-    const before = fs.readFileSync(template, 'utf8');
-    const profiles = async () => {
-      const { call } = await session(t, env, project);
-      const { profiles: seen } = await call('app_get_snapshot');
-      await call('app_update_worker_profile', { uiLanguage: 'en' });
-      return [seen.delegationMode, seen.uiLanguage];
+  it('shares the project with Antigravity, but not the settings, and hands it over', async (t) => {
+    const { project, home, env } = setup(t);
+    const global = path.join(home, '.gemini/config/plugin-data/harness-workstream');
+    fs.mkdirSync(global, { recursive: true });
+    fs.writeFileSync(path.join(global, 'profiles.json'), JSON.stringify({ delegationMode: 'balanced', uiLanguage: 'zh-CN' }));
+    const antigravity = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
+    await antigravity.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env, cwd: project }));
+    t.after(() => antigravity.close());
+    const agy = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await antigravity.callTool({ name, arguments: { workspaceRoot: project, ...args } });
+      assert.notEqual(res.isError, true, JSON.stringify(res.content));
+      return res.structuredContent as any;
     };
-    assert.deepEqual(await profiles(), ['balanced', 'zh-CN']);
-    assert.deepEqual(await profiles(), ['balanced', 'en']);
-    assert.equal(fs.readFileSync(template, 'utf8'), before);
-    assert.ok(fs.existsSync(path.join(dataDir, 'profiles.json')));
+    const claude = await session(t, env, project);
+    await agy('open_workstream', { orchestratorConversationId: 'agy' });
+    await agy('create_task', { title: 'From Antigravity' });
+    const text = async (name: string, args = {}) => {
+      const res = await claude.client.callTool({ name, arguments: { workspaceRoot: project, ...args } });
+      return `${res.isError ? 'ERROR ' : ''}${(res.content as { text: string }[])[0]!.text}`;
+    };
+    const question = { questions: [{ header: 'Pick', context: 'The task needs a choice.', question: 'Which?', options: ['A', 'B'] }] };
+    await agy('queue_ask_user', question);
+    await agy('app_update_task_status', { taskId: 'TASK-1', status: 'in_progress' });
+
+    // Looking is free. Planning is not, until this side takes over.
+    assert.match(await text('open_workstream', { orchestratorConversationId: SESSION }), /Antigravity orchestrates it now/);
+    assert.equal((await agy('app_get_snapshot')).state.orchestratorConversationId, 'agy');
+    assert.match(await text('create_task', { title: 'Too early' }), /^ERROR Antigravity orchestrates this project/);
+    const handover = await text('take_over_workstream', { orchestratorConversationId: SESSION });
+    assert.match(handover, /Took over from Antigravity/);
+    assert.match(handover, /- TASK-1 \[in_progress\] From Antigravity/);
+    assert.match(handover, /Which\?/);
+
+    await claude.call('create_task', { title: 'From Claude' });
+    await claude.call('app_update_worker_profile', { delegationMode: 'extreme', workspaceRoot: project });
+    const [a, c] = [await agy('app_get_snapshot'), await claude.call('app_get_snapshot')];
+    const shared = (snap: any) => [
+      snap.tasks.map((task: { title: string }) => task.title), snap.pendingQuestions.length, snap.state.orchestratorHost, snap.state.orchestratorConversationId,
+    ];
+    for (const snap of [a, c]) assert.deepEqual(shared(snap), [['From Antigravity', 'From Claude'], 1, 'claude-code', SESSION]);
+    assert.deepEqual([a.profiles.delegationMode, c.profiles.delegationMode], ['balanced', 'extreme']);
+    assert.notEqual(c.profiles.uiLanguage, 'zh-CN');
+    const kinds = (snap: any) => Object.fromEntries(snap.detectedClis.map((cli: any) => [cli.provider, Boolean(cli.native)]));
+    assert.deepEqual([kinds(a).antigravity, kinds(a).claude, kinds(c).antigravity, kinds(c).claude], [true, false, false, true]);
+    const refused = await antigravity.callTool({ name: 'create_task', arguments: { title: 'Too late', workspaceRoot: project } });
+    assert.equal(refused.isError, true);
   });
 
-  it('binds the session project, and runs a claude worker outside the session', async (t) => {
+  async function deferredBoard(t: TestContext) {
+    const { project, dataDir, env } = setup(t);
+    const store = activate(project, dataDir);
+    store.saveState({ githubProject: {
+      ...store.getState().githubProject, enabled: true, owner: 'org', repo: 'r', autoSyncOnTaskUpdate: false,
+      projectId: 'P', statusFieldId: 'F', statusColumns: [{ name: 'Staging', id: 'S' }, { name: 'Done', id: 'D' }],
+    } });
+    for (const [id, number] of [['TASK-1', 2], ['TASK-2', 9]] as const) {
+      store.createTask({ id, title: id, importedIssue: { owner: 'org', repo: 'r', number, url: `https://github.com/org/r/issues/${number}` } });
+    }
+    const now = new Date().toISOString();
+    store.saveWorkerMeta({
+      workerId: 'wrk_a', taskId: 'TASK-1', taskSource: 'github_project', title: 'Research', role: 'research',
+      provider: 'claude', native: true, model: 'inherit', reasoningEffort: 'low', status: 'running',
+      orchestratorNotified: false, createdAt: now, updatedAt: now,
+    });
+    assert.equal(adoptIssueIds(store), 0);
+    const ag = new Client({ name: 'antigravity', version: '0.0.0' }, { capabilities: {} });
+    await ag.connect(new StdioClientTransport({ command: 'node', args: [path.join(repoRoot, 'dist/server/index.js')], env, cwd: project }));
+    t.after(() => ag.close());
+    const call = async (name: string, args = {}) => {
+      const result = await ag.callTool({ name, arguments: { workspaceRoot: project, ...args } });
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      return result;
+    };
+    return { store, ag, project, env, call };
+  }
+
+  it('round-trips structured list_tasks IDs through public tools while snapshots keep internal IDs', async (t) => {
+    const { store, call } = await deferredBoard(t);
+    store.updateTask('TASK-2', { parentTaskId: 'TASK-1' });
+    const listed = await call('list_tasks');
+    const { tasks } = listed.structuredContent as { tasks: TaskRecord[] };
+    const taskId = tasks[1].id;
+    const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord; planPath: string };
+    assert.equal(read.task.githubIssue?.number, 9);
+    assert.deepEqual(tasks.map(t => [t.id, t.parentTaskId]), [['TASK-2', null], ['TASK-9', 'TASK-2']]);
+    assert.deepEqual(read.task, tasks[1]);
+    assert.equal(read.planPath, store.taskPlanPath('TASK-2'));
+    const updated = (await call('update_task', { taskId, notes: 'Issue 9' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([updated.task.id, updated.task.parentTaskId, updated.task.githubIssue?.number], ['TASK-9', 'TASK-2', 9]);
+    assert.equal(store.readTask('TASK-2')?.notes, 'Issue 9');
+    assert.equal(store.readTask('TASK-1')?.notes, '');
+
+    for (const name of ['open_workstream', 'app_get_snapshot']) {
+      const snap = (await call(name)).structuredContent as { tasks: TaskRecord[] };
+      assert.deepEqual(snap.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-1', null], ['TASK-2', 'TASK-1']], name);
+    }
+    const sidebar = (await call('app_update_task_status', { taskId: 'TASK-2', status: 'staging' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([sidebar.task.id, sidebar.task.githubIssue?.number], ['TASK-2', 9]);
+    const filtered = (await call('list_tasks', { statuses: ['staging'] })).structuredContent as { tasks: TaskRecord[] };
+    assert.deepEqual(filtered.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-9', 'TASK-2']]);
+
+    const created = (await call('create_task', { title: 'Draft', parentTaskId: tasks[0].id })).structuredContent as { task: TaskRecord };
+    assert.equal(created.task.parentTaskId, 'TASK-2');
+    assert.equal(store.readTask(created.task.id)?.parentTaskId, 'TASK-1');
+    const finalized = (await call('finalize_task_review', {
+      taskId, summary: 'Reviewed', question: { header: 'Next', question: 'Accept?', context: 'Review', options: ['Yes', 'No'] },
+    })).structuredContent as { task: TaskRecord; questionSet: { taskId: string } };
+    assert.deepEqual([finalized.task.id, finalized.task.parentTaskId, finalized.questionSet.taskId], ['TASK-9', 'TASK-2', 'TASK-9']);
+    assert.equal(store.listQuestionSets()[0].taskId, 'TASK-2');
+
+    const deleted = await call('delete_task', { taskId });
+    assert.match((deleted.content as { text: string }[])[0].text, /^Deleted TASK-9 /);
+    assert.equal((deleted.structuredContent as { id: string }).id, taskId);
+    assert.equal(store.readTask('TASK-2'), null);
+    assert.equal(store.readTask('TASK-1')?.githubIssue?.number, 2);
+  });
+
+  it('round-trips the public label through orchestrator tools and the internal ID through the sidebar', async (t) => {
+    const { store, call } = await deferredBoard(t);
+    const listed = (await call('list_tasks')).content as { text: string }[];
+    const taskId = /^- `([^`]+)` \[todo\] TASK-1$/m.exec(listed[0].text)?.[1];
+    assert.equal(taskId, 'TASK-2');
+    const read = (await call('read_task', { taskId })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([read.task.id, read.task.githubIssue?.number], ['TASK-2', 2]);
+    await call('update_task', { taskId, notes: 'Issue 2' });
+    assert.equal(store.readTask('TASK-1')?.notes, 'Issue 2');
+    assert.equal(store.readTask('TASK-2')?.notes, '');
+    const spawned = (await call('spawn_worker', {
+      taskId, provider: 'antigravity', role: 'review', title: 'Review', prompt: 'Review this task.',
+    })).structuredContent as { worker: WorkerRunMeta };
+    assert.equal(spawned.worker.taskId, 'TASK-1');
+    assert.equal(store.readWorkerMeta(spawned.worker.workerId)?.taskId, 'TASK-1');
+    const updated = (await call('app_update_task_status', { taskId, status: 'staging' })).structuredContent as { task: TaskRecord };
+    assert.deepEqual([updated.task.id, updated.task.githubIssue?.number], ['TASK-2', 9]);
+    assert.equal(store.readTask('TASK-1')?.status, 'in_progress');
+    assert.equal(store.readTask('TASK-2')?.status, 'staging');
+    const accepted = await call('app_merge_and_verify', { taskId, action: 'accept' });
+    assert.equal((accepted.structuredContent as { ok: boolean }).ok, true, JSON.stringify(accepted.content));
+    assert.equal(store.readTask('TASK-2')?.status, 'done');
+    assert.equal(store.readTask('TASK-1')?.status, 'in_progress');
+  });
+
+  it('targets the exact task ID from both sidebars while Issue renumbering waits', async (t) => {
+    const { store, ag, project, env } = await deferredBoard(t);
+    const claude = await session(t, env, project);
+    for (const [client, status] of [[ag, 'staging'], [claude.client, 'done']] as const) {
+      const result = await client.callTool({ name: 'app_update_task_status', arguments: { workspaceRoot: project, taskId: 'TASK-2', status } });
+      assert.notEqual(result.isError, true, JSON.stringify(result.content));
+      assert.equal(store.readTask('TASK-2')?.status, status);
+      assert.equal(store.readTask('TASK-1')?.status, 'todo');
+    }
+    assert.equal(store.resolveTaskId('#2'), 'TASK-1');
+    assert.equal(store.resolveTaskId('org/r#9'), 'TASK-2');
+    assert.equal(store.resolveTaskId('TASK-1'), 'TASK-1');
+    assert.equal(store.resolveTaskId('TASK-9', { preferInternalId: true }), 'TASK-2');
+    assert.equal(store.resolveTaskId('TASK-9'), 'TASK-2');
+  });
+
+  it('serializes first claims across hosts even when the first reader pauses', async (t) => {
+    const { project, dataDir, env, stops } = setup(t);
+    const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+    store.initializeProject();
+    // Pause Antigravity after reading unclaimed state. Claude Code tries to claim in that gap.
+    const ag = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { WorkstreamStore } from './dist/server/storage.js';
+      import { requireOrchestrator } from './dist/server/orchestrator.js';
+      const store = new WorkstreamStore({ workspaceRoot: process.env.CLAUDE_PROJECT_DIR });
+      const read = store.getState.bind(store);
+      store.getState = () => {
+        const state = read();
+        store.getState = read;
+        console.log('read');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        return state;
+      };
+      requireOrchestrator(store);
+    `], { cwd: repoRoot, env, stdio: ['ignore', 'pipe', 'inherit'] });
+    const closed = once(ag, 'close');
+    stops.push(() => closed);
+    await Promise.race([once(ag.stdout, 'data'), closed]);
+    assert.throws(() => requireOrchestrator(store), /Antigravity orchestrates this project/);
+    assert.equal((await closed)[0], 0);
+    assert.equal(store.getState().orchestratorHost, 'antigravity');
+    assert.equal(fs.existsSync(`${store.statePath}.lock`), false, 'A refused claim releases the lock');
+  });
+
+  it('recovers a crashed opener and keeps the host and conversation together through takeover', (t) => {
+    const { project, dataDir, env } = setup(t);
+    const store = new WorkstreamStore({ workspaceRoot: project, pluginDataDir: dataDir });
+    store.initializeProject();
+    store.saveState({ orchestratorHost: 'antigravity', orchestratorConversationId: 'first' });
+    const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { WorkstreamStore } from './dist/server/storage.js';
+      import { claimOnOpen } from './dist/server/orchestrator.js';
+      const store = new WorkstreamStore({ workspaceRoot: process.env.CLAUDE_PROJECT_DIR });
+      store.getState = () => process.exit(42);
+      claimOnOpen(store, 'interrupted');
+    `], { cwd: repoRoot, env, encoding: 'utf8' });
+    assert.equal(crashed.status, 42, crashed.stderr);
+    assert.ok(fs.existsSync(`${store.statePath}.lock`));
+    const owner = () => {
+      const state = store.getState();
+      return [state.orchestratorHost, state.orchestratorConversationId];
+    };
+    claimOnOpen(store, SESSION);
+    assert.deepEqual(owner(), ['antigravity', 'first']);
+    assert.match(takeOver(store), /Took over from Antigravity/);
+    assert.deepEqual(owner(), ['claude-code', null]);
+    claimOnOpen(store, SESSION);
+    assert.deepEqual(owner(), ['claude-code', SESSION]);
+    assert.equal(fs.existsSync(`${store.statePath}.lock`), false);
+  });
+
+  it('takes and names a task on a board by its Issue', async (t) => {
+    const { project, dataDir, env } = setup(t);
+    const store = activate(project, dataDir);
+    store.saveState({
+      taskSource: 'github_project',
+      githubProject: { ...store.getState().githubProject, enabled: true, owner: 'org', repo: 'r', autoSyncOnTaskUpdate: false },
+    });
+    const { id } = store.createTask({ title: 'One', importedIssue: { owner: 'org', repo: 'r', number: 188, url: 'https://github.com/org/r/issues/188' } });
+    const { client, call } = await session(t, env, project);
+    const text = async (name: string, args = {}) => ((await client.callTool({ name, arguments: args })).content as { text: string }[])[0]!.text;
+    assert.match(await text('list_tasks'), /^- `TASK-188` \[todo\] One$/);
+    assert.match(await text('update_task', { taskId: '#188', notes: 'n' }), /^Updated TASK-188:/);
+    assert.equal((await call('read_task', { taskId: '#188' })).planPath, store.taskPlanPath(id));
+    const { item } = await call('request_attention', { taskId: '#188', note: 'Look', target: store.taskPlanPath(id) });
+    assert.equal(item.taskId, id, 'Records keep the local ID');
+    assert.match(await text('read_task', { taskId: '#7' }), /No task for Issue #7/);
+  });
+
+  it('binds the session project, and runs a CLI worker outside the session', async (t) => {
     const { tmp, project, home, env } = setup(t);
     const worktree = path.join(tmp, 'session-worktree');
     fs.mkdirSync(worktree);
     const bin = path.join(home, '.local', 'bin');
     fs.mkdirSync(bin, { recursive: true });
-    // Stands in for the claude CLI: records its environment and exits without a handoff.
-    fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\n[ "$1" = "-p" ] && env > "$HOME/worker-env"\nexit 0\n', { mode: 0o755 });
+    // Stands in for the Antigravity CLI: records its environment and exits without a handoff.
+    fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\n[ "$1" = "--output-format" ] && env > "$HOME/worker-env"\nexit 0\n', { mode: 0o755 });
     const spec = launch({
       ...env,
       CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_USE_BEDROCK: '0',
@@ -501,7 +655,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       assert.equal(fs.existsSync(path.join(worktree, '.workstream')), false);
 
       const { worker } = await call('spawn_worker', {
-        taskId: task.id, title: 'Try', prompt: 'Report the environment.', provider: 'claude', model: 'sonnet', role: 'research',
+        taskId: task.id, title: 'Try', prompt: 'Report the environment.', provider: 'antigravity', model: 'inherit', role: 'research',
       }) as unknown as { worker: WorkerRunMeta };
       const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), worker.workerId,
         '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });
@@ -528,7 +682,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       }
     };
     /**
-     * A project with a stand-in for the claude CLI. It names its session and works until the test
+     * A project with a stand-in for the Antigravity CLI. It names its session and works until the test
      * writes `finish`. Then it leaves a handoff, or on `finish` = "empty" just ends, once.
      */
     function workerProject(t: TestContext) {
@@ -537,13 +691,13 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       const runs = path.join(home, 'runs.jsonl');
       const bin = path.join(home, '.local', 'bin');
       fs.mkdirSync(bin, { recursive: true });
-      fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node
+      fs.writeFileSync(path.join(bin, 'agy'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-if (args[0] !== '-p') process.exit(0);
+if (!args.includes('-p')) process.exit(0);
 const id = process.env.WORKSTREAM_WORKER_ID;
-fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ pid: process.pid, resumed: args[args.indexOf('--resume') + 1] === 'cli-1', message: args.at(-1) }) + '\\n');
-console.log(JSON.stringify({ type: 'system', session_id: 'cli-1' }));
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ pid: process.pid, resumed: args[args.indexOf('--conversation') + 1] === 'cli-1', message: args.at(-1) }) + '\\n');
+console.log(JSON.stringify({ event: 'init', conversation_id: 'cli-1' }));
 setInterval(() => {
   const finish = ${JSON.stringify(path.join(home, 'finish'))};
   if (!fs.existsSync(finish)) return;
@@ -570,7 +724,7 @@ setInterval(() => {
         const first = await session(t, env, project);
         await first.call('open_workstream', { workspaceRoot: project, orchestratorConversationId: SESSION });
         await first.call('create_task', { title: 'Long job' });
-        const { worker } = await first.call('spawn_worker', { taskId: 'TASK-1', title: 'Work', prompt: 'Do the long job.', provider: 'claude', model: 'sonnet', role: 'research' });
+        const { worker } = await first.call('spawn_worker', { taskId: 'TASK-1', title: 'Work', prompt: 'Do the long job.', provider: 'antigravity', model: 'inherit', role: 'research' });
         const id: string = worker.workerId;
         const meta = () => store.readWorkerMeta(id)!;
         await until('the CLI names its session', () => meta().sessionId === 'cli-1');
@@ -597,67 +751,6 @@ setInterval(() => {
       const { workers, handoffs } = await (await session(t, env, project)).call('list_workers', { workerId: id });
       assert.equal(workers[0].latestActivity, 'The long job is done.');
       assert.match(handoffs[id].handoff.whatWasImplemented, /after the session/);
-    });
-
-    const chrome = process.env.CHROME_BIN;
-    it('close the loop with the Orchestrator through the page, open or closed', { skip: chrome ? false : 'set CHROME_BIN' }, async (t) => {
-      const context = workerProject(t);
-      const { project, env, store, finish, spawn } = context;
-      env.LC_ALL = 'en_US.UTF-8';
-      // A stand-in for the person who presses what is on the page.
-      const person = (reports: boolean) => `
-        let reported = false;
-        setInterval(() => {
-          const press = (selector, text = '') => [...document.querySelectorAll(selector)].find((el) => el.textContent.includes(text))?.click();
-          if (document.querySelector('.ws-open-card')) return press('.ws-open-card button');
-          if (document.querySelector('.ws-inbox-batch-bar')) return press('.ws-inbox-batch-bar-send');
-          if (document.querySelector('.ws-decision-confirm')) return press('.ws-decision-confirm');
-          if (!${reports}) return press('.ws-dtab', 'Inbox');
-          if (reported) return;
-          reported = Boolean(document.querySelector('.ws-agent-menu'));
-          if (reported) press('.ws-popover-item', 'Report to');
-          else if (document.querySelector('.ws-dtab.active').textContent.includes('Agents')) press('main .ws-icon-btn');
-          else press('.ws-dtab', 'Agents');
-        }, 200);`;
-
-      const { first, id, meta } = await spawn();
-      await first.call('app_update_worker_profile', { uiLanguage: 'en' });
-      await first.call('queue_ask_user', { taskId: 'TASK-1', questions: [{ header: 'Scope', question: 'How much?', context: 'Either works.', options: ['Small', 'Large'] }] });
-
-      const turns: string[] = [];
-      let busy = true;
-      const visit = async (reports: boolean) => (await claudeApp(context, first.client, {
-        script: person(reports),
-        onMessage: (text) => {
-          if (!busy) turns.push(text);
-          return !busy;
-        },
-      })).visit();
-
-      // An answer that Claude refuses at first stays on the page, and then wakes the Orchestrator once.
-      const leave = await visit(false);
-      await until('the answer is recorded', () => store.readActiveSourceView().pendingQuestions.every(({ status }) => status !== 'pending'));
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
-      assert.equal(turns.length, 0);
-      busy = false;
-      await until('the answer starts a turn', () => turns.length > 0);
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
-      assert.equal(turns.length, 1);
-      assert.match(turns[0]!, /^\[Answered AskUser .*TASK-1.*\n- Scope: Small/);
-
-      // The watcher, which wakes the Orchestrator for a finished Worker, does not need the page.
-      await leave();
-      finish();
-      const watch = spawnSync('node', [path.join(repoRoot, 'scripts/watch-worker.mjs'), id,
-        '--workspace', project, '--interval-ms', '50', '--timeout-sec', '20'], { encoding: 'utf8' });
-      assert.match(watch.stdout, /STATUS=completed/, watch.stdout + watch.stderr);
-      assert.equal(meta().orchestratorNotified, false);
-
-      // Report on the page starts a turn, and only then marks the Worker as reported.
-      await visit(true);
-      await until('the report starts a turn', () => turns.length > 1);
-      assert.match(turns[1]!, new RegExp(`^\\[Workstream Worker completed\\] .*${id}`));
-      await until('the Worker is marked', () => meta().orchestratorNotified === true);
     });
 
     it('retry by themselves after their session has closed', async (t) => {

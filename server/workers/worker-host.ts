@@ -1,42 +1,50 @@
-import process from 'node:process';
-import { WorkstreamStore } from '../storage.js';
+import { Socket } from 'node:net';
+import { createInterface } from 'node:readline';
 import type { WorkerRunMeta } from '../types.js';
-import { WorkerRunner, type ResumeWorkerOptions, type SpawnWorkerOptions } from './runner.js';
-import { claimHost } from './worker-owner.js';
+import type { ResumeWorkerOptions, SpawnWorkerOptions } from './runner.js';
 
-/**
- * Runs one worker outside the server that asked for it, so that the worker outlives the Claude
- * Code session: `worker-host.js <workspaceRoot> <workerId>`, started by hosted-runner.ts.
- *
- * It does in a process of its own what WorkerRunner does inside a server: launch, transcript,
- * handoff and automatic retry. It answers once the CLI has started, and exits by itself when the
- * CLI has closed.
- */
 export type HostRequest =
   | { op: 'spawn'; options: Omit<SpawnWorkerOptions, 'onStatusChange'> }
   | { op: 'resume'; message: string; options?: Omit<ResumeWorkerOptions, 'onStatusChange'> }
   | { op: 'interrupt' };
 export type HostReply = { meta: WorkerRunMeta } | { error: string };
 
-const [workspaceRoot, workerId] = process.argv.slice(2);
-const store = new WorkstreamStore({ workspaceRoot });
-const runner = new WorkerRunner(store, claimHost);
+const [workerId, source] = process.argv.slice(2);
+const channel = new Socket({ fd: 3, readable: true, writable: true });
+const requests = createInterface({ input: channel });
+requests.on('error', () => channel.destroy());
 
-async function handle(request: Exclude<HostRequest, { op: 'interrupt' }>): Promise<void> {
-  let reply: HostReply;
+async function run() {
+  const lines = requests[Symbol.asyncIterator]();
+  if (source === '--launchd') channel.write('1');
+  const first = await lines.next();
+  if (first.done) return;
+  const { root, env, request } = JSON.parse(first.value) as {
+    root: string; env: NodeJS.ProcessEnv; request: Exclude<HostRequest, { op: 'interrupt' }>;
+  };
+  // The adapters read PATH, HOME and the orchestrator host at module initialization.
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, env);
+  const { WorkstreamStore } = await import('../storage.js');
+  const { WorkerRunner } = await import('./runner.js');
+  const { claimHost } = await import('./worker-owner.js');
+  delete process.env.WORKSTREAM_HOST;
+  const store = new WorkstreamStore({ workspaceRoot: root });
+  const runner = new WorkerRunner(store, claimHost);
+  const result = request.op === 'spawn'
+    ? runner.spawnWorker({ ...request.options, workerId })
+    : runner.resumeWorker(workerId, request.message, request.options);
+  const reply = (message: HostReply) => {
+    if (channel.writable) channel.end(JSON.stringify(message) + '\n');
+  };
+  void result.then(meta => reply({ meta }), err => reply({ error: err instanceof Error ? err.message : String(err) }));
   try {
-    const meta = request.op === 'spawn'
-      ? await runner.spawnWorker({ ...request.options, workerId })
-      : await runner.resumeWorker(workerId, request.message, request.options);
-    reply = { meta };
+    for await (const line of lines) {
+      if (JSON.parse(line).op === 'interrupt') runner.interruptWorker(workerId);
+    }
   } catch (err) {
-    reply = { error: err instanceof Error ? err.message : String(err) };
+    if (!channel.destroyed) throw err;
   }
-  // The session may have ended meanwhile. The worker goes on without it.
-  if (process.connected) process.send?.(reply, () => process.connected && process.disconnect?.());
 }
 
-process.on('message', (request: HostRequest) => {
-  if (request.op === 'interrupt') runner.interruptWorker(workerId);
-  else void handle(request);
-});
+await run();

@@ -199,6 +199,12 @@ process.exitCode = step === 'crash' ? 3 : 0;
       reasoningEffort: 'low',
       onStatusChange: (m) => {
         statuses.push(m.status);
+        if (m.status === 'running') {
+          const current = store.listWorkers().find(w => w.workerId === m.workerId)!;
+          assert.equal(current.status, 'running');
+          assert.equal(current.pid, null);
+          assert.equal(fs.readFileSync(path.join(store.workerRunDir(m.workerId), 'host.pid'), 'utf8'), 'server:' + process.pid);
+        }
       },
     });
     opts.onFirstExit?.(store, spawned);
@@ -221,7 +227,7 @@ process.exitCode = step === 'crash' ? 3 : 0;
       [retry.attempt, retry.limit, retry.reason],
       [1, 1, 'worker_exited_without_handoff']
     );
-    assert.ok(events.some((e) => e.type === 'orchestrator_rework'));
+    assert.equal(events.find((e) => e.type === 'orchestrator_rework')?.host, 'antigravity');
     assert.ok(!events.some((e) => e.type === 'orchestrator_steer'));
   });
 

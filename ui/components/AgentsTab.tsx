@@ -1,5 +1,7 @@
+import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
 import React, { useEffect, useMemo, useState } from 'react';
 import { positionMenu } from './positionMenu';
+import { taskLabels } from '../../server/task-label';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';
 import { useI18n, type MessageKey } from '../i18n';
 import {
@@ -130,6 +132,7 @@ export function AgentsTab({
   onOpenSettings,
 }: AgentsTabProps) {
   const { t } = useI18n();
+  const taskLabel = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ archived: true });
   const [menuId, setMenuId] = useState<string | null>(null);
@@ -172,7 +175,7 @@ export function AgentsTab({
       if (!q) return true;
       return (
         w.title.toLowerCase().includes(q) ||
-        w.taskId.toLowerCase().includes(q) ||
+        taskLabel(w.taskId).toLowerCase().includes(q) ||
         w.provider.toLowerCase().includes(q) ||
         w.model.toLowerCase().includes(q)
       );
@@ -276,7 +279,7 @@ export function AgentsTab({
                     const cliLabel =
                       snapshot.detectedClis.find((c) => c.provider === w.provider)?.label || w.provider;
                     const showSubtitle =
-                      cliMissing || (group.tone === 'active' && Boolean(w.latestActivity));
+                      cliMissing || unexpectedInterruption(w) || (group.tone === 'active' && Boolean(w.latestActivity));
 
                     return (
                       <div
@@ -308,7 +311,7 @@ export function AgentsTab({
                             <div className={`ws-agent-sub${cliMissing ? ' ws-agent-sub-warn' : ''}`}>
                               {cliMissing
                                 ? t('agents.cliMissing', { cli: cliLabel })
-                                : w.latestActivity}
+                                : unexpectedInterruption(w) ? t('session.status.unexpected') : w.latestActivity}
                             </div>
                           )}
                         </div>
@@ -353,7 +356,7 @@ export function AgentsTab({
                                   <span className="ws-popover-title">{t('agents.menu.stop')}</span>
                                 </button>
                               )}
-                              {(w.status === 'completed' || w.status === 'failed') &&
+                              {hasWorkerResult(w) &&
                                 !w.orchestratorNotified && (
                                   <button
                                     className="ws-popover-item"
