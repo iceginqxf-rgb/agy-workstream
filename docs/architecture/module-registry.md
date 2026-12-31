@@ -2,6 +2,8 @@
 
 last-verified: 2026-12-31
 
+增改模块时，请结合[全栈开发约束](../DEVELOPMENT-STANDARDS.md)检查依赖方向、双侧栏消费者和必补测试。
+
 文件数沿用 `fd72afe` 的统计。`server/`、`ui/`、`hooks/`、`scripts/` 共 93 个受版本控制文件，另计 `claude-code/` 的 2 个入口脚本和 14 个侧栏文件。清单和 Hook 注册配置不计入脚本数。入口与领域分开统计，目录位置不决定依赖方向。
 
 多宿主边界见[多宿主注册制架构](../MULTI-HOST-ARCHITECTURE.md)。`b881e56` 的领域组另含纯类型入口 `server/host-types.ts`，下表基线文件数不含此项。

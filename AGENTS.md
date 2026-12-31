@@ -4,6 +4,8 @@ last-verified: 2026-12-31
 
 Instructions and engineering guardrails for coding agents working in this repository.
 
+动手前请按[全栈开发约束](docs/DEVELOPMENT-STANDARDS.md)确认修改边界，交付时逐项核对四宿主影响矩阵。
+
 ## Project Mission
 
 `harness-workstream` 支持 Antigravity、Claude Code、Codex Desktop 和 Grok Bot，四个宿主共享服务端和 watcher。下文以 Antigravity 为例，宿主差异见 [Hosts](docs/ARCHITECTURE.md#7-hosts)。
