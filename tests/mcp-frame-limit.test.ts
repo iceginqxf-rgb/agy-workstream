@@ -431,6 +431,71 @@ for (const action of ['local_merge', 'accept']) {
   });
 }
 
+async function offlineProject(t: TestContext) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-task-frame-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(home, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const store = new WorkstreamStore({ workspaceRoot: path.join(home, 'project'), pluginDataDir: path.join(home, 'data') });
+  store.initializeProject();
+  store.saveState({ taskSource: 'github_project', githubProject: {
+    ...store.getState().githubProject, enabled: true, autoSyncOnTaskUpdate: true,
+    owner: 'org', repo: 'repo', projectId: 'P', projectNumber: 1,
+  } });
+  const client = await session(t, home, store, { PATH: home + path.delimiter + process.env.PATH });
+  return { store, ...client };
+}
+
+it('#214 Claude sidebar shows the GitHub sync failure returned by MCP', async t => {
+  const { store, rpc } = await offlineProject(t);
+  const sidebar = new Sidebar();
+  const notices: string[] = [];
+  sidebar.host = {
+    async call(name, args) {
+      return rpc('tools/call', { name, arguments: args }, name, undefined, name === 'app_trigger_github_sync');
+    },
+    toast: text => notices.push(text),
+    say: async () => null, redraw() {}, scrollToEnd() {}, readFile: async () => '', copy: async () => false,
+  };
+  await sidebar.bind(store.workspaceRoot);
+  await sidebar.syncGitHub();
+  assert.match(notices.join(' '), /GitHub sync failed/);
+});
+
+it('#214 oversized task writes keep the local result and GitHub sync failure', async t => {
+  const { store, call } = await offlineProject(t);
+  const notes = long.repeat(4);
+  const created = await call('create_task', { title: 'Large task', notes });
+  const [saved] = store.listTasks().tasks;
+  assert.equal(saved.notes, notes);
+  const id = store.taskLabel(saved);
+  const updated = await call('update_task', { taskId: id, title: 'Edited' });
+  for (const { structuredContent: data, content } of [created, updated]) {
+    assert.equal(data.truncated, true);
+    assert.equal(data.task?.id, id);
+    assert.equal(data.task.status, saved.status);
+    assert.match(data.syncError, /GitHub authentication failed/);
+    assert.match(content[0].text, /GitHub authentication failed/);
+  }
+});
+
+it('#214 oversized sync errors retain a bounded UTF-8 diagnostic', async () => {
+  let line = '';
+  const output = new Writable({ write(chunk, _encoding, done) { line = chunk.toString(); done(); } });
+  const transport = new FrameLimitedTransport(new PassThrough(), output);
+  await transport.send({ jsonrpc: '2.0', id: 1, result: {
+    content: [{ type: 'text', text: 'Updated TASK-42' }],
+    structuredContent: { task: { id: 'TASK-42', status: 'in_review' }, syncError: 'Sync failed ' + long.repeat(4) },
+  } });
+  await transport.close();
+  assert.ok(Buffer.byteLength(line) < 512 * 1024);
+  const data = JSON.parse(line).result.structuredContent;
+  assert.equal(data.truncated, true);
+  assert.match(data.syncError, /^Sync failed /);
+  assert.ok(jsonBytes(data.syncError) <= 2048);
+  assert.equal(data.task.id, 'TASK-42');
+  assert.equal(data.task.status, 'in_review');
+});
+
 it('#214 oversized responses retain the original request ID whenever a minimal error fits', async t => {
   let line = '';
   const output = new Writable({ write(chunk, _encoding, done) { line = chunk.toString(); done(); } });

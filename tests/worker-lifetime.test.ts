@@ -296,6 +296,31 @@ setTimeout(() => process.exit(1), 30000);
 }
 
 describe('worker lifetime', { skip: !fs.existsSync(server) || process.platform === 'win32', concurrency: 3 }, () => {
+  it('refuses to resume the same interrupted worker while its orphaned CLI is alive', async t => {
+    const { open, runs, terminate, owned } = project(t, false, 'other-os');
+    const { launch, call } = await open(true);
+    const { id, host, cli, marker, meta, finish } = await launch('implementation');
+    terminate(host);
+    await until('host exited', () => !alive(host));
+    await call('interrupt_worker', { workerId: id });
+    assert.equal(meta().status, 'interrupted');
+    assert.ok(alive(cli));
+
+    const resume = () => call('send_worker_message', { workerId: id, message: 'Continue' });
+    await assert.rejects(resume(), /still stopping/);
+    assert.equal(meta().status, 'interrupted');
+    assert.equal(meta().pid, cli);
+    assert.equal(runs().length, 1);
+
+    terminate(cli);
+    await until('orphaned CLI exited', () => !alive(cli));
+    await resume();
+    owned.add(Number(fs.readFileSync(marker, 'utf8')));
+    await until('resumed once', () => runs().length === 2);
+    assert.deepEqual(runs()[1], [meta().pid, 'resume', 'probe']);
+    await finish();
+  });
+
   it('does not overlap a draining writer with its replacement after interrupt', async t => {
     const { open, home, store } = project(t, false, 'other-os');
     const { launch, call } = await open(true);

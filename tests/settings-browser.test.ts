@@ -14,6 +14,10 @@ const bridge = `
     getHostContext() { return { locale: 'en' }; }
     callServerTool({ name, arguments: args }) {
       if (window.delivery) return window.delivery(name, args);
+      if (name === 'app_trigger_github_sync' && !args.ifStaleMs) {
+        return { isError: true, content: [{ type: 'text', text: 'GitHub sync failed' }],
+          structuredContent: { truncated: true, syncError: 'GitHub sync failed' } };
+      }
       if (name === 'app_list_prs') {
         return args.forceRefresh ? { isError: true, content: [{ type: 'text', text: 'list offline' }] }
           : { structuredContent: { repo: 'org/one', prs: [{ number: 7, title: 'one', state: 'OPEN', repo: 'one' }] } };
@@ -366,6 +370,13 @@ const probe = `
 
     await show('/a', true);
     await settings();
+    window.snapshot.state = { ...window.snapshot.state, taskSource: 'github_project',
+      githubProject: { enabled: true, owner: 'org', repo: 'one', projectNumber: 1, lastError: 'offline' } };
+    window.bridge.ontoolresult({ structuredContent: { ...window.snapshot } });
+    await tick();
+    await click('.ws-inline-callout-actions button');
+    check(document.querySelector('.ws-toast')?.textContent.includes('GitHub sync failed'), 'sync failure shown as success');
+    await show('/a', true);
     await click('fieldset .ws-select-trigger');
     await click('.ws-select-item', 1);
     await click('.ws-roles-toggle');

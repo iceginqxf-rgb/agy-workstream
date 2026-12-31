@@ -1505,6 +1505,11 @@ server.registerTool(
       );
     }
     const result = await runtime.github.syncAllTasks();
+    if (result.errors.length) {
+      const first = result.errors[0];
+      const syncError = preview(`GitHub sync failed (${result.errors.length}): ${first.taskId} — ${first.error}`, 2 * KiB);
+      return { ...jsonResult(syncError, { ...result, syncError }), isError: true };
+    }
     return jsonResult(`Synced ${result.synced} task(s).`, result);
   }
 );

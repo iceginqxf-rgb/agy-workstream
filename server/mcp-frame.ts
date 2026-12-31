@@ -1,7 +1,7 @@
 import { type Readable, Writable } from 'node:stream';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { jsonBytes, KiB, TOOL_FRAME_BYTES } from './mcp-result.js';
+import { jsonBytes, jsonResult, KiB, TOOL_FRAME_BYTES } from './mcp-result.js';
 import { hasWorkerResult } from './types.js';
 import { isTerminalStatus } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
@@ -235,6 +235,23 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
   };
 }
 
+// A local write can succeed while the GitHub update fails. Keep both outcomes
+// even if the task notes or the GitHub diagnostic alone exceed the frame limit.
+function truncatedResult(data: unknown, hint: string) {
+  const source = data as { task?: TaskRecord; syncError?: string | null; planPath?: string } | undefined;
+  const task = source?.task;
+  const syncError = source?.syncError && preview(source.syncError, 2 * KiB);
+  const text = [task && `${task.id} (${task.status})`, syncError, hint].filter(Boolean).join('\n');
+  const summary = task && taskSummary(task);
+  return jsonResult(text, {
+    truncated: true, hint, syncError,
+    task: summary && jsonBytes(summary) > 8 * KiB
+      ? { id: summary.id, status: summary.status, title: summary.title, linksCompacted: true }
+      : summary,
+    planPath: source?.planPath,
+  });
+}
+
 // Inspect the SDK's final envelope, including errors, id, JSON escaping and the newline.
 // The indivisible HTML resource has its own limit. Never send a partial page.
 export class FrameLimitedTransport extends StdioServerTransport {
@@ -307,7 +324,7 @@ export class FrameLimitedTransport extends StdioServerTransport {
     if (id !== undefined) {
       const fallback: JSONRPCMessage = result && 'content' in result
         ? { jsonrpc: '2.0', id, result: {
-          content: [{ type: 'text', text: hint }], structuredContent: { truncated: true, hint },
+          ...truncatedResult(result.structuredContent, hint),
           isError: result.isError,
         } }
         : { jsonrpc: '2.0', id, error: { code: -32603, message: hint, data: { truncated: true } } };

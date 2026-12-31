@@ -856,6 +856,11 @@ export class WorkerRunner {
         if (!isCurrent()) return this.store.requireActiveWorker(workerId);
         meta = this.store.requireActiveWorker(workerId);
       }
+      // The host can disappear before its CLI. The write slot excludes this
+      // worker, but even a read-only resume would share its output files.
+      if (hasLiveInterruptedCli(meta)) {
+        throw new Error(`Worker ${workerId} is still stopping. Wait for its previous CLI to exit before resuming.`);
+      }
     }
     if (previous) {
       await this.waitForPreviousChild(workerId, isCurrent);
