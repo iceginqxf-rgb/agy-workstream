@@ -469,6 +469,9 @@ describe('WorkerRunner mid-run steering', () => {
       directUserTurn: false,
     });
     assert.equal(resumedOrch.status, 'running');
+    assert.equal(resumedOrch.createdAt, orchMeta.createdAt);
+    assert.ok(resumedOrch.turnStartedAt && resumedOrch.turnStartedAt > orchMeta.createdAt);
+    assert.equal(store.requireActiveWorker(orchMeta.workerId).turnStartedAt, resumedOrch.turnStartedAt);
     const orchEvents = store.readWorkerLogs(orchMeta.workerId, 500);
     assert.equal(orchEvents.map(line => JSON.parse(line)).find(e => e.type === 'orchestrator_rework')?.host, 'antigravity');
     assert.ok(!orchEvents.some((l) => l.includes('"type":"orchestrator_steer"')));

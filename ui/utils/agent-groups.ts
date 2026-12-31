@@ -121,29 +121,40 @@ function isUnreviewedFailure(w: WorkerRunMeta) {
   return (w.status === 'failed' || unexpectedInterruption(w)) && !w.orchestratorNotified;
 }
 
+function isWaveAnchor(w: WorkerRunMeta) {
+  return w.status === 'running' || isUnreviewedFailure(w);
+}
+
+function turnStart(w: WorkerRunMeta) {
+  return w.turnStartedAt ?? w.createdAt;
+}
+
+function isLaterTurn(w: WorkerRunMeta, prev: WorkerRunMeta) {
+  return turnStart(w) === turnStart(prev)
+    ? (w.updatedAt ?? '') > (prev.updatedAt ?? '')
+    : turnStart(w) > turnStart(prev);
+}
+
 export function getWaveState(snapshot: Pick<WorkstreamSnapshot, 'tasks' | 'workers'>) {
   const statuses = new Map(snapshot.tasks.map(t => [t.id, t.status]));
   const latest = new Map<string, WorkerRunMeta>();
   for (const w of snapshot.workers) {
     if (w.archived) continue;
-    if (w.status !== 'running' && !isUnreviewedFailure(w) &&
-        (w.status !== 'completed' || isTerminalStatus(statuses.get(w.taskId)))) continue;
-    // 先按任务去重，避免复核旧记录改变波次，或由旧尝试连接两个独立区间。
+    const anchor = isWaveAnchor(w);
+    if (!anchor && (w.status !== 'completed' || isTerminalStatus(statuses.get(w.taskId)))) continue;
+    // 同任务的已完成复核不能遮蔽运行或待复核失败，优先级相同时选最近一轮。
     const prev = latest.get(w.taskId);
-    if (!prev || w.createdAt > prev.createdAt ||
-        (w.createdAt === prev.createdAt && (w.updatedAt ?? '') > (prev.updatedAt ?? ''))) {
-      latest.set(w.taskId, w);
-    }
+    if (!prev || (anchor !== isWaveAnchor(prev) ? anchor : isLaterTurn(w, prev))) latest.set(w.taskId, w);
   }
 
   const activeWorkers: WorkerRunMeta[] = [];
   const intervals = [];
   for (const worker of latest.values()) {
-    const start = Date.parse(worker.createdAt);
-    const end = worker.status === 'running' ? Infinity : Date.parse(worker.finishedAt || worker.createdAt);
+    const start = Date.parse(turnStart(worker));
+    const end = worker.status === 'running' ? Infinity : Date.parse(worker.finishedAt || turnStart(worker));
     if (!Number.isFinite(start) || !(end >= start)) {
       // 时间不明的锚点单独显示，不能借此连入历史记录。
-      if (worker.status === 'running' || isUnreviewedFailure(worker)) activeWorkers.push(worker);
+      if (isWaveAnchor(worker)) activeWorkers.push(worker);
       continue;
     }
     intervals.push({ worker, start, end });
@@ -154,7 +165,7 @@ export function getWaveState(snapshot: Pick<WorkstreamSnapshot, 'tasks' | 'worke
   let group: WorkerRunMeta[] = [];
   let end = -Infinity;
   const appendAnchored = () => {
-    if (group.some(w => w.status === 'running' || isUnreviewedFailure(w))) {
+    if (group.some(isWaveAnchor)) {
       for (const w of group) activeWorkers.push(w);
     }
   };

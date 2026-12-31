@@ -2314,6 +2314,19 @@ describe('Claude Code sidebar: wave dock', () => {
     assert.ok(show().get('agent-report:one'));
   });
 
+  it('恢复实现 Worker 时保留锚点并排除空闲期任务和同任务已完成复核', async () => {
+    const { show } = await start(project({ workers: [
+      worker('impl', 'TASK-7', { createdAt: '2025-01-01T00:00:00Z', turnStartedAt: '2026-12-01T00:00:00Z' }),
+      worker('review', 'TASK-7', { status: 'completed', role: 'review', finishedAt: AT }),
+      worker('other', 'TASK-8', { status: 'completed', finishedAt: AT }),
+    ] }));
+    assert.ok(show().get('wave').props.label.includes('0/1'));
+    show().press('wave');
+    assert.ok(show().get('wave:impl'));
+    assert.equal(show().find('wave:review'), undefined);
+    assert.equal(show().find('wave:other'), undefined);
+  });
+
   it('shows a single task on a short page and removes its backdrop when the wave ends', async () => {
     const { sb, host, show } = await start(project({ workers: [worker('one', 'TASK-7')] }));
     const screen = new Screen(sb, 'desktop', 32, { rows: 40, scrollOffset: 0 });

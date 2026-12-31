@@ -1019,6 +1019,8 @@ export class WorkerRunner {
           : 'Restarting worker with follow-up instructions...';
       }
       this.store.appendWorkerEvent(workerId, { type: eventType, text: message, ...(!directUserTurn && { host: HOST }) });
+      // 运行中的指引和自动重试仍属于同一轮，结束后恢复才开启新区间。
+      if (!autoRetry && meta.status !== 'running') meta.turnStartedAt = nowIso();
       meta.status = 'running';
       meta.archived = false;
       this.store.saveWorkerMeta(meta);

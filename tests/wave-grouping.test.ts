@@ -86,6 +86,7 @@ function fixture(t: TestContext) {
   const edits: number[] = [];
   const closes: number[] = [];
   const fail = new Set<number>();
+  const onEdit = new Map<number, () => void>();
   const calls: string[][] = [];
   const runGh = async (args: string[]) => {
     calls.push(args);
@@ -110,6 +111,7 @@ function fixture(t: TestContext) {
         const id = args[args.indexOf('--id') + 1];
         const node = [...nodes.values()].find(node => node.id === id)!;
         const number = node.content.number;
+        onEdit.get(number)?.();
         if (fail.has(number)) throw new Error('写入失败');
         node.statusValue = { optionId: args[args.indexOf('--single-select-option-id') + 1]! };
         edits.push(number);
@@ -137,7 +139,7 @@ function fixture(t: TestContext) {
       assert.equal(!!meta.archived, status !== 'waiting');
     }
   }
-  return { store, sync, card, edits, closes, calls, fail, addWorkers, checkDone };
+  return { store, sync, card, options, edits, closes, calls, fail, onEdit, addWorkers, checkDone };
 }
 
 it('一个 PR 同时完成正文、GitHub 关闭引用和多个显式链接的任务，归档终态 Worker', async (t: TestContext) => {
@@ -207,4 +209,120 @@ it('合并流水线逐项处理任务，一个看板写入失败不阻断其他�
   f.fail.clear();
   assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
   assert.deepEqual(f.edits, [216, 215]);
+});
+
+it('恢复实现 Worker 后只按本轮起点计算重叠，复核完成不能遮蔽锚点', () => {
+  const resumed = { ...run('实现', 0), turnStartedAt: time(20) };
+  const idle = run('历史', 6, 9);
+  const review = { ...run('复核', 12, 16), taskId: '实现', role: 'review' as const };
+  for (const workers of [[idle, resumed], [resumed, idle, review], [review, idle, resumed]]) {
+    const state = wave(workers);
+    assert.equal(label(state), '批次 · 0/1 已完成');
+    assert.deepEqual(state.activeWorkers, [resumed]);
+  }
+  const ended = { ...resumed, status: 'completed' as const, finishedAt: time(23) };
+  assert.equal(label(wave([idle, review, ended, run('并行', 22)])), '批次 · 1/2 已完成');
+});
+
+it('关闭后写入失败，用户改到 QA 或清空时取消自动完成，显式选列仍生效', async (t: TestContext) => {
+  const f = fixture(t);
+  for (const n of [1, 2, 3]) {
+    f.card(n, '1', 'CLOSED');
+    f.fail.add(n);
+  }
+  assert.equal((await f.sync.syncAllTasks()).errors.length, 3);
+  f.fail.clear();
+  f.card(1, '3', 'CLOSED');
+  f.card(2, null, 'CLOSED');
+  f.card(3, '3', 'CLOSED');
+  f.store.updateTask('TASK-3', { status: 'done' });
+  assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
+  assert.deepEqual(f.edits, [3]);
+  for (const [id, status] of [['TASK-1', 'gh:P:3'], ['TASK-2', 'gh:P:']] as const) {
+    const task = f.store.requireActiveTask(id);
+    assert.equal(task.status, status);
+    assert.equal(task.githubStatusPending, false);
+  }
+  assert.equal((await f.sync.syncAllTasks()).synced, 0);
+});
+
+it('确认合并后以远端当前列为准，只完成进行中和待审核任务', async (t: TestContext) => {
+  const f = fixture(t);
+  for (const n of [215, 216, 217, 218, 220, 221]) f.card(n, n === 216 ? null : '1');
+  assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
+  for (const n of [218, 220, 221]) {
+    f.store.updateTask('TASK-' + n, { addLinks: [{ pr_url: 'https://github.com/org/r/pull/300' }] });
+  }
+  f.addWorkers(215);
+  f.addWorkers(216);
+  f.card(215, '3');
+  f.card(217, '0');
+  f.card(220, '4');
+  f.card(221, '已删除');
+  const result = await f.sync.mergePullRequest({ prNumber: 300, expectedRepo: 'org/r', deleteBranch: false });
+  if (!result.merged) throw new Error(result.reason);
+  assert.deepEqual(f.edits.sort(), [217, 218]);
+  assert.deepEqual([215, 216, 217, 218, 220, 221].map(n => f.store.requireActiveTask('TASK-' + n).status),
+    ['gh:P:3', 'gh:P:', 'done', 'done', 'staging', 'in_review']);
+  for (const n of [215, 216]) {
+    assert.equal(f.store.requireActiveTask('TASK-' + n).githubStatusPending, false);
+    assert.ok(!f.store.requireActiveWorker('wrk_' + n + 'completed').archived);
+  }
+});
+
+it('合并后的自动写入失败，直接重试也须重新读取远端自定义列', async (t: TestContext) => {
+  const f = fixture(t);
+  f.card(215, '1');
+  await f.sync.syncAllTasks();
+  f.fail.add(215);
+  await f.sync.mergePullRequest({ prNumber: 300, expectedRepo: 'org/r', deleteBranch: false });
+  f.fail.clear();
+  f.card(215, '3');
+  const task = await f.sync.syncTask(f.store.requireActiveTask('TASK-215'));
+  assert.equal(task.status, 'gh:P:3');
+  assert.equal(task.githubStatusPending, false);
+  assert.deepEqual(f.edits, []);
+});
+
+it('写入超时后重读卡片，不能在内部重试时覆盖新选列', async (t: TestContext) => {
+  const f = fixture(t);
+  f.card(1, '0', 'CLOSED');
+  f.onEdit.set(1, () => {
+    f.onEdit.delete(1);
+    f.card(1, '3', 'CLOSED');
+    throw new Error('ETIMEDOUT');
+  });
+  assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
+  assert.equal(f.calls.filter(args => args[1] === 'item-edit').length, 1);
+  assert.equal(f.store.requireActiveTask('TASK-1').status, 'gh:P:3');
+  assert.deepEqual(f.edits, []);
+});
+
+it('关闭纠正失败后重新打开 Issue，直接重试放弃自动完成', async (t: TestContext) => {
+  const f = fixture(t);
+  f.card(1, '1', 'CLOSED');
+  f.fail.add(1);
+  assert.equal((await f.sync.syncAllTasks()).errors.length, 1);
+  f.card(1, '1', 'OPEN');
+  f.fail.clear();
+  const task = await f.sync.syncTask(f.store.requireActiveTask('TASK-1'));
+  assert.equal(task.status, 'in_review');
+  assert.equal(task.githubStatusPending, false);
+  assert.deepEqual(f.edits, []);
+});
+
+it('Done 列被删除后不重试旧目标，也不在合并时改动卡片', async (t: TestContext) => {
+  const f = fixture(t);
+  f.card(1, '1', 'CLOSED');
+  f.card(215, '0');
+  f.fail.add(1);
+  assert.equal((await f.sync.syncAllTasks()).errors.length, 1);
+  f.fail.clear();
+  f.options.splice(2, 1);
+  await f.sync.mergePullRequest({ prNumber: 300, expectedRepo: 'org/r', deleteBranch: false });
+  assert.deepEqual((await f.sync.syncAllTasks()).errors, []);
+  assert.equal(f.store.requireActiveTask('TASK-1').status, 'in_review');
+  assert.equal(f.store.requireActiveTask('TASK-215').status, 'in_progress');
+  assert.deepEqual(f.edits, []);
+  assert.equal((await f.sync.syncAllTasks()).synced, 0);
 });

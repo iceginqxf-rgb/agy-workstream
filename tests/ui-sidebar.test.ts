@@ -71,7 +71,7 @@ it('renders all project tasks once including waiting, missing and unset groups',
   assert.equal(getWaveState(snap).visible, false);
 });
 
-it('derives Wave visibility from the latest eligible non-archived run per task', () => {
+it('批次显隐优先保留同任务未归档的运行或失败锚点', () => {
   const running = { ...worker, status: 'running' as const };
   const failed = { ...worker, status: 'failed' as const };
   assert.equal(getWaveState(snapshot()).visible, false);
@@ -82,24 +82,29 @@ it('derives Wave visibility from the latest eligible non-archived run per task',
   assert.equal(getWaveState(snapshot({ ...failed, orchestratorNotified: true })).visible, false);
   assert.equal(getWaveState(snapshot(failed)).visible, true);
   const newer = { ...worker, workerId: 'b', updatedAt: '2026-12-28T12:01:00Z' };
-  assert.equal(getWaveState(snapshot(running, newer)).visible, false);
+  assert.equal(getWaveState(snapshot(running, newer)).visible, true);
   const wave = getWaveState(snapshot(newer, failed, { ...running, workerId: 'c', taskId: 'TASK-75' }));
   assert.equal(wave.visible, true);
-  assert.equal(wave.hasFailed, false);
-  assert.deepEqual(wave.activeWorkers.map(w => w.workerId), ['b', 'c']);
+  assert.equal(wave.hasFailed, true);
+  assert.deepEqual(wave.activeWorkers.map(w => w.workerId), ['a', 'c']);
 });
 
 it('网页侧栏在单任务和并行任务下显示共享的批次进度', async () => {
   const { MilestoneBar } = await import('../ui/components/MilestoneBar.js');
   const running = { ...worker, status: 'running' as const };
-  for (const workers of [[running], [running, { ...worker, workerId: 'b', taskId: 'TASK-75', finishedAt: timestamp }]]) {
+  const past = { ...worker, workerId: 'b', taskId: 'TASK-75', finishedAt: timestamp };
+  const resumed = { ...running, createdAt: '2026-12-01T00:00:00Z', turnStartedAt: '2026-12-29T00:00:00Z' };
+  const review = { ...worker, workerId: 'review', role: 'review' as const, finishedAt: timestamp };
+  for (const [workers, progress] of [
+    [[running], '0/1'], [[running, past], '1/2'], [[resumed, past, review], '0/1'],
+  ] as [WorkerRunMeta[], string][]) {
     const html = renderToStaticMarkup(createElement(I18nProvider, {
       rawLocale: 'zh-CN',
       children: createElement(MilestoneBar, {
         wave: getWaveState(snapshot(...workers)), taskLabel: (id: string) => id, onOpenAgentSession: noop,
       }),
     }));
-    assert.ok(html.includes(workers.length === 1 ? '0/1' : '1/2'));
+    assert.ok(html.includes(progress));
   }
 });
 
