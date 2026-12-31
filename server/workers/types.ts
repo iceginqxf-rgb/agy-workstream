@@ -1,4 +1,4 @@
-import type { DetectedCliInfo, ReasoningEffort, WorkerProvider } from '../types.js';
+import type { CodexServiceTier, DetectedCliInfo, ReasoningEffort, WorkerProvider } from '../types.js';
 
 export interface WorkerCommandSpec {
   command: string;
@@ -21,6 +21,7 @@ export interface WorkerStartParams {
   prompt: string;
   model: string;
   reasoningEffort: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
   worktreePath: string;
   sharedDir: string;
   handoffSchemaPath: string;

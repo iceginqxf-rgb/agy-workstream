@@ -1,6 +1,7 @@
+import type { CodexServiceTier } from './service-tier.js';
 import type { OrchestratorHost } from './host-types.js';
 import type { StatusColumn, StatusOption, TaskStatus } from './task-status.js';
-export type { StatusOption, TaskStatus };
+export type { CodexServiceTier, StatusOption, TaskStatus };
 
 export type TaskPriority = 'Urgent' | 'High' | 'Medium' | 'Low';
 
@@ -139,6 +140,7 @@ export interface WorkerProfileSelection {
   provider: WorkerProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
 }
 
 export type UiLanguagePreference =
@@ -191,6 +193,7 @@ export interface WorkerRunMeta {
   provider: WorkerProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
   sessionId?: string | null;
   status: WorkerRunStatus;
   failureReason?: WorkerFailureReason | null;

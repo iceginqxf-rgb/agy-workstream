@@ -1,6 +1,7 @@
+import type { CodexServiceTier } from '../server/service-tier.js';
 import type { HostBrand, OrchestratorHost } from '../server/host-types.js';
 import type { StatusOption, TaskStatus } from '../server/task-status.js';
-export type { StatusOption, TaskStatus };
+export type { CodexServiceTier, StatusOption, TaskStatus };
 export type WorkerProvider = 'codex' | 'droid' | 'pi' | 'claude' | 'antigravity';
 export type AgentBrand = WorkerProvider | HostBrand;
 export type ReasoningEffort =
@@ -39,6 +40,7 @@ export interface WorkerProfileSelection {
   provider: WorkerProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
 }
 
 export interface TaskRecord {
@@ -83,6 +85,7 @@ export interface WorkerRunMeta {
   provider: WorkerProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
+  serviceTier?: CodexServiceTier;
   sessionId?: string | null;
   branchName?: string | null;
   status: 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted';

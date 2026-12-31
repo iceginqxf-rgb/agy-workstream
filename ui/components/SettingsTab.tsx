@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type {
+  CodexServiceTier,
   DelegationMode,
   ReasoningEffort,
   UiLanguagePreference,
@@ -17,7 +18,10 @@ import {
   formatTimeShort,
   type MessageKey,
 } from '../i18n';
-import { bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices } from '../utils/cli-models';
+import {
+  bestAvailableCli, buildModelOptions, firstModel, resolveEffortChoices,
+  selectedServiceTier, serviceTierOptions, supportsServiceTier,
+} from '../utils/cli-models';
 import { MODES, resolvePendingMode } from '../utils/delegation-mode';
 import { WORKER_ROLES } from '../utils/worker-roles';
 import { SelectMenu } from './Controls';
@@ -42,11 +46,7 @@ interface SettingsTabProps {
   onChangeLanguage: (next: UiLanguagePreference) => void;
   delegationMode: DelegationMode;
   onChangeDelegationMode: (mode: DelegationMode) => void;
-  onSaveProfile: (patch: {
-    defaultProfile?: WorkerProfileSelection;
-    roleOverrides?: Partial<Record<OverridableRole, WorkerProfileSelection | null>>;
-    autoNotifyOrchestrator?: boolean;
-  }) => void;
+  onSaveProfile: (profile: WorkerProfileSelection, roles: RoleDrafts) => void;
   onTriggerGitHubSync: (opts?: { silent?: boolean; ifStaleMs?: number }) => void;
   onRefreshClis: (opts?: { silent?: boolean }) => void;
   onRefreshCliStatus: () => void;
@@ -190,6 +190,7 @@ export function SettingsTab({
   const [effort, setEffort] = useState<ReasoningEffort>(
     snapshot.profiles.defaultProfile.reasoningEffort
   );
+  const [serviceTier, setServiceTier] = useState(snapshot.profiles.defaultProfile.serviceTier);
   const cliScanRef = useRef(false);
   const savedRoles = JSON.stringify(snapshot.profiles.roleOverrides ?? {});
   const [roleDrafts, setRoleDrafts] = useState<RoleDrafts>(() => JSON.parse(savedRoles));
@@ -209,10 +210,12 @@ export function SettingsTab({
     setProvider(dp.provider);
     setModel(dp.model);
     setEffort(dp.reasoningEffort);
+    setServiceTier(dp.serviceTier);
   }, [
     snapshot.profiles.defaultProfile.provider,
     snapshot.profiles.defaultProfile.model,
     snapshot.profiles.defaultProfile.reasoningEffort,
+    snapshot.profiles.defaultProfile.serviceTier,
   ]);
 
   const hasWorkspace = Boolean(snapshot.state.workspaceRoot);
@@ -306,7 +309,9 @@ export function SettingsTab({
   }, [effortChoices, effort]);
 
   const handleProviderChange = (next: WorkerProvider) => {
+    if (provider === next) return;
     setProvider(next);
+    setServiceTier(undefined);
     const nextCli = snapshot.detectedClis.find((c) => c.provider === next);
     const nextModel = firstModel(nextCli);
     if (nextModel) {
@@ -351,21 +356,18 @@ export function SettingsTab({
     });
   };
 
-  const handleSave = () => {
-    const roleOverrides: Partial<Record<OverridableRole, WorkerProfileSelection | null>> = {};
-    for (const role of WORKER_ROLES) {
-      const draft = roleDrafts[role];
-      roleOverrides[role] = draft ? { ...draft, model: draft.model.trim() || 'inherit' } : null;
-    }
-    onSaveProfile({
-      defaultProfile: {
-        provider,
-        model: model.trim() || 'inherit',
-        reasoningEffort: effort,
-      },
-      roleOverrides,
-    });
-  };
+  const handleSave = () => onSaveProfile({ provider, model, reasoningEffort: effort, serviceTier }, roleDrafts);
+
+  const tierPicker = (value: CodexServiceTier | undefined, change: (tier?: CodexServiceTier) => void) => (
+    <div className="ws-field">
+      <label className="ws-label">{t('settings.serviceTier')}</label>
+      <SelectMenu
+        value={value ?? 'inherit'}
+        options={serviceTierOptions(t)}
+        onChange={(val) => change(selectedServiceTier(val))}
+      />
+    </div>
+  );
 
   const missingCli = selectedCli && !selectedCli.available ? selectedCli : null;
   const fallbackCli = missingCli
@@ -547,6 +549,8 @@ export function SettingsTab({
             </div>
           </div>
 
+          {supportsServiceTier(provider) && tierPicker(serviceTier, setServiceTier)}
+
           <button
             type="button"
             className="ws-roles-toggle"
@@ -626,6 +630,9 @@ export function SettingsTab({
                           }
                         />
                       </div>
+                    )}
+                    {draft && supportsServiceTier(draft.provider) && tierPicker(draft.serviceTier, (tier) =>
+                      setRoleDraft(role, { ...draft, serviceTier: tier })
                     )}
                   </div>
                 );

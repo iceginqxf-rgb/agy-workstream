@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { CODEX_SERVICE_TIERS, serviceTierFields } from './service-tier.js';
 import { isProjectStatus, STANDARD_STATUSES } from './task-status.js';
 
 // The SDK uses input-mode JSON Schema. Advertise only known keys as before,
@@ -278,11 +279,16 @@ export const UiLanguagePreferenceSchema = z.enum([
 
 export const DelegationModeSchema = z.enum(['default', 'balanced', 'extreme']);
 
+export const CodexServiceTierSchema = z.enum(CODEX_SERVICE_TIERS);
+
 export const WorkerProfileSelectionSchema = toolObject({
   provider: WorkerProviderSchema,
   model: NonEmptyStringSchema,
   reasoningEffort: ReasoningEffortSchema,
-});
+  serviceTier: CodexServiceTierSchema.optional(),
+}).transform(({ serviceTier, ...profile }) => ({
+  ...profile, ...serviceTierFields(profile.provider, serviceTier),
+}));
 
 // A record skips the value when its key is invalid. For malformed patches
 // report both errors at the original key, in the order the caller sent them.

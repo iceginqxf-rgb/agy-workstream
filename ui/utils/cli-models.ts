@@ -1,5 +1,33 @@
 /** Model and reasoning-effort choices per CLI, shared by both sidebars. */
-import type { DetectedCliInfo, ReasoningEffort, WorkerProvider } from '../types';
+import { CODEX_SERVICE_TIERS, serviceTierFields, supportsServiceTier } from '../../server/service-tier';
+import type { Translate } from '../i18n/translate';
+import type { DetectedCliInfo, ReasoningEffort, WorkerProfileSelection, WorkerProvider } from '../types';
+import { WORKER_ROLES, type CanonicalWorkerRole } from './worker-roles';
+
+export { supportsServiceTier };
+
+export function serviceTierOptions(t: Translate) {
+  return [
+    { value: 'inherit', label: t('settings.serviceTier.inherit') },
+    ...CODEX_SERVICE_TIERS.map(value => ({ value, label: t(`settings.serviceTier.${value}`) })),
+  ];
+}
+
+export function selectedServiceTier(value: string) {
+  return CODEX_SERVICE_TIERS.find(tier => tier === value);
+}
+
+export function workerProfilePatch(
+  profile: WorkerProfileSelection,
+  roles: Partial<Record<CanonicalWorkerRole, WorkerProfileSelection>>
+) {
+  const clean = ({ provider, model, reasoningEffort, serviceTier }: WorkerProfileSelection) => ({
+    provider, model: model.trim() || 'inherit', reasoningEffort, ...serviceTierFields(provider, serviceTier),
+  });
+  const roleOverrides: Partial<Record<CanonicalWorkerRole, WorkerProfileSelection | null>> = {};
+  for (const role of WORKER_ROLES) roleOverrides[role] = roles[role] ? clean(roles[role]) : null;
+  return { defaultProfile: clean(profile), roleOverrides };
+}
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
