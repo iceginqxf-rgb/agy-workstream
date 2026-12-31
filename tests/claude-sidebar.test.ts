@@ -2443,3 +2443,16 @@ describe('Claude Code sidebar: icons', () => {
     }
   });
 });
+
+it('opens the canonical plan from Files and falls back only for older snapshots', async () => {
+  const planPath = ROOT + '/plans/current/plan.md';
+  const links = [{ document: { path: 'unrelated.md' } }];
+  const { sb, show, press } = await start(project({ tasks: [
+    task('TASK-1', { links, planPath }), task('TASK-2', { links }),
+  ] }));
+  sb.open('files');
+  assert.ok(show().get('file:' + ROOT + '/.workstream/tasks/TASK-2/plan.md'));
+  assert.equal(show().find(/unrelated/), undefined);
+  await press('file:' + planPath);
+  assert.equal(sb.files.get(planPath)?.text, '# Plan');
+});

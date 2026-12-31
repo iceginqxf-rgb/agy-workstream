@@ -460,7 +460,7 @@ function buildSnapshot(runtime: WorkstreamRuntime, sidebar = false): WorkstreamS
   const waitingTaskIds = store.computeWaitingTaskIds(workers, pendingQuestions);
   return compactSnapshot({
     state: { ...state, githubProject: ghProject, initialized: store.isInitialized() },
-    tasks,
+    tasks: tasks.map(task => ({ ...task, planPath: store.taskPlanPath(task.id) })),
     waitingTaskIds,
     ledger: store.getLedger(),
     workers,
@@ -1176,13 +1176,17 @@ server.registerTool(
   async ({ taskId: ref, prUrl, summary, ledgerCurrent, ledgerHistoryEntry, progressEstimate, question, workspaceRoot }) => {
     const runtime = await resolveOrchestratorRuntime(workspaceRoot);
     const { store } = runtime;
-    const taskId = store.resolveTaskId(ref);
-    const current = store.requireActiveTask(taskId);
-    const updated = store.updateTask(taskId, {
-      status: current.status === 'in_review' ? undefined : 'in_review',
-      addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
+    const { task, questionSet } = store.withQuestionQueue(enqueue => {
+      const taskId = store.resolveTaskId(ref);
+      const current = store.requireActiveTask(taskId);
+      const updated = store.updateTask(taskId, {
+        status: current.status === 'in_review' ? undefined : 'in_review',
+        addLinks: prUrl ? [{ pr_url: prUrl }] : undefined,
+      });
+      ackTerminalWorkersForTask(store, taskId);
+      const questionSet = question ? enqueue({ taskId, questions: [question] }) : null;
+      return { task: publicTask(store, updated), questionSet };
     });
-    ackTerminalWorkersForTask(store, taskId);
     if (store.getState().githubProject.enabled) {
       // Interval 0: the default freshness gate would skip pushing this change.
       runtime.github.maybeAutoSync(0);
@@ -1191,8 +1195,6 @@ server.registerTool(
     if (ledgerCurrent !== undefined || ledgerHistoryEntry !== undefined || progressEstimate !== undefined) {
       store.updateLedger({ current: ledgerCurrent, historyEntry: ledgerHistoryEntry, progressEstimate });
     }
-    const questionSet = question ? store.queueQuestions({ taskId, questions: [question] }) : null;
-    const task = publicTask(store, updated);
     return jsonResult(
       `Finalized ${task.id} (${task.status})${questionSet ? `; queued ${questionSet.id}` : ''}.`,
       { task, questionSet: questionSet && { ...questionSet, taskId: task.id } }
@@ -1277,12 +1279,7 @@ server.registerTool(
   },
   async ({ workspaceRoot, questions, threadId, taskId: ref, owner }) => {
     const { store } = await resolveOrchestratorRuntime(workspaceRoot);
-    const taskId = ref && store.resolveTaskId(ref);
-    if (taskId && store.readTask(taskId)) store.requireActiveTask(taskId);
-    const set = store.queueQuestions({ questions, threadId, taskId, owner });
-    if (taskId && store.readTask(taskId)) {
-      store.requestTaskReview(taskId);
-    }
+    const set = store.queueQuestions({ questions, threadId, rawTaskRef: ref, owner });
     return jsonResult(`Queued question set ${set.id} (${set.questions.length} question(s)).`, { questionSet: set });
   }
 );
@@ -1833,7 +1830,6 @@ server.registerTool(
   },
   async ({ workspaceRoot, ...input }) => {
     const runtime = await resolveRuntime(workspaceRoot);
-    if (input.taskId) input.taskId = runtime.store.resolveTaskId(input.taskId, { preferInternalId: true });
     // Validate the original card before the pipeline records any answers or runs gh.
     const readCard = () => runtime.store.listQuestionSets().find(q => q.id === input.questionSetId);
     let set = input.questionSetId ? readCard() : undefined;
@@ -1851,20 +1847,14 @@ server.registerTool(
       if (!repo || repo !== input.expectedRepo?.toLowerCase()) {
         throw new Error('Cannot confirm the requested repository and PR numbers from this approval.');
       }
-    } else if (input.taskId) {
-      // The card or sidebar snapshot can predate a PR. Check disk before consuming the answer.
-      const task = runtime.store.requireActiveTask(input.taskId);
-      if (task.links.some(link => 'pr_url' in link)) {
-        const error = `Task ${task.id} has a linked pull request. Approval is still pending. Review the PR before delivery.`;
-        return { ...jsonResult(error, { ok: false, staleApproval: true, error }), isError: true };
-      }
     }
     const result = await runMergeAndVerifyPipeline(createDefaultMergePipelineDeps(runtime), input);
+    if (result.staleApproval) return { ...jsonResult(result.error!, result), isError: true };
     const merged =
       [...result.mergedPrs.map((n) => `#${n}`), ...(result.mergedBranches ?? [])].join(', ') || 'none';
     const done =
       result.mode === 'accept'
-        ? `Accepted ${runtime.store.taskLabel(input.taskId ?? '')} and marked it done.`
+        ? `Accepted ${runtime.store.taskLabel(result.deliveredTaskId ?? input.taskId ?? '')} and marked it done.`
         : `Merged ${merged}; ${result.baseBranch ?? 'default branch'} at ${result.headCommit ?? 'unknown'}.`;
     return jsonResult(
       result.ok ? done : `Merge and verify failed (merged: ${merged}): ${result.error}`,

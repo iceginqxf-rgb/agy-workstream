@@ -1,10 +1,12 @@
 /** Messages the sidebar sends to the Orchestrator. Both hosts must word them the same. */
-import type { MergeAndVerifyResult, WorkerRunMeta } from '../types';
+import type { MergeAndVerifyResult, TaskRecord, WorkerRunMeta } from '../types';
 import type { BackendAction } from './inbox-actions';
 
 export type BufferedInboxAnswer = {
   setId: string;
   taskId?: string | null;
+  /** Captured at submission, before a board sync can reassign the local ID. */
+  taskLabel?: string;
   answers: Array<{ header: string; question: string; answer: string | string[] }>;
 };
 
@@ -15,15 +17,18 @@ export function workerReportMessage(worker: WorkerRunMeta, taskLabel: (taskId: s
 const answerLabel = (answer: string | string[]) => (Array.isArray(answer) ? answer.join(', ') : answer);
 
 /** One message for every buffered answer, so the Orchestrator takes a single turn. */
-export function answersMessage(items: BufferedInboxAnswer[], taskLabel: (taskId: string) => string): string {
+export function answersMessage(items: BufferedInboxAnswer[], taskLabel: (taskId: string) => string = id => id): string {
+  const label = (item: BufferedInboxAnswer) => item.taskLabel ?? (item.taskId && taskLabel(item.taskId));
   if (items.length === 1) {
     const [item] = items;
     const lines = item.answers.map((a) => `- ${a.header}: ${answerLabel(a.answer)}`);
-    const task = item.taskId ? ` for \`${taskLabel(item.taskId)}\`` : '';
+    const name = label(item);
+    const task = name ? ` for \`${name}\`` : '';
     return `[Answered AskUser ${item.setId}${task}]\n${lines.join('\n')}`;
   }
   const lines = items.map((item, idx) => {
-    const head = item.taskId ? `\`${taskLabel(item.taskId)}\` · ` : '';
+    const name = label(item);
+    const head = name ? `\`${name}\` · ` : '';
     return `${idx + 1}. ${head}${item.answers.map((a) => `${a.header}: ${answerLabel(a.answer)}`).join('; ')}`;
   });
   return `[Answered ${items.length} Inbox Decisions]\n${lines.join('\n')}`;
@@ -51,13 +56,22 @@ export function mergeFailureSummary(res: MergeAndVerifyResult | undefined, fallb
 export const takeOverMessage = (workspaceRoot: string): string =>
   `[Workstream] Continue this project here. Call take_over_workstream with workspaceRoot "${workspaceRoot}" and this conversation's ID, then tell me what is under way.`;
 
-export function hostName(host?: string): string {
-  return host === 'claude-code' ? 'Claude Code' : 'Antigravity';
+/** Older prompts have no host and were sent by Antigravity. */
+export function hostProvider(host?: string) {
+  return host === 'claude-code' ? 'claude' : 'antigravity';
 }
 
-/** The name of the host that orchestrates the project, when it is not the one of this sidebar. */
-export function otherHostName(snapshot: { host?: string; state: { orchestratorHost?: string | null } }): string | null {
+export function hostName(host?: string): string {
+  return hostProvider(host) === 'claude' ? 'Claude Code' : 'Antigravity';
+}
+
+export function otherHostInfo(snapshot: { host?: string; state: { orchestratorHost?: string | null } }) {
   const { host, state: { orchestratorHost: holder } } = snapshot;
   if (!holder || !host || holder === host) return null;
-  return hostName(holder);
+  return { name: hostName(holder), provider: hostProvider(holder) } as const;
+}
+
+/** Only snapshots predating planPath need the original layout. Documents can be unrelated. */
+export function taskPlanPath(task: Pick<TaskRecord, 'id' | 'planPath'>, workstreamDir: string): string {
+  return task.planPath ?? `${workstreamDir}/tasks/${task.id}/plan.md`;
 }

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WorkstreamStore } from './storage.js';
+import { withInboxLock, type WorkstreamStore } from './storage.js';
 import { withStateLock } from './state-lock.js';
 import { issueTaskId } from './task-label.js';
 import type { TaskRecord } from './types.js';
@@ -74,6 +74,11 @@ function recordFiles(dir: string): string[] {
  * folders move last and in two steps, so an interrupted run leaves the old state to restore.
  */
 export function renumberTasks(dir: string, ids: ReadonlyMap<string, string>): string {
+  // The Inbox snapshot must stay current through both writeback and rollback.
+  return withInboxLock(dir, () => renumberTasksLocked(dir, ids));
+}
+
+function renumberTasksLocked(dir: string, ids: ReadonlyMap<string, string>): string {
   const tasks = path.join(dir, 'tasks');
   for (const [from, to] of ids) {
     if (!fs.existsSync(path.join(tasks, from))) throw new Error(`Task ${from} not found`);

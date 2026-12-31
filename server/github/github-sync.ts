@@ -17,7 +17,7 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export { STATUS_TO_GITHUB, GITHUB_TO_STATUS } from '../task-status.js';
-import { GITHUB_TO_STATUS, isStandardStatus, projectStatus, statusIndex, type StatusCatalog } from '../task-status.js';
+import { GITHUB_TO_STATUS, isStandardStatus, isTerminalStatus, projectStatus, statusIndex, type StatusCatalog } from '../task-status.js';
 
 export type GitHubErrorCode = 'network' | 'auth' | 'not_found' | 'unknown';
 
@@ -377,12 +377,6 @@ const DELETE_MERGED_REF = `mutation($repo: ID!, $ref: GitRefname!, $sha: GitObje
     name: $ref, beforeOid: $sha, afterOid: "0000000000000000000000000000000000000000"
   }]}) { clientMutationId }
 }`;
-
-export const MERGE_METHOD_LABELS: Record<MergeMethod, string> = {
-  squash: 'Squash and merge',
-  merge: 'Create a merge commit',
-  rebase: 'Rebase and merge',
-};
 
 /** Normalize a GitHub PR/Issue URL to its canonical `https://github.com/{owner}/{repo}/{pull|issues}/{number}` form. */
 export function normalizeGitHubIssueOrPrUrl(url: string): string | null {
@@ -1274,6 +1268,7 @@ export class GitHubProjectSync {
         addLinks: [{ url: { url: ref.url, label: `#${ref.number}` } }],
         preserveUpdatedAt: true,
       });
+      if (restoredStatus && isTerminalStatus(updated.status)) this.store.archiveTerminalWorkersForTask(updated.id);
       this.saveSyncStatus({
         lastError: null,
         lastErrorCode: null,
@@ -1345,8 +1340,9 @@ export class GitHubProjectSync {
 
         for (const u of updates) {
           try {
-            this.store.updateTask(u.taskId, u.patch);
+            const updated = this.store.updateTask(u.taskId, u.patch);
             pulledUpdated += 1;
+            if (u.patch.status && isTerminalStatus(updated.status)) this.store.archiveTerminalWorkersForTask(updated.id);
           } catch (err) {
             errors.push({ taskId: u.taskId, error: err instanceof Error ? err.message : String(err) });
           }

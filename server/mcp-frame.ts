@@ -176,6 +176,7 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
   const history = tasks.filter(t => !related.has(t.id) && isTerminalStatus(t.status));
   const core = {
     ...base,
+    state: { ...snap.state, title: preview(snap.state.title, 512) },
     tasks: [], tasksTotal: tasks.length,
     workers: [], workersTotal: workers.length,
     handoffs: {}, handoffsTotal: Object.keys(handoffs).length,
@@ -238,13 +239,17 @@ export function compactSnapshot(snap: WorkstreamSnapshot) {
 // A local write can succeed while the GitHub update fails. Keep both outcomes
 // even if the task notes or the GitHub diagnostic alone exceed the frame limit.
 function truncatedResult(data: unknown, hint: string) {
-  const source = data as { task?: TaskRecord; syncError?: string | null; planPath?: string } | undefined;
+  const source = data as { worker?: WorkerRunMeta; task?: TaskRecord; syncError?: string | null; planPath?: string } | undefined;
   const task = source?.task;
+  const worker = source?.worker;
   const syncError = source?.syncError && preview(source.syncError, 2 * KiB);
-  const text = [task && `${task.id} (${task.status})`, syncError, hint].filter(Boolean).join('\n');
+  const text = [worker && `${worker.workerId} (${worker.status})`, task && `${task.id} (${task.status})`, syncError, hint].filter(Boolean).join('\n');
   const summary = task && taskSummary(task);
   return jsonResult(text, {
     truncated: true, hint, syncError,
+    worker: worker && {
+      workerId: worker.workerId, taskId: worker.taskId, provider: worker.provider, status: worker.status,
+    },
     task: summary && jsonBytes(summary) > 8 * KiB
       ? { id: summary.id, status: summary.status, title: summary.title, linksCompacted: true }
       : summary,

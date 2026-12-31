@@ -1,7 +1,8 @@
+import type { OrchestratorHost } from './host-types.js';
+export type { OrchestratorHost };
+
 /** The folder in a project that holds its workstream. Every host works on the same one. */
 export const DATA_DIR = '.workstream';
-
-export type OrchestratorHost = 'antigravity' | 'claude-code';
 
 /** The host this process serves. `claude-code/` names itself before it loads the server and the hooks. */
 export const HOST: OrchestratorHost = process.env.WORKSTREAM_HOST === 'claude-code' ? 'claude-code' : 'antigravity';
