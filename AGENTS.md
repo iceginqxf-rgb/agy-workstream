@@ -6,7 +6,7 @@ Instructions and engineering guardrails for coding agents working in this reposi
 
 ## Project Mission
 
-`harness-workstream` is a plugin for Antigravity and Claude Code implementing a Factory Workstream–style orchestrator workflow. Both hosts share the server, hooks, skill and watcher. The points below describe Antigravity; [Hosts](docs/ARCHITECTURE.md#7-hosts) lists what differs in Claude Code:
+`harness-workstream` 支持 Antigravity、Claude Code 和 Codex Desktop，三个宿主共享服务端、Hook 规则和 watcher。下文以 Antigravity 为例，宿主差异见 [Hosts](docs/ARCHITECTURE.md#7-hosts)。
 
 - The **main Antigravity conversation** acts as the **Orchestrator** (plans, decomposes deliverables into tasks, spawns/resumes workers, reviews structured handoffs, asks the user only for real decisions).
 - The **right sidebar (MCP App `aux_pane`)** has six built-in panels. Tasks, Agents and Inbox stay open. PRs, Files and Settings open from the tab menu. Worker sessions are dynamic. Threads and ledger records live in the backend without a ThreadsTab.
@@ -19,6 +19,9 @@ harness-workstream/
 ├── .claude-plugin/             # Claude Code manifest (MCP server, hooks path) and local marketplace
 ├── claude-code/                # Claude Code entry points: hooks.json, hook.mjs, mcp-server.mjs
 │   └── sidebar/                # Native sidebar (a mod), loaded as TypeScript without a build
+├── codex/
+│   ├── .agents/plugins/marketplace.json  # 本地 marketplace
+│   └── harness-workstream/     # 独立插件清单、MCP、Hook、Skill 和生成的 runtime/
 ├── plugin.json                 # Antigravity plugin manifest (strictly allowed fields only)
 ├── mcp_config.json             # Stdio MCP server registration (${PLUGIN_ROOT}, ${PLUGIN_DATA})
 ├── hooks.json                  # SessionStart, PreInvocation, PreToolUse and Stop
@@ -58,6 +61,7 @@ harness-workstream/
 │   ├── styles.css              # Host theme variables & monochrome adaptive styling
 │   ├── types.ts                # Snapshot types mirroring server responses
 │   └── components/             # Tasks, Agents, Inbox, PRs, Files, Settings and sessions
+├── scripts/build-codex-package.mjs  # 整理可独立复制的 Codex 运行目录
 ├── scripts/watch-worker.mjs    # Single-worker and wave watcher
 ├── tests/                      # Node test runner suites
 │   ├── fixtures/launchd.mjs    # Isolated launchctl observations and failure injection
@@ -72,6 +76,7 @@ harness-workstream/
 pnpm install --frozen-lockfile  # Install locked dependencies
 pnpm typecheck      # Type-check server, UI, and tests
 pnpm build          # Build dist/server/index.js and single-file dist/ui/index.html
+pnpm build:codex    # 构建服务端与 UI，生成 codex/harness-workstream/runtime/（不提交）
 pnpm build:server   # Build MCP server only
 pnpm build:ui       # Build single-file MCP App UI only
 pnpm test           # Run tests (node --test)
@@ -87,17 +92,18 @@ pnpm dev:ui         # Vite dev server for UI iteration
    - Inactive PreToolUse and Stop calls MUST immediately return `{}`. SessionStart / PreInvocation may record discovery context via the tracker.
    - `PreToolUse` blocks only via `{"decision":"deny","reason":"..."}`.
    - `Stop` continues only when `continuationActive` is `false`.
-3. **Two hosts**:
+3. **三个宿主**:
    - Follow the [multi-host design](docs/MULTI-HOST-ARCHITECTURE.md) when adding a host. Register capabilities in one place. Keep host-specific `if/else` branches out of the core. Hosts must never import one another, even for types.
    - Design for real user workflows. Prefer simple product rules such as explicit takeover. Avoid redundant safeguards for hypothetical, extremely rare races. Preserve ownership and approval checks.
-   - Both hosts work on the same `.workstream/` in a project. Only the Worker settings are separate. Take names from `server/data-dir.ts` or `hooks/plugin-data.mjs`, never write them out. One host orchestrates at a time (`server/orchestrator.ts`): a new tool that plans or delegates calls `resolveOrchestratorRuntime`.
-   - The provider that is the host itself is native, the other host's is a CLI. Ask `isNativeWorker(meta)` or `cli.native`, never compare with a provider name.
+   - All hosts work on the same `.workstream/` in a project. Only the Worker settings are separate. Take names from `server/data-dir.ts` or `hooks/plugin-data.mjs`, never write them out. One host orchestrates at a time (`server/orchestrator.ts`): a new tool that plans or delegates calls `resolveOrchestratorRuntime`.
+   - 以 `isNativeWorker(meta)` 或 `cli.native` 判断是否原生，禁止按提供方名称判断。Codex Desktop 的 `nativeProvider` 为 `null`。
    - Keep Claude Code entry points and host instructions in `.claude-plugin/`, `claude-code/` and `skills/workstream/claude-code.md`. The adapter `claude-code/hook.mjs` translates payloads. Change shared Hook rules in `hooks/`.
-   - Select lifecycle capabilities in `server/index.ts` (session project and MCP App resource). Keep process management in `server/workers/`. Both hosts use the same `HostedWorkerRunner`, project records, tool schemas and handoff protocol.
+   - Select lifecycle capabilities in `server/index.ts` (session project and MCP App resource). Keep process management in `server/workers/`. All hosts use the same `HostedWorkerRunner`, project records, tool schemas and handoff protocol.
    - Both sidebars share `ui/utils/` and `ui/i18n/translate.ts`. Update sidebar actions in both `ui/App.tsx` and `claude-code/sidebar/sidebar.ts`.
    - Check the runtime imports reachable from `claude-code/sidebar/register.ts` after type erasure. Use only relative paths, no packages, React, Node or native timers. Use `$.clock` in the entry point. Audit the source graph including type imports separately. The module test in `tests/claude-sidebar.test.ts` skips type-only imports. Use `ui/i18n/translate.ts` and import host types from `server/host-types.ts`. Keep `ui/i18n/index.ts` and `server/data-dir.ts` out of the sidebar graph.
-   - Do not add `.mcp.json` or `hooks/hooks.json`. Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
-   - Keep `name` and `version` equal in `plugin.json` and `.claude-plugin/plugin.json`. Match the plugin version in `package.json` and the MCP server. The MCP App client is versioned separately (see [Hosts](docs/ARCHITECTURE.md#7-hosts)). Run `claude plugin validate .` after changing Claude Code files.
+   - 仓库根目录禁止新增 `.mcp.json` 或 `hooks/hooks.json`。 Claude Code loads both by default, and `.mcp.json` also loads in every session on this repository.
+   - Codex 的入口、Hook 和 Skill 放在 `codex/harness-workstream/`。仅从包内 `runtime/` 加载共享代码，UI 小于 1 MiB。打开项目必须显式传入真实仓库的绝对路径。
+   - Keep `name` and `version` equal in `plugin.json`, `.claude-plugin/plugin.json` and `codex/harness-workstream/plugin.json`. Match the plugin version in `package.json` and the MCP server. The MCP App client is versioned separately (see [Hosts](docs/ARCHITECTURE.md#7-hosts)). Run `claude plugin validate .` after changing Claude Code files.
 4. **GitHub Projects v2 CLI multi-account safety**:
    - NEVER call `gh auth switch`.
    - Always scope `GH_TOKEN` per command: `gh auth token -u <owner>` with fallback to `gh auth token`.
