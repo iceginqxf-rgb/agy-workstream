@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import { WorkstreamStore } from '../server/storage.js';
 import type { WorkstreamBrief } from '../server/types.js';
 import { session } from './fixtures/mcp-session.js';
@@ -113,4 +113,108 @@ it('长标题和大量交付并存时保留任务页与运行中的 Worker，打
     }, '非法分页参数', undefined, true);
     assert.ok(response.isError);
   }
+});
+
+function reviewProject(t: TestContext) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-review-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const store = new WorkstreamStore({ workspaceRoot: path.join(home, 'project'), pluginDataDir: path.join(home, 'data') });
+  store.initializeProject();
+  const worker = (workerId: string, status: 'running' | 'waiting' | 'completed') => {
+    const time = new Date().toISOString();
+    store.saveWorkerMeta({
+      workerId, status, taskSource: store.getTaskSource(), taskId: 'TASK-1', title: '跟进任务',
+      role: 'research', provider: 'codex', model: 'm', reasoningEffort: 'low',
+      orchestratorNotified: false, createdAt: time, updatedAt: time,
+    });
+  };
+  return { store, worker, connect: () => session(t, home, store) };
+}
+
+it('50 列 GitHub 看板保留准确计数与活跃 Worker，分页能逐条推进到末尾', async t => {
+  const { store, worker, connect } = reviewProject(t);
+  const projectId = 'PVT_kwDOA1B2C3D4E5F6';
+  const statusColumns = Array.from({ length: 50 }, (_, i) => ({
+    id: 'option-' + i, name: i === 0 ? 'Done' : '自定义开发流程看板阶段 ' + i,
+  }));
+  store.saveState({ githubProject: {
+    enabled: true, projectId, statusFieldId: 'F', statusColumns, autoSyncOnTaskUpdate: false,
+  } });
+  const counts: Record<string, number> = { done: 100 };
+  for (const { id } of statusColumns.slice(1)) counts[`gh:${projectId}:${id}`] = 0;
+  const ids = new Set<string>();
+  for (let i = 1; i <= 141; i++) {
+    const status = i <= 100 ? 'done' : `gh:${projectId}:option-${i - 100}` as const;
+    const id = 'TASK-' + i;
+    store.createTask({ id, title: '复核任务'.repeat(85), status });
+    if (status !== 'done') {
+      counts[status]++;
+      ids.add(id);
+    }
+  }
+  worker('wrk_running', 'running');
+  const { call, frameBytes } = await connect();
+  const brief: WorkstreamBrief = (await call('open_workstream')).structuredContent;
+  const first = (await call('list_tasks')).structuredContent;
+  const single = (await call('list_tasks', { limit: 1 })).structuredContent;
+  t.diagnostic(`默认页 ${first.tasks.length} 条，limit=1 返回 ${single.tasks.length} 条`);
+  assert.ok(frameBytes.get('open_workstream')! < 8192);
+  assert.deepEqual(brief.board.countsByStatus, counts);
+  assert.equal(brief.board.totalTasks, 141);
+  assert.equal(brief.board.columnsTruncated, true);
+  assert.equal(first.columnsTruncated, true);
+  assert.ok(brief.activeTasks.length > 0);
+  assert.equal(brief.workers.active[0].workerId, 'wrk_running');
+  assert.equal(single.tasks.length, 1);
+  assert.equal(single.tasks[0].id, first.tasks[0].id);
+  let offset = 0;
+  for (;;) {
+    const page = (await call('list_tasks', { offset })).structuredContent;
+    assert.ok(frameBytes.get('list_tasks')! < 8192);
+    assert.deepEqual(page.countsByStatus, counts);
+    assert.equal(page.offset, offset);
+    assert.equal(page.tasksTotal, 41);
+    assert.ok(page.tasks.length > 0);
+    for (const task of page.tasks) assert.ok(ids.delete(task.id), task.id);
+    offset += page.tasks.length;
+    assert.equal(page.hasMore, ids.size > 0);
+    if (!page.hasMore) break;
+  }
+  assert.equal(offset, 41);
+  const last = (await call('list_tasks', { statuses: [`gh:${projectId}:option-41`] })).structuredContent;
+  assert.equal(last.tasks[0].id, 'TASK-141');
+});
+
+it('接手时 20 个长标题不挤掉运行中的 Worker、恢复监听提示和待复核数量', async t => {
+  const { store, worker, connect } = reviewProject(t);
+  for (let i = 0; i < 20; i++) store.createTask({ title: '长'.repeat(85), status: 'in_progress' });
+  worker('wrk_live', 'running');
+  worker('wrk_done', 'completed');
+  const { call, frameBytes } = await connect();
+  const result = await call('take_over_workstream');
+  const text: string = result.content[0].text;
+  t.diagnostic(`包含运行中 Worker ID ${text.includes('wrk_live')}，包含恢复监听提示 ${text.includes('attach a watcher')}`);
+  assert.ok(text.includes('wrk_live'));
+  assert.equal(result.structuredContent.workers.active[0].workerId, 'wrk_live');
+  assert.equal(result.structuredContent.workers.unreviewed, 1);
+  assert.match(text, /attach a watcher/);
+  assert.match(text, /待复核 1/);
+  assert.match(text, /省略/);
+  assert.ok(frameBytes.get('take_over_workstream')! < 8192);
+  assert.equal(store.readWorkerMeta('wrk_done')?.orchestratorNotified, false);
+});
+
+it('只有等待中的 Worker 时，简报保留该 Worker 并单独计数', async t => {
+  const { store, worker, connect } = reviewProject(t);
+  store.createTask({ title: '等待用户' });
+  worker('wrk_wait', 'waiting');
+  const { call } = await connect();
+  const result = await call('open_workstream');
+  const { workers } = result.structuredContent;
+  t.diagnostic(JSON.stringify(workers));
+  assert.equal(workers.total, 1);
+  assert.equal(workers.waiting, 1);
+  assert.equal(workers.running + workers.pending + workers.unreviewed, 0);
+  assert.deepEqual(workers.active.map((w: { workerId: string }) => w.workerId), ['wrk_wait']);
+  assert.match(result.content[0].text, /等待 1/);
 });

@@ -602,7 +602,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     };
     claimOnOpen(store, SESSION);
     assert.deepEqual(owner(), ['antigravity', 'first']);
-    assert.match(takeOver(store), /Took over from Antigravity/);
+    assert.match(takeOver(store).summary, /Took over from Antigravity/);
     assert.deepEqual(owner(), ['claude-code', null]);
     claimOnOpen(store, SESSION);
     assert.deepEqual(owner(), ['claude-code', SESSION]);

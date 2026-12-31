@@ -515,12 +515,14 @@ export interface WorkstreamBrief {
     activeTasksTotal: number;
     doneTasksTotal: number;
     columns: StatusColumn[];
+    columnsTruncated?: boolean;
   };
   activeTasks: TaskBrief[];
   activeTasksTruncated: boolean;
   workers: {
     running: number;
     pending: number;
+    waiting: number;
     unreviewed: number;
     total: number;
     active: Pick<WorkerRunMeta, 'workerId' | 'taskId' | 'status' | 'role' | 'provider'>[];

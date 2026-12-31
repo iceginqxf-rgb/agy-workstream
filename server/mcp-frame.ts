@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { jsonBytes, jsonResult, KiB, TOOL_FRAME_BYTES } from './mcp-result.js';
 import { hasWorkerResult } from './types.js';
-import { isTerminalStatus } from './task-status.js';
+import { isTerminalStatus, type StatusColumn } from './task-status.js';
 import { eventWindow } from './workers/event-window.js';
 import type {
   AttentionItem, HandoffRecord, LedgerRecord, PendingQuestionSet, TaskBrief, TaskRecord, TranscriptSegment,
@@ -68,22 +68,40 @@ export function taskBrief(task: TaskRecord, label: (id: string) => string): Task
   };
 }
 
+// 简报与列表共用同一份预算。完整计数已经包含状态键，列说明不能挤掉当前页的首条任务。
+export function fitTaskPage<T extends TaskBrief>(columns: StatusColumn[], rows: T[], budget: number) {
+  const columnBytes = jsonBytes(columns);
+  if (columnBytes + jsonBytes(rows) <= budget) return { columns, tasks: rows };
+  const columnBudget = Math.min(KiB, budget - jsonBytes(rows.slice(0, 1)));
+  if (columnBytes <= columnBudget) return { columns, tasks: fitTaskRows(rows, budget - columnBytes) };
+
+  const keys = new Set(rows.map(row => row.status));
+  const compact = columns.map(({ key, label, writable, unset }) =>
+    ({ key, label: preview(label, 64), writable, unset }))
+    .sort((a, b) => Number(keys.has(b.key)) - Number(keys.has(a.key)));
+  const visible = boundedList(compact, columnBudget);
+  return { columns: visible, columnsTruncated: true, tasks: fitTaskRows(rows, budget - jsonBytes(visible)) };
+}
+
 // 优先保留整页和可回查的标识符。只有缩短标题仍超出预算时才减少行数。
-export function fitTaskRows<T extends TaskBrief>(rows: T[], budget: number): T[] {
+function fitTaskRows<T extends TaskBrief>(rows: T[], budget: number): T[] {
   const excess = jsonBytes(rows) - budget;
   if (!rows.length || excess <= 0) return rows;
   const titleBytes = rows.reduce((sum, t) => sum + jsonBytes(t.title), 0);
   const perTitle = Math.max(32, Math.floor((titleBytes - excess) / rows.length));
-  return boundedList(rows.map(t => ({ ...t, title: preview(t.title, perTitle) })), budget);
+  const shortened = rows.map(t => ({ ...t, title: preview(t.title, perTitle) }));
+  const visible = boundedList(shortened, budget);
+  // 即使单条不可裁剪的标识符超过预算，也必须让调用方能推进 offset。
+  return visible.length ? visible : shortened.slice(0, 1);
 }
 
 export function workerBrief(workers: WorkerRunMeta[], label: (id: string) => string): WorkstreamBrief['workers'] {
-  const active = workers.filter(w => w.status === 'running' || w.status === 'pending' ||
-    (hasWorkerResult(w) && !w.orchestratorNotified)).sort((a, b) => workerPriority(a) - workerPriority(b));
+  const active = workers.filter(w => workerPriority(w) <= 1).sort((a, b) => workerPriority(a) - workerPriority(b));
   return {
     total: workers.length,
     running: active.filter(w => w.status === 'running').length,
     pending: active.filter(w => w.status === 'pending').length,
+    waiting: active.filter(w => w.status === 'waiting').length,
     unreviewed: active.filter(hasWorkerResult).length,
     active: active.map(({ workerId, taskId, status, role, provider }) =>
       ({ workerId, taskId: label(taskId), status, role, provider })),

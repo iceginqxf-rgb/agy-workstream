@@ -8,7 +8,7 @@ import { getHostDescriptor } from './host-types.js';
 import { claimOnOpen, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
-  BRIEF_BYTES, briefLedger, briefState, fitTaskRows, taskBrief, workerBrief,
+  BRIEF_BYTES, briefLedger, briefState, fitTaskPage, taskBrief, workerBrief,
   boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
   jsonBytes, KiB, logTail, preview, taskSummary, workerPriority, workerSummary,
 } from './mcp-frame.js';
@@ -665,23 +665,30 @@ function openWorkstreamResult(runtime?: WorkstreamRuntime, blockedDir?: string) 
   if (!store) return jsonResult(picker ? SELECT_PROJECT_HINT : '尚未绑定项目，请选择或打开项目。', brief);
   if (!state.initialized) return jsonResult(`项目「${state.title}」尚未初始化，请先初始化 Workstream。`, brief);
 
-  const counts = board.columns.map(c => `${c.label} ${board.countsByStatus[c.key]}`).join('，');
+  const counts = preview(board.columns.filter(c => board.countsByStatus[c.key])
+    .map(c => `${c.label} ${board.countsByStatus[c.key]}`).join('，'), 320);
   const overview = `「${state.title}」${state.taskSource} · ${ledger.progressEstimate}% ${preview(ledger.current, 160)}\n` +
-    `共 ${board.totalTasks} 项，未完成 ${board.activeTasksTotal} 项。\n${counts}\n` +
-    `Worker 共 ${workers.length} 个，运行 ${brief.workers.running}，排队 ${brief.workers.pending}，待复核 ${brief.workers.unreviewed}。` +
+    `共 ${board.totalTasks} 项，未完成 ${board.activeTasksTotal} 项。${counts}\n` +
+    `Worker 共 ${workers.length} 个，运行 ${brief.workers.running}，排队 ${brief.workers.pending}，等待 ${brief.workers.waiting}，待复核 ${brief.workers.unreviewed}。` +
     (elsewhereNote(store) || (state.orchestratorHost ? ' 当前宿主负责编排。' : ' 尚未指定编排宿主。'));
   const next = '请确认跟进未完成任务还是新建任务。用 list_tasks 分页，read_task 查看详情，list_workers 复核交付。';
   const render = (lines: string[]) => jsonResult([overview, ...lines, next].join('\n'), brief);
-  // 为活跃 Worker 和文字概览预留空间，剩余预算优先用于任务和 Worker 明细。
+
+  // 从完整响应扣除固定部分，保留所有计数，再为 Worker 和任务分配空间。
   const active = brief.workers.active;
   brief.workers.active = [];
-  const budget = BRIEF_BYTES - jsonBytes(render([])) + jsonBytes(activeTasks) - 32;
-  const reserved = Math.min(jsonBytes(active), 1024) + (activeTasks.length ? 384 : 0);
-  brief.activeTasks = fitTaskRows(activeTasks, budget - reserved);
+  brief.activeTasks = [];
+  brief.board = { ...board, columns: [] };
+  const budget = BRIEF_BYTES - jsonBytes(render([])) - 64;
+  const workerReserve = Math.min(jsonBytes(active), KiB);
+  const taskBudget = budget - workerReserve - (activeTasks.length ? 384 : 0);
+  const { tasks: visible, ...metadata } = fitTaskPage(board.columns, activeTasks, taskBudget);
+  brief.board = { ...board, ...metadata };
+  brief.activeTasks = visible;
   brief.activeTasksTruncated = board.activeTasksTotal > brief.activeTasks.length;
   const lines = brief.activeTasks.map(t => `${t.id} [${t.status}/${t.priority}] ${preview(t.title, 72)}`);
-  const remaining = budget - jsonBytes(brief.activeTasks);
-  const shown = boundedList(lines, remaining - Math.min(jsonBytes(active), 1024));
+  const remaining = BRIEF_BYTES - jsonBytes(render([])) - 32;
+  const shown = boundedList(lines, remaining - workerReserve);
   brief.workers.active = boundedList(active, remaining - jsonBytes(shown));
   if (brief.workers.active.length < active.length) brief.workers.truncated = true;
   return render(shown);
@@ -776,10 +783,15 @@ server.registerTool(
   },
   async ({ workspaceRoot, orchestratorConversationId }) => {
     const { store, github } = await resolveRuntime(workspaceRoot);
-    const summary = takeOver(store, orchestratorConversationId);
-    return jsonResult(preview(summary, 5 * KiB), {
+    const { summary, workers } = takeOver(store, orchestratorConversationId);
+    const { active, ...counts } = workers;
+    const data = {
       state: briefState(store.getState(), store.isInitialized(), github.isSyncing()),
-      ledger: briefLedger(store.getLedger(), 5),
+      ledger: briefLedger(store.getLedger(), 5), workers: { ...counts, active: [] },
+    };
+    const visible = boundedList(active, BRIEF_BYTES - jsonBytes(jsonResult(summary, data)) - 32);
+    return jsonResult(summary, {
+      ...data, workers: { ...counts, active: visible, truncated: visible.length < active.length },
     });
   }
 );
@@ -897,11 +909,16 @@ server.registerTool(
     const result = jsonResult(summary, data);
     if (limit > 30 || jsonBytes(result) <= BRIEF_BYTES) return result;
 
-    // 默认页先省去重复文字，再按实际 UTF-8 大小分配标题预算。
-    const compact = jsonResult(`共 ${filtered.length} 项，偏移 ${offset}。用 read_task 查看详情。`, data);
-    data.tasks = fitTaskRows(tasks, BRIEF_BYTES - jsonBytes(compact) + jsonBytes(tasks));
-    data.hasMore = offset + data.tasks.length < filtered.length;
-    return compact;
+    // 计数和分页字段始终完整。优先省去重复文本，限制异常诊断与列信息的总开销。
+    const text = `共 ${filtered.length} 项，偏移 ${offset}。用 read_task 查看详情。`;
+    const details = boundedList(unreadable, KiB);
+    const base = {
+      ...data, tasks: [], columns: [], unreadable: details,
+      ...(details.length < unreadable.length && { unreadableTotal: unreadable.length }),
+    };
+    const budget = BRIEF_BYTES - jsonBytes(jsonResult(text, base)) - 32;
+    const page = fitTaskPage(columns, tasks, budget);
+    return jsonResult(text, { ...base, ...page, hasMore: offset + page.tasks.length < filtered.length });
   }
 );
 
