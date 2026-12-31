@@ -132,6 +132,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
   taskLabelRef.current = taskLabels(snapshot.tasks, snapshot.state.githubProject);
   const [tabs, setTabs] = useState<DynamicTab[]>(DEFAULT_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tasks');
+  const [filePath, setFilePath] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const inboxRef = useRef(inboxScope());
@@ -188,6 +189,7 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
     setUiLanguageOverride(null);
     setSaving(false);
     setNotice(null);
+    setFilePath(null);
     return bindingRef.current;
   }, []);
 
@@ -418,9 +420,11 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
 
   const handleOpenFile = async (absPath: string) => {
     try {
-      await bridge.openFile(absPath);
+      const result = await bridge.openFile(absPath);
+      setFilePath(result === 'manual' ? absPath : null);
+      if (result === 'copied') flashNotice('已复制文件路径');
     } catch {
-      flashNotice(`File: ${absPath}`);
+      setFilePath(absPath);
     }
   };
 
@@ -977,6 +981,13 @@ export function App({ bridge: providedBridge }: { bridge?: UiHostBridge }) {
             </span>
             <span>{notice}</span>
           </div>
+        </div>
+      )}
+
+      {filePath && (
+        <div className="ws-inline-callout">
+          <input aria-label="可复制的文件路径" readOnly value={filePath} onFocus={e => e.target.select()} />
+          <button type="button" className="ws-btn ws-btn-sm" onClick={() => setFilePath(null)}>关闭</button>
         </div>
       )}
 

@@ -78,7 +78,37 @@ it('preserves tool arguments, timeouts, business errors, transport failures and 
     });
   }
   open.mock.mockImplementation(async () => ({ isError: true }));
-  await assert.rejects(bridge.openFile('/a/plan.md'), /refused/);
+  assert.equal(await bridge.openFile('/a/plan.md'), 'manual');
+});
+
+it('按宿主能力打开本地文件，拒绝或缺少能力时准确反馈复制结果', async t => {
+  t.mock.method(App.prototype, 'connect', async () => {});
+  const capabilities = t.mock.method(App.prototype, 'getHostCapabilities', () => ({ experimental: { 'openai/files': {} } }));
+  const open = t.mock.method(App.prototype, 'request', async () => ({}));
+  const bridge = createMcpAppBridge({ hostId: 'codex' });
+  assert.equal(bridge.hostId, 'codex');
+  await bridge.connect();
+  await bridge.openFile('file:///demo/a%20b.md');
+  assert.deepEqual(open.mock.calls[0].arguments[0], { method: 'openai/files/open', params: { path: '/demo/a b.md' } });
+
+  const copies: string[] = [];
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    writeText: async (path: string) => { copies.push(path); },
+  } });
+  t.after(() => Reflect.deleteProperty(navigator, 'clipboard'));
+  open.mock.mockImplementation(async () => { throw Error('拒绝打开'); });
+  assert.equal(await bridge.openFile('/demo/b.md'), 'copied');
+  capabilities.mock.mockImplementation(() => ({}));
+  for (const hostId of ['codex', 'claude-code'] as const) {
+    const other = createMcpAppBridge({ hostId });
+    assert.equal(other.hostId, hostId);
+    await other.connect();
+    assert.equal(await other.openFile('/demo/c.md'), 'copied');
+  }
+  assert.equal(open.mock.callCount(), 2);
+  assert.deepEqual(copies, ['/demo/b.md', '/demo/c.md', '/demo/c.md']);
+  t.mock.method(navigator.clipboard, 'writeText', async () => { throw Error('拒绝复制'); });
+  assert.equal(await bridge.openFile('/demo/d.md'), 'manual');
 });
 
 // Self-contained so the browser probe can run this type-checked host without the SDK.
@@ -131,7 +161,7 @@ function mockPage(snapshot: Record<string, unknown>) {
     },
     async copyText(text) { copies.push(text); },
     async openExternal() {},
-    async openFile() {},
+    async openFile() { return 'manual' as const; },
   };
   return { bridge, messages, writes, polls, copies, themes, results, acks, ackResults, deliveries };
 }
@@ -148,6 +178,7 @@ if (chrome) it('drives the real sidebar through an injected page without loading
     role: 'implementation', provider: 'codex', model: 'model', reasoningEffort: 'high',
     createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), orchestratorNotified: false,
   }];
+  snap.sharedFiles = [{ relativePath: 'a.md', absolutePath: '/demo/a.md', sizeBytes: 1, updatedAt: new Date().toISOString() }];
   snap.pendingQuestions = [{
     id: 'q1', owner: 'orchestrator', status: 'pending', createdAt: new Date().toISOString(),
     questions: [{ header: 'Size', question: 'Which size?', options: ['Small'], context: '' }],
@@ -235,6 +266,15 @@ if (chrome) it('drives the real sidebar through an injected page without loading
       await click('.ws-cli-copy');
       await click('.ws-cli-copy', 1);
       check(copies.join() === 'install droid,codex login', 'copy commands');
+      await click('.ws-plus-wrap > button');
+      await click('.ws-popover-item', 3);
+      await click('.ws-file-card button');
+      const path = document.querySelector('input[aria-label="可复制的文件路径"]');
+      check(path?.readOnly && path.value === '/demo/a.md', '文件路径不可复制');
+      path.focus();
+      check(path.selectionEnd === path.value.length && !path.selectionStart, '未选中完整路径');
+      await click('input[aria-label="可复制的文件路径"] + button');
+      check(!path.isConnected, '关闭失败');
       root.unmount();
       check(!results.size && !themes.size, 'unsubscribe');
       return 'PASS';

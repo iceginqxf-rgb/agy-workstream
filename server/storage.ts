@@ -12,9 +12,9 @@ import { issueTaskId, taskLabel } from './task-label.js';
 import { isDeepStrictEqual } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR, HOST_DESCRIPTOR } from './data-dir.js';
+import { DATA_DIR, HOST_DESCRIPTOR, isDisallowedWorkspaceRoot } from './data-dir.js';
+import { defaultExternalProfile } from './workers/adapters.js';
 import type {
   AttentionItem,
   GitHubIssueRef,
@@ -39,6 +39,8 @@ import type {
   WorkerRunMeta,
   WorkstreamState,
 } from './types.js';
+
+export { isDisallowedWorkspaceRoot };
 
 const TERMINAL_WORKER_STATUSES = new Set<WorkerRunMeta['status']>(['completed', 'failed', 'interrupted']);
 
@@ -96,11 +98,11 @@ export function linkKey(link: TaskLink): string {
 
 export function defaultWorkerProfiles(): WorkerProfilesConfig {
   return {
-    defaultProfile: {
+    defaultProfile: HOST_DESCRIPTOR.nativeProvider ? {
       provider: HOST_DESCRIPTOR.nativeProvider,
       model: 'inherit',
       reasoningEffort: 'high',
-    },
+    } : defaultExternalProfile(),
     roleOverrides: {},
     delegationMode: 'default',
     uiLanguage: 'auto',
@@ -391,53 +393,6 @@ export function isPluginInstallDir(dir: string, pluginRootCandidates: string[]):
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return true;
   }
   return false;
-}
-
-const SYSTEM_DIRS = [
-  '/tmp',
-  '/private',
-  '/private/tmp',
-  '/var',
-  '/var/tmp',
-  '/private/var',
-  '/private/var/tmp',
-  '/etc',
-  '/private/etc',
-  '/usr',
-  '/bin',
-  '/sbin',
-  '/opt',
-  '/dev',
-  '/home',
-  '/Users',
-  '/Volumes',
-  '/System',
-  '/Library',
-  '/Applications',
-];
-
-function canonicalPath(dir: string): string {
-  try {
-    // The native variant also restores on-disk casing on case-insensitive volumes.
-    return fs.realpathSync.native(dir);
-  } catch {
-    return path.resolve(dir);
-  }
-}
-
-/**
- * Returns true when `dir` is a home, filesystem root, temp or system directory
- * that must never become a workstream project. Only the directory itself is
- * rejected: projects living underneath it stay valid.
- */
-export function isDisallowedWorkspaceRoot(dir: string): boolean {
-  const resolved = path.resolve(dir);
-  const real = canonicalPath(resolved);
-  if (real === path.parse(real).root) return true;
-  return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
-    const candidate = path.resolve(blocked);
-    return resolved === candidate || real === canonicalPath(candidate);
-  });
 }
 
 const ACTIVE_CONTEXT_MAX_AGE_MS = 300_000;

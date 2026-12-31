@@ -14,7 +14,7 @@ export const zhCN: Messages = {
   'app.knownProjects': '或直接选择已有项目',
   'app.bindProjectFailed': '无法连接到该项目。',
   'app.nonProjectTitle': '当前不是项目目录',
-  'app.nonProjectDesc': 'Workstream 不会在主目录、根目录、临时目录或系统目录中运行。请在具体的项目文件夹中打开。',
+  'app.nonProjectDesc': 'Workstream 不会在主目录、根目录、临时目录、系统目录或插件缓存目录中运行。请使用真实仓库路径打开项目。',
   'app.initTitle': '初始化 Workstream',
   'app.init': '初始化 Workstream',
   'app.initDone': 'Workstream 已初始化',

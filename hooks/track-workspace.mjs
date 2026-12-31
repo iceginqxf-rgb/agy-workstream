@@ -14,9 +14,8 @@
  * Otherwise outputs {}. Always exits 0 (fail-open, fast).
  */
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { DATA_DIR, isOrchestrator, pluginDataDir, PROFILES_FILE } from './plugin-data.mjs';
+import { DATA_DIR, isDisallowedWorkspaceRoot, isOrchestrator, pluginDataDir, PROFILES_FILE } from './plugin-data.mjs';
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -57,54 +56,6 @@ const MODE_MESSAGES = {
     'Route every deliverable through an independent review worker and review only its PASS/REJECT summary.',
   ].join('\n'),
 };
-
-// Standalone hook: keep this guard aligned with server/storage.ts.
-const SYSTEM_DIRS = [
-  '/tmp',
-  '/private',
-  '/private/tmp',
-  '/var',
-  '/var/tmp',
-  '/private/var',
-  '/private/var/tmp',
-  '/etc',
-  '/private/etc',
-  '/usr',
-  '/bin',
-  '/sbin',
-  '/opt',
-  '/dev',
-  '/home',
-  '/Users',
-  '/Volumes',
-  '/System',
-  '/Library',
-  '/Applications',
-];
-
-function canonicalPath(dir) {
-  try {
-    // The native variant also restores on-disk casing on case-insensitive volumes.
-    return fs.realpathSync.native(dir);
-  } catch {
-    return path.resolve(dir);
-  }
-}
-
-/**
- * Returns true when `dir` is a home, filesystem root, temp or system directory
- * that must never become a workstream project. Only the directory itself is
- * rejected: projects living underneath it stay valid.
- */
-function isDisallowedWorkspaceRoot(dir) {
-  const resolved = path.resolve(dir);
-  const real = canonicalPath(resolved);
-  if (real === path.parse(real).root) return true;
-  return [os.homedir(), os.tmpdir(), ...SYSTEM_DIRS].some((blocked) => {
-    const candidate = path.resolve(blocked);
-    return resolved === candidate || real === canonicalPath(candidate);
-  });
-}
 
 function isWorkspacePath(value) {
   if (typeof value !== 'string' || !path.isAbsolute(value)) return false;

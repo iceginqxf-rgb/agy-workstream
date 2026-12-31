@@ -1,4 +1,4 @@
-import { HOST } from './data-dir.js';
+import { NATIVE_PROVIDER } from './data-dir.js';
 import type { WorkerRunMeta } from './types.js';
 
 export const KiB = 1024;
@@ -20,11 +20,10 @@ export interface NativeDispatch {
 }
 
 export function nativeDispatchResult(worker: WorkerRunMeta, { label, validator }: NativeDispatch) {
-  const intro = validator
-    ? `Prepared validator brief ${worker.workerId} for ${label}.`
-    : `Prepared native subagent brief for ${worker.workerId} (${label}).`;
-  const tool = HOST === 'claude-code' ? 'the Agent tool' : 'invoke_subagent';
-  return jsonResult(`${intro} Give the returned nativeSubagentBrief to ${tool}.`, { worker });
+  if (!NATIVE_PROVIDER) return jsonResult('当前宿主不支持原生子代理，请使用外部 CLI。', { worker });
+  const tool = { claude: 'Agent', antigravity: 'invoke_subagent' }[NATIVE_PROVIDER];
+  const intro = validator ? '验证任务' : '原生子代理任务';
+  return jsonResult(`${intro} ${worker.workerId}（${label}）已准备好。请将 nativeSubagentBrief 交给 ${tool} 工具。`, { worker });
 }
 
 export function assertNativeDispatchFits(worker: WorkerRunMeta, dispatch: NativeDispatch) {

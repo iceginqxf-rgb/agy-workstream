@@ -255,17 +255,17 @@ describe('multi-round conversations', () => {
       event(3, { type: 'auto_retry', attempt: 1, limit: 1 }),
       event(4, { type: 'orchestrator_rework', text: 'retry', host: 'claude-code' }),
       event(5, { type: 'orchestrator_rework', text: 'legacy' }),
-      event(6, { type: 'orchestrator_rework', text: 'again', host: 'claude-code' }),
+      event(6, { type: 'orchestrator_rework', text: 'again', host: 'codex' }),
       event(7, { type: 'orchestrator_steer', text: 'unknown', host: 'other' }),
       event(8, { type: 'user_followup', text: 'finish', host: 'antigravity' }),
     ], 'codex');
     assert.deepEqual(rounds.map(({ prompt }) => [prompt.text, prompt.host]), [
       ['first', 'claude-code'], ['redirect', undefined], ['next', 'antigravity'], ['retry', 'claude-code'],
-      ['legacy', undefined], ['again', 'claude-code'], ['unknown', undefined], ['finish', undefined],
+      ['legacy', undefined], ['again', 'codex'], ['unknown', undefined], ['finish', undefined],
     ]);
     assert.equal(rounds[3].prompt.kind, 'auto_retry');
     assert.deepEqual(entries.filter(e => e.type === 'orchestrator_brief').map(e => e.host),
-      ['claude-code', 'antigravity', undefined, 'claude-code', undefined]);
+      ['claude-code', 'antigravity', undefined, 'codex', undefined]);
     for (const e of entries.filter(e => e.type === 'user_followup')) assert.ok(!('host' in e));
   });
 

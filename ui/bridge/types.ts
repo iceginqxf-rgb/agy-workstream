@@ -1,3 +1,9 @@
+import type { OrchestratorHost } from '../../server/host-types';
+
+export interface McpAppBridgeOptions {
+  hostId?: OrchestratorHost;
+}
+
 export interface UiToolResult {
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
@@ -29,8 +35,8 @@ export interface UiHostBridge {
   sendToOrchestrator(text: string): Promise<boolean>;
   readonly canSendToOrchestrator: boolean;
 
-  /** Reject when the host cannot perform the action. */
-  openFile(path: string): Promise<void>;
+  /** 打开成功时无返回值，降级时区分已复制和需要手动复制。 */
+  openFile(path: string): Promise<void | 'copied' | 'manual'>;
   openExternal(url: string): Promise<void>;
   copyText(text: string): Promise<void>;
 

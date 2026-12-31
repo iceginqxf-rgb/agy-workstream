@@ -1,4 +1,5 @@
 import { getHostDescriptor } from './host-types.js';
+export { isDisallowedWorkspaceRoot, isPluginCacheDir } from './workspace-guard.js';
 export type { OrchestratorHost } from './host-types.js';
 
 /** The folder in a project that holds its workstream. Every host works on the same one. */

@@ -1,3 +1,4 @@
+import { isRegisteredHost } from '../host-types.js';
 import { eventWindow } from './event-window.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -472,7 +473,7 @@ export function parseWorkerTranscript(
         continue;
       }
       if (outer.type === 'orchestrator_brief' || outer.type === 'orchestrator_steer' || outer.type === 'orchestrator_rework') {
-        const host = outer.host === 'claude-code' || outer.host === 'antigravity' ? outer.host : undefined;
+        const host = isRegisteredHost(outer.host) ? outer.host : undefined;
         const rb = roundState.current;
         // The retry prompt is machine-written; it belongs to the retry notice.
         if (outer.type === 'orchestrator_rework' && rb?.prompt.kind === 'auto_retry' && !rb.prompt.text) {

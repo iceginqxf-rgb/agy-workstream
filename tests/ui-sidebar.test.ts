@@ -153,10 +153,11 @@ function renderPrompt(text: string, kind: 'user' | 'orchestrator' = 'user', host
 }
 
 it('shows the sending host’s icon and name, with Antigravity for legacy and unknown hosts', () => {
-  for (const host of ['claude-code', 'antigravity', undefined, 'other'] as const) {
+  for (const host of ['claude-code', 'antigravity', 'codex', undefined, 'other'] as const) {
     const html = renderPrompt('Review', 'orchestrator', host as TranscriptRound['prompt']['host']);
     const header = html.split('class="ws-msg ws-msg-orchestrator"')[1].split('class="ws-msg-body')[0];
-    const [name, icon] = host === 'claude-code' ? ['Claude Code', 'claude.svg'] : ['Antigravity', 'antigravity.svg'];
+    const [name, icon] = host === 'codex' ? ['Codex Desktop', 'codex.svg']
+      : host === 'claude-code' ? ['Claude Code', 'claude.svg'] : ['Antigravity', 'antigravity.svg'];
     assert.ok(header.includes(`aria-label="${name}"`) && header.includes(`title="${name}"`));
     assert.ok(header.includes(`<img src="${icon}"`));
     assert.match(header, /width:14px;height:14px/);

@@ -21,7 +21,7 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     'id', 'displayName', 'brand', 'profilesFile', 'nativeProvider', 'workspaceMode', 'uiTier', 'wakeupMode', 'installEntry',
   ].sort();
   const hosts = listRegisteredHosts();
-  assert.ok(isRegisteredHost('antigravity') && isRegisteredHost('claude-code'));
+  assert.deepEqual(hosts.map(h => h.id).sort(), ['antigravity', 'claude-code', 'codex']);
   assert.equal(new Set(hosts.map(h => h.id)).size, hosts.length);
   assert.equal(new Set(hosts.map(h => h.profilesFile)).size, hosts.length);
   for (const host of hosts) {
@@ -32,7 +32,9 @@ it('registers complete host descriptors with distinct IDs and project profiles',
     }
     assert.ok(isRegisteredHost(host.id));
     assert.equal(getHostDescriptor(host.id), host);
-    assert.ok(JSON.parse(read(host.installEntry)).name);
+    // Phase 3B 才会添加独立安装包，已有清单仍须校验。
+    if (host.id === 'codex') assert.equal(host.installEntry, 'codex/harness-workstream/plugin.json');
+    else assert.ok(JSON.parse(read(host.installEntry)).name);
   }
   for (const id of [undefined, 'unknown', '__proto__', 'constructor']) {
     assert.equal(isRegisteredHost(id), false);
@@ -46,10 +48,7 @@ it('keeps host selection in the registry and prevents new host branches in share
   const branch = new RegExp(`(?:[!=]==?|case)\\s*${literal}|${literal}\\s*[!=]==?`, 'g');
   // Existing protocol and legacy-provider checks outside the registry migration.
   const existing: Record<string, string[]> = {
-    'server/mcp-result.ts': ["=== 'claude-code'"],
-    'server/workers/transcript.ts': ["=== 'claude-code'", "=== 'antigravity'"],
     'server/types.ts': ["=== 'antigravity'"],
-    'server/workers/adapters.ts': ["=== 'antigravity'"],
   };
   for (const dir of ['server', 'hooks', 'ui/utils']) {
     for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {

@@ -492,21 +492,14 @@ function probePiAuth(): CliAuthProbe {
   return { authStatus: 'unauthenticated', authDetail: null, loginCommand };
 }
 
-function probeAuthStatus(provider: WorkerProvider, binPath: string | null): CliAuthProbe {
-  switch (provider) {
-    case 'codex':
-      return probeCodexAuth(binPath);
-    case 'droid':
-      return probeDroidAuth();
-    case 'claude':
-      return probeClaudeAuth(binPath);
-    case 'pi':
-      return probePiAuth();
-    default:
-      // The Antigravity CLI has no command that tells without starting a sign-in.
-      return { authStatus: 'unknown', authDetail: null, loginCommand: binPath ? 'agy' : null };
-  }
-}
+const authProbes: Record<WorkerProvider, (binPath: string | null) => CliAuthProbe> = {
+  codex: probeCodexAuth,
+  droid: probeDroidAuth,
+  claude: probeClaudeAuth,
+  pi: probePiAuth,
+  // agy 无法在不发起登录的情况下查询登录状态。
+  antigravity: binPath => ({ authStatus: 'unknown', authDetail: null, loginCommand: binPath ? 'agy' : null }),
+};
 
 function makeDetect(
   adapter: WorkerCliAdapter,
@@ -524,7 +517,7 @@ function makeDetect(
   const auth =
     native
       ? { authStatus: 'unknown' as const, authDetail: null, loginCommand: null }
-      : probeAuthStatus(adapter.provider, foundPath);
+      : authProbes[adapter.provider](foundPath);
   return {
     provider: adapter.provider,
     label: adapter.label,
@@ -1089,7 +1082,7 @@ let antigravityModelsLoading: Promise<void> | null = null;
 
 /** Starts agy, which goes online. So only what shows the list asks for it, never a plain scan. */
 export function loadAntigravityModels(): Promise<void> {
-  const binPath = NATIVE_PROVIDER === 'antigravity' ? null : resolveBinary('agy');
+  const binPath = resolveBinary(WORKER_ADAPTERS.antigravity.binary);
   if (!binPath || antigravityModels.length > 0) return Promise.resolve();
   antigravityModelsLoading ??= new Promise<void>((resolve) => {
     // Not signed in, or offline: the list stays empty, and the next call asks again.
@@ -1183,13 +1176,13 @@ export const CLI_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
   antigravity: antigravityAdapter,
 };
 
-/** What this host dispatches to: itself natively, the others as CLIs. */
-export const WORKER_ADAPTERS: Record<WorkerProvider, WorkerCliAdapter> = {
-  ...CLI_ADAPTERS,
-  [NATIVE_PROVIDER]: NATIVE_PROVIDER === 'claude'
-    ? nativeAdapter(claudeAdapter, 'Claude Subagent', ['inherit', 'sonnet', 'opus', 'haiku'])
-    : nativeAdapter(antigravityAdapter, 'Antigravity Subagent', ['inherit', 'flash', 'pro']),
+const nativeAdapters = {
+  claude: nativeAdapter(claudeAdapter, 'Claude Subagent', ['inherit', 'sonnet', 'opus', 'haiku']),
+  antigravity: nativeAdapter(antigravityAdapter, 'Antigravity Subagent', ['inherit', 'flash', 'pro']),
 };
+
+export const WORKER_ADAPTERS = { ...CLI_ADAPTERS };
+if (NATIVE_PROVIDER) WORKER_ADAPTERS[NATIVE_PROVIDER] = nativeAdapters[NATIVE_PROVIDER];
 
 // Process-level cache of the last full CLI scan. The UI polls snapshots every
 // few seconds; without this, every poll would rescan the filesystem and spawn
@@ -1364,8 +1357,23 @@ export function startCliInstall(provider: WorkerProvider): CliInstallResult {
 /** The host's own subagents come last, because they are always there. */
 const PROVIDER_PRIORITY: WorkerProvider[] = [
   ...(['droid', 'codex', 'claude', 'pi', 'antigravity'] as const).filter((provider) => provider !== NATIVE_PROVIDER),
-  NATIVE_PROVIDER,
+  ...(NATIVE_PROVIDER ? [NATIVE_PROVIDER] : []),
 ];
+
+// 未安装任何 CLI 时保留有效的外部配置，供设置页引导安装。
+export function defaultExternalProfile(): WorkerProfileSelection {
+  const cli = firstAvailableCli(detectAllClis());
+  if (cli) return selectionForCli(cli, 'high');
+  const fallback = CLI_ADAPTERS[PROVIDER_PRIORITY[0]];
+  return { provider: fallback.provider, model: fallback.suggestedModels[0] ?? 'inherit', reasoningEffort: 'high' };
+}
+
+function firstAvailableCli(clis: DetectedCliInfo[]) {
+  for (const provider of PROVIDER_PRIORITY) {
+    const cli = clis.find(c => c.provider === provider && c.available);
+    if (cli) return cli;
+  }
+}
 
 /** A CLI's own first model (or the one asked for), with an effort that model accepts. */
 function selectionForCli(
@@ -1402,15 +1410,7 @@ export function pickBestAvailableProfile(
   detectedClis: DetectedCliInfo[],
   current: WorkerProfileSelection
 ): WorkerProfileSelection {
-  const byProvider = new Map(detectedClis.map((c) => [c.provider, c]));
-  const currentCli = byProvider.get(current.provider);
-  if (currentCli && currentCli.available) {
-    return current;
-  }
-  for (const provider of PROVIDER_PRIORITY) {
-    const cli = byProvider.get(provider);
-    if (!cli || !cli.available) continue;
-    return selectionForCli(cli, current.reasoningEffort);
-  }
-  return current;
+  if (detectedClis.some(c => c.provider === current.provider && c.available)) return current;
+  const cli = firstAvailableCli(detectedClis);
+  return cli ? selectionForCli(cli, current.reasoningEffort) : current;
 }

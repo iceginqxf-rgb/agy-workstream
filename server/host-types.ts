@@ -35,6 +35,17 @@ export const HOST_REGISTRY = {
     wakeupMode: 'bash',
     installEntry: '.claude-plugin/plugin.json',
   },
+  codex: {
+    id: 'codex',
+    displayName: 'Codex Desktop',
+    brand: 'codex',
+    profilesFile: 'profiles.codex.json',
+    nativeProvider: null,
+    workspaceMode: 'host-bound',
+    uiTier: 'shared-web',
+    wakeupMode: 'wait',
+    installEntry: 'codex/harness-workstream/plugin.json',
+  },
 } as const satisfies Record<string, HostCapabilityDescriptor>;
 
 export type OrchestratorHost = keyof typeof HOST_REGISTRY;
