@@ -119,7 +119,7 @@ export function register(on: On) {
     waiting = null;
     await openPane($, by === 'person');
     return result;
-  }).catch(($: Api, e: Api, next: Api) => next(e));
+  }).catch((_$: Api, e: Api, next: Api) => next(e));
 
   // The tool that opens the panel in Antigravity opens the drawn sidebar here, on the project it was given.
   on('tool.call', { tool: OPEN_TOOL }, async ($: Api, e: Api, next: Api) => {
@@ -130,7 +130,7 @@ export function register(on: On) {
     else waiting ??= 'tool';
     await (typeof e.workspaceRoot === 'string' ? sidebar.bind(e.workspaceRoot) : sidebar.connect()).catch(() => undefined);
     return result;
-  }).catch(($: Api, e: Api, next: Api) => next(e));
+  }).catch((_$: Api, e: Api, next: Api) => next(e));
 
   on('ui.scroll', { requestId: PANE }, async ($: Api, e: Api, next: Api) => {
     if (e.component !== 'Pane') return next(e);
@@ -138,7 +138,7 @@ export function register(on: On) {
     const result = await next(e);
     if (!result.deny) follow?.();
     return result;
-  }).catch(($: Api, e: Api, next: Api) => next(e));
+  }).catch((_$: Api, e: Api, next: Api) => next(e));
 
   on('ui.render', { component: 'Pane' }, async ($: Api, e: Api, next: Api) => {
     if (e.requestId !== PANE) return next(e);
@@ -175,7 +175,7 @@ export function register(on: On) {
       $.ui.invalidate('ui.render');
     }
     return next(e);
-  }).catch(($: Api, e: Api, next: Api) => next(e));
+  }).catch((_$: Api, e: Api, next: Api) => next(e));
 
   on('ui.render', { component: 'AbovePrompt' }, async ($: Api, e: Api, next: Api) => {
     if (e.props.hasSurvey || !sidebar.launcherShown) return next(e);

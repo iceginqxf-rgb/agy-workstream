@@ -1,5 +1,5 @@
 import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import { taskLabels } from '../../server/task-label';
 import type { WorkerRunMeta, WorkstreamSnapshot } from '../types';

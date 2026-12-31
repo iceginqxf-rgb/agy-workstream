@@ -240,14 +240,6 @@ export function parseDroidExecHelpModels(helpText: string): DroidHelpModelEntry[
 const DROID_HELP_CACHE_TTL_MS = 60_000;
 let droidHelpCache: { entries: DroidHelpModelEntry[]; expiresAt: number } | null = null;
 
-export function parseDroidExecHelpFromText(text: string): DroidHelpModelEntry[] {
-  return parseDroidExecHelpModels(text);
-}
-
-export function invalidateDroidHelpCache(): void {
-  droidHelpCache = null;
-}
-
 function readDroidBuiltinModels(binPath: string | null, refreshCache = false): DroidHelpModelEntry[] {
   const now = Date.now();
   if (!refreshCache && droidHelpCache && droidHelpCache.expiresAt > now) {

@@ -1,4 +1,3 @@
-import React from 'react';
 import { useI18n, type MessageKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 

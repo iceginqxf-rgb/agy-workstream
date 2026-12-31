@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { taskLabels } from '../../server/task-label';
 import type { AttentionItem, PendingQuestionSet, WorkstreamSnapshot } from '../types';
 import { useI18n } from '../i18n';
@@ -106,11 +106,6 @@ export function InboxTab({
   }, [queueItems, activeId]);
 
   const activeIndex = activeItem ? queueItems.findIndex((q) => q.id === activeItem.id) : -1;
-
-  const activeSet: PendingQuestionSet | null =
-    activeItem?.kind === 'decision' ? activeItem.set : null;
-  const activeAttention: AttentionItem | null =
-    activeItem?.kind === 'attention' ? activeItem.item : null;
 
   const setCustomText = (setId: string, qIdx: number, text: string) => {
     setCustom((prev) => ({ ...prev, [setId]: { ...(prev[setId] || {}), [qIdx]: text } }));

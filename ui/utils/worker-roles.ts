@@ -1,5 +1,5 @@
 import type { WorkerRole } from '../types';
-import type { MessageKey } from '../i18n';
+import type { MessageKey } from '../i18n/translate.js';
 
 /**
  * The four canonical worker roles, mirroring the role model in Settings.

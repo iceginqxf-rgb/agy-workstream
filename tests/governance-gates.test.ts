@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { it } from 'node:test';
+import ts from 'typescript';
 
 const read = (path: string) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const workflow = read('.github/workflows/ci.yml');
@@ -8,6 +10,30 @@ const allowed = [
   'name', 'displayName', 'description', 'logo', 'suggestedPrompts',
   'version', 'author', 'homepage', 'repository', 'disabled',
 ];
+
+it('keeps the React i18n entry out of sidebar sources, including type imports', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const sidebar = path.join(root, 'claude-code/sidebar');
+  const reactEntry = path.join(root, 'ui/i18n/index.ts');
+  const options = { moduleResolution: ts.ModuleResolutionKind.Bundler };
+  const seen = new Set<string>();
+  function visit(file: string) {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const { fileName } of ts.preProcessFile(readFileSync(file, 'utf8')).importedFiles) {
+      if (!fileName.startsWith('.')) continue;
+      const target = ts.resolveModuleName(fileName, file, options, ts.sys).resolvedModule;
+      assert.ok(target, `${file} cannot resolve ${fileName}`);
+      assert.notEqual(target.resolvedFileName, reactEntry, `${file} imports ${fileName} — use i18n/translate`);
+      visit(target.resolvedFileName);
+    }
+  }
+  for (const file of readdirSync(sidebar, { recursive: true, encoding: 'utf8' })) {
+    if (/\.tsx?$/.test(file)) visit(path.join(sidebar, file));
+  }
+  visit(path.join(root, 'ui/utils/delegation-mode.ts'));
+  visit(path.join(root, 'ui/utils/worker-roles.ts'));
+});
 
 it('allows only documented plugin.json top-level fields locally and in CI', () => {
   const unknown = (manifest: object) => Object.keys(manifest).filter(key => !allowed.includes(key));

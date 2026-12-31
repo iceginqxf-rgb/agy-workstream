@@ -67,7 +67,6 @@ export function resolveLocale(raw?: string | null): SupportedLocale {
 
   // zh variants
   if (lower.startsWith('zh')) {
-    const rest = lower.slice(2).replace(/^-/, '');
     // Traditional Chinese: zh-hant, zh-hk, zh-mo, zh-tw
     if (
       lower.includes('hant') ||
