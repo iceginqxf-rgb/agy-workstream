@@ -130,6 +130,23 @@ const probe = `
     const failed = () => document.querySelector('.ws-toast')?.textContent.includes('Could not save');
     check(document.documentElement.lang === 'en' && failed(), 'language rollback');
     await show('/a', true);
+    const task = { id: 'TASK-1', title: 'Task', status: 'todo', links: [], updatedAt: '2026-12-29' };
+    const worker = { workerId: 'w', taskId: task.id, title: 'Run', provider: 'codex', status: 'completed', createdAt: task.updatedAt };
+    window.snapshot = { ...window.snapshot, tasks: [task], workers: [worker] };
+    window.bridge.ontoolresult({ structuredContent: window.snapshot });
+    await tick();
+    await click('.ws-dtab');
+    await click('.ws-task-row .ws-task-status');
+    check(document.querySelector('.ws-task-row.expanded') && !all('.ws-status-menu').length, 'read-only list status');
+    await click('.ws-seg button', 1);
+    const board = document.querySelector('.ws-board');
+    const item = board.querySelector('.ws-board-card');
+    check(!item.draggable && getComputedStyle(item).cursor !== 'pointer' && !item.querySelector('.ws-status-btn'), 'read-only board');
+    board.scrollLeft = 80;
+    check(board.scrollLeft > 0, 'horizontal board scroll');
+    await click('.ws-board-card .ws-task-status');
+    check(document.querySelector('.ws-dtab.active').textContent.includes(worker.title), 'card opens worker');
+    await click('.ws-dtab.active .ws-dtab-close');
     await click('.ws-plus-wrap > button');
     await click('.ws-popover-item', 2);
     await click('.ws-pr-split button');
@@ -329,7 +346,7 @@ const probe = `
 `;
 
 const chrome = process.env.CHROME_BIN;
-if (chrome) it('checks light/dark focus, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
+if (chrome) it('checks read-only task views, light/dark focus, read-only settings, save errors and A-B-A rebinding in Chrome', async (t) => {
   const { build } = await import('vite');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-settings-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }));

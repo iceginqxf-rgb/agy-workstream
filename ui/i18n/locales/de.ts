@@ -67,7 +67,6 @@ export const de: Messages = {
   'tasks.status.staging': 'Abnahme ausstehend',
   'tasks.status.unset': 'Nicht festgelegt',
   'tasks.status.unavailable': 'Status nicht verfügbar',
-  'tasks.status.failed': 'Statusänderung fehlgeschlagen. Bitte aktualisieren und erneut versuchen.',
   'tasks.status.pending': 'GitHub-Synchronisierung ausstehend',
   'tasks.status.todo': 'To-do',
   'tasks.status.in_progress': 'In Bearbeitung',

@@ -67,7 +67,6 @@ export const zhCN: Messages = {
   'tasks.status.staging': '待验收',
   'tasks.status.unset': '未设置',
   'tasks.status.unavailable': '状态已失效',
-  'tasks.status.failed': '状态更新失败，请刷新后重试。',
   'tasks.status.pending': '待同步到 GitHub',
   'tasks.status.todo': '待办',
   'tasks.status.in_progress': '进行中',

@@ -67,7 +67,6 @@ export const ptBR: Messages = {
   'tasks.status.staging': 'Aguardando aceite',
   'tasks.status.unset': 'Não definido',
   'tasks.status.unavailable': 'Status indisponível',
-  'tasks.status.failed': 'Falha ao atualizar o status. Atualize e tente novamente.',
   'tasks.status.pending': 'Sincronização com o GitHub pendente',
   'tasks.status.todo': 'A fazer',
   'tasks.status.in_progress': 'Em andamento',

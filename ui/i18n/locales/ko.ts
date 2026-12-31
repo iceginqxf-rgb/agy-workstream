@@ -67,7 +67,6 @@ export const ko: Messages = {
   'tasks.status.staging': '검수 대기',
   'tasks.status.unset': '미설정',
   'tasks.status.unavailable': '사용할 수 없는 상태',
-  'tasks.status.failed': '상태 변경에 실패했습니다. 새로고침 후 다시 시도하세요.',
   'tasks.status.pending': 'GitHub 동기화 대기 중',
   'tasks.status.todo': '할 일',
   'tasks.status.in_progress': '진행 중',

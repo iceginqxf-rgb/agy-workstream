@@ -611,17 +611,16 @@ function matching(all: Option[], value: string, query: string): Option[] {
   return [...all.filter((o) => o.value === value), ...found];
 }
 
-/** Where the list of a picker goes: `up` at the foot of the pane, `inline` in a box that cuts off what floats. */
+/** Where the list of a picker goes: `up` at the foot of the pane. */
 export interface PickerPlace {
   right?: boolean;
   up?: boolean;
-  inline?: boolean;
   /** Without a fill, on a sheet of its own. */
   bare?: boolean;
   trigger?: (label: string, toggle: () => void) => Node;
 }
 
-function flatSelect(v: View, key: string, value: string, all: Option[], pick: (value: string) => void, { right, up, inline, bare, trigger: custom }: PickerPlace): Node {
+function flatSelect(v: View, key: string, value: string, all: Option[], pick: (value: string) => void, { right, up, bare, trigger: custom }: PickerPlace): Node {
   const { sb } = v;
   const open = sb.popup === key;
   const long = all.length > LIST_STEP + 2;
@@ -647,7 +646,6 @@ function flatSelect(v: View, key: string, value: string, all: Option[], pick: (v
       }, { lead: o.mark?.(), on: o.value === value, trail: [o.state && badge(v, o.state), o.value === value && icon(v, ICONS.tick, '')] }),
     ], LIST_STEP),
   ];
-  if (inline) return column(v, [v.el.Box({ position: 'absolute', children: [] }), trigger, ...list], { flexGrow: 1, minWidth: 0, rowGap: SPACE.rows });
   const width = Math.max(long ? 240 : 128, ...all.map((o) => wordWidth(o.label) + 56 + (o.mark ? 24 : 0) + (o.state ? wordWidth(o.state) + 24 : 0)));
   return hung(v, trigger, list, { width: Math.min(width, 300), right, up });
 }

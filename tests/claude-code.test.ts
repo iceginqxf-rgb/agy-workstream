@@ -417,7 +417,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     };
     const question = { questions: [{ header: 'Pick', context: 'The task needs a choice.', question: 'Which?', options: ['A', 'B'] }] };
     await agy('queue_ask_user', question);
-    await agy('app_update_task_status', { taskId: 'TASK-1', status: 'in_progress' });
+    await agy('update_task', { taskId: 'TASK-1', status: 'in_progress' });
 
     // Looking is free. Planning is not, until this side takes over.
     assert.match(await text('open_workstream', { orchestratorConversationId: SESSION }), /Antigravity orchestrates it now/);
@@ -482,7 +482,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     assert.deepEqual(tasks.map(t => [t.id, t.parentTaskId]), [['TASK-2', null], ['TASK-9', 'TASK-2']]);
     assert.deepEqual(read.task, tasks[1]);
     assert.equal(read.planPath, store.taskPlanPath('TASK-2'));
-    const updated = (await call('update_task', { taskId, notes: 'Issue 9' })).structuredContent as { task: TaskRecord };
+    const updated = (await call('update_task', { taskId, notes: 'Issue 9', status: 'staging' })).structuredContent as { task: TaskRecord };
     assert.deepEqual([updated.task.id, updated.task.parentTaskId, updated.task.githubIssue?.number], ['TASK-9', 'TASK-2', 9]);
     assert.equal(store.readTask('TASK-2')?.notes, 'Issue 9');
     assert.equal(store.readTask('TASK-1')?.notes, '');
@@ -491,8 +491,7 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
       const snap = (await call(name)).structuredContent as { tasks: TaskRecord[] };
       assert.deepEqual(snap.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-1', null], ['TASK-2', 'TASK-1']], name);
     }
-    const sidebar = (await call('app_update_task_status', { taskId: 'TASK-2', status: 'staging' })).structuredContent as { task: TaskRecord };
-    assert.deepEqual([sidebar.task.id, sidebar.task.githubIssue?.number], ['TASK-2', 9]);
+    assert.equal(store.readTask('TASK-2')?.status, 'staging');
     const filtered = (await call('list_tasks', { statuses: ['staging'] })).structuredContent as { tasks: TaskRecord[] };
     assert.deepEqual(filtered.tasks.map(t => [t.id, t.parentTaskId]), [['TASK-9', 'TASK-2']]);
 
@@ -527,10 +526,10 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
     })).structuredContent as { worker: WorkerRunMeta };
     assert.equal(spawned.worker.taskId, 'TASK-1');
     assert.equal(store.readWorkerMeta(spawned.worker.workerId)?.taskId, 'TASK-1');
-    const updated = (await call('app_update_task_status', { taskId, status: 'staging' })).structuredContent as { task: TaskRecord };
-    assert.deepEqual([updated.task.id, updated.task.githubIssue?.number], ['TASK-2', 9]);
+    const { tasks } = (await call('app_get_snapshot')).structuredContent as { tasks: TaskRecord[] };
+    assert.equal(tasks.find(task => task.id === taskId)?.githubIssue?.number, 9);
     assert.equal(store.readTask('TASK-1')?.status, 'in_progress');
-    assert.equal(store.readTask('TASK-2')?.status, 'staging');
+    assert.equal(store.readTask('TASK-2')?.status, 'todo');
     const accepted = await call('app_merge_and_verify', { taskId, action: 'accept' });
     assert.equal((accepted.structuredContent as { ok: boolean }).ok, true, JSON.stringify(accepted.content));
     assert.equal(store.readTask('TASK-2')?.status, 'done');
@@ -540,10 +539,12 @@ describe('Claude Code MCP server', { skip: needsBuild }, () => {
   it('targets the exact task ID from both sidebars while Issue renumbering waits', async (t) => {
     const { store, ag, project, env } = await deferredBoard(t);
     const claude = await session(t, env, project);
-    for (const [client, status] of [[ag, 'staging'], [claude.client, 'done']] as const) {
-      const result = await client.callTool({ name: 'app_update_task_status', arguments: { workspaceRoot: project, taskId: 'TASK-2', status } });
+    for (const client of [ag, claude.client]) {
+      store.updateTask('TASK-2', { status: 'staging' });
+      const result = await client.callTool({ name: 'app_merge_and_verify', arguments: { workspaceRoot: project, taskId: 'TASK-2', action: 'accept' } });
       assert.notEqual(result.isError, true, JSON.stringify(result.content));
-      assert.equal(store.readTask('TASK-2')?.status, status);
+      assert.equal((result.structuredContent as { ok: boolean }).ok, true, JSON.stringify(result.content));
+      assert.equal(store.readTask('TASK-2')?.status, 'done');
       assert.equal(store.readTask('TASK-1')?.status, 'todo');
     }
     assert.equal(store.resolveTaskId('#2'), 'TASK-1');

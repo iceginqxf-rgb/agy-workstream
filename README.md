@@ -9,7 +9,7 @@ Antigravity 与 Claude Code 插件：**主会话作为 Orchestrator（指挥者�
 1. **Orchestrator 只指挥不下场**
    - 借助 Antigravity `PreToolUse` Hook 与 `/workstream` Skill，主会话专注于拆解目标、创建任务、编写 `plan.md`、派发 Worker、审核结构化 Handoff、向人提出决策问题。
 2. **右侧边栏 MCP App（6 个内置面板入口）**
-   - **Tasks、Agents、Inbox** 常驻。Tasks 显示父子任务、状态和计划；Agents 展示 Worker 活动、会话和交接；Inbox 收集决策与文档审阅请求。与任务关联的待答问题或等待输入的 Worker 会让任务进入派生分组 `Waiting`。
+   - **Tasks、Agents、Inbox** 常驻。Tasks 显示父子任务、状态和计划。列表和看板都可以筛选状态，状态由工作流更新，也会同步在 GitHub Projects 上移动卡片的结果。Agents 展示 Worker 活动、会话和交接；Inbox 收集决策与文档审阅请求。与任务关联的待答问题或等待输入的 Worker 会让任务进入派生分组 `Waiting`。
    - 通过标签栏菜单打开 **PRs、Files、Settings**，分别查看拉取请求、浏览文件和调整设置。Worker 会话单独开页。线程更新和账本仍由后端记录，侧栏没有 ThreadsTab。
    - **Settings** 可切换已知项目、配置任务源与看板绑定。编排模式、默认 CLI / 模型 / 思考强度和角色覆盖保存在项目的 `.workstream/profiles.json`，语言 `uiLanguage` 全局生效。目录、worktree 和交接路径由后端管理。
 3. **任务源严格隔离与 GitHub Projects v2 增量自动同步**
@@ -74,7 +74,7 @@ claude plugin install harness-workstream@harness-workstream
 
 侧栏由 Claude Code 自己的组件绘制，桌面版、终端和 VS Code 用的是同一份。启动 Workstream 后它会在右侧打开。也可以输入 `/workstream-sidebar`，或点输入框上方那行的“打开侧栏”。这些都不占用对话。
 
-- 看板不能拖拽，在卡片的下拉框里改状态。
+- 在桌面版滚动侧栏时，标签栏随页面滚走，停下约 120 毫秒后出现在可见区域顶部。搜索和筛选仍留在页面里。
 - 收件箱回答和 Report 会作为消息发回主会话。没送达时答案留在侧栏里，可以点“立即发送”。
 - 设置里默认用 Claude 子代理，也可以选 Codex、Droid、Pi 和 Antigravity CLI。
 - 关掉侧栏不影响 Worker 和 watcher。

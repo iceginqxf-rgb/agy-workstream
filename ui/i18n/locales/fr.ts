@@ -67,7 +67,6 @@ export const fr: Messages = {
   'tasks.status.staging': 'En attente de validation',
   'tasks.status.unset': 'Non défini',
   'tasks.status.unavailable': 'Statut indisponible',
-  'tasks.status.failed': 'Échec de la mise à jour du statut. Actualisez et réessayez.',
   'tasks.status.pending': 'Synchronisation GitHub en attente',
   'tasks.status.todo': 'À faire',
   'tasks.status.in_progress': 'En cours',

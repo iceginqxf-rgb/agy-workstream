@@ -239,16 +239,12 @@ pre, code { font-family: var(--ws-mono); }
 }
 .ws-popover, .ws-filter-popover { max-width: calc(100vw - 16px); }
 .ws-mode-popover { width: var(--anchor-width); }
-.ws-status-menu .ws-popover-title { flex: 1; display: block; }
-.ws-popover.ws-status-menu { width: 220px; }
-.ws-status-menu .ws-popover-item:disabled { opacity: 0.6; cursor: default; }
-.ws-status-menu .ws-popover-title, .ws-status-label {
+.ws-status-label {
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ws-status-notice { color: var(--warning); padding: 4px 10px; font-size: var(--text-ui-size); }
 .ws-popover.ws-agent-menu { width: 168px; }
 .ws-popover-item.danger { color: var(--danger); }
 
@@ -750,20 +746,12 @@ pre, code { font-family: var(--ws-mono); }
 .ws-task-row:hover { background: var(--bg-hover); }
 .ws-task-row.expanded { background: var(--bg-secondary); }
 
-.ws-status-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 2px;
-  margin: -2px;
-  border-radius: var(--radius-xs);
+.ws-task-status {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
   flex-shrink: 0;
 }
-.ws-status-btn:hover { background: var(--bg-hover); }
+.ws-board-card .ws-task-status { margin-top: 1.5px; }
 
 .ws-task-id {
   font-size: var(--text-meta-size);
@@ -888,11 +876,6 @@ pre, code { font-family: var(--ws-mono); }
   flex-direction: column;
   max-height: 100%;
   padding-bottom: 6px;
-  transition: box-shadow 0.14s ease, background 0.14s ease;
-}
-.ws-board-col.drag-over {
-  box-shadow: inset 0 0 0 1.5px var(--accent);
-  background: var(--accent-bg);
 }
 
 .ws-board-col-head {
@@ -933,13 +916,11 @@ pre, code { font-family: var(--ws-mono); }
   background: var(--bg-elevated);
   padding: 10px 12px;
   box-shadow: var(--shadow-card);
-  cursor: pointer;
-  transition: box-shadow 0.12s ease, opacity 0.12s ease;
+  transition: box-shadow 0.12s ease;
 }
 .ws-board-card:hover {
   box-shadow: var(--shadow-floating-card);
 }
-.ws-board-card.dragging { opacity: 0.45; }
 
 .ws-board-breadcrumb {
   font-size: var(--text-meta-size);

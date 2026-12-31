@@ -27,7 +27,6 @@ import type {
   PendingQuestionSet,
   PullRequestSummary,
   ReasoningEffort,
-  TaskStatus,
   WorkerProfileSelection,
   WorkerProvider,
   WorkerRole,
@@ -505,20 +504,6 @@ export function App() {
     },
     [refreshSnapshot, wsArg]
   );
-
-  const handleUpdateTaskStatus = async (taskId: string, status: TaskStatus) => {
-    const app = appRef.current;
-    if (!app) return;
-    try {
-      const response = await app.callServerTool({
-        name: 'app_update_task_status',
-        arguments: { taskId, status, ...wsArg() },
-      });
-      if (response.isError || response.structuredContent?.syncError) throw new Error(t('tasks.status.failed'));
-    } finally {
-      await refreshSnapshot();
-    }
-  };
 
   const flushBufferedAnswers = useCallback(
     async (items: BufferedInboxAnswer[]) => {
@@ -1091,7 +1076,6 @@ export function App() {
             onOpenFile={handleOpenFile}
             onOpenExternal={handleOpenExternal}
             onOpenAgentSession={openAgentSession}
-            onUpdateTaskStatus={handleUpdateTaskStatus}
             githubSyncing={Boolean(snapshot.state.githubProject.syncing)}
           />
         ) : activeTab.id === 'agents' ? (
