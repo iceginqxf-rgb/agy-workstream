@@ -128,16 +128,6 @@ export const FieldValueSchema = z.union([
   z.array(z.string()),
 ]);
 
-export const GitHubIssueRefSchema = toolObject({
-  owner: NonEmptyStringSchema,
-  repo: NonEmptyStringSchema,
-  number: IntegerSchema.positive(),
-  url: UrlSchema,
-  nodeId: z.string().optional(),
-  projectItemId: z.string().optional(),
-  lastSyncedAt: z.string().optional(),
-});
-
 // OpenAI strict structured outputs cannot omit keys, so optional fields arrive
 // as explicit null. These schemas accept null and normalize it to undefined so
 // the parsed output keeps the original optional-type contract.

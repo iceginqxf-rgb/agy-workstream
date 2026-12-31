@@ -1,4 +1,3 @@
-import React from 'react';
 import { RoleChip } from './WorkerIdentity';
 import { useI18n } from '../i18n';
 import type { DelegationMode } from '../types';

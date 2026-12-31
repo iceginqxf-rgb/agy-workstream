@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { WorkerRunMeta } from '../types';
 import { useI18n } from '../i18n';
 import { workerStatusLabelKey, type getWaveState } from '../utils/agent-groups';

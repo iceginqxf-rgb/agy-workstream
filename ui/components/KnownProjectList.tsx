@@ -1,4 +1,3 @@
-import React from 'react';
 import type { KnownProjectSummary } from '../types';
 
 export function KnownProjectList({

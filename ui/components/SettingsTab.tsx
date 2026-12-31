@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type {
   DelegationMode,
@@ -233,7 +233,7 @@ export function SettingsTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const [projects, setProjects] = useState<GitHubProjectOption[]>([]);
-  const [projectsOwner, setProjectsOwner] = useState<string | null>(null);
+  const [, setProjectsOwner] = useState<string | null>(null);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [binding, setBinding] = useState(false);
   const [confirming, setConfirming] = useState<'bind' | 'unbind' | null>(null);

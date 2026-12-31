@@ -186,8 +186,6 @@ export function TasksTab({
   const orderingSummary = useMemo(() => {
     const fieldLabel =
       sortField === 'createdAt' ? t('tasks.order.created') : t('tasks.order.updated');
-    const dirLabel =
-      sortDirection === 'desc' ? t('tasks.order.newest') : t('tasks.order.oldest');
     const arrow = sortDirection === 'desc' ? '↓' : '↑';
     return `${fieldLabel} ${arrow}`;
   }, [sortField, sortDirection, t]);

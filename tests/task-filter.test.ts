@@ -11,7 +11,7 @@ import {
   listFilterableAgents,
   type TaskFilterState,
 } from '../ui/utils/task-filter';
-import type { TaskRecord, TaskStatus, WorkerRunMeta } from '../ui/types';
+import type { TaskRecord, WorkerRunMeta } from '../ui/types';
 
 function task(partial: Partial<TaskRecord> & { id: string }): TaskRecord {
   return {

@@ -120,7 +120,7 @@ function decision(v: View, items: QueueItem[], index: number, set: PendingQuesti
     : action ? t(accept ? 'inbox.acceptAndDone' : 'inbox.mergeAndVerify')
     : t(pending > 1 ? 'inbox.next' : 'inbox.confirm');
 
-  const reply = (q: Question, qIndex: number) => {
+  const reply = (_q: Question, qIndex: number) => {
     const custom = customField(sb, set, qIndex);
     const input = v.el.Input({
       ...(flat && { rows: 2 }),

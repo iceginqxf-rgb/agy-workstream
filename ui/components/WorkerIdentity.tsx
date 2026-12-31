@@ -1,4 +1,3 @@
-import React from 'react';
 import { useI18n } from '../i18n';
 import type { WorkerRole, WorkerRunMeta } from '../types';
 import { canonicalWorkerRole, stripDuplicatedRolePrefix, workerRoleLabelKey } from '../utils/worker-roles';

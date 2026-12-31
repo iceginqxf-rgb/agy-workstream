@@ -1,4 +1,4 @@
-import type { MessageKey } from '../i18n';
+import type { MessageKey } from '../i18n/translate.js';
 import type { DelegationMode } from '../types';
 import type { CanonicalWorkerRole } from './worker-roles';
 

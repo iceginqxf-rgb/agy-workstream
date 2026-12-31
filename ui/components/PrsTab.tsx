@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { positionMenu } from './positionMenu';
 import type { MergeMethodUi, PullRequestSummary } from '../types';
 import { useI18n } from '../i18n';

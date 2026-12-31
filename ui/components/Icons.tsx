@@ -1,4 +1,3 @@
-import React from 'react';
 import antigravityUrl from '../assets/agent-icons/antigravity.svg';
 import claudeUrl from '../assets/agent-icons/claude.svg';
 import codexUrl from '../assets/agent-icons/codex.svg';
