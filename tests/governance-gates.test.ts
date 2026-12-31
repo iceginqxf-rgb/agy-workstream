@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { it } from 'node:test';
 import ts from 'typescript';
+import { getHostDescriptor, HOST_REGISTRY, isRegisteredHost, listRegisteredHosts } from '../server/host-types.js';
 
 const read = (path: string) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const workflow = read('.github/workflows/ci.yml');
@@ -11,29 +12,92 @@ const allowed = [
   'version', 'author', 'homepage', 'repository', 'disabled',
 ];
 
-it('keeps the React i18n entry out of sidebar sources, including type imports', () => {
-  const root = path.resolve(import.meta.dirname, '..');
-  const sidebar = path.join(root, 'claude-code/sidebar');
-  const reactEntry = path.join(root, 'ui/i18n/index.ts');
-  const options = { moduleResolution: ts.ModuleResolutionKind.Bundler };
-  const seen = new Set<string>();
-  function visit(file: string) {
-    if (seen.has(file)) return;
-    seen.add(file);
-    for (const { fileName } of ts.preProcessFile(readFileSync(file, 'utf8')).importedFiles) {
-      if (!fileName.startsWith('.')) continue;
-      const target = ts.resolveModuleName(fileName, file, options, ts.sys).resolvedModule;
-      assert.ok(target, `${file} cannot resolve ${fileName}`);
-      assert.notEqual(target.resolvedFileName, reactEntry, `${file} imports ${fileName} — use i18n/translate`);
-      visit(target.resolvedFileName);
+it('keeps the unused-code checks in the CI typecheck command', () => {
+  assert.equal(JSON.parse(read('package.json')).scripts.typecheck, 'tsc --noEmit --noUnusedLocals --noUnusedParameters');
+});
+
+it('registers complete host descriptors with distinct IDs and project profiles', () => {
+  const fields = [
+    'id', 'displayName', 'brand', 'profilesFile', 'nativeProvider', 'workspaceMode', 'uiTier', 'wakeupMode', 'installEntry',
+  ].sort();
+  const hosts = listRegisteredHosts();
+  assert.ok(isRegisteredHost('antigravity') && isRegisteredHost('claude-code'));
+  assert.equal(new Set(hosts.map(h => h.id)).size, hosts.length);
+  assert.equal(new Set(hosts.map(h => h.profilesFile)).size, hosts.length);
+  for (const host of hosts) {
+    assert.deepEqual(Object.keys(host).sort(), fields);
+    for (const [key, value] of Object.entries(host)) {
+      if (key === 'nativeProvider' && value === null) continue;
+      assert.ok(typeof value === 'string' && value.trim(), host.id + '.' + key);
+    }
+    assert.ok(isRegisteredHost(host.id));
+    assert.equal(getHostDescriptor(host.id), host);
+    assert.ok(JSON.parse(read(host.installEntry)).name);
+  }
+  for (const id of [undefined, 'unknown', '__proto__', 'constructor']) {
+    assert.equal(isRegisteredHost(id), false);
+    assert.equal(getHostDescriptor(id), HOST_REGISTRY.antigravity);
+  }
+});
+
+it('keeps host selection in the registry and prevents new host branches in shared code', () => {
+  const ids = listRegisteredHosts().map(h => h.id).join('|');
+  const literal = `['"](?:${ids})['"]`;
+  const branch = new RegExp(`(?:[!=]==?|case)\\s*${literal}|${literal}\\s*[!=]==?`, 'g');
+  // Existing protocol and legacy-provider checks outside the registry migration.
+  const existing: Record<string, string[]> = {
+    'server/mcp-result.ts': ["=== 'claude-code'"],
+    'server/workers/transcript.ts': ["=== 'claude-code'", "=== 'antigravity'"],
+    'server/types.ts': ["=== 'antigravity'"],
+    'server/workers/adapters.ts': ["=== 'antigravity'"],
+  };
+  for (const dir of ['server', 'hooks', 'ui/utils']) {
+    for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+      if (!/\.(ts|mjs)$/.test(name)) continue;
+      const file = dir + '/' + name;
+      const allowed = existing[file] ?? [];
+      for (const check of read(file).match(branch) ?? []) {
+        const index = allowed.indexOf(check);
+        assert.ok(index >= 0, file + ' adds a host branch ' + check);
+        allowed.splice(index, 1);
+      }
     }
   }
-  for (const file of readdirSync(sidebar, { recursive: true, encoding: 'utf8' })) {
-    if (/\.tsx?$/.test(file)) visit(path.join(sidebar, file));
-  }
-  visit(path.join(root, 'ui/utils/delegation-mode.ts'));
-  visit(path.join(root, 'ui/utils/worker-roles.ts'));
 });
+
+for (const runtime of [false, true]) {
+  it('isolates the native sidebar ' + (runtime ? 'after type erasure' : 'including type imports'), () => {
+    const root = path.resolve(import.meta.dirname, '..');
+    const sidebar = path.join(root, 'claude-code/sidebar');
+    const options = { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 };
+    const seen = new Set<string>();
+    function visit(file: string) {
+      if (seen.has(file)) return;
+      seen.add(file);
+      const source = readFileSync(file, 'utf8');
+      const code = runtime ? ts.transpileModule(source, { compilerOptions: options }).outputText : source;
+      assert.doesNotMatch(code, /\b(?:import|require)\s*\(|\b(?:set|clear)(?:Timeout|Interval|Immediate)\b|\bprocess\.(?:env|cwd|platform)\b/, file);
+      for (const { fileName } of ts.preProcessFile(code).importedFiles) {
+        assert.match(fileName, /^\.\.?\//, file + ' imports ' + fileName);
+        const target = ts.resolveModuleName(fileName, file, options, ts.sys).resolvedModule;
+        assert.ok(target, file + ' cannot resolve ' + fileName);
+        const relative = path.relative(root, target.resolvedFileName);
+        assert.match(relative, /^(?:claude-code\/sidebar|ui|server)\/.*\.ts$/, relative);
+        assert.ok(!['ui/i18n/index.ts', 'server/data-dir.ts'].includes(relative), relative);
+        visit(target.resolvedFileName);
+      }
+    }
+    visit(path.join(sidebar, 'register.ts'));
+    assert.ok(seen.has(path.join(root, 'server/host-types.ts')));
+    if (!runtime) {
+      for (const file of readdirSync(sidebar, { recursive: true, encoding: 'utf8' })) {
+        if (/\.tsx?$/.test(file)) visit(path.join(sidebar, file));
+      }
+      visit(path.join(root, 'ui/utils/delegation-mode.ts'));
+      visit(path.join(root, 'ui/utils/worker-roles.ts'));
+    }
+  });
+}
 
 it('allows only documented plugin.json top-level fields locally and in CI', () => {
   const unknown = (manifest: object) => Object.keys(manifest).filter(key => !allowed.includes(key));

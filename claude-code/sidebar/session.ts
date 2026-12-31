@@ -1,7 +1,7 @@
 import { hasWorkerResult, unexpectedInterruption } from '../../server/types';
 import type { HandoffRecord, ReasoningEffort, TranscriptRound, TranscriptSegment, WorkerRunMeta } from '../../ui/types';
 import { resolveEffortChoices, buildModelOptions } from '../../ui/utils/cli-models';
-import { hostName, hostProvider } from '../../ui/utils/orchestrator-messages';
+import { getHostDescriptor } from '../../server/host-types';
 import { actionLine, receiptStatusPill, stepsSummary } from '../../ui/utils/session-labels';
 import {
   countOperations,
@@ -87,8 +87,6 @@ function foldedBrief(v: View, value: string): Node {
   ]);
 }
 
-const promptLogo = (host?: string) => brandSvg(hostProvider(host));
-
 function prompt(v: View, session: Session, { prompt: p, index }: TranscriptRound): Node | null {
   const { t } = v.sb;
   const time = messageTime(p.ts);
@@ -97,13 +95,14 @@ function prompt(v: View, session: Session, { prompt: p, index }: TranscriptRound
   }
   if (!p.text) return null;
   const user = p.kind === 'user';
+  const sender = getHostDescriptor(p.host);
   const id = `prompt:${index}`;
   const long = longBrief(p);
   const open = !long || session.open.has(id);
   const frame = (children: Array<Node | false>) => (isDesktop(v) ? column(v, children, { rowGap: py(4) }) : card(v, children));
   return frame([
     row(v, [
-      isDesktop(v) && (user ? icon(v, ICONS.user, '') : picture(v, promptLogo(p.host), hostName(p.host), null)),
+      isDesktop(v) && (user ? icon(v, ICONS.user, '') : picture(v, brandSvg(sender.brand), sender.displayName, null)),
       user ? badge(v, t('session.you')) : roleBadge(v, t('settings.roles.orchestrator'), 'orchestrator'),
       time && (isDesktop(v) ? fixed : dim)(v, time),
     ], isDesktop(v) ? { columnGap: SPACE.tight } : {}),
@@ -367,7 +366,7 @@ export function drawSession(v: View, workerId: string): Node {
     const { prompt: p, index } = round;
     if (p.text || p.kind === 'auto_retry') {
       const key = `prompt:${index}`;
-      const logo = flat ? (p.kind === 'user' ? ICONS.user.source.length : promptLogo(p.host).length) : 0;
+      const logo = flat ? (p.kind === 'user' ? ICONS.user.source.length : brandSvg(getHostDescriptor(p.host).brand).length) : 0;
       const folded = longBrief(p) && !session.open.has(key);
       const size = folded ? clippedLength(p.text, 2_000) + (flat ? BRIEF_FADE.length : 0) : clippedLength(p.text);
       items.push({ key, chars: p.kind === 'auto_retry' ? 160 : size + logo + 128 });

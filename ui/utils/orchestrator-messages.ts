@@ -1,4 +1,5 @@
 /** Messages the sidebar sends to the Orchestrator. Both hosts must word them the same. */
+import { getHostDescriptor } from '../../server/host-types';
 import type { MergeAndVerifyResult, TaskRecord, WorkerRunMeta } from '../types';
 import type { BackendAction } from './inbox-actions';
 
@@ -58,17 +59,24 @@ export const takeOverMessage = (workspaceRoot: string): string =>
 
 /** Older prompts have no host and were sent by Antigravity. */
 export function hostProvider(host?: string) {
-  return host === 'claude-code' ? 'claude' : 'antigravity';
+  return getHostDescriptor(host).brand;
 }
 
 export function hostName(host?: string): string {
-  return hostProvider(host) === 'claude' ? 'Claude Code' : 'Antigravity';
+  return getHostDescriptor(host).displayName;
 }
 
-export function otherHostInfo(snapshot: { host?: string; state: { orchestratorHost?: string | null } }) {
+type HostSnapshot = { host?: string; state: { orchestratorHost?: string | null } };
+
+export function otherHostDescriptor(snapshot: HostSnapshot) {
   const { host, state: { orchestratorHost: holder } } = snapshot;
   if (!holder || !host || holder === host) return null;
-  return { name: hostName(holder), provider: hostProvider(holder) } as const;
+  return getHostDescriptor(holder);
+}
+
+export function otherHostInfo(snapshot: HostSnapshot) {
+  const host = otherHostDescriptor(snapshot);
+  return host && { name: host.displayName, provider: host.brand } as const;
 }
 
 /** Only snapshots predating planPath need the original layout. Documents can be unrelated. */

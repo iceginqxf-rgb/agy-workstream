@@ -666,7 +666,7 @@ export class WorkerRunner {
       role,
       provider,
       // Noted only where the provider alone would say otherwise, see isNativeWorker.
-      ...(native !== (provider === 'antigravity') && { native }),
+      ...(native !== isNativeWorker({ provider }) && { native }),
       model,
       reasoningEffort,
       sessionId: null,

@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, HOST } from './data-dir.js';
-import { claimOnOpen, HOST_NAMES, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
+import { DATA_DIR, HOST, HOST_DESCRIPTOR } from './data-dir.js';
+import { getHostDescriptor } from './host-types.js';
+import { claimOnOpen, otherOrchestrator, requireOrchestrator, takeOver } from './orchestrator.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   boundedList, compactSnapshot, compactTranscript, FrameLimitedTransport, handoffSummary,
@@ -85,15 +86,15 @@ const __dirname = path.dirname(__filename);
 const APP_URI = 'ui://workstream/app.html';
 const DEFAULT_UI_HTML = path.resolve(__dirname, '..', 'ui', 'index.html');
 
-// Claude Code draws a sidebar of its own (`claude-code/sidebar/`) and must not show the page beside it.
-const PANE_META = {
-  ...(process.env.WORKSTREAM_PROJECT_DIR === undefined && { ui: { resourceUri: APP_URI } }),
+const sharedWeb = HOST_DESCRIPTOR.uiTier === 'shared-web';
+const PANE_META = sharedWeb ? {
+  ui: { resourceUri: APP_URI },
   'com.google.antigravity/ui': {
     entrypoints: [
       { type: 'aux_pane', title: 'Workstream', hideFloatingComposer: true },
     ],
   },
-};
+} : undefined;
 
 const APP_ONLY_META = {
   ui: { visibility: ['app'] },
@@ -186,7 +187,7 @@ function scheduleWorktreeRelease({ runner }: WorkstreamRuntime): void {
 // Claude Code runs one server per session and names its directory. That names the
 // project for good: the roots can point at a session worktree, whose .workstream
 // would be lost, and active-context.json may belong to a session in another project.
-const sessionDir = process.env.WORKSTREAM_PROJECT_DIR;
+const sessionDir = HOST_DESCRIPTOR.workspaceMode === 'host-bound' ? process.env.WORKSTREAM_PROJECT_DIR : undefined;
 const sessionProject = sessionDir && path.isAbsolute(sessionDir) ? projectRoot(sessionDir) : null;
 
 /** An explicit workspaceRoot. Claude may name the worktree it works in. */
@@ -497,7 +498,7 @@ let machineLocale: string | null | undefined;
 
 /** For Claude Code's sidebar. A mod and a server started by an app both see English on any Mac. */
 function systemLocale(): { systemLocale?: string } {
-  if (sessionDir === undefined) return {};
+  if (sharedWeb) return {};
   if (machineLocale === undefined) {
     machineLocale = null;
     if (process.platform === 'darwin') {
@@ -576,7 +577,7 @@ const server = new McpServer({
 registerRootsListener();
 
 // UI Resource (single-file HTML rendered in Antigravity aux_pane / global view)
-if (sessionDir === undefined) {
+if (sharedWeb) {
   server.registerResource(
     'workstream-ui',
     APP_URI,
@@ -600,7 +601,7 @@ if (sessionDir === undefined) {
 
 function elsewhereNote(store: WorkstreamStore): string {
   const other = otherOrchestrator(store);
-  return other ? ` ${HOST_NAMES[other]} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
+  return other ? ` ${getHostDescriptor(other).displayName} orchestrates it now. To continue here, ask the user, then call take_over_workstream.` : '';
 }
 
 function openWorkstreamResult(runtime: WorkstreamRuntime) {
@@ -680,7 +681,7 @@ server.registerTool(
   {
     title: 'Take Over Workstream',
     description:
-      'Continue here what another host (Antigravity or Claude Code) or an earlier conversation orchestrated. Call it only when the user asked to continue here. Returns what is under way, what waits for review and what cannot be continued.',
+      'Continue here what another host or an earlier conversation orchestrated. Call it only when the user asked to continue here. Returns what is under way, what waits for review and what cannot be continued.',
     inputSchema: toolObject({
       workspaceRoot: z.string().optional(),
       orchestratorConversationId: z.string().optional(),
@@ -874,7 +875,7 @@ server.registerTool(
   {
     title: 'Spawn Workstream Worker',
     description:
-      'Dispatch a non-blocking worker for an existing taskId using the configured provider: codex, droid, pi, the CLI of the other host (claude in Antigravity, antigravity in Claude Code), or a subagent of this host. Delivery instructions (PR, local branch, or direct edits) are added to the brief from the live Git capabilities. Without a Git worktree only one writing worker may run at a time; use role research or review for read-only work.',
+      'Dispatch a non-blocking worker for an existing taskId using the configured provider: an external CLI or a native subagent of this host. Delivery instructions (PR, local branch, or direct edits) are added to the brief from the live Git capabilities. Without a Git worktree only one writing worker may run at a time; use role research or review for read-only work.',
     inputSchema: toolObject({
       taskId: TaskRefSchema,
       title: NonEmptyStringSchema,

@@ -10,7 +10,7 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build:ui": "vite build",
     "dev:ui": "vite",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
     "test": "node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {

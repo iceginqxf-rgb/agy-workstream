@@ -1,5 +1,4 @@
 import { countActiveAgents, getWaveState, workerStatusLabelKey } from '../../ui/utils/agent-groups';
-import { otherHostInfo } from '../../ui/utils/orchestrator-messages';
 import type { BuiltinTabKey } from '../../ui/types';
 import { drawAgents } from './agents';
 import { drawFile, drawFiles } from './files';
@@ -224,13 +223,13 @@ function waveDock(v: View, capsule: Node, popover: Node | null): Node {
 /** Both hosts show the project, but one plans in it. */
 function elsewhere(v: View): Node | null {
   const { sb } = v;
-  const host = otherHostInfo(sb.snapshot);
+  const host = sb.otherOrchestrator;
   if (!host || sb.activeTab.kind === 'session') return null;
-  const by = sb.t('takeOver.by', { host: host.name });
+  const by = sb.t('takeOver.by', { host: host.displayName });
   const action = sb.t('takeOver.action');
   if (!isDesktop(v)) return callout(v, by, 'suggestion', [button(v, 'take-over', action, () => sb.run(sb.takeOver()))]);
   return row(v, [
-    picture(v, brandSvg(host.provider), '', null),
+    picture(v, brandSvg(host.brand), '', null),
     flexible(v, by, { size: 'caption', dimColor: true }),
     row(v, [flatButton(v, 'take-over', action, () => sb.run(sb.takeOver()), [fixed(v, action, { weight: 'medium', dimColor: false })], {
       ...soft(LIFT, px(8), SIZE.inner, 'tiny'), flexShrink: 0,
