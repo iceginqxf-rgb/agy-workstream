@@ -40,6 +40,18 @@ import type {
   WorkstreamState,
 } from './types.js';
 
+const TERMINAL_WORKER_STATUSES = new Set<WorkerRunMeta['status']>(['completed', 'failed', 'interrupted']);
+
+/** Serialize all Inbox writers, including task ID migrations, across hosts. */
+export function withInboxLock<T>(workstreamDir: string, run: () => T): T {
+  const unlock = lockFileSync(workstreamDir, 'pending-questions');
+  try {
+    return run();
+  } finally {
+    unlock();
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -1318,15 +1330,12 @@ export class WorkstreamStore {
     return workers;
   }
 
-  // Archive every terminal worker belonging to a task that just reached a
-  // terminal state (done/canceled). Workers still running/pending, already
-  // archived, or explicitly unarchived by the user (archived === false) are
-  // left untouched.
+  // A terminal task may still have active workers. Respect explicit unarchives too.
   archiveTerminalWorkersForTask(taskId: string): number {
     let archived = 0;
     for (const meta of this.listWorkers()) {
       if (meta.taskId !== taskId) continue;
-      if (meta.status === 'running' || meta.status === 'pending') continue;
+      if (!TERMINAL_WORKER_STATUSES.has(meta.status)) continue;
       if (meta.archived === true || meta.archived === false) continue;
       meta.archived = true;
       meta.orchestratorNotified = true;
@@ -1388,15 +1397,12 @@ export class WorkstreamStore {
   }
 
   private withQuestionsLock<T>(edit: (sets: PendingQuestionSet[]) => T): T {
-    const unlock = lockFileSync(this.workstreamDir, 'pending-questions');
-    try {
+    return withInboxLock(this.workstreamDir, () => {
       // A failed read must not turn the next enqueue into a replacement of the whole Inbox.
       const sets = fs.existsSync(this.questionsPath) ? JSON.parse(fs.readFileSync(this.questionsPath, 'utf8')) : [];
       if (!Array.isArray(sets)) throw new Error('Invalid pending question list');
       return edit(sets);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   queueQuestions(input: {

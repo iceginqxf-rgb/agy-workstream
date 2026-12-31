@@ -1314,7 +1314,9 @@ it('archives terminal workers only on a remote transition to Done or Canceled', 
     } });
     store.saveWorkerMeta(meta(task, { workerId: id, orchestratorNotified: false }));
     store.saveWorkerMeta(meta(task, { workerId: id + '_kept', archived: false }));
-    store.saveWorkerMeta(meta(task, { workerId: id + '_pending', status: 'pending' }));
+    for (const status of ['pending', 'running', 'waiting'] as const) {
+      store.saveWorkerMeta(meta(task, { workerId: id + '_' + status, status, orchestratorNotified: false }));
+    }
     return { title: name, repo: 'acme/widgets', number, itemId, url, statusOptionId: id };
   });
   sync.pullFromProject = async () => remote;
@@ -1327,6 +1329,10 @@ it('archives terminal workers only on a remote transition to Done or Canceled', 
     assert.equal(worker.archived, terminal ? true : undefined);
     assert.equal(worker.orchestratorNotified, terminal);
     assert.equal(store.readWorkerMeta(id + '_kept')!.archived, false);
-    assert.equal(store.readWorkerMeta(id + '_pending')!.archived, undefined);
+    for (const status of ['pending', 'running', 'waiting']) {
+      const active = store.readWorkerMeta(id + '_' + status)!;
+      assert.equal(active.archived, undefined, active.workerId);
+      assert.equal(active.orchestratorNotified, false, active.workerId);
+    }
   }
 });

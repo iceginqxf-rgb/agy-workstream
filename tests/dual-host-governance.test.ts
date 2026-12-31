@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,49 @@ it('serializes queue, answer and withdrawal writes across both host processes', 
     assert.equal(sets.find(s => s.id === id)?.status, i % 2 ? 'answered' : 'withdrawn');
   }
   for (const host of ['antigravity', 'claude-code']) assert.equal(sets.filter(s => s.owner === host).length, 12);
+});
+
+it('keeps an approval claimed while another host renumbers its task after reading the Inbox', async t => {
+  const store = project(t);
+  const repo = { owner: 'org', repo: 'r' };
+  store.saveState({ githubProject: { ...store.getState().githubProject, ...repo, enabled: true } });
+  const task = store.createTask({ id: 'DRAFT-1', title: 'Review', importedIssue: {
+    ...repo, number: 7, url: 'https://github.com/org/r/issues/7',
+  } });
+  const card = store.queueQuestions({ ...input, taskId: task.id });
+  const resume = path.join(store.workspaceRoot, 'resume');
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { WorkstreamStore } from './server/storage.ts';
+    import { adoptIssueIds } from './server/renumber.ts';
+    const store = new WorkstreamStore(${JSON.stringify({ workspaceRoot: store.workspaceRoot, pluginDataDir: store.pluginDataDir })});
+    const read = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => {
+      const data = read(file, ...args);
+      if (file === store.questionsPath) {
+        fs.readFileSync = read;
+        console.log('read');
+        const deadline = Date.now() + 5000;
+        while (!fs.existsSync(${JSON.stringify(resume)})) {
+          if (Date.now() > deadline) throw Error('No competing answer');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        }
+      }
+      return data;
+    };
+    if (adoptIssueIds(store) !== 1) throw Error('Expected one renumbered task');
+  `], { env: { ...process.env, WORKSTREAM_HOST: 'claude-code' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const closed = once(child, 'close');
+  const [signal] = await Promise.race([once(child.stdout, 'data'), closed]);
+  assert.equal(String(signal).trim(), 'read');
+  // Resume the paused writer when the answer either blocks on the lock or commits without contention.
+  const release = () => fs.writeFileSync(resume, '');
+  t.mock.method(Atomics, 'wait', () => { release(); return 'timed-out'; }, { times: 1 });
+  const recorded = store.answerQuestionSet(card.id, answers, { requirePending: true });
+  release();
+  assert.equal((await closed)[0], 0);
+  assert.deepEqual(store.listQuestionSets(), [{ ...recorded, taskId: 'TASK-7' }]);
+  assert.throws(() => store.answerQuestionSet(card.id, answers, { requirePending: true }), /consumed/);
 });
 
 it('preserves the first resolution, including its timestamp, without replaying approvals', t => {
